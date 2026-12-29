@@ -430,6 +430,20 @@ pub fn append_container(
     prefix: Vec<u8>,
     trailer_capacity: usize,
 ) -> Result<Vec<u8>, SnapshotError> {
+    append_streamed_container(header, sections, prefix, trailer_capacity, None, |_| Ok(()))
+}
+
+/// Stream a large leading section directly into the archive. Backpatch its
+/// length before computing the checksum. The size hint is only for allocation.
+pub fn append_streamed_container(
+    header: &SnapshotHeader,
+    sections: &[(u32, &[u8])],
+    prefix: Vec<u8>,
+    trailer_capacity: usize,
+    first: Option<(u32, usize)>,
+    write_first: impl FnOnce(&mut Writer) -> Result<(), SnapshotError>,
+) -> Result<Vec<u8>, SnapshotError> {
+    let count = sections.len() + usize::from(first.is_some());
     if header.flags & !KNOWN_FLAGS != 0 {
         return Err(SnapshotError::UnknownFlags(header.flags & !KNOWN_FLAGS));
     }
@@ -447,18 +461,19 @@ pub fn append_container(
             max: MAX_STRING_BYTES,
         });
     }
-    if sections.len() > MAX_SECTIONS {
-        return Err(SnapshotError::TooManySections(sections.len()));
+    if count > MAX_SECTIONS {
+        return Err(SnapshotError::TooManySections(count));
     }
     for (i, (id, _)) in sections.iter().enumerate() {
-        if sections[..i].iter().any(|(prev, _)| prev == id) {
+        if first.is_some_and(|(key, _)| key == *id) || sections[..i].iter().any(|(prev, _)| prev == id) {
             return Err(SnapshotError::DuplicateSection(*id));
         }
     }
     let payload_len: usize = sections.iter().map(|(_, data)| 8 + data.len()).sum();
     let start = prefix.len();
     let mut w = Writer { buf: prefix };
-    w.buf.try_reserve_exact(
+    let extra = first.map_or(0, |(_, hint)| hint.saturating_add(8));
+    w.buf.try_reserve_exact((
         FIXED_PREFIX_BYTES
             + 8
             + header.level.len()
@@ -466,7 +481,7 @@ pub fn append_container(
             + 4
             + payload_len
             + CHECKSUM_BYTES
-            + trailer_capacity.min(isize::MAX as usize),
+            ).saturating_add(trailer_capacity).saturating_add(extra),
     ).map_err(|_| SnapshotError::InvalidData("cannot reserve world archive".into()))?;
     w.u8(MAGIC[0]);
     w.u8(MAGIC[1]);
@@ -484,7 +499,19 @@ pub fn append_container(
     w.u64(header.seed);
     w.str(&header.level);
     w.str(&header.root);
-    w.u32(sections.len() as u32);
+    w.u32(count as u32);
+    if let Some((id, _)) = first {
+        w.u32(id);
+        let offset = w.buf.len();
+        w.u32(0);
+        write_first(&mut w)?;
+        let len = u32::try_from(w.buf.len() - offset - 4)
+            .map_err(|_| SnapshotError::InvalidData("section exceeds u32 length".into()))?;
+        w.buf[offset..offset + 4].copy_from_slice(&len.to_le_bytes());
+        // A variable-length section can exceed the initial hint.
+        w.buf.try_reserve_exact(payload_len.saturating_add(CHECKSUM_BYTES).saturating_add(trailer_capacity))
+            .map_err(|_| SnapshotError::InvalidData("cannot reserve archive trailer".into()))?;
+    }
     for (id, data) in sections {
         w.u32(*id);
         w.u32(data.len() as u32);
