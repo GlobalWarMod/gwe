@@ -90,7 +90,8 @@ impl WorldSim {
                 if !(0.0..=1.0).contains(&along) {
                     return;
                 }
-                let dist = target.distance_squared(from + delta * along);
+                let offset = target - (from + delta * along);
+                let dist = offset.dot(offset);
                 if dist <= SUPPRESSION_RADIUS * SUPPRESSION_RADIUS && (dist, i) < nearest[3] {
                     nearest[3] = (dist, i);
                     nearest.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));

@@ -124,6 +124,33 @@ impl Definition {
     }
 }
 
+// LtxDocument removes unquoted whitespace. A prefix starts the next
+// flag or call, except within the argument list of the current call.
+fn tokens(mut input: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        input = input.trim_start();
+        if input.is_empty() {
+            return None;
+        }
+        let mut inside = false;
+        let mut end = input.len();
+        for (i, c) in input.char_indices() {
+            match c {
+                '(' => inside = true,
+                ')' => inside = false,
+                '+' | '-' | '=' | '!' if !inside && i > 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (token, rest) = input.split_at(end);
+        input = rest;
+        Some(token.trim_end())
+    })
+}
+
 fn alternatives(mut value: &str) -> Option<Vec<Branch>> {
     let mut branches = Vec::new();
     loop {
@@ -131,10 +158,7 @@ fn alternatives(mut value: &str) -> Option<Vec<Branch>> {
         let checks = if let Some(rest) = value.strip_prefix('{') {
             let (conditions, rest) = rest.split_once('}')?;
             value = rest.trim_start();
-            let items = conditions
-                .split_ascii_whitespace()
-                .map(check)
-                .collect::<Option<Vec<_>>>()?;
+            let items = tokens(conditions).map(check).collect::<Option<Vec<_>>>()?;
             if items.is_empty() {
                 return None;
             }
@@ -233,7 +257,7 @@ fn effects(value: &str) -> Option<Vec<Effect>> {
 }
 
 fn effect_tokens(body: &str) -> Option<Vec<Effect>> {
-    body.split_ascii_whitespace()
+    tokens(body)
         .map(|value| {
             if let Some((id, enabled)) = flag(value) {
                 return Some(Effect::Info(id, enabled));
