@@ -3582,14 +3582,14 @@ impl WorldSim {
         if self.agents.len() >= 32_768 && self.lua.is_none() && !gwe_profiler::enabled()
             && rayon::current_thread_index().is_none() && crowd_parallel(self.agents.len())
         {
-            return rayon::scope(|_| self.tick_inner());
+            let start = Instant::now();
+            return rayon::scope(|_| self.tick_inner(start));
         }
-        self.tick_inner()
+        self.tick_inner(Instant::now())
     }
 
-    fn tick_inner(&mut self) -> TickCounters {
+    fn tick_inner(&mut self, tick_t0: Instant) -> TickCounters {
         let _z = gwe_profiler::zone!("sim/tick");
-        let tick_t0 = Instant::now();
         self.contacts.reset_dispatch();
         self.steer_times = None;
         self.fire_times = None;
@@ -4420,24 +4420,33 @@ impl WorldSim {
             // Count per source chunk before splitting both destination buffers.
             // A hole near the start used to shift the whole roster on one thread.
             const BLOCK: usize = 2048;
-            let counts: Vec<usize> = agents[..n].par_chunks(BLOCK)
+            let mut offsets = [0usize; MAX_SIM_AGENTS.div_ceil(BLOCK) + 1];
+            let offsets = &mut offsets[..n.div_ceil(BLOCK) + 1];
+            offsets[1..].par_iter_mut()
+                .zip(agents[..n].par_chunks(BLOCK))
                 .zip(outcomes[..n].par_chunks(BLOCK))
-                .map(|(aa, oo)| aa.iter().zip(oo).filter(|(a, o)| !a.removed && o.error.is_none()).count())
-                .collect();
-            let live = counts.iter().sum();
+                .for_each(|((count, aa), oo)| {
+                    *count = aa.iter().zip(oo).filter(|(a, o)| !a.removed && o.error.is_none()).count();
+                });
+            for i in 1..offsets.len() {
+                offsets[i] += offsets[i - 1];
+            }
+            let live = offsets[offsets.len() - 1];
             self.contact_agents.resize(live, sample(0));
             self.contact_positions.resize(live, Vec3::ZERO);
-            let mut rows = self.contact_agents.as_mut_slice();
-            let mut poses = self.contact_positions.as_mut_slice();
-            let mut chunks = Vec::with_capacity(counts.len());
-            for (block, count) in counts.into_iter().enumerate() {
-                let (r, rest) = rows.split_at_mut(count);
-                rows = rest;
-                let (p, rest) = poses.split_at_mut(count);
-                poses = rest;
-                chunks.push((block * BLOCK, r, p));
-            }
-            chunks.into_par_iter().for_each(|(start, rows, poses)| {
+            let rows = self.contact_agents.as_mut_slice();
+            let poses = self.contact_positions.as_mut_slice();
+            let offsets = &*offsets;
+            rayon::iter::split((0, offsets.len() - 1, rows, poses), |(lo, hi, r, p)| {
+                if hi - lo == 1 { return ((lo, hi, r, p), None); }
+                let mid = (lo + hi) / 2;
+                let cut = offsets[mid] - offsets[lo];
+                let (ra, rb) = r.split_at_mut(cut);
+                let (pa, pb) = p.split_at_mut(cut);
+                ((lo, mid, ra, pa), Some((mid, hi, rb, pb)))
+            }).for_each(|(block, _, rows, poses)| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/collect");
+                let start = block * BLOCK;
                 let mut dst = 0;
                 for i in start..(start + BLOCK).min(n) {
                     let row = sample(i);

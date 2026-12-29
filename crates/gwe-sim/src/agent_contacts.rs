@@ -340,6 +340,7 @@ pub struct AgentContacts {
     /// Per-slot proposals from the parallel motion pass. Never a committed grid.
     next_rectangles: Vec<[i32; 4]>,
     previous_agents: Vec<usize>,
+    changed_rectangles: Vec<u64>,
     /// Dedup stamps for candidate enumeration.
     stamp: Vec<u32>,
     /// Stamp epoch of the current pass (0 is never valid after the first use).

@@ -635,35 +635,36 @@ impl Workers {
 
     pub(super) fn compact_departures(&mut self, map: &[u32], n: usize) {
         self.measured_ranges = 0;
-        for (from, &to) in map.iter().enumerate() {
-            if to == u32::MAX { continue; }
-            let to = to as usize;
-            self.fixed[to] = self.fixed[from];
-            let mut row = self.rows[from];
-            let len = row.len as usize;
-            if len != INVALID as usize {
-                let mut kept = 0;
-                for k in 0..len {
-                    let mut entry = if k < INLINE {
-                        row.neighbours[k]
-                    } else {
-                        self.overflow[from][k - INLINE]
-                    };
+        // Patch disjoint rows before shifting any storage. Rebuild only
+        // lists that actually referenced a departed slot.
+        self.rows.par_iter_mut().zip(self.overflow.par_iter_mut())
+            .with_min_len(512)
+            .for_each(|(row, overflow)| {
+                if row.len == INVALID { return; }
+                let len = row.len as usize;
+                for entry in row.neighbours.iter_mut().chain(overflow).take(len) {
                     let [a, b, c] = entry.slot;
                     let mapped = map[u32::from_le_bytes([a, b, c, 0]) as usize];
-                    if mapped == u32::MAX { continue; }
+                    if mapped == u32::MAX {
+                        row.len = INVALID;
+                        break;
+                    }
                     let [a, b, c, _] = mapped.to_le_bytes();
                     entry.slot = [a, b, c];
-                    if kept < INLINE {
-                        row.neighbours[kept] = entry;
-                    } else {
-                        self.overflow[to][kept - INLINE] = entry;
-                    }
-                    kept += 1;
                 }
-                row.len = kept as u16;
+            });
+        // A departure usually moves a single contiguous suffix. The source
+        // and destination overlap, so keep the copies in ascending order.
+        let mut start = 0;
+        for end in 0..=map.len() {
+            if end < map.len() && map[end] != u32::MAX { continue; }
+            if start < end && map[start] as usize != start {
+                let to = map[start] as usize;
+                self.fixed.copy_within(start..end, to);
+                self.rows.copy_within(start..end, to);
+                self.overflow.copy_within(start..end, to);
             }
-            self.rows[to] = row;
+            start = end + 1;
         }
         self.rows.truncate(n);
         self.overflow.truncate(n);

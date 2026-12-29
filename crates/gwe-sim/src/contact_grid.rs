@@ -148,15 +148,19 @@ impl super::AgentContacts {
         self.next_rectangles.resize(n, [0; 4]);
         let key = |a: &super::ContactAgent| (a.id, a.generation, a.agent);
         const CHUNK: usize = 1024;
+        self.changed_rectangles.resize(n.div_ceil(64), 0);
+        let previous = &self.rectangles;
         let count = self
             .next_rectangles
             .par_chunks_mut(CHUNK)
+            .zip(self.changed_rectangles.par_chunks_mut(CHUNK / 64))
             .zip(self.previous_agents.par_chunks_mut(CHUNK))
             .zip(self.disp.par_chunks_mut(CHUNK))
             .zip(self.moved.par_chunks_mut(CHUNK))
             .zip(fixed.par_chunks_mut(CHUNK).zip(unchanged.par_chunks_mut(CHUNK)))
             .enumerate()
-            .map(|(chunk, ((((rects, ids), disp), moved), (poses, flags)))| {
+            .map(|(chunk, (((((rects, changes), ids), disp), moved), (poses, flags)))| {
+                changes.fill(0);
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/prepare_motion");
                 let mut count = 0u64;
                 for (offset, rect) in rects.iter_mut().enumerate() {
@@ -181,6 +185,9 @@ impl super::AgentContacts {
                     moved[offset] = moving;
                     count += u64::from(moving);
                     *rect = swept_cells(a.old, pos);
+                    if previous[i] != *rect {
+                        changes[offset / 64] |= 1 << (offset % 64);
+                    }
                 }
                 Some(count)
             })
@@ -215,20 +222,30 @@ impl super::AgentContacts {
         }
         if next != n { return; }
         let _zone = gwe_profiler::zone!("contacts/compact_departures");
-        for bucket in self.cells.direct.iter_mut().flatten().map(|(_, b)| b)
-            .chain(self.cells.sparse.values_mut())
-        {
+        use rayon::prelude::*;
+        let remap = |bucket: &mut Bucket| {
             bucket.retain_mut(|i| {
                 *i = map[*i as usize];
                 *i != u32::MAX
             });
-        }
-        for (i, &to) in map.iter().enumerate() {
-            if to != u32::MAX {
-                self.rectangles[to as usize] = self.rectangles[i];
-            }
-        }
-        self.workers.compact_departures(&map, n);
+        };
+        rayon::join(
+            || self.workers.compact_departures(&map, n),
+            || rayon::join(
+                || self.cells.direct.par_iter_mut().with_min_len(512)
+                    .for_each(|entry| {
+                        if let Some((_, bucket)) = entry { remap(bucket); }
+                    }),
+                || {
+                    self.cells.sparse.values_mut().for_each(remap);
+                    for (i, &to) in map.iter().enumerate() {
+                        if to != u32::MAX {
+                            self.rectangles[to as usize] = self.rectangles[i];
+                        }
+                    }
+                },
+            ),
+        );
         self.rectangles.truncate(n);
         self.order.truncate(n);
         self.rank.truncate(n);
@@ -253,14 +270,30 @@ impl super::AgentContacts {
             return false;
         }
         let mut changed = 0;
-        for (i, ((a, pos), rect)) in agents
-            .iter()
-            .zip(positions)
-            .zip(&mut self.rectangles)
-            .enumerate()
-        {
+        // Workers already compared every rectangle. Visit changed bits
+        // in ascending slot order to preserve deterministic bucket updates.
+        let prepared = self.next_rectangles.len() == n && self.changed_rectangles.len() == n.div_ceil(64);
+        let mut bits = 0u64;
+        let mut word = 0;
+        let mut serial = 0;
+        loop {
+            let i = if prepared {
+                while bits == 0 {
+                    let Some(&next) = self.changed_rectangles.get(word) else { return true };
+                    word += 1;
+                    bits = next;
+                }
+                let i = (word - 1) * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                i
+            } else {
+                if serial == n { break; }
+                serial += 1;
+                serial - 1
+            };
+            let rect = &mut self.rectangles[i];
             let next = self.next_rectangles.get(i).copied()
-                .unwrap_or_else(|| swept_cells(a.old, *pos));
+                .unwrap_or_else(|| swept_cells(agents[i].old, positions[i]));
             let [x0, x1, z0, z1] = next;
             if *rect == next {
                 continue;
