@@ -40,6 +40,11 @@ impl Default for Mode {
 // Bounded at 25 MiB per world including fixed poses, independent of
 // the number of workers. Dense clusters benefit from longer rows.
 const NEIGHBOURS: usize = 128;
+// Twenty slots and the length fit in 62 bytes. Keep overflow separate so
+// a scan of short rows does not stride over 108 unused slots each time.
+const INLINE: usize = 20;
+type Overflow = [Neighbour; NEIGHBOURS - INLINE];
+const EMPTY_SLOT: Neighbour = Neighbour { slot: [0; 2], result: PairResult::Clear };
 const INVALID: u16 = u16::MAX;
 
 // A lookup reads the length, a slot and often the previous result. Keep
@@ -55,16 +60,17 @@ struct Neighbour {
 #[repr(C)]
 struct Row {
     len: u16,
-    neighbours: [Neighbour; NEIGHBOURS],
+    neighbours: [Neighbour; INLINE],
 }
 
 const _: () = assert!(
-    MAX_AGENTS * (size_of::<Row>() + size_of::<Vec3>() + size_of::<bool>()) <= 25 * 1024 * 1024
+    MAX_AGENTS * (size_of::<Row>() + size_of::<Overflow>()
+        + size_of::<Vec3>() + size_of::<bool>()) <= 25 * 1024 * 1024
 );
 
 impl Row {
     const EMPTY: Self = Self {
-        neighbours: [Neighbour { slot: [0; 2], result: PairResult::Clear }; NEIGHBOURS],
+        neighbours: [EMPTY_SLOT; INLINE],
         len: INVALID,
     };
 }
@@ -72,6 +78,7 @@ impl Row {
 #[derive(Default)]
 pub(super) struct Workers {
     rows: Vec<Row>,
+    overflow: Vec<Overflow>,
     fixed: Vec<Vec3>,
     unchanged: Vec<bool>,
     mode: Mode,
@@ -134,7 +141,14 @@ fn prepare<T: Copy>(values: &mut Vec<T>, n: usize, first: usize, empty: T) -> bo
 }
 
 impl Block {
-    fn search(&mut self, grid: &Grid<'_>, order: &[u32], rows: &mut [Row], limit: usize) -> bool {
+    fn search(
+        &mut self,
+        grid: &Grid<'_>,
+        order: &[u32],
+        rows: &mut [Row],
+        overflow: &mut [Overflow],
+        limit: usize,
+    ) -> bool {
         let _worker = gwe_profiler::tracy_zone!(rayon, "worker/contacts/candidates");
         let n = grid.rank.len();
         self.report = ContactReport::default();
@@ -165,7 +179,10 @@ impl Block {
             let mut row = rows.get_mut(local);
             if let Some(cached) = row.as_deref_mut().filter(|r| r.len != INVALID) {
                 let fixed = grid.unchanged[idx];
-                for neighbour in &mut cached.neighbours[..cached.len as usize] {
+                let len = cached.len as usize;
+                let prefix = &mut cached.neighbours[..len.min(INLINE)];
+                let tail = &mut overflow[local][..len.saturating_sub(INLINE)];
+                for neighbour in prefix.iter_mut().chain(tail) {
                     let j = u16::from_ne_bytes(neighbour.slot);
                     if self.watch.len() == limit || self.extra.len() == limit {
                         return false;
@@ -254,7 +271,12 @@ impl Block {
                         if let Some(row) = &mut row {
                             let at = (self.report.candidates - before - 1) as usize;
                             if at < NEIGHBOURS {
-                                row.neighbours[at] = Neighbour {
+                                let slot = if at < INLINE {
+                                    &mut row.neighbours[at]
+                                } else {
+                                    &mut overflow[local][at - INLINE]
+                                };
+                                *slot = Neighbour {
                                     slot: (j as u16).to_ne_bytes(),
                                     result,
                                 };
@@ -438,10 +460,13 @@ pub(super) fn parallel_grid(
         agents,
         positions,
     };
-    let mut slices: [&mut [Row]; MAX_RANGES] = std::array::from_fn(|_| &mut [][..]);
-    for (r, slice) in slices[..ranges].iter_mut().enumerate() {
-        let count = ends[r] - start_of(r);
-        (*slice, remaining) = remaining.split_at_mut(count.min(remaining.len()));
+    let mut overflow = &mut workers.overflow[..remaining.len()];
+    let mut slices: [(&mut [Row], &mut [Overflow]); MAX_RANGES] =
+        std::array::from_fn(|_| (&mut [][..], &mut [][..]));
+    for (r, (rows, tails)) in slices[..ranges].iter_mut().enumerate() {
+        let count = (ends[r] - start_of(r)).min(remaining.len());
+        (*rows, remaining) = remaining.split_at_mut(count);
+        (*tails, overflow) = overflow.split_at_mut(count);
     }
     let blocks = &mut workers.blocks[..ranges];
     let timer = dispatch::Dispatch::begin();
@@ -451,10 +476,10 @@ pub(super) fn parallel_grid(
         .zip(slices)
         .enumerate()
         .with_max_len(if n > SMALL_MAX { 1 } else { usize::MAX })
-        .all(|(r, (b, rows))| {
+        .all(|(r, (b, (rows, tails)))| {
             let start = timer.now();
             let slice = start_of(r)..ends[r];
-            let result = b.search(&grid, &order[slice], rows, limit);
+            let result = b.search(&grid, &order[slice], rows, tails, limit);
             b.timing = timer.end(start);
             result
         });
@@ -562,10 +587,12 @@ impl Workers {
         if self.fixed.try_reserve_exact(n.saturating_sub(self.fixed.len())).is_err()
             || self.unchanged.try_reserve_exact(n.saturating_sub(self.unchanged.len())).is_err()
             || self.rows.try_reserve_exact(n.saturating_sub(self.rows.len())).is_err()
+            || self.overflow.try_reserve_exact(n.saturating_sub(self.overflow.len())).is_err()
         {
             return false;
         }
         self.rows.resize(n, Row::EMPTY);
+        self.overflow.resize(n, [EMPTY_SLOT; NEIGHBOURS - INLINE]);
         let invalid = Vec3::splat(f32::NAN);
         self.fixed.resize(n, invalid);
         self.unchanged.resize(n, false);
@@ -580,6 +607,7 @@ impl Workers {
     pub(super) fn clear_rows(&mut self) {
         self.measured_ranges = 0;
         self.rows.clear();
+        self.overflow.clear();
         self.fixed.clear();
     }
 
@@ -827,6 +855,38 @@ mod tests {
             let (ranges, bytes) = reference.test_grid_equivalence(&actual);
             assert_eq!(ranges, expected, "population {n}");
             assert!(bytes <= 17 * 1024 * 1024, "{bytes} bytes at {n}");
+        }
+    }
+
+    #[test]
+    fn neighbour_prefix_and_overflow_follow_the_same_source_across_rebuilds() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let mut reference = AgentContacts::new();
+        reference.workers.mode = Mode::Serial;
+        let mut actual = AgentContacts::new();
+        actual.workers.mode = Mode::Parallel;
+        let mut input = scene(8192, 4.);
+        for (i, a) in input.iter_mut().enumerate() {
+            a.id = i as u32;
+        }
+        let start = Vec3::new(-50., 0.92, 0.);
+        for count in [INLINE, INLINE + 1, NEIGHBOURS, NEIGHBOURS + 1, INLINE - 1] {
+            for (i, agent) in input[..=NEIGHBOURS + 1].iter_mut().enumerate() {
+                agent.old = if i <= count { start } else { start - Vec3::X * (i as f32 * 4.) };
+            }
+            // First rebuild and then reuse. Exercise motion on both sides
+            // of the boundary, including the last slot of a full row.
+            for k in [0, INLINE, count] {
+                let mut ends: Vec<_> = input.iter().map(|a| a.old).collect();
+                ends[k].z += 0.1;
+                let expected = reference.collect_pairs(&input, &ends);
+                let result = pool.install(|| actual.collect_pairs(&input, &ends));
+                assert_eq!(expected, result);
+                reference.test_grid_equivalence(&actual);
+                assert!(actual.workers.last_ranges > 0);
+                let len = if count > NEIGHBOURS { INVALID } else { count as u16 };
+                assert_eq!(actual.workers.rows[0].len, len);
+            }
         }
     }
 
