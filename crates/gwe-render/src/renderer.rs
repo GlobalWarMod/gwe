@@ -16327,6 +16327,46 @@ pub(crate) mod tests {
 
     }
     #[test]
+    fn sunny_auto_clouds_move_across_the_ground_and_respect_the_visible_sun() {
+        use crate::clouds::{CloudProfiles, CloudProfileKind};
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let (mut mesh, tex, batches) = flat_world_quad(0.0, 0, WorldBlendMode::Opaque);
+        for vertex in mesh.vertices.chunks_exact_mut(10) {
+            vertex[0] *= 180.0;
+            vertex[2] *= 180.0;
+        }
+        r.set_world_batches(&mesh, &tex, &batches).unwrap();
+        let mut camera = crate::Camera::look_at(Vec3::new(0.0, 180.0, 4.0), Vec3::ZERO, 86.0);
+        camera.near = 1.0;
+        camera.far = 900.0;
+        r.set_test_scene_mode(TestSceneMode::Off);
+        r.set_environment(Environment::default());
+        r.views_mut()[0].camera = camera;
+        // Noon in weather_default_clear. A zenith light can put the whole
+        // receiver in a clear gap between the small fair-weather clouds.
+        let sky = SkySettings { sun_dir: [-0.672, 0.731, -0.118], ..Default::default() };
+        r.set_sky(sky);
+        let sunny = CloudProfiles::by_kind(CloudProfileKind::Clear);
+        let mut off = sunny.clone();
+        off.shadow_strength = 0.0;
+        r.set_clouds(CloudSettings::default(), off);
+        let lit = render_scene_bytes(&mut r, &device, 2);
+        r.set_clouds(CloudSettings::default(), sunny);
+        let start = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&lit, &start) > 40, "sunny ground has no shadow, lit {:?}, shadow {:?}, mean {} -> {}",
+            &lit[..8], &start[..8], mean_lum(&lit), mean_lum(&start));
+        assert!(lit.iter().zip(&start).all(|(a, b)| a >= b));
+        r.set_time(85.0);
+        assert!(changed_pixels(&start, &render_scene_bytes(&mut r, &device, 2)) > 40);
+        r.set_sky(SkySettings { sun_intensity: 0.0, ..sky });
+        assert!(lit == render_scene_bytes(&mut r, &device, 2));
+    }
+
+    #[test]
     fn cloud_volume_switch_brightness_and_freeze_affect_the_rendered_sky() {
         use crate::clouds::{CloudProfileKind, CloudProfiles};
         let _gpu = gpu_test_lock();
