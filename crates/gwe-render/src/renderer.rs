@@ -10875,6 +10875,8 @@ impl Renderer {
                 }
                 self.cloud_convection.apply(&mut packed, sun);
                 crate::cloud_motion::apply(&mut packed, self.cloud_profile.kind, self.sky_clock.controls);
+                let lunar = self.sky_clock.sample().is_some_and(|s| s.night > 0.5);
+                crate::cloud_motion::apply_lunar(&mut packed, self.sky_clock.controls.moon_shadow, lunar);
                 if self.underground { packed[57] = 0.0; }
             } else {
                 // A hidden sky must not leave moving cloud shadows or water reflections.

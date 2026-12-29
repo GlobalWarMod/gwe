@@ -24,10 +24,45 @@ pub(crate) fn apply(
     out[57] = sky.shadow_debug.clamp(0., 1.);
 }
 
+// Do not infer the time of day from the radiance. A dim sun in a storm
+// and a bright full moon can have comparable intensities.
+pub(crate) fn apply_lunar(out: &mut [f32; CLOUD_UNIFORM_FLOATS], strength: f32, night: bool) {
+    if !night || out[2] == 0. {
+        return;
+    }
+    out[58] = 1.;
+    if out[7] == 0. || out[18] <= 0. {
+        out[16] = 0.;
+    } else {
+        out[16] *= strength.clamp(0., 1.);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CloudProfiles, CloudSettings, clouds_profile::{pack_cloud_view, CloudWeather}};
+
+    #[test]
+    fn moon_mask_is_independent_of_day_and_respects_the_horizon() {
+        let mut u = [0.; CLOUD_UNIFORM_FLOATS];
+        u[2] = 1.;
+        u[7] = 1.;
+        u[16] = 0.8;
+        u[18] = 1.5;
+        let original = u;
+        apply_lunar(&mut u, 0., false);
+        assert_eq!(u, original);
+        apply_lunar(&mut u, 0.5, true);
+        assert_eq!(u[16], 0.4);
+        assert_eq!(u[58], 1.);
+        u[18] = -0.5;
+        apply_lunar(&mut u, 1., true);
+        assert_eq!(u[16], 0.);
+        let mut off = original;
+        apply_lunar(&mut off, 0., true);
+        assert_eq!(off[16], 0.);
+    }
 
     #[test]
     fn fair_weather_cell_size_preserves_drift_and_other_profiles() {
