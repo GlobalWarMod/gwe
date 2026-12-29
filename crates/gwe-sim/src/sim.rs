@@ -4316,6 +4316,24 @@ impl WorldSim {
         }
     }
 
+    // Fault in the movement and ECS writeback pages on the preparation worker.
+    // Keep logical lengths unchanged, including when revisiting a live world.
+    fn warm_travel_movement(&mut self, n: usize) {
+        fn touch<T: Copy>(rows: &mut Vec<T>, n: usize, empty: T) {
+            if rows.capacity() < n {
+                let old = rows.len();
+                rows.resize(n, empty);
+                std::hint::black_box(rows.as_slice());
+                rows.truncate(old);
+            }
+        }
+        touch(&mut self.requests, n, CharacterMoveRequest::new(CharacterId(0), Vec3::ZERO));
+        touch(&mut self.request_entities, n, Entity::PLACEHOLDER);
+        touch(&mut self.motion_writes, n, MotionWrite::Deferred);
+        touch(&mut self.pos_buf, n, CVEC_ZERO);
+        touch(&mut self.pos_valid, n, 0);
+    }
+
     /// Populate exact stationary pair rows on the scene worker. No physics
     /// step or gameplay clock advance. Movers invalidate their own entries.
     pub fn warm_travel_contacts(&mut self) {
@@ -4331,6 +4349,7 @@ impl WorldSim {
             });
         }
         let ids: Vec<_> = self.agents.iter().map(|a| a.character).collect();
+        self.warm_travel_movement(ids.len());
         self.physics.warm_spawn_moves(&ids, self.dt);
         // Touch the large inline outcome buffer on the loading worker. The
         // live batch overwrites every row and never sees these sentinels.

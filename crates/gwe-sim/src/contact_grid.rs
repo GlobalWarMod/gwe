@@ -70,6 +70,7 @@ impl CellMap {
 // a cell boundary per tick. This grid tracks membership only. Candidate
 // workers separately validate exact stationary poses before reusing geometry.
 pub(super) const MAX_CACHED: usize = 102_400;
+pub(super) const ARRIVAL_SLOTS: usize = 128;
 pub(super) const MAX_RECT: u64 = 16;
 const MAX_BUCKET: usize = 256;
 
@@ -106,7 +107,7 @@ impl super::AgentContacts {
         // still pass the full identity, pose and rectangle checks below.
         let old = self.rectangles.len();
         if (32_768..=MAX_CACHED).contains(&n)
-            && old >= 8192 && n > old && n - old <= 128
+            && old >= 8192 && n > old && n - old <= ARRIVAL_SLOTS
             && self.workers.motion_poses(old).is_some()
             && self.workers.prepare_rows(n)
         {
