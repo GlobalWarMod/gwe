@@ -26,6 +26,8 @@
 use std::collections::HashMap;
 #[path = "mt_overlap.rs"]
 mod mt_overlap;
+#[path = "movement_ecs.rs"]
+mod movement_ecs;
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -1771,7 +1773,7 @@ fn finish_stationary(
     true
 }
 
-// Only the owner writes ECS. Save the old position in the existing result
+// For sparse or reordered tables, save the old position in the result
 // slot so animation history can be updated independently of the ECS borrow.
 fn store_motion(
     position: Option<Mut<'_, Position>>,
@@ -2028,6 +2030,7 @@ pub struct WorldSim {
     // Tick-local results only, cleared after the ordered commit.
     motion_writes: Vec<MotionWrite>,
     pending_resnap: Vec<usize>,
+    motion_blocks: Vec<movement_ecs::MotionBlock>,
     /// Dedup stamps of the workload pass: `seen_stamp[id] == stamp` marks the
     /// `(id, generation)` identity as already counted this tick.
     seen_stamp: Vec<u64>,
@@ -2692,6 +2695,7 @@ impl WorldSim {
             moved_this_tick: 0,
             motion_writes: Vec::new(),
             pending_resnap: Vec::new(),
+            motion_blocks: Vec::new(),
             seen_stamp: vec![0u64; placed],
             seen_generation: vec![0u32; placed],
             spawn_checks: SpawnCheckpoints {
@@ -4641,10 +4645,16 @@ impl WorldSim {
             let ecs = gwe_profiler::zone!("sim/movement_ecs");
             if overlap {
                 self.motion_writes.resize(outcomes.len(), MotionWrite::Deferred);
-                store_grounded(
+                // Small tables finish before physics without competing for the BVH workers.
+                if outcomes.len() < 32_768 || !movement_ecs::store_dense(
                     &mut self.world, &self.request_entities, outcomes, &mut self.motion_writes, &mut pt,
-                    &mut self.pending_resnap,
-                );
+                    &mut self.pending_resnap, &mut self.motion_blocks,
+                ) {
+                    store_grounded(
+                        &mut self.world, &self.request_entities, outcomes, &mut self.motion_writes, &mut pt,
+                        &mut self.pending_resnap,
+                    );
+                }
             } else {
                 for out in outcomes {
                     pt.record_grounded(out);
