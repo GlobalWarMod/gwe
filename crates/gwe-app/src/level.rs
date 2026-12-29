@@ -942,9 +942,9 @@ fn visual_material_key(level: &LevelFile, visual: &LevelVisual) -> Option<String
 
 /// UV multiplier for the fallback detail map. Terrain UVs span the level,
 /// unlike the UVs of authored tiled materials. Tiling the existing 512 px
-/// texture 64 times gives about 55 texels/m over a 600 m map, within the
+/// texture 128 times gives about 109 texels/m over a 600 m map, within the
 /// 64..170 scale range used by the source terrain THMs.
-const TERRAIN_DETAIL_SCALE: f32 = 64.0;
+const TERRAIN_DETAIL_SCALE: f32 = 128.0;
 
 /// Candidate terrain detail maps, first existing wins. The SoC terrain
 /// texture of the original level has no `.thm` (and `levels/<level>/terrain/`
@@ -4390,6 +4390,12 @@ mod tests {
         check_real_level_missing_materials("labx8");
     }
 
+    #[test]
+    fn fallback_terrain_grain_stays_subcentimeter() {
+        let meters_per_texel = 600.0 / (512.0 * TERRAIN_DETAIL_SCALE);
+        assert!(meters_per_texel < 0.01);
+    }
+
     /// Real-level terrain detail check: terrain batches (`levels\\*`,
     /// `lightmap_base_uv`) carry a tiling detail map with the terrain scale,
     /// even though the original level ships no THM for its terrain texture.
@@ -4420,11 +4426,11 @@ mod tests {
             assert_eq!(b.detail_scale, TERRAIN_DETAIL_SCALE, "{name}: terrain detail scale");
             let t = &a.textures[b.detail as usize];
             assert_eq!((t.width, t.height), (512, 512), "{name}: terrain detail texture size");
-            // A 600 m terrain UV span needs at least 50 texels/m for
-            // the nearby asphalt grain. The old 16 repeats gave only 14.
+            // Keep the nearby asphalt grain below 1 cm per texel over
+            // a 600 m UV span without increasing texture resolution.
             if name == "factory" {
                 let density = t.width as f32 * b.detail_scale / 600.0;
-                assert!(density >= 50.0, "factory: only {density:.1} detail texels/m");
+                assert!(density >= 100.0, "factory: only {density:.1} detail texels/m");
             }
         }
         eprintln!(
