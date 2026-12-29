@@ -1,13 +1,8 @@
 //! External WGSL shader files: search order, minimal preprocessor
 //! (`#include` + `#if hdr`) and the process-wide resolver.
 //!
-//! Canonical files live in the repository at `gwe/shaders/gwe/*.wgsl`; at
-//! runtime the engine reads `<root>/gamedata/shaders/gwe/*.wgsl` so mods and
-//! developers can edit the shaders without rebuilding. A `--root` that
-//! already points at the `gamedata` directory itself maps to
-//! `<root>/shaders/gwe` (the same rule as `gwe_assets::AssetRoot`). Search order:
-//! `--shader-dir` → the game shader directory → `<exe_dir>/shaders/gwe/`
-//! → repository `shaders/gwe/`.
+//! Read WGSL from the game data tree. An explicit shader directory can
+//! override individual files. Never mirror files from a checkout or executable.
 //!
 //! The preprocessor understands only:
 //! * `#include "name.wgsl"` — recursive (cycle + depth checked);
@@ -110,16 +105,9 @@ pub struct ShaderFileOptions {
     pub pipeline_cache: Option<bool>,
     /// `--shader-cache-clear`: wipe the cache directory before starting.
     pub cache_clear: bool,
-    /// `--sync-shaders` / `--sync-shaders-force` (default `off`): copy
-    /// canonical files missing in the game shader directory. Off unless the
-    /// CLI explicitly asked for it, so a normal run never writes into the
-    /// game data tree.
+    /// Legacy option. The resolver never writes shader sources.
     pub sync: bool,
-    /// `--sync-shaders-force` (default `off`): also overwrite stale copies in
-    /// the game shader directory with the canonical files (development:
-    /// after the engine updates a shader; only files whose bytes differ are
-    /// rewritten). Regular `--sync-shaders` never overwrites so mods keep
-    /// their edits.
+    /// Legacy option, ignored even when sync is requested.
     pub force_sync: bool,
 }
 
@@ -152,26 +140,23 @@ impl ShaderFileOptions {
     }
 }
 
-/// Canonical shader directory shipped with the engine source tree.
+/// Tools without a game root use the same installed assets as the client.
 pub fn canonical_shader_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/gwe")
+    std::env::var_os("GWE_SHADER_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("D:/Games/GlobalWarRust/gamedata/shaders/gwe"))
 }
 
-/// Search directories in priority order.
 pub fn search_dirs(root: Option<&Path>, opts: &ShaderFileOptions) -> Vec<PathBuf> {
+    let game = root.map(shader_game_dir).unwrap_or_else(canonical_shader_dir);
     let mut dirs = Vec::new();
     if let Some(dir) = &opts.dir {
-        dirs.push(dir.clone());
-    }
-    if let Some(root) = root {
-        dirs.push(shader_game_dir(root));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            dirs.push(dir.join("shaders/gwe"));
+        if *dir != game {
+            dirs.push(dir.clone());
         }
     }
-    dirs.push(canonical_shader_dir());
+    dirs.push(game);
     dirs
 }
 
@@ -228,26 +213,9 @@ pub struct ShaderResolver {
 }
 
 impl ShaderResolver {
-    /// Builds a resolver for `root` (game data root) and `opts`. Performs the
-    /// canonical-file sync and `--shader-cache-clear` when configured.
+    /// Builds a resolver for `root` (game data root) and `opts`. Performs `--shader-cache-clear` when configured.
     pub fn new(root: Option<&Path>, opts: &ShaderFileOptions) -> Result<Self, String> {
         let dirs = search_dirs(root, opts);
-        if opts.sync {
-            if let Some(root) = root {
-                let game_dir = shader_game_dir(root);
-                match sync_shader_files(&canonical_shader_dir(), &game_dir, opts.force_sync) {
-                    Ok(0) => {}
-                    Ok(n) => log::info!(
-                        "shaders: synced {n} canonical file(s) into {}",
-                        game_dir.display()
-                    ),
-                    Err(e) => log::warn!(
-                        "shaders: sync into {} failed: {e}",
-                        game_dir.display()
-                    ),
-                }
-            }
-        }
         let cache_dir = root.map(|r| r.join(CACHE_SUBDIR));
         if opts.cache_clear {
             if let Some(dir) = &cache_dir {
@@ -611,8 +579,7 @@ impl Preprocessor<'_> {
     /// Resolves an `#include "<name>"`. Search order is unchanged: first the
     /// directory of the including file (a private include next to its parent
     /// overrides the global one), then the resolver search directories in
-    /// priority order (`--shader-dir`, game shader directory, executor
-    /// directory, repository shaders).
+    /// priority order (`--shader-dir`, game shader directory).
     fn resolve_include(&self, from: &Path, name: &str) -> Option<PathBuf> {
         if let Some(parent) = from.parent() {
             let candidate = parent.join(name);
@@ -640,7 +607,7 @@ pub fn init_shader_files(root: Option<&Path>, opts: &ShaderFileOptions) -> Resul
     Ok(())
 }
 
-/// Returns the active resolver; lazily installs the default one (repository
+/// Returns the active resolver; lazily installs the default one (installed
 /// shaders, no game root, cache off) when [`init_shader_files`] was not called.
 pub fn active_resolver() -> Arc<ShaderResolver> {
     if let Some(r) = GLOBAL

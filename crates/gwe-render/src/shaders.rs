@@ -3,8 +3,7 @@
 //! exposure/tonemap), the depth-only shadow pass shaders, the UI pass and the
 //! textured quads used for multi-view compositing / swapchain blit.
 //!
-//! All WGSL text lives in external files (`gwe/shaders/gwe/*.wgsl` in the
-//! repository, mirrored to `<root>/gamedata/shaders/gwe/*.wgsl` at runtime),
+//! WGSL files live in the game data tree (gamedata/shaders/gwe),
 //! loaded and preprocessed by [`crate::shader_files`]. The builders below keep
 //! their historical signatures and are thin wrappers over the loader:
 //! shared blocks are pulled in with `#include "..."`, the HDR / legacy variant

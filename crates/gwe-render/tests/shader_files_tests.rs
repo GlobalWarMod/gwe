@@ -155,7 +155,7 @@ fn default_options_keep_sync_off_and_switches_parse() {
 }
 
 #[test]
-fn search_order_prefers_explicit_then_root_then_repo() {
+fn search_order_prefers_explicit_then_game_only() {
     let explicit = temp_dir("explicit");
     let root = temp_dir("root");
     let game_dir = root.join(SHADER_SUBDIR);
@@ -177,14 +177,15 @@ fn search_order_prefers_explicit_then_root_then_repo() {
         r.load("only_game.wgsl", false, &[]).unwrap().trim(),
         "only_game"
     );
-    // Without --shader-dir the game root wins over the repository copy.
+    // Without --shader-dir the game root is the sole source.
     let opts2 = ShaderFileOptions {
         dir: None,
         ..opts.clone()
     };
     let r2 = ShaderResolver::new(Some(&root), &opts2).unwrap();
     assert_eq!(r2.load("probe.wgsl", false, &[]).unwrap().trim(), "game");
-    // A canonical repository file (not present in the game root) resolves.
+    assert!(r2.load("world.wgsl", true, &VARS_SHADOW_2).is_err());
+    // Tools without a root read the configured installation.
     let r3 = ShaderResolver::new(None, &opts2).unwrap();
     assert!(r3.load("world.wgsl", true, &VARS_SHADOW_2).unwrap().contains("struct WorldUniform"));
     let _ = std::fs::remove_dir_all(&explicit);
@@ -192,64 +193,15 @@ fn search_order_prefers_explicit_then_root_then_repo() {
 }
 
 #[test]
-fn sync_copies_only_missing_files() {
+fn legacy_sync_cannot_overwrite_or_populate_an_installation() {
     let root = temp_dir("sync");
-    let game_dir = root.join(SHADER_SUBDIR);
-    write(&game_dir, "world.wgsl", "// edited in game root\n");
-    let opts = ShaderFileOptions {
-        dir: None,
-        cache: false,
-        pipeline_cache: None,
-        cache_clear: false,
-        sync: true,
-        force_sync: false,
-    };
-    let r = ShaderResolver::new(Some(&root), &opts).unwrap();
-    // The existing file is never overwritten.
-    assert_eq!(
-        r.load("world.wgsl", true, &VARS_SHADOW_2).unwrap().trim(),
-        "// edited in game root"
-    );
-    // Missing canonical files were copied into the game root.
-    let canonical = canonical_shader_dir();
-    let mut expected = 0;
-    for entry in std::fs::read_dir(&canonical).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("wgsl") {
-            continue;
-        }
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let dest = game_dir.join(&name);
-        assert!(dest.is_file(), "{name} was not synced");
-        if name != "world.wgsl" {
-            expected += 1;
-            assert_eq!(
-                std::fs::read_to_string(&dest).unwrap(),
-                std::fs::read_to_string(&path).unwrap(),
-                "{name} differs from the canonical copy"
-            );
-        }
-    }
-    assert!(expected > 10);
-    // Existing file content stays untouched.
-    assert_eq!(
-        std::fs::read_to_string(game_dir.join("world.wgsl")).unwrap(),
-        "// edited in game root\n"
-    );
-    // A second sync copies nothing.
-    assert_eq!(
-        sync_shader_files(&canonical, &game_dir, false).unwrap(),
-        0
-    );
-    // Forced sync replaces the edited game-root copy; identical files are not
-    // counted again on the next forced pass.
-    assert_eq!(sync_shader_files(&canonical, &game_dir, true).unwrap(), 1);
-    assert_ne!(
-        std::fs::read_to_string(game_dir.join("world.wgsl")).unwrap(),
-        "// edited in game root\n"
-    );
-    assert_eq!(sync_shader_files(&canonical, &game_dir, true).unwrap(), 0);
-    let _ = std::fs::remove_dir_all(&root);
+    let game = root.join(SHADER_SUBDIR);
+    write(&game, "world.wgsl", "custom");
+    let opts = ShaderFileOptions { sync: true, force_sync: true, cache: false, ..Default::default() };
+    let resolver = ShaderResolver::new(Some(&root), &opts).unwrap();
+    assert_eq!(resolver.load("world.wgsl", false, &[]).unwrap().trim(), "custom");
+    assert_eq!(std::fs::read_dir(&game).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -283,55 +235,14 @@ fn default_options_never_write_into_the_game_data_tree() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-// Explicit `--sync-shaders` writes into the same directory tree the VFS
-// reads: `<install>/gamedata/shaders/gwe` for an install root and
-// `<gamedata>/shaders/gwe` for a root that is the `gamedata` directory.
 #[test]
-fn explicit_sync_writes_into_the_vfs_data_root() {
-    let canonical = canonical_shader_dir();
-    let canonical_count = std::fs::read_dir(&canonical)
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .path()
-                .extension()
-                .and_then(|x| x.to_str())
-                == Some("wgsl")
-        })
-        .count();
-    assert!(canonical_count > 10, "{canonical_count}");
-    let opts = ShaderFileOptions {
-        cache: false,
-        sync: true,
-        ..Default::default()
-    };
-    // Install root: `<root>/gamedata` exists, shaders go under it.
-    let root = temp_dir("sync-install");
-    std::fs::create_dir_all(root.join("gamedata/levels/labx8")).unwrap();
-    let _r = ShaderResolver::new(Some(&root), &opts).unwrap();
-    let game_dir = root.join("gamedata/shaders/gwe");
-    assert!(game_dir.join("world.wgsl").is_file());
-    assert!(!root.join("gamedata/gamedata").exists());
-    assert_eq!(
-        std::fs::read_dir(&game_dir).unwrap().count(),
-        canonical_count
-    );
-    let _ = std::fs::remove_dir_all(&root);
-    // Direct `gamedata` root: `<data>/shaders/gwe`, never `<data>/gamedata`.
-    let base = temp_dir("sync-direct");
-    let data = base.join("gamedata");
-    std::fs::create_dir_all(data.join("levels/labx8")).unwrap();
-    let _r = ShaderResolver::new(Some(&data), &opts).unwrap();
-    let direct = data.join("shaders/gwe");
-    assert!(direct.join("world.wgsl").is_file());
-    assert!(
-        !data.join("gamedata").exists(),
-        "a direct gamedata root must not gain a nested gamedata directory"
-    );
-    assert_eq!(std::fs::read_dir(&direct).unwrap().count(), canonical_count);
-    let _ = std::fs::remove_dir_all(&base);
+fn direct_data_root_has_no_checkout_or_executable_fallback() {
+    let root = temp_dir("direct").join("gamedata");
+    std::fs::create_dir_all(root.join("levels")).unwrap();
+    assert_eq!(search_dirs(Some(&root), &ShaderFileOptions::default()), vec![root.join("shaders/gwe")]);
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }
+
 #[test]
 fn canonical_shaders_load_without_a_game_root() {
     let r = ShaderResolver::new(None, &ShaderFileOptions::default()).unwrap();

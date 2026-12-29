@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn receiver_slope_rejects_corner_and_step_inside_depth_band() {
-        let shader = include_str!("../../../../shaders/gwe/bullet_fx.wgsl");
+        let shader = std::fs::read_to_string(crate::shader_files::canonical_shader_dir().join("bullet_fx.wgsl")).unwrap();
         assert!(shader.contains("let residual = z - in.clip.z;"));
         assert!(shader.contains("any(slope > tolerance)"));
         // At 2 m with a 10 cm near plane, each pixel spans 2 mm.

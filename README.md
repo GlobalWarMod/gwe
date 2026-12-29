@@ -14,7 +14,7 @@
 9.855 мс); старт `factory`: загрузка уровня **1.66 с**, сборка симуляции **1.62 с**, привязка
 NPC **298 мс** (`docs/changelog.md`, `plans/43-perf-churn.md`). Волна 20 (`factory --play`,
 1280×720, forward): 1707.5 draw calls, ΣGPU 0.3817 мс, 429 FPS (`docs/render.md` §9).
-В репозитории **45 крейтов**, 36 канонических WGSL-шейдеров, 102 cvar, 69 классов `CSE_*`;
+В репозитории **45 крейтов**, 102 cvar, 69 классов `CSE_*`;
 `#[test]`-функций в исходниках — 2494; полный `cargo test --workspace` зелёный (**2504 passed,
 0 failed, 8 ignored**; см. `docs/changelog.md`).
 
@@ -75,7 +75,6 @@ gwe/
 ├─ crates/        45 крейтов (workspace)
 ├─ docs/          документация движка (индекс — docs/README.md)
 ├─ plans/         планы, спеки, отчёты волн (plans/README.md)
-├─ shaders/gwe/   36 канонических WGSL-шейдеров (копируются в <root>/gamedata/shaders/gwe/)
 ├─ samples/mods/  демо Lua-моды (classes_demo, dialogs_demo, hud_demo, inventory_demo, …)
 ├─ tools/         w20_baseline.py — раннер сценариев/скриншотов/диффов
 └─ Cargo.toml, rust-toolchain.toml (1.97.1), LICENSE, README.md
@@ -161,6 +160,13 @@ cargo build --release                     # все бинари (gwe, gwe-headle
 * Профиль `dev` — `opt-level = 1`, зависимости `opt-level = 2` (`Cargo.toml`), но замеры — только на `--release`.
 
 ## 5. Запуск
+
+Исходники WGSL находятся в игровой папке `D:\Games\GlobalWarRust\gamedata\shaders\gwe`.
+При другом `--root` движок читает `gamedata/shaders/gwe` выбранной установки.
+Для тестов без корня игры на другой машине задайте `GWE_SHADER_DIR` с полным путём к этой папке.
+Флаги синхронизации устарели. Движок не копирует и не перезаписывает шейдеры.
+Для восстановления исходной версии 40 файлов доступна ревизия `2152aea`, каталог `shaders/gwe`.
+
 
 Корень ресурсов по умолчанию — `D:\Games\GlobalWarRust` (тестовый корень: 3 уровня `factory`,
 `labx8`, `fake_start`; полный контент мода — `GlobalWar/gamedata`, 37 уровней). Примеры — для

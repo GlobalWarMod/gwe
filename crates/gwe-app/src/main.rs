@@ -1074,8 +1074,10 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--shader-cache-clear" => cfg.shader_files.cache_clear = true,
             // Older launch scripts may request a sync. Game shaders are read-only.
-            "--sync-shaders" | "--no-sync-shaders" | "--sync-shaders-force"
-            | "--force-sync-shaders" => {}
+            "--no-sync-shaders" => {}
+            "--sync-shaders" | "--sync-shaders-force" | "--force-sync-shaders" => {
+                eprintln!("shader sync disabled: edit gamedata/shaders/gwe directly");
+            }
             "--no-vsync" => cfg.vsync = false,
             "--fps-cap" => {
                 let value = next("--fps-cap")?;
