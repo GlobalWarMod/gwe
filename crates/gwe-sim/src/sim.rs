@@ -3660,8 +3660,10 @@ impl WorldSim {
 
         // g) offline ALife step (every `alife_rate` ticks) ------------------------------
         let t = Instant::now();
-        if self.alife.is_some() && self.alife_rate > 0 && tick % self.alife_rate == 0 {
-            self.step_alife();
+        if self.alife.is_some() {
+            if let Some(seconds) = crate::campaign_clock::offline_step_seconds(tick, self.alife_rate, self.hz) {
+                self.step_alife(seconds);
+            }
         }
         let alife_ns = t.elapsed().as_nanos() as u64;
         self.phys_tick.ecs_writes = counters.ecs_writes;
@@ -5465,12 +5467,12 @@ impl WorldSim {
     ///
     /// * WorldSim -> ALife: the online bubble is centred on the centroid of the
     ///   current agent positions and the ALife world advances by
-    ///   `alife_rate * dt` seconds;
+    ///   the elapsed campaign interval, including only one tick on startup;
     /// * ALife -> WorldSim: every online squad member (stable `member_id`) is
     ///   bound to one distinct live `(id, generation)` agent through an
     ///   occupancy bitmask, and a round-robin quota of squads gets an order
     ///   attempt to the squad position (snapped to the nav graph).
-    fn step_alife(&mut self) {
+    fn step_alife(&mut self, dt: f32) {
         let _z = gwe_profiler::zone!("alife/step");
         let mut sum = [0.0f64; 3];
         let mut count = 0usize;
@@ -5491,7 +5493,6 @@ impl WorldSim {
         } else {
             [0.0; 3]
         };
-        let dt = self.alife_rate as f32 * self.dt;
         {
             let Some(alife) = self.alife.as_mut() else {
                 return;
