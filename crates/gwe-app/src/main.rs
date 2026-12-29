@@ -3920,7 +3920,9 @@ fn run_headless(
     let mut journey = journey::Journey::default();
     let mut route = cfg.travel_route.iter().peekable();
     let mut switched_count = 0;
-    let mut travel_samples = 0u8;
+    const TRAVEL_WINDOW: usize = 30;
+    let mut travel_frames = [0.0f64; TRAVEL_WINDOW];
+    let mut travel_samples = 0usize;
     let travel_world = cfg.level_transitions.then(journey::Mount::new);
     let mut route_frame = 0;
     let mut npc_trip=cfg.npc_travel.clone();
@@ -4028,7 +4030,7 @@ fn run_headless(
                 actor_views.begin_epoch(epoch);
                 status.borrow_mut().travel_level = save_store.level().map(str::to_owned);
                 switched_count += 1;
-                travel_samples = 3;
+                travel_samples = TRAVEL_WINDOW;
                 let tick = sim.as_ref().map_or(0, |rt| rt.ticks());
                 autosave_timer.reset_world(tick);
                 if let Some(w) = weapon.as_mut() {
@@ -4058,7 +4060,7 @@ fn run_headless(
         // either clock. Never charge old-world time to the new simulation.
         let phase = || (travel_samples != 0).then(Instant::now);
         let installed = phase();
-        let world_dt = if travel_samples == 3 { 0.0 } else { fixed_dt };
+        let world_dt = if travel_samples == TRAVEL_WINDOW { 0.0 } else { fixed_dt };
         let plan = sim.as_mut().map(|rt| rt.schedule_frame(world_dt, false));
         // 2) player physics step (headless has no keyboard: default input; the
         // `--net-auto-move` automation drives a synthetic walk/jump through the
@@ -4502,12 +4504,29 @@ fn run_headless(
             (installed, simulated, before_publish, after_publish, prepared, submitted)
         {
             let ms = |start: Instant, stop: Instant| stop.duration_since(start).as_secs_f64() * 1000.;
+            let index = TRAVEL_WINDOW - travel_samples;
+            travel_frames[index] = ms(frame_started,end);
+            if index < 3 {
             log::info!(
                 "travel {} frame submitted_ms={:.3} start_to_install_ms={:.3} sim_ms={:.3} camera_services_ms={:.3} publish_ms={:.3} prepare_ms={:.3} render_ms={:.3}",
-                match travel_samples { 3 => "first", 2 => "second", _ => "third" },
+                match index { 0 => "first", 1 => "second", _ => "third" },
                 ms(frame_started,end), ms(frame_started,i), ms(i,s), ms(s,b), ms(b,a), ms(a,p), ms(p,end)
             );
+            }
+            if index == 1 {
+                if let Some(rt) = sim.as_ref() {
+                    let t = rt.sim.avg_phase_times();
+                    log::info!("travel tick averages at frame 2 batch_ms={:.3} world_ms={:.3} contacts_ms={:.3}",
+                        t.move_batch_ms, t.world_step_ms, rt.sim.avg_phase_detail().contacts_ms);
+                }
+            }
             travel_samples -= 1;
+            if travel_samples == 0 {
+                let peak = travel_frames.iter().enumerate().max_by(|a,b| a.1.total_cmp(b.1)).unwrap().0;
+                travel_frames.sort_unstable_by(f64::total_cmp);
+                log::info!("travel window frames={} median_ms={:.3} p95_ms={:.3} max_ms={:.3} peak_frame={}",
+                    TRAVEL_WINDOW, (travel_frames[14]+travel_frames[15])*0.5, travel_frames[28], travel_frames[29], peak+1);
+            }
         }
         frames_done += 1;
         status.borrow_mut().frames_presented = frames_done;

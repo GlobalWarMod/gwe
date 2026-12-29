@@ -1,5 +1,7 @@
 //! Session-scoped barrier on the existing ordered reliable transport.
 use super::*;
+#[path = "travel_inventory.rs"]
+mod inventory;
 const CONTROL: &[u8; 4] = b"GWT1";
 const WORLD: &[u8; 4] = b"GWW1";
 const HEADER: usize = 12;
@@ -11,6 +13,10 @@ pub(super) struct Travel {
     redirect: Option<String>,
     staged: Option<Box<NetSession>>,
     staging: bool,
+    exports: Vec<inventory::Outgoing>,
+    ticket: Option<inventory::Ticket>,
+    requested: bool,
+    received: Option<bool>,
 }
 struct Pending {
     start: Instant,
@@ -66,13 +72,16 @@ impl NetSession {
         if matching.next().is_some() {
             return Err("ambiguous travel player".into());
         }
-        self.offer_peer(peer,level,gate)?;
+        self.offer_peer(peer, level, gate)?;
         Ok(true)
     }
     /// Offer a validated edge to one joined peer, leaving other streams intact.
-    pub fn offer_peer(&mut self, peer: PeerId, level: &str, gate:u32) -> Result<(),String> {
-        if self.role!=NetRole::Host || self.travel.pending.is_some() || !valid(level)
-            || !self.clients.iter().any(|c| c.peer==peer) {
+    pub fn offer_peer(&mut self, peer: PeerId, level: &str, gate: u32) -> Result<(), String> {
+        if self.role != NetRole::Host
+            || self.travel.pending.is_some()
+            || !valid(level)
+            || !self.clients.iter().any(|c| c.peer == peer)
+        {
             return Err("unavailable travel peer".into());
         }
         self.travel.serial = self
@@ -82,7 +91,17 @@ impl NetSession {
             .ok_or("travel counter overflow")?;
         let mut data = gate.to_le_bytes().to_vec();
         data.extend(level.as_bytes());
-        self.control(peer, 5, &data)
+        let kind = if let Some(ticket) = self.export_inventory(peer, level)? {
+            data.extend(ticket);
+            6
+        } else {
+            5
+        };
+        let result = self.control(peer, kind, &data);
+        if result.is_err() {
+            self.settle_exports(Some((self.travel.serial, peer)));
+        }
+        result
     }
 
     pub fn travel_peer_count(&self) -> usize {
@@ -160,6 +179,7 @@ impl NetSession {
         Ok(())
     }
     pub fn travel_abort(&mut self) {
+        self.travel.ticket = None;
         self.travel.redirect = None;
         if let Some(mut next) = self.travel.staged.take() {
             next.shutdown()
@@ -180,6 +200,7 @@ impl NetSession {
         }
     }
     pub(super) fn travel_poll(&mut self) {
+        self.settle_exports(None);
         let Some(p) = self.travel.pending.as_ref() else {
             return;
         };
@@ -208,6 +229,23 @@ impl NetSession {
                     return;
                 }
                 if next.is_connected() {
+                    if let Some(ticket) = self.travel.ticket {
+                        if !next.travel.requested {
+                            next.travel.requested = true;
+                            if next.control(PeerId::SERVER, 7, &ticket).is_err() {
+                                self.travel_abort();
+                            }
+                            return;
+                        }
+                        match next.travel.received {
+                            Some(true) => {}
+                            Some(false) => {
+                                self.travel_abort();
+                                return;
+                            }
+                            None => return,
+                        }
+                    }
                     self.travel.pending.as_mut().unwrap().committed = true;
                 }
             }
@@ -342,10 +380,30 @@ impl NetSession {
                 return None;
             }
             let body = &b[13..];
+            match (self.role, b[12]) {
+                (NetRole::Host, 7) => {
+                    let ticket = body.try_into().ok()?;
+                    let ok = self.import_inventory(peer, ticket).is_ok();
+                    let _ = self.control(peer, 8, &[ok as u8]);
+                    return None;
+                }
+                (NetRole::Client, 8) if self.travel.staging && self.travel.requested => {
+                    self.travel.received = Some(body == [1]);
+                    return None;
+                }
+                (NetRole::Host, 4) => self.settle_exports(Some((seq, peer))),
+                _ => {}
+            }
+            let (body, ticket) = if b[12] == 6 {
+                let (data, key) = body.split_at_checked(body.len().checked_sub(32)?)?;
+                (data, Some(key.try_into().ok()?))
+            } else {
+                (body, None)
+            };
             if self.role == NetRole::Client
                 && self.is_connected()
                 && !self.travel.staging
-                && matches!(b[12], 1 | 5)
+                && matches!(b[12], 1 | 5 | 6)
                 && body.len() > 4
                 && seq > self.travel.serial
                 && self.travel.pending.is_none()
@@ -354,10 +412,11 @@ impl NetSession {
                 if !valid(level) {
                     return None;
                 }
-                if b[12] == 5 {
+                if matches!(b[12], 5 | 6) {
                     let ports = std::env::var("GWE_TRAVEL_PORTS").ok()?;
                     self.travel.redirect = Some(endpoint(&self.connect_addr, level, &ports)?);
                 }
+                self.travel.ticket = ticket;
                 self.travel.serial = seq;
                 self.travel.pending = Some(Pending {
                     start: Instant::now(),
