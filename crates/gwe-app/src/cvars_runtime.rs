@@ -745,7 +745,7 @@ mod tests {
         let registry = cvars_app::new_registry();
         let mut runtime = RuntimeCvars::new(&registry);
         let mut cfg = Config::default();
-        let defaults = (1 << 0) | (1 << 6) | (1 << 8) | (1 << 11) | (1 << 12);
+        let defaults = (1 << 0) | (1 << 6) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 14);
         assert_eq!(cfg.visual_options.flags, defaults);
         for (bit, &(name, enabled, _)) in cvars_app::VISUAL_SWITCHES.iter().enumerate() {
             assert_eq!(classify_change(name), ChangeKind::VisualOptions);
