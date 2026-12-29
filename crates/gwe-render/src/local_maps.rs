@@ -1,17 +1,18 @@
 use super::*;
 use glam::Vec3;
 
-pub(super) fn bounds(mesh: &WorldMesh, start: u32, count: u32) -> [f32; 4] {
+pub(super) fn bounds(mesh: &WorldMesh, start: u32, count: u32) -> ([f32; 4], [u32; 2]) {
+    let mut span = [u32::MAX, 0];
     let mut min = Vec3::splat(f32::MAX);
     let mut max = -min;
     for &idx in &mesh.indices[start as usize..start as usize + count as usize] {
+        span = [span[0].min(idx), span[1].max(idx)];
         let p = Vec3::from_slice(&mesh.vertices[idx as usize * WORLD_VERTEX_FLOATS..]);
         min = min.min(p);
         max = max.max(p);
     }
-    ((min + max) * 0.5)
-        .extend(min.distance(max) * 0.5)
-        .to_array()
+    let sphere = ((min + max) * 0.5).extend(min.distance(max) * 0.5);
+    (sphere.to_array(), span)
 }
 struct Slot {
     pass: (Buffer, BindGroup),
