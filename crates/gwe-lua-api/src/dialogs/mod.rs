@@ -428,6 +428,7 @@ struct DialogInner {
     facts: BTreeSet<String>,
     quest_timers: quests::QuestTimers,
     quest_catalog: Option<gwe_assets::ltx::LtxDocument>,
+    quest_definitions: BTreeMap<String, legacy_quests::Definition>,
     relation: i32,
     faction: Option<String>,
     /// Script predicates: name → owning module (`None` = host).
@@ -451,6 +452,7 @@ impl DialogInner {
             facts: BTreeSet::new(),
             quest_timers: quests::QuestTimers::default(),
             quest_catalog: None,
+            quest_definitions: BTreeMap::new(),
             relation: 0,
             faction: None,
             predicates: BTreeMap::new(),
@@ -1640,6 +1642,7 @@ fn info_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult<Sc
     ]))
 }
 
+mod legacy_quests;
 mod quests;
 use quests::{quest_accept, quest_accept_catalog, quest_catalog, quest_finish, quest_journal};
 
@@ -1779,8 +1782,13 @@ gwe.quests = {
         return qf(id, false)
     end,
     journal = function() return qj() end,
+    markers = function(level)
+        if type(level) ~= "string" then error("gwe.quests.markers: level must be a string", 2) end
+        return qj(level)
+    end,
 }
 local owner, bind = __gwe_owner, gwe._bind
+local text_callbacks = {}
 
 local function dl_str(value, what, fname, level)
     if type(value) ~= "string" or not value:match("%S") then
@@ -1843,6 +1851,32 @@ local function run_actions(res)
     end
 end
 
+local function resolve_text(row, id)
+    if type(row) ~= "table" or row.script_text == nil then return end
+    local entry = text_callbacks[row.script_text]
+    if entry == nil then return end
+    local ctx = dl._context() or {}
+    ctx.dialog, ctx.phrase, ctx.name = id, row.phrase, row.script_text
+    local was_checking = checking
+    checking = true
+    local ok, value = pcall(entry.fn, ctx)
+    checking = was_checking
+    if ok and type(value) == "string" and #value <= 65536 then
+        row.text = value
+    elseif not ok then
+        dl._errors[#dl._errors + 1] = "script_text " .. row.script_text .. ": " .. tostring(value)
+    end
+end
+
+local function resolve_snapshot_text(snapshot)
+    if type(snapshot) ~= "table" or checking then return snapshot end
+    resolve_text(snapshot, snapshot.id)
+    for _, reply in ipairs(snapshot.replies or {}) do
+        resolve_text(reply, snapshot.id)
+    end
+    return snapshot
+end
+
 local function result(res, fname)
     if type(res) == "table" then
         if res.ok then
@@ -1892,7 +1926,7 @@ function dl.open(id, speaker)
         return nil, err
     end
     run_actions(res)
-    return res
+    return resolve_snapshot_text(res)
 end
 
 function dl.select(index, revision)
@@ -1908,11 +1942,13 @@ function dl.select(index, revision)
         return nil, err
     end
     run_actions(res)
+    resolve_text(res, res.id or ctx.dialog)
+    resolve_snapshot_text(res.snapshot)
     return res
 end
 
 function dl.current()
-    return dl._current()
+    return resolve_snapshot_text(dl._current())
 end
 
 function dl.close()
@@ -1968,6 +2004,19 @@ function dl.register_action(name, fn)
     return ok
 end
 
+function dl.register_text(name, fn)
+    dl_str(name, "name", "gwe.dialogs.register_text")
+    if type(fn) ~= "function" then
+        error("gwe.dialogs.register_text: callback must be a function", 2)
+    end
+    if checking then return false end
+    local module = owner()
+    local current = text_callbacks[name]
+    if current ~= nil and current.module ~= module then return false end
+    text_callbacks[name] = { module = module, fn = bind(fn, current and current.fn) }
+    return true
+end
+
 -- Host hook: drops the hooks owned by `module` (unload / failed reload).
 function dl._drop_module(module)
     if type(module) ~= "string" or module == "" then
@@ -1978,6 +2027,12 @@ function dl._drop_module(module)
         return 0
     end
     local count = 0
+    for name, entry in pairs(text_callbacks) do
+        if entry.module == module then
+            text_callbacks[name] = nil
+            count = count + 1
+        end
+    end
     for _, tagged in ipairs(dropped) do
         local kind, name = tostring(tagged):match("^(%a+):(.*)$")
         if kind == "predicate" then
