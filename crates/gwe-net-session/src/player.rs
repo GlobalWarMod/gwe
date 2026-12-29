@@ -965,7 +965,51 @@ pub(crate) struct PreparedMove {
     jumped: bool,
 }
 
+/// Persistent locomotion at a completed tick. Held input is deliberately
+/// excluded: loading a save must not release a jump on behalf of the user.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionResume {
+    pub gait: [f64; 2],
+    pub charged: bool,
+    pub in_flight: bool,
+    pub recovery: u8,
+}
+
+impl MotionResume {
+    pub fn valid(self) -> bool {
+        let [a, b] = self.gait;
+        a >= 0. && a <= b && b <= (1u64 << 48) as f64
+            && self.recovery <= 18
+            && (self.charged || (!self.in_flight && self.recovery == 0))
+            && (!self.in_flight || self.recovery == 0)
+    }
+}
+
 impl PlayerController {
+    pub fn motion_resume(&self) -> MotionResume {
+        MotionResume {
+            gait: self.gait_cycles,
+            charged: self.charged.is_some(),
+            in_flight: self.charged.as_ref().is_some_and(|s| s.in_flight),
+            recovery: self.charged.as_ref().map_or(0, |s| s.recovery),
+        }
+    }
+
+    pub fn restore_motion(&mut self, data: MotionResume) -> Result<(), String> {
+        if !data.valid() {
+            return Err("invalid locomotion state".into());
+        }
+        self.reset_jump_hold();
+        self.gait_cycles = data.gait;
+        self.charged = data.charged.then_some(ChargedJump {
+            in_flight: data.in_flight,
+            recovery: data.recovery,
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+
     /// Normalized visual anticipation. No collision, eye ray or aim offset.
     pub fn jump_preparation(&self) -> f32 {
         let Some(state) = &self.charged else { return 0. };

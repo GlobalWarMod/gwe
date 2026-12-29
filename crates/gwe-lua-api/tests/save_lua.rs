@@ -1140,3 +1140,45 @@ fn strict_save_failure_restores_globals_even_when_dispatch_table_is_replaced() {
     assert_eq!(eval_i64(&api, "return initial"), 10);
     assert_eq!(api.save().hook_counts().unwrap(), (1, 0));
 }
+
+#[test]
+fn strict_hooks_cannot_advance_or_reseed_the_cached_vm_rng() {
+    let root = TempRoot::new("strict_rng");
+    let api = root.open();
+    api.eval(r#"
+        local draw, seed = math.random, math.randomseed
+        seed(2825)
+        expected = draw(1, 1000000)
+        seed(2825)
+        gwe.save.on_save(function(w)
+            assert(not pcall(draw))
+            assert(not pcall(seed, 1))
+            w:u32(17)
+        end)
+        gwe.save.on_load(function(r)
+            assert(r:u32() == 17)
+            draw()
+        end)
+    "#).unwrap();
+    let section = api.save().collect_save_sections_strict().unwrap().section;
+    assert!(api.save().invoke_load_hooks_strict(&section).is_err());
+    assert_eq!(eval_i64(&api, "return math.random(1, 1000000)"), eval_i64(&api, "return expected"));
+}
+
+#[test]
+fn strict_rollback_restores_private_function_environment_and_binding() {
+    let root = TempRoot::new("strict_function_environment");
+    let api = root.open();
+    api.eval(r#"
+        local env = { counter = 7 }
+        function private_read() return counter end
+        setfenv(private_read, env)
+        gwe.save.on_save(function(w)
+            env.counter = 8
+            setfenv(private_read, { counter = 9 })
+            error("reject")
+        end)
+    "#).unwrap();
+    assert!(api.save().collect_save_sections_strict().is_err());
+    assert_eq!(eval_i64(&api, "return private_read()"), 7);
+}

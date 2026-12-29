@@ -208,6 +208,17 @@ impl SharedEquipment {
         Ok(outcome)
     }
 
+    /// Equip the exact bag item selected in the retained inventory view.
+    pub fn equip_instance(&self, inventory: &SharedInventory, id: u64) -> Result<EquipOutcome, EquipError> {
+        let outcome = {
+            let mut inner = self.lock_loaded();
+            let inner = &mut *inner;
+            inventory.with_lock(|inv| inner.state.equip_instance(inv, &inner.db, id))?
+        };
+        self.bump();
+        Ok(outcome)
+    }
+
     /// Unequips the item in `slot` back into the shared inventory.
     pub fn unequip_slot(
         &self,

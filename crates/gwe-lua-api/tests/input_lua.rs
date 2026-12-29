@@ -70,8 +70,9 @@ fn actions_and_bindings_are_listed() {
         return #acts .. "|" .. table.concat(out, ",")
         "#,
     );
-    assert!(names.starts_with("24|"), "{names}");
+    assert!(names.starts_with("25|"), "{names}");
     assert!(names.contains("move_forward:gameplay:false"), "{names}");
+    assert!(names.contains("flashlight:gameplay:false"), "{names}");
     assert!(names.contains("jump:gameplay:false"), "{names}");
     assert!(names.contains("ui_accept:menu:true"), "{names}");
     assert!(names.contains("ui_back_tab:menu:true"), "{names}");
@@ -108,7 +109,7 @@ fn actions_and_bindings_are_listed() {
         return #list .. "|" .. first.action .. ":" .. first.slot .. ":" .. first.binding .. ":" .. first.context
         "#,
     );
-    assert_eq!(entries, "23|move_forward:0:KeyW:gameplay");
+    assert_eq!(entries, "24|move_forward:0:KeyW:gameplay");
     // Default `entries()` uses the live context (Menu at startup).
     let menu_entries = eval_str(
         &api,

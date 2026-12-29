@@ -277,6 +277,7 @@ pub struct HudApp {
     inventory_open: bool,
     optic_visible: bool,
     selected: usize,
+    rendered_bag: Vec<(String, Option<u64>)>,
     scroll: f32,
     status: String,
     pointer: Option<[f32; 2]>,
@@ -330,6 +331,7 @@ impl HudApp {
             inventory_open: false,
             optic_visible: false,
             selected: 0,
+            rendered_bag: Vec::new(),
             scroll: 0.0,
             status: String::new(),
             pointer: None,
@@ -640,33 +642,53 @@ impl HudApp {
         }
     }
 
+    #[cfg(test)]
     fn inventory_rows(&self) -> Vec<InventoryRow> {
+        self.build_rows(&mut Vec::new())
+    }
+
+    fn build_rows(&self, keys: &mut Vec<(String, Option<u64>)>) -> Vec<InventoryRow> {
         let registry = self.items.registry();
         let strings = self.strings.as_deref();
         // Sections currently equipped: the row gets the `(E)` / `- equipped`
         // marker of `gwe_ui::hud::InventoryRow`.
         let equipped = self.equipment.equipped();
         let is_equipped = |section: &str| equipped.iter().any(|item| item.section == section);
-        self.inventory
-            .list()
-            .into_iter()
-            .map(|(section, count)| {
+        let rows = if self.inventory_open {
+            self.inventory.bag_rows()
+        } else {
+            self.inventory.list().into_iter().map(|(s, n)| (s, n, None)).collect()
+        };
+        rows.into_iter()
+            .map(|(section, count, copy)| {
                 let def = registry.get(&section);
                 let name = display_name(&self.items, strings, &section);
                 let per_item = def.map(|d| d.weight).unwrap_or(0.0);
                 let kind = def
                     .map(|d| d.kind.as_str().to_owned())
                     .unwrap_or_else(|| "item".to_owned());
+                if self.inventory_open {
+                    keys.push((section.clone(), copy.map(|(id, _)| id)));
+                }
+                let name = match copy {
+                    Some((id, condition)) => format!("#{id} {:.1}% {name}", condition as f32 / 100.),
+                    None => name,
+                };
                 InventoryRow::new(&section, name, count)
                     .weight(per_item * count as f32)
                     .kind(kind)
-                    .equipped(is_equipped(&section))
+                    .equipped(copy.is_none() && is_equipped(&section))
             })
             .collect()
     }
 
+    #[cfg(test)]
     fn inventory_model(&self) -> InventoryModel {
-        let rows = self.inventory_rows();
+        self.build_inventory(&mut Vec::new())
+    }
+
+    fn build_inventory(&self, keys: &mut Vec<(String, Option<u64>)>) -> InventoryModel {
+        let rows = self.build_rows(keys);
         let total_weight = self.inventory.weight(self.items.registry());
         InventoryModel {
             title: TEXT_INVENTORY.to_owned(),
@@ -693,7 +715,10 @@ impl HudApp {
         self.rebuild_pending = false;
         self.redraw_pending = false;
         let hud_model = self.hud_model();
-        let mut inv_model = self.inventory_model();
+        let mut keys = std::mem::take(&mut self.rendered_bag);
+        keys.clear();
+        let mut inv_model = self.build_inventory(&mut keys);
+        self.rendered_bag = keys;
         // Clamp the selection to the live row count.
         if !inv_model.rows.is_empty() {
             self.selected = self.selected.min(inv_model.rows.len() - 1);
@@ -802,7 +827,7 @@ impl HudApp {
                 if !self.inventory_open {
                     return false;
                 }
-                let len = self.inventory.list().len();
+                let len = self.inventory.bag_rows().len();
                 let delta = if matches!(key, UiKey::Up) { -1 } else { 1 };
                 if let Some(next) = InventoryNav::step(Some(self.selected), len, delta) {
                     if next != self.selected {
@@ -824,21 +849,30 @@ impl HudApp {
         }
     }
 
-    /// Uses the selected row. Only recognized healing consumables (registry
+    /// An identified bag copy equips by ID. For ordinary stacks, only healing consumables (registry
     /// definitions with a positive health effect: medkits, medical items,
     /// healing food) are consumed: the use is refused without spending the
     /// item when health is already full. Everything else — documents, PDAs,
-    /// torches, detectors, weapons, outfits, unknown sections — is reported as
+    /// torches, detectors, anonymous weapons and outfits — is reported as
     /// selected and stays in the inventory.
     fn use_selected(&mut self) {
-        let stacks = self.inventory.list();
+        let stacks = self.inventory.bag_rows();
+        // Allow repeat use of the same stack, never a new occupant of its row.
+        if !self.rendered_bag.is_empty() && !matches!(
+            (self.rendered_bag.get(self.selected), stacks.get(self.selected)),
+            (Some((name, id)), Some((section, _, copy)))
+                if name == section && *id == copy.map(|(id, _)| id)
+        ) {
+            self.mark_dirty();
+            return;
+        }
         if stacks.is_empty() {
             self.status = TEXT_INVENTORY_EMPTY.to_owned();
             self.mark_dirty();
             return;
         }
         let idx = self.selected.min(stacks.len() - 1);
-        let (section, count) = stacks[idx].clone();
+        let (section, count, copy) = stacks[idx].clone();
         let def = self.items.registry().get(&section).cloned();
         let name = display_name(&self.items, self.strings.as_deref(), &section);
         let heals = def.as_ref().is_some_and(|d| d.is_healing_consumable());
@@ -847,6 +881,14 @@ impl HudApp {
             .map(|d| d.kind.as_str().to_owned())
             .unwrap_or_else(|| "other".to_owned());
         self.stats.uses += 1;
+        if let Some((id, _)) = copy {
+            self.status = match self.equipment.equip_instance(&self.inventory, id) {
+                Ok(_) => format!("(E) #{id} {name}"),
+                Err(_) => format!("#{id} {name}"),
+            };
+            self.mark_dirty();
+            return;
+        }
         if heals && count > 0 {
             let before = self.actor.snapshot();
             if before.hp >= before.max_hp {
@@ -1022,6 +1064,26 @@ mod tests {
             inventory,
             actor,
         ))
+    }
+
+    #[test]
+    fn exact_bag_selection_keeps_identity_and_anonymous_remainder() {
+        let Some(mut hud) = real_hud() else { return };
+        hud = hud.with_equipment(SharedEquipment::new(gwe_items::EquipmentDb::load(Path::new(ROOT))));
+        hud.inventory.add("stalker_outfit", 3);
+        let id = hud.inventory.with_lock(|inv| {
+            inv.identify("stalker_outfit").unwrap();
+            inv.identify("stalker_outfit").unwrap()
+        });
+        let revision = hud.inventory.revision();
+        hud.set_inventory_open(true);
+        let rows = hud.inventory_rows();
+        assert_eq!(hud.inventory.revision(), revision);
+        assert_eq!(rows.len(), 3);
+        hud.selected = rows.iter().position(|row| row.label().contains(&format!("#{id} "))).unwrap();
+        hud.use_selected();
+        assert!(hud.inventory.with_lock(|inv| inv.instances().any(|v| v.id == id && v.slot.is_some())));
+        assert_eq!(hud.inventory.count("stalker_outfit"), 2);
     }
 
     #[test]

@@ -160,6 +160,27 @@ impl SharedInventory {
         self.lock().list()
     }
 
+    /// One row per identified bag item plus any anonymous stack remainder.
+    pub fn bag_rows(&self) -> Vec<(String, u32, Option<(u64, u16)>)> {
+        let inv = self.lock();
+        let mut copies = std::collections::HashMap::<&str, Vec<(u64, u16)>>::new();
+        for v in inv.instances().filter(|v| v.slot.is_none()) {
+            copies.entry(&v.section).or_default().push((v.id, v.condition));
+        }
+        let mut rows = Vec::with_capacity(inv.entries().len());
+        for stack in inv.entries() {
+            let group = copies.remove(stack.section.as_str()).unwrap_or_default();
+            let rest = stack.count.saturating_sub(group.len() as u32);
+            for copy in group {
+                rows.push((stack.section.clone(), 1, Some(copy)));
+            }
+            if rest > 0 {
+                rows.push((stack.section.clone(), rest, None));
+            }
+        }
+        rows
+    }
+
     /// Total weight in kg against `registry`.
     pub fn weight(&self, registry: &gwe_items::ItemRegistry) -> f32 {
         self.lock().total_weight(registry)
