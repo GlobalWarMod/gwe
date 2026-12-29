@@ -149,7 +149,7 @@ pub struct WorldTexture {
     /// Number of mip levels stored in `data` (`1` = base level only).
     pub mips: u32,
     /// Tightly packed mip chain payload (RGBA8 rows or BC block rows).
-    pub data: Vec<u8>,
+    pub data: std::sync::Arc<Vec<u8>>,
 }
 
 impl WorldTexture {
@@ -160,7 +160,7 @@ impl WorldTexture {
             height,
             format: WorldTextureFormat::Rgba8,
             mips: 1,
-            data,
+            data: data.into(),
         }
     }
 
@@ -172,7 +172,7 @@ impl WorldTexture {
             height,
             format: WorldTextureFormat::Rgba8,
             mips: mips.max(1),
-            data,
+            data: data.into(),
         }
     }
 
@@ -191,7 +191,7 @@ impl WorldTexture {
             height,
             format,
             mips: mips.max(1),
-            data,
+            data: data.into(),
         }
     }
 
@@ -599,7 +599,7 @@ mod tests {
             height: 8,
             format: WorldTextureFormat::Bc1,
             mips: 0,
-            data: vec![0u8; 32],
+            data: vec![0u8; 32].into(),
         }
         .is_valid());
         // Non-square chain: 8x4 BC3 -> 32 + 16 + 16 + 16 = 80 bytes.

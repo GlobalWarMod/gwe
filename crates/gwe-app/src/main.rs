@@ -43,6 +43,7 @@ mod world_barrier;
 mod world_view;
 mod sim_owner;
 mod transition_probe;
+mod neighbors;
 mod weather_app;
 #[cfg(test)]
 mod weather_app_tests;
@@ -3848,6 +3849,7 @@ fn run_headless(
     let DisplayAssets {
         mut npcs, mut sim_view, mut viewmodel, mut offhand, mut body, mut ui, mut details,
     } = *display;
+    let mut neighbors = neighbors::Neighbors::new(cfg, assets.as_deref());
     let mut prop = assets.as_ref().and_then(|a| a.moving_prop.clone());
     let mut cull = cull::CullContext::from_scene(
         assets.as_deref(), renderer.views(), items.as_ref(), cfg,
@@ -4058,6 +4060,8 @@ fn run_headless(
             );
         }
         if let Some(pl) = player.as_ref() {
+            let v = pl.controller.player.position;
+            neighbors.frame(cvars_app::world_preload_neighbors(&cvars_app::lock(&cvars)), glam::Vec3::new(v.x,v.y,v.z), &device);
             if let Some(t) = transitions.as_mut() {
                 let v = pl.controller.player.position;
                 t.sample([v.x, v.y, v.z]);
@@ -5278,6 +5282,7 @@ fn run_windowed(
     let window_resumed_for_handler = window_resumed.clone();
     // Level CPU data is handed over to the renderer on window resume, then
     // released.
+    let mut neighbors = neighbors::Neighbors::new(&cfg, assets.as_deref());
     let level_slot: Rc<RefCell<Option<Arc<level::LevelAssets>>>> = Rc::new(RefCell::new(assets));
     let level_for_handler = level_slot.clone();
     let mut display = Some(display);
@@ -6967,6 +6972,11 @@ fn run_windowed(
                             fc.apply(st.renderer.views_mut());
                         }
                     } else {
+                        if let Some(ctrl) = st.player.as_ref().map(|p| &p.controller)
+                            .or_else(|| st.owner.as_ref()?.look.as_ref()) {
+                            let v = ctrl.player.position;
+                            neighbors.frame(cvars_app::world_preload_neighbors(&cvars_app::lock(&cvars_for_handler)), glam::Vec3::new(v.x,v.y,v.z), &st.device);
+                        }
                         if let Some(t) = transitions.as_mut() {
                             if let Some(ctrl) = st.player.as_ref().map(|p| &p.controller)
                                 .or_else(|| st.owner.as_ref()?.look.as_ref()) {

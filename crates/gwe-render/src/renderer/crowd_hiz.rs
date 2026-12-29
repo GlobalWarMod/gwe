@@ -317,7 +317,15 @@ fn rect(vp: glam::Mat4, size: glam::Vec2, lo: glam::Vec3, hi: glam::Vec3) -> Opt
     let extent = vp.x_axis.abs() * half.x + vp.y_axis.abs() * half.y + vp.z_axis.abs() * half.z;
     let low = center - extent;
     let high = center + extent;
-    if !low.is_finite() || !high.is_finite() || low.w <= 1e-5 || low.z <= 0. || high.z >= low.w {
+    if !low.is_finite() || !high.is_finite() || low.w <= 1e-5 || low.z <= 0. {
+        return None;
+    }
+    // With perspective, z and w grow together. Comparing high.z to low.w
+    // mixes opposite corners and rejected even a 1 m box at 40 m. Bound
+    // the signed far-plane distance before dividing by positive w.
+    let delta = center.z - center.w;
+    let radius = (vp.row(2) - vp.row(3)).truncate().abs().dot(half);
+    if delta + radius >= 0. {
         return None;
     }
     let lower = glam::vec2(low.x, -high.y);
@@ -329,7 +337,7 @@ fn rect(vp: glam::Mat4, size: glam::Vec2, lo: glam::Vec3, hi: glam::Vec3) -> Opt
     }
     let min = (a_ndc * 0.5 + glam::Vec2::splat(0.5)) * size;
     let max = (b_ndc * 0.5 + glam::Vec2::splat(0.5)) * size;
-    let nearest = (low.z / high.w - 0.000001).max(0.0);
+    let nearest = (1. + (delta - radius) / low.w - 0.000001).max(0.0);
     let a = (min.floor() - glam::Vec2::ONE)
         .max(glam::Vec2::ZERO)
         .as_uvec2();
@@ -374,6 +382,34 @@ fn crowd_hiz_conservative_rect() {
     .unwrap();
     assert!((0.19999..=0.2).contains(&f32::from_bits(r[4])));
     assert!(r[0] <= 4 && r[2] >= 4 && r[1] <= 2 && r[3] >= 2);
+}
+
+#[test]
+fn crowd_hiz_perspective_keeps_depth_correlation() {
+    use glam::*;
+    let projection = Mat4::from_cols(
+        vec4(0.92, 0., 0., 0.), vec4(0., 1.63, 0., 0.),
+        vec4(0., 0., -200. / 199.9, -1.), vec4(0., 0., -20. / 199.9, 0.),
+    );
+    let size = vec2(1280., 720.);
+    for yaw in [0., 0.3, -0.8] {
+        let view = Mat4::from_rotation_y(yaw);
+        let vp = projection * view;
+        let center = view.transpose().transform_point3(vec3(0., 0., -40.));
+        let half = vec3(0.5, 1., 0.5);
+        let r = rect(vp, size, center - half, center + half).unwrap();
+        let nearest = f32::from_bits(r[4]);
+        assert!(nearest > 0.997);
+        for x in [-0.5, 0.5] {
+            for y in [-1., 1.] {
+                for z in [-0.5, 0.5] {
+                    let p = vp * (center + vec3(x, y, z)).extend(1.);
+                    assert!(nearest <= p.z / p.w);
+                }
+            }
+        }
+    }
+    assert!(rect(projection, size, vec3(-1., -1., -210.), vec3(1., 1., -190.)).is_none());
 }
 
 #[test]

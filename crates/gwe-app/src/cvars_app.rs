@@ -126,6 +126,15 @@ pub fn new_registry() -> SharedCVars {
     register_engine_cvars(&mut registry);
     register_visual_cvars(&mut registry);
     register_save_cvars(&mut registry);
+    registry.register(
+        gwe_core::CVarDef::new(
+            "world_preload_neighbors",
+            "1",
+            CVarKind::Int { min: 0, max: 2 },
+            "Preload adjacent levels (0 = off, 1 = one destination, 2 = all within budget)",
+        )
+        .flags(gwe_core::CVarFlags::new().archive()),
+    );
     for (name, default, min, max, help) in [
         ("hud_fov", "52", 30.0, 110.0, "Vertical weapon and hands FOV in degrees"),
         ("hud_offset_z", "-0.09", -0.15, 0.30, "Equipment offset in metres, positive forward"),
@@ -137,6 +146,11 @@ pub fn new_registry() -> SharedCVars {
     }
     register_weather_cvars(&mut registry);
     std::sync::Arc::new(std::sync::Mutex::new(registry))
+}
+
+/// Sample alongside the frame cap so console changes take effect next frame.
+pub fn world_preload_neighbors(registry: &CVars) -> u8 {
+    registry.get_i32("world_preload_neighbors").unwrap_or(1) as u8
 }
 
 /// Registers the application save cvars: `save_autosave` (seconds, `0` =
@@ -1069,6 +1083,29 @@ fn clamp_f32(text: &str, lo: f32, hi: f32) -> String {
 mod tests {
     use super::*;
     use gwe_core::CVarFlags;
+
+    #[test]
+    fn world_preload_neighbors_validates_and_round_trips() {
+        let shared = new_registry();
+        let mut reg = lock(&shared);
+        let key = "world_preload_neighbors";
+        assert_eq!(world_preload_neighbors(&reg), 1);
+        reg.set(key, "0").unwrap();
+        assert_eq!(world_preload_neighbors(&reg), 0);
+        for bad in ["-1", "3", "1.5"] {
+            assert!(reg.set(key, bad).is_err());
+            assert_eq!(world_preload_neighbors(&reg), 0);
+        }
+        reg.set(key, "2").unwrap();
+        let archive = runtime_archive_text(&reg).unwrap();
+        let fresh = new_registry();
+        let mut restored = lock(&fresh);
+        restored.apply_archive(&archive);
+        assert_eq!(world_preload_neighbors(&restored), 2);
+        apply_cli(&mut restored, &[], &[format!("{key}=0")]).unwrap();
+        restored.apply_archive(&archive);
+        assert_eq!(world_preload_neighbors(&restored), 0);
+    }
 
     #[test]
     fn cli_apply_locks_and_reports_errors() {

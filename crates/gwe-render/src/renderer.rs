@@ -726,11 +726,44 @@ struct ViewTargetGpu {
     texture: TextureResource,
 }
 
-/// One uploaded material texture of the world mesh.
+/// Keep both allocation identities reserved while the shared handle is live.
+/// Arc::make_mut detaches from weak observers before editing CPU pixels.
 struct WorldTextureGpu {
-    #[allow(dead_code)]
     texture: TextureResource,
+    _device: std::sync::Weak<dyn Device>,
+    _pixels: std::sync::Weak<Vec<u8>>,
 }
+
+#[derive(Hash, Eq, PartialEq, Copy, Clone)]
+struct WorldTextureKey {
+    device: usize,
+    pixels: usize,
+    width: u32,
+    height: u32,
+    format: crate::world::WorldTextureFormat,
+    mips: u32,
+}
+
+impl WorldTextureKey {
+    fn new(device: &Arc<dyn Device>, t: &WorldTexture) -> Self {
+        Self {
+            device: Arc::as_ptr(device) as *const () as usize,
+            pixels: Arc::as_ptr(&t.data) as usize,
+            width: t.width,
+            height: t.height,
+            format: t.format,
+            mips: t.mips,
+        }
+    }
+}
+
+type SharedTextures = std::collections::HashMap<WorldTextureKey, std::sync::Weak<WorldTextureGpu>>;
+
+fn shared_textures() -> std::sync::MutexGuard<'static, SharedTextures> {
+    static INDEX: std::sync::OnceLock<std::sync::Mutex<SharedTextures>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// One uploaded world material: group 1 bind group (base + lightmap +
 /// detail textures and the material uniform) plus the blend mode of its
 /// pipeline pass.
@@ -803,7 +836,7 @@ struct WorldGpu {
     compressed_textures: u32,
     /// All uploaded textures (base + lightmap + detail), indexed by the
     /// texture ids of [`MaterialBatch`].
-    textures: Vec<WorldTextureGpu>,
+    textures: Vec<Arc<WorldTextureGpu>>,
     /// Per-material group 1 bind groups (base/lightmap/detail + material
     /// uniform), indexed by [`WorldBatchGpu::material`].
     materials: Vec<WorldMaterialGpu>,
@@ -5086,17 +5119,42 @@ impl Renderer {
         drop(staging);
 
         // --- material textures ---------------------------------------------
-        let mut tex_gpus: Vec<WorldTextureGpu> = Vec::with_capacity(textures.len());
+        let mut tex_gpus: Vec<Arc<WorldTextureGpu>> = Vec::with_capacity(textures.len());
         let mut tex_bytes = 0u64;
         let mut tex_mips = 0u32;
         let mut compressed_textures = 0u32;
         let mut primary = (0u32, 0u32);
         let mut primary_area = 0u64;
+        let mut shared_bytes = 0u64;
+        let mut shared_count = 0usize;
+        shared_textures().retain(|_, entry| entry.strong_count() != 0);
         for (ti, t) in textures.iter().enumerate() {
-            let tex = upload_texture_paced(
-                &*self.device, &format!("world-texture-{ti}"), t, chunk_bytes,
-                |n| charge(&*self.device, n),
-            )?;
+            let key = WorldTextureKey::new(&self.device, t);
+            let existing = shared_textures().get(&key).and_then(std::sync::Weak::upgrade);
+            let tex = if let Some(existing) = existing {
+                shared_bytes += t.data.len() as u64;
+                shared_count += 1;
+                existing
+            } else {
+                // Pacing can wait for the next frame. Never hold the index
+                // lock across a wait, allocation or write to the device.
+                let texture = upload_texture_paced(
+                    &*self.device, &format!("world-texture-{ti}"), t, chunk_bytes,
+                    |n| charge(&*self.device, n),
+                )?;
+                let uploaded = Arc::new(WorldTextureGpu {
+                    texture,
+                    _device: Arc::downgrade(&self.device),
+                    _pixels: Arc::downgrade(&t.data),
+                });
+                let mut index = shared_textures();
+                if let Some(other) = index.get(&key).and_then(std::sync::Weak::upgrade) {
+                    other
+                } else {
+                    index.insert(key, Arc::downgrade(&uploaded));
+                    uploaded
+                }
+            };
             tex_bytes += t.data.len() as u64;
             tex_mips += t.mips.max(1);
             if t.format.is_compressed() {
@@ -5107,8 +5165,9 @@ impl Renderer {
                 primary_area = area;
                 primary = (t.width, t.height);
             }
-            tex_gpus.push(WorldTextureGpu { texture: tex });
+            tex_gpus.push(tex);
         }
+        log::info!("GPU world texture cache hits={shared_count} reused_bytes={shared_bytes} logical_bytes={tex_bytes}");
 
         // --- per-material group 1 bind groups -------------------------------
         // Batches that agree on every render-relevant field share one
@@ -13222,6 +13281,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn world_shared_texture_upload_is_scoped_to_live_renderers() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut first)) = test_renderer() else { return };
+        let mut next = Renderer::new(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let (mesh, mut textures, batches) = test_world();
+        let upload = |r: &mut Renderer, textures: &[WorldTexture]| {
+            let mut sent = 0;
+            r.upload_world_paced(&mesh, textures, &batches, None, 64, |_, n| {
+                sent += n;
+                Ok(())
+            }).unwrap();
+            sent
+        };
+        assert_eq!(upload(&mut first, &textures), 368 + 32);
+        assert_eq!(upload(&mut next, &textures), 368);
+        let mut changed = textures[0].clone();
+        changed.width *= 2;
+        assert!(super::shared_textures().get(&super::WorldTextureKey::new(&device, &changed)).is_none());
+        drop(changed);
+        std::sync::Arc::make_mut(&mut textures[0].data)[0] ^= 1;
+        assert_eq!(upload(&mut next, &textures), 368 + 16);
+        let key = super::WorldTextureKey::new(&device, &textures[1]);
+        drop(first);
+        drop(next);
+        assert!(super::shared_textures().get(&key).and_then(std::sync::Weak::upgrade).is_none());
+    }
+
+    #[test]
     fn world_view_ranges_draw_only_visible_ranges() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
@@ -17779,13 +17868,13 @@ pub(crate) mod tests {
         for y in 0..128 {
             for x in 0..128 {
                 if !(4..124).contains(&x) || !(4..124).contains(&y) {
-                    mask.data[(y * 128 + x) * 4 + 3] = 0;
+                    std::sync::Arc::make_mut(&mut mask.data)[(y * 128 + x) * 4 + 3] = 0;
                 }
             }
         }
         assert_eq!(optic_scale(&mask), Some(scale));
         for x in 0..65 {
-            mask.data[(64 * 128 + x) * 4 + 3] = 0;
+            std::sync::Arc::make_mut(&mut mask.data)[(64 * 128 + x) * 4 + 3] = 0;
         }
         assert_eq!(optic_scale(&mask), None);
     }
@@ -17796,10 +17885,10 @@ pub(crate) mod tests {
         let scale = optic_scale(&mask).unwrap();
         assert!((scale[0] / scale[1] - 30. / 48.).abs() < 0.01);
         for alpha in [0, 255] {
-            mask.data.fill(alpha);
+            std::sync::Arc::make_mut(&mut mask.data).fill(alpha);
             assert!(optic_scale(&mask).is_none());
         }
-        mask.data.truncate(3);
+        std::sync::Arc::make_mut(&mut mask.data).truncate(3);
         assert!(optic_scale(&mask).is_none());
     }
 
