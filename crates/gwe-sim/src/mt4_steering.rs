@@ -29,7 +29,7 @@ fn check_prepared(sim: &mut WorldSim, reversed: bool) -> (f64, f64) {
         restore(sim, &initial);
         let start = Instant::now();
         if parallel {
-            sim.build_requests_parallel();
+            sim.build_requests_parallel(None);
         } else {
             sim.build_requests_seq();
         }
