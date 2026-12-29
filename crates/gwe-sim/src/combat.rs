@@ -753,11 +753,20 @@ impl ListenerBlock {
 /// change another actor's AI without borrowing the world through the scan.
 #[derive(Default)]
 struct ListenerScan {
+    excluded: u64,
     base: usize,
     mask: u32,
 }
 
 impl ListenerScan {
+    // All NPCs use team = slot & 1, including on respawn and restore.
+    // Each 64-slot word starts on team zero. Skip friendly slots before
+    // distance checks, but keep the authoritative hostility check on hits.
+    fn opponents(team: u8) -> Self {
+        const EVEN: u64 = 0x5555_5555_5555_5555;
+        Self { excluded: if team == 0 { EVEN } else { !EVEN }, ..Self::default() }
+    }
+
     /// Walk a conservative set of targetless agents in the same slot order.
     /// A target acquired after capture is rechecked by the caller. A loss is
     /// added immediately, including when a previous shot caused panic.
@@ -774,7 +783,7 @@ impl ListenerScan {
             return self.next::<ALERT>(&combat.pos[..n], &combat.listener_blocks, slots, origin, r2);
         }
         while let Some(&word) = slots.get(self.base / 64) {
-            let pending = word & (u64::MAX << (self.base % 64));
+            let pending = word & !self.excluded & (u64::MAX << (self.base % 64));
             let start = self.base & !63;
             if pending == 0 {
                 self.base = start + 64;
@@ -817,18 +826,18 @@ impl ListenerScan {
             };
             let rest = &positions[self.base..];
             if let Some(block) = blocks.get(self.base / 8) {
-                let eligible = if slots.is_empty() {
-                    255
-                } else {
-                    ((slots[self.base / 64] >> (self.base % 64)) & 255) as u32
-                };
-                self.mask = block.mask::<ALERT>(origin, r2) & eligible;
+                let word = slots.get(self.base / 64).copied().unwrap_or(u64::MAX);
+                let eligible = ((word & !self.excluded) >> (self.base % 64)) as u8;
+                if eligible != 0 {
+                    self.mask = block.mask::<ALERT>(origin, r2) & u32::from(eligible);
+                }
                 self.base += 8;
             } else {
                 for &p in rest {
                     self.base += 1;
                     let slot = self.base - 1;
-                    if (slots.is_empty() || slots[slot / 64] & (1 << (slot % 64)) != 0) && inside(p) {
+                    let word = slots.get(slot / 64).copied().unwrap_or(u64::MAX);
+                    if word & !self.excluded & (1 << (slot % 64)) != 0 && inside(p) {
                         return Some(self.base - 1);
                     }
                 }
@@ -1481,7 +1490,7 @@ impl WorldSim {
         let team = self.agents[victim].combat.team;
         let _zone = gwe_profiler::zone!("combat/squad_alert");
         let mut alerted = 0u32;
-        let mut listeners = ListenerScan::default();
+        let mut listeners = ListenerScan::opponents(self.agents[attacker].combat.team);
         while let Some(j) = listeners.next_candidate::<true>(&self.combat, n, pos, r2) {
             if j == victim || j == attacker {
                 continue;
@@ -1542,7 +1551,7 @@ impl WorldSim {
         let pos = self.combat.pos[shooter];
         let _zone = gwe_profiler::zone!("combat/noise");
         let r2 = COMBAT_HEAR_RADIUS * COMBAT_HEAR_RADIUS;
-        let mut listeners = ListenerScan::default();
+        let mut listeners = ListenerScan::opponents(self.agents[shooter].combat.team);
         while let Some(j) = listeners.next_candidate::<false>(&self.combat, n, pos, r2) {
             if j == shooter {
                 continue;
@@ -2820,24 +2829,29 @@ impl WorldSim {
         let detail_limit = self.combat.fire_detail_limit;
         // A stale target can consume a detailed check without using a
         // ray. Keep the whole detail prefix ordered even for few rays.
-        prioritize(&mut fire_reqs, detail_limit);
+        if allowance != 0 {
+            prioritize(&mut fire_reqs, detail_limit);
+        }
         let mut granted = 0usize;
         let mut detailed = 0usize;
-        for &(ready_tick, iu) in fire_reqs.iter() {
-            let i = iu as usize;
-            self.combat.los_requests_fire += 1;
-            if detailed >= detail_limit || granted >= allowance {
-                self.combat.los_rejected_fire += 1;
-                if detailed >= detail_limit {
-                    self.combat.fire_detail_deferred += 1;
-                }
-                continue;
+        for &(ready_tick, iu) in fire_reqs.iter().take(detail_limit) {
+            if granted >= allowance {
+                break;
             }
+            let i = iu as usize;
             detailed += 1;
             if self.combat_fire_attempt(i, ready_tick, tick, counters) {
                 granted += 1;
                 self.combat.los_granted_fire += 1;
             }
+        }
+        // All remaining requests were deferred for the same reason.
+        // The detail limit takes precedence when both limits are reached.
+        let deferred = (fire_reqs.len() - detailed) as u64;
+        self.combat.los_requests_fire += fire_reqs.len() as u64;
+        self.combat.los_rejected_fire += deferred;
+        if detailed == detail_limit {
+            self.combat.fire_detail_deferred += deferred;
         }
         self.combat.los_budget = self.combat.los_budget.saturating_sub(granted);
         self.combat.listener_slots.clear();
@@ -3536,6 +3550,32 @@ mod tests {
                 scan.next_candidate::<true>(&c, c.pos.len(), Vec3::ZERO, 3600.)
             }).collect();
             assert_eq!(alerts, (0..131).filter(|&i| i != 64).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn opponent_scans_match_slot_order_in_sparse_dense_and_partial_blocks() {
+        let n = 131;
+        let mut c = CombatCtx::new(&SimConfig::default(), n, 60).unwrap();
+        c.pos.fill(Vec3::ZERO);
+        c.pos[63].x = 61.0;
+        c.listener_blocks = c.pos.chunks_exact(8).map(ListenerBlock::pack).collect();
+        for team in [0, 1] {
+            for dense in [true, false] {
+                c.dense_hearing = dense;
+                for slots in [vec![], vec![1 | 1 << 1 | 1 << 63, 0, 7]] {
+                    c.hearing_slots = slots;
+                    let mut scan = ListenerScan::opponents(team);
+                    let actual: Vec<_> = std::iter::from_fn(|| {
+                        scan.next_candidate::<false>(&c, n, Vec3::ZERO, 3600.)
+                    }).collect();
+                    let expected: Vec<_> = (0..n).filter(|&i| {
+                        i != 63 && (i & 1) as u8 != team && (c.hearing_slots.is_empty()
+                            || c.hearing_slots[i / 64] & (1 << (i % 64)) != 0)
+                    }).collect();
+                    assert_eq!(actual, expected);
+                }
+            }
         }
     }
 
@@ -4324,6 +4364,28 @@ mod tests {
             "stream overloaded the search queue: {} rejected",
             sim.combat.los_rejected_acquire
         );
+    }
+
+    #[test]
+    fn zero_fire_quotas_account_for_the_entire_queue_without_shooting() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(2);
+        place_agent(&mut sim, 0, 0., TEST_Y, 0.);
+        place_agent(&mut sim, 1, 10., TEST_Y, 0.);
+        arm_fire_step(&mut sim, 0, 1, 30, test_weapon(45., 1., 1., 1));
+        for (tick, allowance, limit) in [(1, 0, 1), (2, 0, 0), (3, 1, 0)] {
+            begin_combat_tick(&mut sim, tick);
+            sim.combat.los_budget = allowance;
+            sim.combat.fire_detail_limit = limit;
+            sim.combat_fire(tick, &mut TickCounters::default());
+            assert_eq!(sim.combat.los_requests_fire, tick);
+            assert_eq!(sim.combat.los_rejected_fire, tick);
+            assert_eq!(sim.combat.fire_detail_deferred, tick - 1);
+            assert_eq!(sim.combat.los_granted_fire, 0);
+            assert_eq!(sim.agent_ammo(0), 30);
+        }
     }
 
     /// C2: under overload the detailed-combat limit bounds ready shots per
