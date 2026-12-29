@@ -7960,8 +7960,13 @@ impl Renderer {
 
     /// Replace the current level's point lights. An empty slice disables local lighting.
     pub fn set_indoor_lamps(&mut self, lamps: &[[f32; 8]]) {
-        self.indoor_lamps.clear();
         let count = lamps.len().min(crate::weather_visual::MAX_INDOOR_LAMPS);
+        if let Some(history) = &mut self.ray_history {
+            if self.indoor_lamps.as_slice() != &lamps[..count] {
+                history.reset();
+            }
+        }
+        self.indoor_lamps.clear();
         self.indoor_lamps.extend_from_slice(&lamps[..count]);
         self.env_visual_dirty = true;
     }
@@ -9910,6 +9915,12 @@ impl Renderer {
                 self.views[PRIMARY_VIEW_INDEX].camera,
                 t.width as f32 / t.height.max(1) as f32,
                 budget,
+                ray_history::Lighting {
+                    env: self.environment,
+                    torch: self.flashlight,
+                    underground: self.underground,
+                    flash: self.fx_flash_intensity,
+                },
             );
         }
         if let Some(world) = &mut self.world {

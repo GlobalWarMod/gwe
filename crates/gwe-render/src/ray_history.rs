@@ -1,10 +1,35 @@
 use super::*;
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Lighting {
+    pub env: Environment,
+    pub torch: bool,
+    pub underground: bool,
+    pub flash: f32,
+}
+
+impl Lighting {
+    fn stable(self, last: Self) -> bool {
+        if self.torch != last.torch || self.underground != last.underground {
+            return false;
+        }
+        if self.underground {
+            return true;
+        }
+        let sun = |e: Environment| Vec3::from_array(e.sun_color) * e.sun_intensity;
+        let delta = |a, b| Vec3::from_array(a).distance_squared(Vec3::from_array(b));
+        (self.flash - last.flash).abs() < 0.04
+            && delta(self.env.ambient, last.env.ambient) < 0.04_f32.powi(2)
+            && sun(self.env).distance_squared(sun(last.env)) < 0.08_f32.powi(2)
+            && delta(self.env.sun_dir, last.env.sun_dir) < 0.05_f32.powi(2)
+    }
+}
+
 pub(super) struct History {
     pub layout: BindGroupLayout,
     params: Buffer,
     groups: [BindGroup; 2],
-    previous: Option<(Mat4, Vec3, Vec3, f32)>,
+    previous: Option<(Mat4, Vec3, Vec3, f32, Lighting)>,
     slot: usize,
 }
 
@@ -99,6 +124,7 @@ impl History {
         camera: crate::view::Camera,
         aspect: f32,
         budget: f32,
+        lighting: Lighting,
     ) {
         if budget <= 0.0 {
             self.previous = None;
@@ -109,8 +135,13 @@ impl History {
         let vp = camera.view_proj(aspect);
         let prev = self
             .previous
-            .replace((vp, eye, dir, budget))
-            .filter(|&(_, p, d, b)| reusable(p, eye, d, dir, b, budget));
+            .replace((vp, eye, dir, budget, lighting))
+            .filter(|&(_, p, d, b, last)| {
+                reusable(p, eye, d, dir, b, budget)
+                    && lighting.stable(last)
+                    // The flashlight cone moves much faster than the camera.
+                    && (!lighting.torch || (d.dot(dir) > 0.998 && p.distance_squared(eye) < 0.09))
+            });
         let mut data = [0f32; 20];
         if let Some((matrix, ..)) = prev {
             data[..16].copy_from_slice(&matrix.to_cols_array());
@@ -124,6 +155,33 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn abrupt_lighting_changes_invalidate_history_but_gradual_weather_does_not() {
+        let start = Lighting::default();
+        let mut next = start;
+        next.env.sun_intensity += 0.002;
+        assert!(next.stable(start));
+        next.env.sun_intensity += 0.25;
+        assert!(!next.stable(start));
+        for change in [
+            Lighting {
+                torch: true,
+                ..start
+            },
+            Lighting {
+                underground: true,
+                ..start
+            },
+            Lighting {
+                flash: 0.5,
+                ..start
+            },
+        ] {
+            assert!(!change.stable(start));
+            assert!(!start.stable(change));
+        }
+    }
+
     #[test]
     fn history_rejects_camera_cuts_and_budget_changes() {
         let keep = |pos, dir, b| reusable(Vec3::ZERO, pos, Vec3::Z, dir, 1.0, b);
