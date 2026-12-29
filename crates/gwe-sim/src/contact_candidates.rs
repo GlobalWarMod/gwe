@@ -790,7 +790,12 @@ mod tests {
     #[test]
     fn middle_departures_preserve_order_and_contacts() {
         let n = 32_800;
-        let mut rows = scene(n, 0.65);
+        // A uniformly packed lattice overflows the bounded worker pair lists
+        // and exercises the serial fallback. Keep a few close pairs instead.
+        let mut rows = scene(n, 1.8);
+        for i in [3, 10, 53, 1024, 21000] {
+            rows[i + 1].old = rows[i].old + Vec3::X * 0.65;
+        }
         for (i, row) in rows.iter_mut().enumerate() {
             row.id = i as u32;
             row.proposed = row.old;

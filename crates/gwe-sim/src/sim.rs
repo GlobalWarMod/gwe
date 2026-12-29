@@ -1647,10 +1647,9 @@ enum MotionWrite {
     Finished(Vec3),
 }
 
-// Most worlds keep the original spawn order. Stream the component columns
-// while entity IDs (including generation) match. A removal, archetype move
-// or restore can reorder them. After the first mismatch use keyed lookups
-// for the entire suffix, never writing the mismatched row or the prefix twice.
+// Despawning a traveller typically swaps just one ECS row with the
+// last one. Continue streaming matching slots and look up only exceptions.
+// Bound the scratch even when the entire archetype has been reordered.
 fn store_grounded(
     world: &mut World,
     entities: &[Entity],
@@ -1658,23 +1657,29 @@ fn store_grounded(
     writes: &mut [MotionWrite],
     pt: &mut PhysicsTick,
 ) {
-    let mut matched = 0;
-    let mut dense = world.query::<(Entity, &mut Position, &mut Velocity)>();
     debug_assert!(entities.len() >= outcomes.len());
+    let mut dense = world.query::<(Entity, &mut Position, &mut Velocity)>();
+    let mut exceptions = [0usize; 128];
+    let mut count = 0;
+    let mut suffix = 0;
     for ((entity, pos, vel), &expected) in dense.iter_mut(world).zip(entities).take(outcomes.len()) {
+        let i = suffix;
         if entity != expected {
-            break;
+            if count == exceptions.len() {
+                break;
+            }
+            exceptions[count] = i;
+            count += 1;
+        } else if pt.record_grounded(&outcomes[i]) {
+            writes[i] = store_motion(Some(pos), Some(vel), &outcomes[i]);
         }
-        let out = &outcomes[matched];
-        if pt.record_grounded(out) {
-            writes[matched] = store_motion(Some(pos), Some(vel), out);
-        }
-        matched += 1;
+        suffix += 1;
     }
-    if matched < outcomes.len() {
+    if count > 0 || suffix < outcomes.len() {
         let mut state = world.query::<(Option<&mut Position>, Option<&mut Velocity>)>();
         let mut query = state.query_mut(world);
-        for (i, out) in outcomes.iter().enumerate().skip(matched) {
+        for i in exceptions[..count].iter().copied().chain(suffix..outcomes.len()) {
+            let out = &outcomes[i];
             if pt.record_grounded(out) {
                 let (pos, vel) = query.get_mut(entities[i]).unwrap_or_default();
                 writes[i] = store_motion(pos, vel, out);
@@ -3571,6 +3576,18 @@ impl WorldSim {
     /// Runs one fixed tick and returns its counters (also accumulated in
     /// [`WorldSim::counters`]).
     pub fn tick(&mut self) -> TickCounters {
+        // One synchronous handoff for a large native tick instead of entering
+        // and leaving the worker pool at each parallel phase. Lua stays on
+        // its owner and instrumented ticks keep their original dispatch.
+        if self.agents.len() >= 32_768 && self.lua.is_none() && !gwe_profiler::enabled()
+            && rayon::current_thread_index().is_none() && crowd_parallel(self.agents.len())
+        {
+            return rayon::scope(|_| self.tick_inner());
+        }
+        self.tick_inner()
+    }
+
+    fn tick_inner(&mut self) -> TickCounters {
         let _z = gwe_profiler::zone!("sim/tick");
         let tick_t0 = Instant::now();
         self.contacts.reset_dispatch();
@@ -4382,7 +4399,40 @@ impl WorldSim {
                 proposed: out.position,
             }
         };
-        if parallel {
+        if parallel && n >= 32_768 {
+            // Count per source chunk before splitting both destination buffers.
+            // A hole near the start used to shift the whole roster on one thread.
+            const BLOCK: usize = 2048;
+            let counts: Vec<usize> = agents[..n].par_chunks(BLOCK)
+                .zip(outcomes[..n].par_chunks(BLOCK))
+                .map(|(aa, oo)| aa.iter().zip(oo).filter(|(a, o)| !a.removed && o.error.is_none()).count())
+                .collect();
+            let live = counts.iter().sum();
+            self.contact_agents.resize(live, sample(0));
+            self.contact_positions.resize(live, Vec3::ZERO);
+            let mut rows = self.contact_agents.as_mut_slice();
+            let mut poses = self.contact_positions.as_mut_slice();
+            let mut chunks = Vec::with_capacity(counts.len());
+            for (block, count) in counts.into_iter().enumerate() {
+                let (r, rest) = rows.split_at_mut(count);
+                rows = rest;
+                let (p, rest) = poses.split_at_mut(count);
+                poses = rest;
+                chunks.push((block * BLOCK, r, p));
+            }
+            chunks.into_par_iter().for_each(|(start, rows, poses)| {
+                let mut dst = 0;
+                for i in start..(start + BLOCK).min(n) {
+                    let row = sample(i);
+                    if row.agent != usize::MAX {
+                        rows[dst] = row;
+                        poses[dst] = row.proposed;
+                        dst += 1;
+                    }
+                }
+                debug_assert_eq!(dst, rows.len());
+            });
+        } else if parallel {
             (0..n)
                 .into_par_iter()
                 .with_min_len(CROWD_CHUNK)
@@ -4401,7 +4451,7 @@ impl WorldSim {
         }
         // The parallel gather already copied positions while hot. Compaction
         // changes their indices, so rebuild only for sparse or serial input.
-        if !parallel || self.contact_agents.len() != n {
+        if !parallel || (n < 32_768 && self.contact_agents.len() != n) {
             self.contact_positions.clear();
             self.contact_positions
                 .extend(self.contact_agents.iter().map(|a| a.proposed));
