@@ -910,6 +910,7 @@ struct UiTextureGpu {
 /// persistent vertex/index buffers (grown only when needed) and the resolved
 /// draw list of the current frame.
 struct UiGpu {
+    texture_revision: u64,
     textures: Vec<UiTextureGpu>,
     texture_bind_groups: Vec<BindGroup>,
     vb: Option<Buffer>,
@@ -938,6 +939,7 @@ impl UiGpu {
     fn new() -> Self {
         Self {
             textures: Vec::new(),
+            texture_revision: 0,
             texture_bind_groups: Vec::new(),
             vb: None,
             vb_cap: 0,
@@ -9190,6 +9192,73 @@ impl Renderer {
         self.parallel_encode = enabled;
     }
 
+    fn build_ui_texture(
+        &mut self,
+        i: usize,
+        t: &WorldTexture,
+    ) -> Result<(UiTextureGpu, BindGroup), RhiError> {
+        let tex = self.startup_writes.texture(&*self.device, &format!("ui-texture-{i}"), t)?;
+        let bind_group = self.device.create_bind_group(&BindGroupDesc {
+            label: format!("ui-texture-bg-{i}"),
+            layout: self.quad_layout.clone(),
+            entries: vec![
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: self.ui_uniform.clone(),
+                        offset: 0,
+                        size: 16,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Texture(tex.clone()),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(self.sampler.clone()),
+                },
+            ],
+        })?;
+        Ok((UiTextureGpu { texture: tex }, bind_group))
+    }
+
+    fn bump_ui_texture_revision(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.ui.texture_revision = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Identity of the currently installed UI texture set across renderer instances.
+    pub fn ui_texture_revision(&self) -> u64 {
+        self.ui.texture_revision
+    }
+
+    /// Atomically replace sorted, distinct slots. False requests a full upload
+    /// because the set changed owners or the supplied layout is incompatible.
+    pub fn patch_ui_textures(
+        &mut self,
+        revision: u64,
+        updates: &[(usize, WorldTexture)],
+    ) -> Result<bool, RhiError> {
+        if revision != self.ui.texture_revision || updates.is_empty()
+            || updates.windows(2).any(|w| w[0].0 >= w[1].0)
+            || updates.iter().any(|(i, t)| *i >= self.ui.textures.len() || !t.is_valid())
+        {
+            return Ok(false);
+        }
+        let mut pending = Vec::with_capacity(updates.len());
+        for (i, t) in updates {
+            pending.push(self.build_ui_texture(*i, t)?);
+        }
+        for ((i, _), (gpu, bind)) in updates.iter().zip(pending) {
+            self.ui.textures[*i] = gpu;
+            self.ui.texture_bind_groups[*i] = bind;
+        }
+        self.bump_ui_texture_revision();
+        Ok(true)
+    }
+
     /// Uploads the UI texture set (RGBA8, same layout as world textures).
     /// [`UiBatch::texture`] indexes into this list. Replaces any previously
     /// uploaded UI textures; the current UI frame is dropped if it referenced
@@ -9211,35 +9280,14 @@ impl Renderer {
         let mut gpus: Vec<UiTextureGpu> = Vec::with_capacity(textures.len());
         let mut bind_groups: Vec<BindGroup> = Vec::with_capacity(textures.len());
         for (i, t) in textures.iter().enumerate() {
-            let tex = self.startup_writes.texture(&*self.device, &format!("ui-texture-{i}"), t)?;
-            let bind_group = self.device.create_bind_group(&BindGroupDesc {
-                label: format!("ui-texture-bg-{i}"),
-                layout: self.quad_layout.clone(),
-                entries: vec![
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::UniformBuffer {
-                            buffer: self.ui_uniform.clone(),
-                            offset: 0,
-                            size: 16,
-                        },
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Texture(tex.clone()),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Sampler(self.sampler.clone()),
-                    },
-                ],
-            })?;
-            gpus.push(UiTextureGpu { texture: tex });
+            let (gpu, bind_group) = self.build_ui_texture(i, t)?;
+            gpus.push(gpu);
             bind_groups.push(bind_group);
         }
         let tex_count = gpus.len();
         self.ui.textures = gpus;
         self.ui.texture_bind_groups = bind_groups;
+        self.bump_ui_texture_revision();
         if let Some(frame) = &self.ui.frame {
             let max_tex = frame
                 .cmds
@@ -12972,6 +13020,19 @@ pub(crate) mod tests {
             if n == 16 { Err(RhiError::Backend("cancelled".into())) } else { Ok(()) }
         }, |r| r.set_ui_textures(vec![solid_texture([255; 4]), atlas(), atlas()]));
         assert!(result.is_err());
+        assert_eq!(r.ui.textures.len(), 2);
+        let rev = r.ui_texture_revision();
+        assert!(!r.patch_ui_textures(rev, &[(2, atlas())]).unwrap());
+        assert!(!r.patch_ui_textures(rev, &[(0, atlas()), (0, atlas())]).unwrap());
+        charges.lock().unwrap().clear();
+        let log = charges.clone();
+        let result = r.with_startup_uploads(16, move |_, n| {
+            log.lock().unwrap().push(n);
+            Ok(())
+        }, |r| r.patch_ui_textures(rev, &[(1, atlas())]));
+        assert!(result.unwrap());
+        assert_eq!(*charges.lock().unwrap(), [16, 16, 16, 16]);
+        assert!(!r.patch_ui_textures(rev, &[(1, atlas())]).unwrap());
         assert_eq!(r.ui.textures.len(), 2);
         // No callback survives into ordinary runtime uploads.
         r.set_ui_textures(vec![atlas()]).unwrap();
