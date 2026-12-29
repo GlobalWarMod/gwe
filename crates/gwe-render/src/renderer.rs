@@ -1077,7 +1077,7 @@ impl SkyGpu {
 
 /// GPU side of the cloud layer system (wave 21, `clouds.rs`): the 256x256
 /// procedural noise tile (256 KB, uploaded once) and one `CloudUniform`
-/// (224 bytes) per view, shared by the sky pass (group 0 binding 6) and the
+/// (256 bytes) per view, shared by the sky pass (group 0 binding 6) and the
 /// per-view shadow group (bindings 5/6/7 = uniform, noise, repeat sampler).
 struct CloudsGpu {
     /// Tileable `R` domes / `G` smooth FBM / `B` fine / `A` ridged noise.
@@ -4165,7 +4165,7 @@ impl Renderer {
         let mut batch_pass_bgs: Vec<Vec<BindGroup>> = Vec::with_capacity(n_views);
         // --- clouds (wave 21, `clouds.rs`) -----------------------------------
         // One 256x256 tileable noise tile (256 KB, generated once in Rust) and
-        // one `CloudUniform` (224 bytes) per view, shared by the sky pass
+        // one `CloudUniform` (256 bytes) per view, shared by the sky pass
         // (group 0 binding 6) and the shadow sample group (5/6/7).
         let clouds_noise = upload_world_texture(
             &*device,
@@ -8668,7 +8668,7 @@ impl Renderer {
     }
 
     /// Packs the per-frame `WaterUniform` (10 `vec4` = 160 bytes):
-    /// `params` (time, rain density, sky atlas flag, water intensity),
+    /// `params` (time, rain density, sky atlas flag, wind ripple gain),
     /// `misc` (sky rotation, wind speed, wind direction xz), `zenith`,
     /// `horizon`, `ground`, `sky_color` (sky gradient / tint) and `wave`
     /// (amplitude, roughness, foam, absorption scale) + `extra` (sky sun
@@ -8690,7 +8690,9 @@ impl Renderer {
         out[0] = self.anim_time;
         out[1] = if rain.is_finite() { rain } else { 0.0 };
         out[2] = if self.sky_cube_bound { 1.0 } else { 0.0 };
-        out[3] = self.water_intensity;
+        // Absorption is already packed in wave.w. Use the duplicate slot
+        // for the micro-slope gain without growing the water bind group.
+        out[3] = self.sky_clock.controls.water_ripples.clamp(0., 2.);
         out[4] = s.sky_rotation;
         out[5] = wp.wind_speed;
         out[6] = wp.wind_dir[0];
@@ -16926,7 +16928,8 @@ pub(crate) mod tests {
         r.set_sky(SkySettings::default());
         r.set_sky_hour(0.);
         r.set_water(true);
-        let eye = Vec3::new(0., 3., 5.);
+        // The small test target must still resolve centimetre ripples.
+        let eye = Vec3::new(0., 0.65, 5.);
         let [x, y, z] = r.sky_clock.sample().unwrap().moon;
         r.views_mut()[0].camera = crate::view::Camera::look_at(eye, eye + Vec3::new(x, -y, z), 60.);
         for mode in [WaterMode::Xray, WaterMode::High] {
@@ -16944,6 +16947,15 @@ pub(crate) mod tests {
                 path[blue] > disc[blue]
             }));
             assert!(brighter, "{mode:?} missing lunar glints");
+            controls.moon_path = 1.;
+            controls.water_ripples = 0.;
+            r.set_sky_controls(controls);
+            let calm = render_scene_bytes(&mut r, &device, 2);
+            assert_eq!(r.water_uniform_floats()[3], 0.);
+            assert!(path != calm, "{mode:?} missing wind ripples");
+            controls.water_ripples = 1.;
+            r.set_sky_controls(controls);
+            assert!(path == render_scene_bytes(&mut r, &device, 2), "{mode:?} unstable water");
             assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
         }
     }
