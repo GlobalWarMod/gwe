@@ -23,6 +23,42 @@ fn contains(shape: &TriggerShape, local: Vec3) -> bool {
     }
 }
 
+fn crosses(shape: &TriggerShape, start: Vec3, end: Vec3) -> bool {
+    match shape {
+        TriggerShape::Sphere(c, r) => {
+            let d = end - start;
+            let t = ((Vec3::from(*c) - start).dot(d) / d.length_squared()).clamp(0., 1.);
+            *r > 0. && r.is_finite() && (start + d * t).distance(Vec3::from(*c)) <= *r
+        }
+        TriggerShape::Box(m) => {
+            let b = Mat3::from_cols(m[0].into(), m[1].into(), m[2].into());
+            if !b.determinant().is_finite() || b.determinant().abs() < 1e-12 {
+                return false;
+            }
+            let inv = b.inverse();
+            let a = inv * (start - Vec3::from(m[3]));
+            let d = inv * (end - start);
+            if !a.is_finite() || !d.is_finite() {
+                return false;
+            }
+            let (mut near, mut far) = (0f32, 1f32);
+            for axis in 0..3 {
+                if d[axis] == 0. {
+                    if a[axis].abs() > 0.5 {
+                        return false;
+                    }
+                    continue;
+                }
+                let l = (-0.5 - a[axis]) / d[axis];
+                let h = (0.5 - a[axis]) / d[axis];
+                near = near.max(l.min(h));
+                far = far.min(l.max(h));
+            }
+            near <= far
+        }
+    }
+}
+
 struct Zone {
     id: u32,
     origin: Vec3,
@@ -31,7 +67,7 @@ struct Zone {
     inside: bool,
 }
 
-pub(super) struct Tracker(Vec<Zone>);
+pub(super) struct Tracker(Vec<Zone>, Option<Vec3>);
 
 impl Tracker {
     pub(super) fn new(root: &str, level: &str) -> Result<Self, Box<dyn std::error::Error>> {
@@ -57,7 +93,7 @@ impl Tracker {
                 inside: false,
             });
         }
-        Ok(Self(zones))
+        Ok(Self(zones, None))
     }
     pub(super) fn len(&self) -> usize {
         self.0.len()
@@ -67,11 +103,27 @@ impl Tracker {
         let mut entries = Vec::new();
         let position = Vec3::from(pos);
         if !position.is_finite() {
+            self.1 = None;
             return entries;
         }
+        // Long discontinuities are teleports, not traversals.
+        let previous = self.1.replace(position).filter(|p| {
+            let d = p.distance_squared(position);
+            d > 0. && d <= 64.
+        });
         for z in &mut self.0 {
             let local = z.inverse * (position - z.origin);
             let hit = z.shapes.iter().any(|s| contains(s, local));
+            if !hit
+                && !z.inside
+                && previous.is_some_and(|p| {
+                    let start = z.inverse * (p - z.origin);
+                    z.shapes.iter().any(|s| crosses(s, start, local))
+                })
+            {
+                entries.push(z.id);
+                log::info!("transition-probe spawn={} crossed", z.id);
+            }
             if hit != z.inside {
                 z.inside = hit;
                 if hit {
@@ -86,13 +138,16 @@ impl Tracker {
 
 #[test]
 fn transition_probe_rearms_only_after_exit() {
-    let mut t = Tracker(vec![Zone {
-        id: 17,
-        origin: Vec3::X,
-        inverse: Mat3::IDENTITY,
-        shapes: vec![TriggerShape::Sphere([0.; 3], 0.5)],
-        inside: false,
-    }]);
+    let mut t = Tracker(
+        vec![Zone {
+            id: 17,
+            origin: Vec3::X,
+            inverse: Mat3::IDENTITY,
+            shapes: vec![TriggerShape::Sphere([0.; 3], 0.5)],
+            inside: false,
+        }],
+        None,
+    );
     assert_eq!(t.sample([1., 0., 0.]), [17]);
     assert!(t.sample([f32::NAN; 3]).is_empty());
     assert!(t.sample([1., 0., 0.]).is_empty());
@@ -110,4 +165,26 @@ fn transition_probe_checks_local_bounds_and_invalid_input() {
     assert!(!contains(&b, Vec3::new(3.51, 0., 0.)));
     assert!(!contains(&b, Vec3::NAN));
     assert!(!contains(&TriggerShape::Box([[0.; 3]; 4]), Vec3::ZERO));
+}
+
+#[test]
+fn transition_probe_sweeps_thin_shapes_and_skips_teleports() {
+    let b = TriggerShape::Box([[0., 0., 4.], [0., 2., 0.], [0.1, 0., 0.], [0.; 3]]);
+    for shape in [b, TriggerShape::Sphere([0.; 3], 0.05)] {
+        let mut t = Tracker(
+            vec![Zone {
+                id: 2,
+                origin: Vec3::ZERO,
+                inverse: Mat3::IDENTITY,
+                shapes: vec![shape],
+                inside: false,
+            }],
+            None,
+        );
+        assert!(t.sample([-1., 0., 0.]).is_empty());
+        assert_eq!(t.sample([1., 0., 0.]), [2]);
+        assert!(t.sample([-20., 0., 0.]).is_empty());
+        assert!(t.sample([-1., 2., 0.]).is_empty());
+        assert!(t.sample([1., 2., 0.]).is_empty());
+    }
 }
