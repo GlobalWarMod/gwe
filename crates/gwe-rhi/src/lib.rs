@@ -1338,7 +1338,7 @@ pub struct MemoryReport {
 pub trait Device: Send + Sync {
     /// Build a static opaque triangle scene once on world publication.
     /// Returns the fragment layout, scene binding and local ray budget in metres.
-    fn ray_scene(&self, _positions: &[u8], _indices: &[u8])
+    fn ray_scene(&self, _positions: &[u8], _indices: &[u8], _energy: &[u8])
         -> Result<Option<(BindGroupLayout, BindGroup, u32)>, RhiError> { Ok(None) }
 
     /// Replace the scene's actor proxies before rendering. Column-major affine

@@ -58,6 +58,8 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
 pub(super) struct VisualOptions {
     pub flags: u32,
     pub target_fps: u32,
+    pub detail: [u32; 3],
+    pub history_bits: u32,
 }
 
 impl VisualOptions {
@@ -70,18 +72,32 @@ impl VisualOptions {
         }
         Self {
             flags,
+            detail: ["r_rt_npc_detail", "r_rt_gi_quality", "r_rt_reflection_quality"]
+                .map(|name| reg.get_i32(name).unwrap_or(1) as u32),
+            history_bits: reg.get_f32("r_rt_history_weight").unwrap_or(0.65).to_bits(),
             target_fps: reg.get_i32("r_rt_target_fps").unwrap_or(60) as u32,
         }
     }
 
     pub fn apply(self, renderer: &mut gwe_render::Renderer) {
         renderer.set_visual_options(self.flags, self.target_fps);
+        renderer.set_ray_npc_detail(self.detail[0]);
+        renderer.set_indirect_options([self.detail[1], self.detail[2]], f32::from_bits(self.history_bits));
     }
 }
 
 fn register_visual_cvars(reg: &mut CVars) {
     use gwe_core::{CVarDef, CVarFlags};
     let archive = CVarFlags::new().archive();
+    for (name, help) in [
+        ("r_rt_npc_detail", "Detailed NPC ray proxies within 3, 6 or 12 metres"),
+        ("r_rt_gi_quality", "Static indirect light rays per pixel: 0, 1 or 3"),
+        ("r_rt_reflection_quality", "Reflection lighting: baked, direct or shadowed"),
+    ] {
+        reg.register(CVarDef::new(name, "1", CVarKind::Int { min: 0, max: 2 }, help).flags(archive));
+    }
+    reg.register(CVarDef::new("r_rt_history_weight", "0.65",
+        CVarKind::Float { min: 0.0, max: 0.9 }, "Maximum temporal history weight").flags(archive));
     for &(name, enabled, help) in VISUAL_SWITCHES {
         let default = if enabled { "1" } else { "0" };
         reg.register(CVarDef::new(name, default, CVarKind::Bool, help).flags(archive));

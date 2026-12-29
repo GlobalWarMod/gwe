@@ -1427,6 +1427,8 @@ pub struct Renderer {
     contact_ao: bool,
     gtao: bool,
     local_bounce: bool,
+    indirect_quality: [u32; 2],
+    history_weight: f32,
     visual_flags: u32,
     floor_probes: bool,
     device: Arc<dyn Device>,
@@ -2089,6 +2091,18 @@ impl Renderer {
 
     /// Apply live visual cvars. Bits 0..8 select PCSS, soft RT, SSGI, RT GI,
     /// reflections, extra lamps, NPC proxies, temporal filtering and terrain.
+    pub fn set_indirect_options(&mut self, quality: [u32; 2], weight: f32) {
+        let quality = quality.map(|x| x.min(2));
+        let weight = weight.clamp(0.0, 0.9);
+        if self.indirect_quality != quality || self.history_weight != weight {
+            self.indirect_quality = quality;
+            self.history_weight = weight;
+            if let Some(history) = &mut self.ray_history {
+                history.reset();
+            }
+        }
+    }
+
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps);
         let changed = self.visual_flags ^ flags;
@@ -4694,6 +4708,8 @@ impl Renderer {
             startup_writes: StartupWrites::default(),
             contact_shadows: false,
             local_bounce: false,
+            indirect_quality: [1, 1],
+            history_weight: 0.65,
             visual_flags: DEFAULT_VISUAL_FLAGS,
             floor_probes: false,
             deferred: false,
@@ -5398,7 +5414,10 @@ impl Renderer {
             let positions: Vec<[f32;3]> = mesh.vertices.chunks_exact(WORLD_VERTEX_FLOATS)
                 .map(|v| [v[0], v[1], v[2]]).collect();
             let mut indices = Vec::new();
+            let mut energy = Vec::new();
+            let start_energy = std::time::Instant::now();
             for batch in &drawable {
+                let first = indices.len();
                 if materials[batch.material as usize].blend == WorldBlendMode::Opaque {
                     let start = batch.index_start as usize;
                     let part = &mesh.indices[start..start + batch.index_count as usize];
@@ -5411,9 +5430,12 @@ impl Renderer {
                     } else {
                         indices.extend_from_slice(part);
                     }
+                    floor_probes::append_energy(mesh, textures, &batches[batch.source_batch as usize],
+                        &indices[first..], &mut energy);
                 }
             }
-            self.device.ray_scene(bytemuck::cast_slice(&positions), bytemuck::cast_slice(&indices))
+            log::info!("RT static energy {} bytes, indices and lighting {:?}", energy.len() * 4, start_energy.elapsed());
+            self.device.ray_scene(bytemuck::cast_slice(&positions), bytemuck::cast_slice(&indices), bytemuck::cast_slice(&energy))
                 .unwrap_or_else(|e| { eprintln!("RT scene disabled: {e}"); None })
         } else { None };
         self.world = Some(WorldGpu {

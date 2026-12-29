@@ -83,7 +83,9 @@ impl Renderer {
         let maps = &self.gbuffer[PRIMARY_VIEW_INDEX].local;
         let cam = &self.views[PRIMARY_VIEW_INDEX].camera;
         let mut data = [0f32; 40];
-        data[36] = self.visual_flags as f32;
+        data[36] = (self.visual_flags | (self.indirect_quality[0] << 9)) as f32;
+        data[38] = self.history_weight;
+        data[39] = self.indirect_quality[1] as f32;
         data[37] = u8::from(self.local_bounce) as f32;
         // Preserve the original full-budget flags (0 soft, 1 hard).
         let reduction = 1.0 - self.ray_budget;

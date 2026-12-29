@@ -62,6 +62,7 @@ impl WgpuDevice {
         &self,
         vertices: &[u8],
         indices: &[u8],
+        energy: &[u8],
     ) -> Result<Option<(BindGroupLayout, rhi::BindGroup, u32)>, RhiError> {
         use ray_query::Profile;
         let (range, budget) = match self.rt_profile {
@@ -75,7 +76,9 @@ impl WgpuDevice {
             return Ok(None);
         }
         let limits = d.limits();
-        if vertices.len() % 12 != 0
+        if energy.len() != indices.len() / 3
+            || energy.len() > limits.max_storage_buffer_binding_size as usize
+            || vertices.len() % 12 != 0
             || indices.len() % 12 != 0
             || indices.len() / 12 > limits.max_blas_primitive_count as usize
             || vertices.len().max(indices.len()) as u64 > limits.max_buffer_size
@@ -114,7 +117,21 @@ impl WgpuDevice {
                         vertex_return: false,
                     },
                     count: None,
+                }, wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 }],
+            });
+            let baked = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rt-baked"),
+                contents: energy,
+                usage: wgpu::BufferUsages::STORAGE,
             });
             let bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rt-world"),
@@ -122,6 +139,9 @@ impl WgpuDevice {
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: tlas.as_binding(),
+                }, wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: baked.as_entire_binding(),
                 }],
             });
             let actors = proxy.map(|proxy| {
