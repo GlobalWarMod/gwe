@@ -1540,6 +1540,21 @@ impl SlotIo {
         lock(&self.inner.state).pending_slots()
     }
 
+    /// Only writes introduce a spelling. A queued delete may use another
+    /// case and must neither mask a pending writer nor reserve its own case.
+    pub fn conflicting_write_name(&self, slot: &str) -> Option<String> {
+        let state = lock(&self.inner.state);
+        let running = state.running.iter()
+            .filter(|op| matches!(op.kind, OpKind::Write(_)))
+            .map(|op| op.slot.as_str());
+        let queued = state.queue.iter()
+            .filter(|op| matches!(op, QueuedOp::Write(_)))
+            .map(QueuedOp::slot);
+        running.chain(queued)
+            .find(|&name| name != slot && name.eq_ignore_ascii_case(slot))
+            .map(str::to_owned)
+    }
+
     /// Last write or successful delete, ignoring failed deletes. Used by
     /// readers only after the latest delete settled unsuccessfully.
     pub fn last_file_operation(&self, slot: &str) -> Option<SlotSettle> {
@@ -2879,6 +2894,38 @@ mod tests {
             .unwrap();
         assert!(io.wait(repaired).unwrap().is_written());
         assert_eq!(manager.load("quick").unwrap().metadata.tick, 3);
+    }
+
+    #[test]
+    fn delete_alias_does_not_hide_or_impersonate_a_writer() {
+        let temp = TempDir::new("alias-delete");
+        let manager = temp.manager();
+        let io = SlotIo::new(manager.clone());
+        let timeout = Duration::from_secs(10);
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        *lock(&io.inner.commit_probe) = Some(Arc::new(move |committing| {
+            if !committing {
+                entered.send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(timeout).unwrap();
+            }
+        }));
+        let id = io.try_submit(SaveKind::Mandatory, encoded(&manager, "quick", 1, &[1])).unwrap();
+        ready.recv_timeout(timeout).unwrap();
+        let deletion = io.try_delete("Quick", timeout).unwrap();
+        let same = io.conflicting_write_name("quick");
+        let other = io.conflicting_write_name("Quick");
+        resume.send(()).unwrap();
+        ready.recv_timeout(timeout).unwrap();
+        let during_delete = io.conflicting_write_name("quick");
+        resume.send(()).unwrap();
+        io.flush();
+        assert!(io.wait(id).unwrap().is_written());
+        assert_eq!(deletion.result(), Some(Ok(())));
+        assert_eq!(same, None);
+        assert_eq!(other.as_deref(), Some("quick"));
+        assert_eq!(during_delete, None);
     }
 
     #[test]
