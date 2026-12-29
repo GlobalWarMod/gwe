@@ -240,18 +240,27 @@ pub enum LaserSolve {
     Degenerate,
 }
 
+// A replacement viewmodel can start at the same local pose and mount revisions.
+// Allocate identities on discontinuities only, never on a camera update.
+pub(super) fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Timestamp the request on the window thread so a queued input ages
 /// even if the worker has not started processing it yet.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Request {
+    generation: u64,
     pub origin: Vec3,
     pub dot: Vec3,
     at: std::time::Instant,
 }
 
 impl Request {
-    pub(crate) fn new((origin, dot): (Vec3, Vec3)) -> Self {
-        Self { origin, dot, at: std::time::Instant::now() }
+    pub(super) fn new((origin, dot): (Vec3, Vec3), generation: u64) -> Self {
+        Self { generation, origin, dot, at: std::time::Instant::now() }
     }
 
     pub(crate) fn resolve(
@@ -260,7 +269,8 @@ impl Request {
         result: LaserSolve,
         config: &LaserConfig,
     ) -> Option<LaserSolve> {
-        if previous.at.elapsed() > std::time::Duration::from_millis(100)
+        if self.generation != previous.generation
+            || previous.at.elapsed() > std::time::Duration::from_millis(100)
             || self.origin.distance_squared(previous.origin) > 0.15 * 0.15
         {
             return None;
@@ -684,7 +694,8 @@ mod tests {
 
     #[test]
     fn worker_rejects_laser_drift_and_overdue_requests() {
-        let request = Request::new((Vec3::ZERO, Vec3::NEG_Z));
+        let generation = next_generation();
+        let request = Request::new((Vec3::ZERO, Vec3::NEG_Z), generation);
         let old = Request { at: request.at - std::time::Duration::from_secs(1), ..request };
         let cfg = LaserConfig::default();
         assert!(request.resolve(old, LaserSolve::Miss, &cfg).is_none());
@@ -698,7 +709,11 @@ mod tests {
             }, &LaserConfig::default()),
         };
         assert_eq!(request.resolve(request, result, &cfg), Some(result));
-        let moved = Request::new((Vec3::X * 0.01, Vec3::X * 0.01 - Vec3::Z));
+        // Even a perfectly aligned replacement must wait for its own ray.
+        let replacement = Request { generation: next_generation(), ..request };
+        assert!(replacement.resolve(request, result, &cfg).is_none());
+        assert!(replacement.resolve(request, LaserSolve::Miss, &cfg).is_none());
+        let moved = Request::new((Vec3::X * 0.01, Vec3::X * 0.01 - Vec3::Z), generation);
         let Some(LaserSolve::Hit { point, dot, .. }) = moved.resolve(request, result, &cfg) else {
             panic!("nearby wall should retain the dot while strafing");
         };
@@ -707,9 +722,9 @@ mod tests {
         assert!(moved.resolve(old, result, &cfg).is_none());
         // A 6 cm strafe past a 30 cm foreground edge must wait for a fresh hit.
         let offset = Vec3::X * 0.06;
-        let across_edge = Request::new((offset, offset - Vec3::Z));
+        let across_edge = Request::new((offset, offset - Vec3::Z), generation);
         assert!(across_edge.resolve(request, result, &cfg).is_none());
-        let turned = Request::new((Vec3::ZERO, Vec3::X));
+        let turned = Request::new((Vec3::ZERO, Vec3::X), generation);
         assert!(turned.resolve(request, result, &cfg).is_none());
     }
 

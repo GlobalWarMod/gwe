@@ -582,6 +582,7 @@ impl RuntimeCvars {
             s.max_distance = values.shadow_distance;
             s.pcf_radius = values.shadow_pcf;
             renderer.set_shadows(s);
+            let s = renderer.shadows();
             log::info!(
                 "cvars: shadows {} ({} px x {} cascades, {:.0} m, pcf {})",
                 if s.enabled { "on" } else { "off" },

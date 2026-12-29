@@ -393,6 +393,7 @@ impl ViewModelApp {
         self.optic = registry
             .configs()
             .and_then(|db| Optic::resolve(root, |key| db.value(section, key)));
+        self.laser_generation = super::laser::next_generation();
         self.laser_mount = None;
         if requested.is_none() && requested_laser.is_none() {
             return;

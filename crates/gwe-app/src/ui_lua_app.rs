@@ -2288,3 +2288,22 @@ fn native_panel_scale_fits_at_max_zoom() {
         assert!(scale * size[1] <= vp[1] + 0.01);
     }
 }
+
+// Input coordinates already use physical pixels. Correct only the multiplier
+// missing from adaptive layout, never multiply DPI into cursor coordinates.
+pub(crate) fn monitor_scale(viewport: [f32; 2], user: f32, dpi: f64) -> f32 {
+    let adaptive = gwe_ui::UiScale::from_viewport(viewport, 1.0).scale;
+    let boost = (dpi as f32 / adaptive).max(1.0);
+    (user * boost).clamp(gwe_ui::UiScale::MIN_USER_SCALE, gwe_ui::UiScale::MAX_USER_SCALE)
+}
+
+#[test]
+fn monitor_scale_does_not_double_count_a_physical_resize() {
+    let hd = [1920., 1080.];
+    assert_eq!(monitor_scale(hd, 1., 1.), 1.);
+    assert_eq!(monitor_scale(hd, 1., 1.5), 1.5);
+    assert_eq!(monitor_scale(hd, 1.5, 2.), 2.);
+    assert_eq!(monitor_scale([2880., 1620.], 1., 1.5), 1.);
+    assert_eq!(monitor_scale([3840., 2160.], 1.25, 2.), 1.25);
+    assert_eq!(monitor_scale([1280., 720.], 1., 1.), 1.5);
+}

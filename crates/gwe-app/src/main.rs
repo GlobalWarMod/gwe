@@ -179,6 +179,7 @@ struct Config {
     /// Localization language of the UI screen (`--ui-lang`, default `rus`).
     ui_lang: String,
     lua_ui_scale: f32,
+    lua_ui_dpi: bool,
     /// Lua UI module to load (`--ui-lua <module>`):
     /// `<root>/gamedata/scripts/<module>/main.lua`.
     ui_lua: Option<String>,
@@ -487,6 +488,7 @@ impl Default for Config {
             ui: None,
             ui_lang: "rus".to_string(),
             lua_ui_scale: 1.0,
+            lua_ui_dpi: false,
             ui_lua: None,
             ui_screen: None,
             no_cull: false,
@@ -678,6 +680,7 @@ fn print_help() {
     println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
+    println!("  --lua-ui-dpi          Use monitor DPI as the minimum base UI scale");
     println!("  --lua-ui-scale N      Lua screen and HUD accessibility multiplier, 0.75..2 (default 1)");
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
     println!("  --ui-hud            attach the Rust HUD + inventory overlay (with --ui-lua)");
@@ -1362,6 +1365,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.ui_lang = lang;
             }
             "--ui-lua" => cfg.ui_lua = Some(next("--ui-lua")?),
+            "--lua-ui-dpi" => cfg.lua_ui_dpi = true,
             "--lua-ui-scale" => cfg.lua_ui_scale = ui_lua_app::parse_scale(&next("--lua-ui-scale")?)?,
             "--ui-screen" => cfg.ui_screen = Some(next("--ui-screen")?),
             "--ui-hud" => cfg.ui_hud = true,
@@ -2710,9 +2714,9 @@ fn apply_render_options(renderer: &mut Renderer, cfg: &Config) {
 }
 
 /// Prints the shadow / tone mapping configuration of this run.
-fn print_render_options(cfg: &Config) {
-    let s = shadow_settings(cfg).sanitized();
-    let t = tonemap_settings(cfg).sanitized();
+fn print_render_options(cfg: &Config, renderer: &Renderer) {
+    let s = renderer.shadows();
+    let t = renderer.tonemap();
     println!(
         "shadows: {} ({}x{} per cascade x {} cascades, distance {:.0} m, lambda {:.2}, pcf {}x{}, bias {:.4}/{:.3}) | tonemap: {} exposure {:.2}",
         if s.enabled { "on" } else { "off" },
@@ -3912,7 +3916,7 @@ fn run_headless(
     let weather_opts = cvars_app::weather_from_cvars(&cvars_app::lock(&cvars));
     let weather_opts_rev = 1u64;
     let weather_generation = 0u64;
-    print_render_options(cfg);
+    print_render_options(cfg, &renderer);
 
     let mut focus = upload_scene(
         &mut renderer, cfg, assets.as_deref(), &mut display, &startup::Cancel::default(),
@@ -5402,7 +5406,7 @@ fn prepare_gpu(
     )
     .map_err(rerr)?;
     apply_render_options(&mut renderer, cfg);
-    print_render_options(cfg);
+    print_render_options(cfg, &renderer);
     cancel.check()?;
     let focus = upload_scene(&mut renderer, cfg, assets, display, cancel)?;
     Ok(Box::new(GpuStartup { instance, surface, device, renderer, format, render_w, render_h, focus }))
@@ -5530,6 +5534,7 @@ fn run_windowed(
     // commands `registry_list` / `registry_owner`, never by the frame path.
     let registry_for_handler = Rc::new(registries);
     let mut state: Option<Box<WindowedState>> = None;
+    let mut monitor_dpi = 1.0;
     let mut first_control = false;
     let mut autosave_timer = save_app::AutosaveTimer::new();
     // Exit-save policy of this run (plan 90 L1): decided once per run.
@@ -5537,6 +5542,12 @@ fn run_windowed(
 
     let handler = Box::new(
         move |wref: &WindowRef, event: PlatformEvent| -> Flow {
+            if let PlatformEvent::Input(InputEvent::ScaleFactorChanged { scale_factor }) = &event {
+                if cfg.lua_ui_dpi && scale_factor.is_finite() && *scale_factor > 0.0 {
+                    monitor_dpi = *scale_factor;
+                    wref.request_redraw();
+                }
+            }
             let _event = match &event {
                 PlatformEvent::Input(_) => gwe_profiler::tracy_zone!("platform/input"),
                 PlatformEvent::Resumed(_) => gwe_profiler::tracy_zone!("platform/resume"),
@@ -7528,6 +7539,13 @@ fn run_windowed(
                         } = st;
                         if let Some(lua_ui) = lua_slot.as_mut() {
                             lua_ui.push_sim_tick(tick);
+                            // Apply at the frame boundary so hit testing continues to use the
+                            // presented geometry until the new physical viewport is ready.
+                            if cfg.lua_ui_dpi {
+                                lua_ui.set_user_scale(ui_lua_app::monitor_scale(
+                                    viewport, cfg.lua_ui_scale, monitor_dpi,
+                                ));
+                            }
                             lua_ui.sync_panels(Some(console), viewport);
                             if let Err(e) = lua_ui.frame(dt, renderer) {
                                 log::warn!("ui_lua frame failed: {e}");
@@ -7548,8 +7566,7 @@ fn run_windowed(
                         let world = laser_world(st.sim.as_ref(), st.player.as_ref());
                         if vm.laser_enabled() {
                             if st.threaded {
-                                owner_input.ray = vm.laser_ray(&mut st.renderer)
-                                    .map(viewmodel_app::laser::Request::new);
+                                owner_input.ray = vm.worker_laser_request(&mut st.renderer);
                             }
                             if let Some(owner) = &st.owner {
                                 if let Some(current) = owner_input.ray {
@@ -7771,11 +7788,22 @@ fn run_windowed(
                                     let line = dist.line(0.0, 0, 1.0);
                                     log::info!("{line}");
                                 }
-                                let ms = if matches!(e, RhiError::SurfaceTimeout) { 16 } else { 250 };
+                                let ms = match st.surface_retry.timeout_delay(matches!(e, RhiError::SurfaceTimeout)) {
+                                    Some(delay) => delay,
+                                    None => {
+                                        log::warn!("recreating surface after 60 consecutive acquire timeouts");
+                                        if let Err(reason) = st.recreate_surface(wref, &cfg) {
+                                            record_first_error(&error, format!("surface timeout recovery failed: {reason}"));
+                                            return finish(&mut state, wref, ExitReason::Fatal);
+                                        }
+                                        16
+                                    }
+                                };
                                 wref.request_redraw_after(std::time::Duration::from_millis(ms));
                                 return Flow::Continue;
                             }
                             Err(RhiError::SurfaceOutdated) => {
+                                st.surface_retry.timeouts = 0;
                                 let tick_end =
                                     st.visible_tick();
                                 if let Some(dist) = attempt.finish(
@@ -12998,6 +13026,7 @@ fn campaign_weather_follows_publication_and_rebases_on_load() {
 struct SurfaceRetry {
     used: bool,
     good_frames: u8,
+    timeouts: u8,
 }
 
 impl SurfaceRetry {
@@ -13008,7 +13037,28 @@ impl SurfaceRetry {
         true
     }
 
+    // Give transient stalls time to clear. After a sustained timeout, try
+    // the same bounded recovery as a lost surface. A second sustained stall
+    // backs off until the desktop can present again, preserving the world.
+    fn timeout_delay(&mut self, timeout: bool) -> Option<u64> {
+        if !timeout {
+            self.timeouts = 0;
+            return Some(250);
+        }
+        self.good_frames = 0;
+        self.timeouts = self.timeouts.saturating_add(1);
+        if self.timeouts < 60 {
+            return Some(16);
+        }
+        if self.take() {
+            self.timeouts = 0;
+            return None;
+        }
+        Some(250)
+    }
+
     fn presented(&mut self) {
+        self.timeouts = 0;
         if self.used {
             self.good_frames += 1;
             if self.good_frames == 60 { self.used = false; }
@@ -13026,4 +13076,20 @@ fn surface_retry_requires_stable_presentation() {
     retry.presented();
     assert!(retry.take());
     assert!(!retry.take());
+}
+
+#[test]
+fn prolonged_timeouts_recover_once_then_back_off_until_stable() {
+    let mut retry = SurfaceRetry::default();
+    for _ in 0..59 { assert_eq!(retry.timeout_delay(true), Some(16)); }
+    assert_eq!(retry.timeout_delay(false), Some(250));
+    for _ in 0..59 { assert_eq!(retry.timeout_delay(true), Some(16)); }
+    assert_eq!(retry.timeout_delay(true), None);
+    for _ in 0..59 { retry.presented(); }
+    for _ in 0..59 { assert_eq!(retry.timeout_delay(true), Some(16)); }
+    for _ in 0..300 { assert_eq!(retry.timeout_delay(true), Some(250)); }
+    retry.presented();
+    assert!(!retry.take());
+    for _ in 0..59 { retry.presented(); }
+    assert!(retry.take());
 }

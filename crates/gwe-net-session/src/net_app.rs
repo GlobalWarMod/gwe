@@ -1025,8 +1025,8 @@ struct Wave22c {
     script_index: usize,
     /// Client: earliest instant of the next script step.
     script_ready_at: Option<Instant>,
-    /// Client: sequence number of the next scripted intent.
-    script_seq: u32,
+    /// Client: newest sent intent across scripted and direct actions, including live retries.
+    sent_intent_seq: Option<u32>,
     /// Rate-limited rejection logging: `(peer, code)` → last logged instant.
     reject_log: HashMap<(u16, u8), Instant>,
     /// Host: `GameEvents` packets sent.
@@ -1047,7 +1047,7 @@ impl Default for Wave22c {
             script: Vec::new(),
             script_index: 0,
             script_ready_at: None,
-            script_seq: 0,
+            sent_intent_seq: None,
             reject_log: HashMap::new(),
             game_event_packets_sent: 0,
             game_events_sent: 0,
@@ -3242,7 +3242,6 @@ impl NetSession {
         self.wave22c.script = steps;
         self.wave22c.script_index = 0;
         self.wave22c.script_ready_at = None;
-        self.wave22c.script_seq = 0;
         if count > 0 {
             log::info!("net: intent script configured ({count} step(s))");
         }
@@ -3261,11 +3260,17 @@ impl NetSession {
         if !matches!(self.phase, Some(ClientPhase::Connected)) {
             return Err("client is not connected".to_owned());
         }
+        let seq = intent.seq;
         self.send(
             PeerId::SERVER,
             Channel::ReliableOrdered,
             &NetMessage::Intent(IntentPacket::new(intent)),
-        )
+        )?;
+        // A replay can be sent deliberately. Do not rewind the next fresh command.
+        if self.wave22c.sent_intent_seq.map_or(true, |last| players::seq_after(seq, last)) {
+            self.wave22c.sent_intent_seq = Some(seq);
+        }
+        Ok(())
     }
 
     /// Host: applies every queued client intent against the authoritative world at
@@ -3882,7 +3887,7 @@ impl NetSession {
             return;
         }
         let action = self.wave22c.script[self.wave22c.script_index].action.clone();
-        let seq = self.wave22c.script_seq + 1;
+        let seq = players::seq_next(self.wave22c.sent_intent_seq.unwrap_or(0));
         let tick = Tick::new(u64::from(seq));
         let intent = match action {
             intents::ScriptAction::Reload => Intent::reload(seq, tick),
@@ -3923,7 +3928,6 @@ impl NetSession {
         );
         match self.send_intent(intent) {
             Ok(()) => {
-                self.wave22c.script_seq = seq;
                 self.wave22c.script_index += 1;
                 let next = self.wave22c.script_index;
                 self.wave22c.script_ready_at = self
