@@ -605,6 +605,29 @@ mod tests {
     }
 
     #[test]
+    fn flashlight_penumbra_respects_the_ray_budget() {
+        for (disk, taps) in [(false, 3), (true, 4)] {
+            let mut vars = VARS_SHADOW_1.to_vec();
+            vars.push(("ray_query", "1"));
+            if disk {
+                vars.push(("rt_disk", "1"));
+            }
+            let src = load_shader("lighting.wgsl", false, &vars).replace("RT_RADIUS_METRES", "16.0");
+            let beam = src.split_once("fn beam_occlusion(").unwrap().1;
+            let body = beam.split_once("\n}").unwrap().0;
+            let (fallback, disk) = body.split_once("let phase =").unwrap();
+            assert!(fallback.contains("!refine || !visual(2u) || scale == 0.0"));
+            assert_eq!(fallback.matches("rt_hit(").count(), 1);
+            assert_eq!(disk.matches("rt_hit(").count(), taps);
+            let call = src.split_once("let occ = beam_occlusion(").unwrap().1;
+            let args = call.split_once(");").unwrap().0;
+            assert!(args.contains("beam_mask"));
+            assert!(args.contains("rt_range > 12.0 && dist < 5.0"));
+            validate_with("beam_occlusion", &src, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
     fn local_volume_resolves_both_shadow_maps_without_ray_queries() {
         for hdr in [false, true] {
             let src = lighting_wgsl(hdr);
