@@ -94,6 +94,7 @@ pub(super) struct VisualOptions {
     pub detail: [u32; 3],
     pub strength: [u32; 2],
     pub history_bits: u32,
+    pub sky: gwe_render::celestial::SkyControls,
     pub cloud_brightness: f32,
     pub convection: gwe_render::clouds_profile::CloudConvection,
 }
@@ -136,6 +137,14 @@ impl VisualOptions {
                 volume: reg.get_i32("r_volumetric_lights").unwrap_or(0) as u32,
                 density: reg.get_f32("r_volumetric_density").unwrap_or(1.0),
             },
+            sky: gwe_render::celestial::SkyControls {
+                stars: reg.get_f32("r_sky_stars").unwrap_or(1.0),
+                moon: reg.get_f32("r_sky_moon").unwrap_or(1.0),
+                phase: reg.get_f32("r_moon_phase").unwrap_or(0.5),
+                twilight: reg.get_f32("r_sky_twilight").unwrap_or(1.0),
+                palette: reg.get_f32("r_sky_palette").unwrap_or(-1.0),
+                surge: reg.get_f32("r_surge_light").unwrap_or(1.0),
+            },
             convection: gwe_render::clouds_profile::CloudConvection {
                 enabled: reg.get_bool("r_cloud_physics").unwrap_or(true),
                 humidity: reg.get_f32("r_cloud_humidity").unwrap_or(0.6),
@@ -151,6 +160,7 @@ impl VisualOptions {
         renderer.set_visual_options(self.flags, self.target_fps);
         renderer.set_cloud_brightness(self.cloud_brightness);
         renderer.set_cloud_convection(self.convection);
+        renderer.set_sky_controls(self.sky);
         renderer.set_ray_options(self.advanced);
         renderer.set_ray_strength(self.strength);
         renderer.set_ray_npc_detail(self.detail[0]);
@@ -176,6 +186,16 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_rt_reflection_strength", 2.0, "Ray reflection strength in 0.05 steps"),
     ] {
         reg.register(CVarDef::new(name, "1", CVarKind::Float { min: 0.0, max }, help).flags(archive));
+    }
+    for (name, value, min, max, help) in [
+        ("r_sky_stars", "1", 0., 3., "Night star brightness, zero skips the star field"),
+        ("r_sky_moon", "1", 0., 2., "Moon disk and outdoor moonlight strength"),
+        ("r_moon_phase", "0.5", 0., 1., "Lunar phase from new through full (0.5) to new"),
+        ("r_sky_twilight", "1", 0., 2., "Atmospheric dawn and dusk tint strength"),
+        ("r_sky_palette", "-1", -1., 1., "Twilight palette from amber to violet, negative follows weather"),
+        ("r_surge_light", "1", 0., 2., "Outdoor red light during a blowout"),
+    ] {
+        reg.register(CVarDef::new(name, value, CVarKind::Float { min, max }, help).flags(archive));
     }
     reg.register(CVarDef::new("r_cloud_physics", "1", CVarKind::Bool,
         "Derive convective cloud base, thickness and evolution from humidity and solar heating").flags(archive));

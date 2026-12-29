@@ -1674,6 +1674,7 @@ pub struct Renderer {
     /// sky shader then samples the cube instead of the procedural gradient.
     sky_cube_bound: bool,
     authored_sky: bool,
+    sky_clock: crate::celestial::SkyClock,
     /// `true` while a weather clouds texture is bound (`sky_params.z`).
     clouds_bound: bool,
     /// Last time a pipeline cache snapshot was taken (`pipeline_cache.bin`
@@ -4835,6 +4836,7 @@ impl Renderer {
             pool: TransientPool::new(),
         sky_cube_bound: false,
         authored_sky: false,
+        sky_clock: Default::default(),
         clouds_bound: false,
         last_pipeline_cache_save: std::time::Instant::now(),
         pipeline_cache_writer,
@@ -6724,6 +6726,7 @@ impl Renderer {
 
     fn prepare_crowd(&mut self, active: &[usize]) {
         self.crowd_stats = Default::default();
+        let light_dir = Vec3::from_array(self.celestial_light(self.environment).0.sun_dir);
         let Some(main) = self.skinned.as_mut() else {
             return;
         };
@@ -6747,7 +6750,7 @@ impl Renderer {
                 compute_shadow_cascades(
                     cam,
                     aspect,
-                    Vec3::from_array(self.environment.sun_dir),
+                    light_dir,
                     self.shadow_settings,
                 )
             } else {
@@ -7196,14 +7199,52 @@ impl Renderer {
         self.authored_sky = authored;
     }
 
+    /// Update local time without replacing the selected weather file.
+    pub fn set_sky_hour(&mut self, hour: f32) {
+        let hour = if hour.is_finite() { hour.rem_euclid(24.) } else { 12. };
+        if self.sky_clock.hour != Some(hour) {
+            self.sky_clock.hour = Some(hour);
+            self.env_visual_dirty = true;
+        }
+    }
+
+    /// Night, twilight and weather-event controls applied to all views.
+    pub fn set_sky_controls(&mut self, controls: crate::celestial::SkyControls) {
+        self.sky_clock.controls = controls;
+        self.env_visual_dirty = true;
+    }
+
+    /// While playing an event, pause the renderer's hourly weather override.
+    pub fn set_weather_event(&mut self, glow: Option<f32>) {
+        self.sky_clock.effect = glow;
+        self.env_visual_dirty = true;
+    }
+
+    fn sky_open(&self) -> f32 {
+        crate::celestial::transmission(&self.cloud_profile, self.clouds)
+    }
+
     fn clear_weather_sky(&self) -> bool {
-        self.sky_cube_bound && !self.authored_sky && !self.clouds_legacy
-            && self.visual_flags & VISUAL_SKY_CLEAR != 0
+        (self.sky_cube_bound || self.sky_clock.hour.is_some()) && !self.authored_sky
+            && !self.clouds_legacy && self.visual_flags & VISUAL_SKY_CLEAR != 0
+    }
+
+    fn celestial_light(&self, env: Environment) -> (Environment, f32) {
+        if self.underground { return (env, 0.); }
+        self.sky_clock.environment(env, self.sky_open(), self.rain.density)
+    }
+
+    // A positive mode selects the gradient. Negative values carry the
+    // transient red glow of the event cube, shared with the water shader.
+    fn sky_background_mode(&self, clear: bool) -> f32 {
+        if clear { 1.0 } else if self.authored_sky && !self.underground {
+            -self.sky_clock.surge_light()
+        } else { 0.0 }
     }
 
     fn sky_for_background(&self) -> SkySettings {
         if self.clear_weather_sky() {
-            self.sky.clear_background()
+            self.sky_clock.sky(self.sky.clear_background(), self.sky_open())
         } else {
             self.sky
         }
@@ -7291,6 +7332,7 @@ impl Renderer {
     pub fn set_clouds(&mut self, settings: CloudSettings, profile: CloudProfile) {
         self.clouds = settings.sanitized();
         self.cloud_profile = profile;
+        self.env_visual_dirty = true;
         let legacy = self.clouds.enabled && matches!(self.clouds.mode, CloudMode::Legacy);
         if legacy != self.clouds_legacy {
             self.clouds_legacy = legacy;
@@ -8239,7 +8281,9 @@ impl Renderer {
     }
 
     fn write_env_uniform(&self, env: &Environment) {
-        let mut packed = pack_env_uniform(env, &self.tonemap, &self.weather_visual, self.anim_time);
+        let (lit, baked_dim) = self.celestial_light(*env);
+        let mut packed = pack_env_uniform(&lit, &self.tonemap, &self.weather_visual, self.anim_time);
+        packed[45] = baked_dim;
         // Mask every weather update, including interpolated cycles and flashes.
         if self.underground {
             packed[3..11].fill(0.0);
@@ -8534,9 +8578,15 @@ impl Renderer {
         out[12..15].copy_from_slice(&s.horizon_color);
         out[15] = s.haze;
         out[16..19].copy_from_slice(&s.ground_color);
-        out[19] = u8::from(self.clear_weather_sky()) as f32;
+        out[19] = self.sky_background_mode(self.clear_weather_sky());
         out[20..23].copy_from_slice(&s.sky_color);
         out[23] = self.sky_horizon_mode();
+        if let Some(hour) = self.sky_clock.hour.filter(|_| self.clear_weather_sky()) {
+            // No atlas rotation / horizon remap in the gradient path.
+            out[4] = hour + 1.;
+            out[23] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
+            out[2] = self.sky_clock.controls.twilight;
+        }
         out[24] = wp.amplitude;
         out[25] = wp.roughness;
         out[26] = wp.foam;
@@ -8554,7 +8604,7 @@ impl Renderer {
     fn prepare_frame_weather(&mut self, frame_index: u64) {
         // `--weather-cycle`: resample the hourly weather before packing the
         // water / rain / FX state so every pass sees the same hour.
-        if self.weather_cycle.is_some() {
+        if self.weather_cycle.is_some() && self.sky_clock.effect.is_none() {
             self.apply_weather_cycle();
         }
         // Weather visual v2 (plan 38 §2): the extended environment uniform
@@ -8676,7 +8726,9 @@ impl Renderer {
                 sky_sun
             };
             let sun_color = self.sky.sun_color;
-            let sun_intensity = self.sky.sun_intensity;
+            let sun_intensity = if self.clear_weather_sky()
+                && self.sky_clock.hour.is_some_and(|h| crate::celestial::night(h) > 0.5)
+            { 0.0 } else { self.sky.sun_intensity };
             let mut staging = std::mem::take(&mut self.fx_gpu.staging);
             let view_count = self.views.len().min(self.fx_gpu.vbs.len());
             for vi in 0..view_count {
@@ -10717,7 +10769,7 @@ impl Renderer {
         };
         let shadow_source = self.shadow_source(view_index);
         if shadow_cascade_count > 0 && shadow_source == view_index {
-            let sun = Vec3::from_array(self.environment.sun_dir);
+            let sun = Vec3::from_array(self.celestial_light(self.environment).0.sun_dir);
             let shadow_cascades =
                 compute_shadow_cascades(&view.camera, aspect, sun, self.shadow_settings);
             let packed = pack_shadow_uniform(&shadow_cascades, &self.shadow_settings);
@@ -10784,7 +10836,18 @@ impl Renderer {
                 // Lightning flash: brighten the sky / sun / clouds briefly.
                 self.apply_sky_flash(&mut packed);
                 sky_sun = Some([packed[20], packed[21], packed[22], packed[23]]);
-                packed[39] = u8::from(self.clear_weather_sky()) as f32;
+                let clear = self.clear_weather_sky();
+                packed[39] = self.sky_background_mode(clear);
+                if let Some(hour) = self.sky_clock.hour.filter(|_| clear) {
+                    let controls = self.sky_clock.controls;
+                    // Reuse inactive legacy texture parameters in gradient mode.
+                    packed[19] = hour + 1.;
+                    packed[27] = controls.stars;
+                    packed[44] = controls.moon;
+                    packed[45] = controls.phase;
+                    packed[46] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
+                    packed[47] = controls.twilight;
+                }
                 packed[51] = self.sky_horizon_mode();
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
             }

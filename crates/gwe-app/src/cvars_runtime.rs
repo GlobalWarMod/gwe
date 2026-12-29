@@ -107,6 +107,12 @@ const TRACKED_CVARS: &[&str] = &[
     "r_rt_gi_strength",
     "r_rt_reflection_strength",
     "r_cloud_brightness",
+    "r_sky_stars",
+    "r_sky_moon",
+    "r_moon_phase",
+    "r_sky_twilight",
+    "r_sky_palette",
+    "r_surge_light",
     "r_cloud_physics",
     "r_cloud_humidity",
     "r_cloud_updraft",
@@ -237,7 +243,8 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "ui_lua" | "ui_lua_screen" | "ui_lang" | "ui_hud" | "ui_hud_inventory" => {
             ChangeKind::Restart
         }
-        "r_cloud_physics" | "r_cloud_humidity" | "r_cloud_updraft" => ChangeKind::VisualOptions,
+        "r_sky_stars" | "r_sky_moon" | "r_moon_phase" | "r_sky_twilight" | "r_sky_palette"
+        | "r_surge_light" | "r_cloud_physics" | "r_cloud_humidity" | "r_cloud_updraft" => ChangeKind::VisualOptions,
         "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" | "r_cloud_brightness" => ChangeKind::VisualOptions,
         _ if cvars_app::RAY_CONTROLS.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
         _ if cvars_app::VISUAL_SWITCHES.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,

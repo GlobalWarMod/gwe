@@ -124,6 +124,21 @@ fn load(root: &str, selection: &str) -> Option<Vec<(u32, Weather)>> {
 }
 
 impl Playback {
+    fn surge_glow(&self, frame: &Weather, time: f32) -> f32 {
+        if !(frame.name.contains("surge") || frame.name.contains("blowout")) {
+            return 0.;
+        }
+        let Some(((start, _), (end, _))) = self.keys.first().zip(self.keys.last()) else {
+            return 0.;
+        };
+        // The imported blowout tracks have grey fog even at peak. Fade the
+        // extra light at both ends without changing the authored sky texture.
+        let u = (time - self.start - *start as f32) / (end - start).max(1) as f32;
+        let envelope = (4.0 * u * (1.0 - u)).clamp(0.0, 1.0);
+        let red = (frame.fog_color[0] - frame.fog_color[1]).max(0.0);
+        envelope * (0.78 + 2.0 * red).min(1.0)
+    }
+
     fn sample(&self, out: &mut Weather, time: f32) -> bool {
         let t = (time - self.start).max(0.0);
         let end = self.keys.partition_point(|(at, _)| *at as f32 <= t);
@@ -161,7 +176,21 @@ impl WeatherRuntime {
             self.effect.requested.clone_from(name);
             self.effect.keys.clear();
             if !name.is_empty() && !name.eq_ignore_ascii_case("off") {
-                if let Some(keys) = load(&self.root, name) {
+                let hour = if self.cycle_secs > 0.0 {
+                    (t / self.cycle_secs * 24.0).rem_euclid(24.0)
+                } else {
+                    opts.weather_hour as f32
+                };
+                let clip = if name.eq_ignore_ascii_case("blowout") {
+                    if (5.0..22.0).contains(&hour) {
+                        "fx_blowout_day"
+                    } else {
+                        "fx_blowout_night"
+                    }
+                } else {
+                    name
+                };
+                if let Some(keys) = load(&self.root, clip) {
                     log::info!("weather effect '{name}': {} keys", keys.len());
                     self.effect.keys = keys;
                 } else {
@@ -176,6 +205,7 @@ impl WeatherRuntime {
             self.effect.keys.clear();
             if self.effect.active {
                 self.effect.active = false;
+                renderer.set_weather_event(None);
                 renderer.set_authored_sky(false);
                 self.force_apply = true;
                 self.texture_key_valid = false;
@@ -200,6 +230,10 @@ impl WeatherRuntime {
         }
         self.sample_valid = true;
         let frame = std::mem::replace(&mut self.sample, math::empty_weather());
+        // The tint follows the authored fog during a surge. Other clips
+        // keep their own lighting, including non-surge weather effects.
+        let glow = self.effect.surge_glow(&frame, t);
+        renderer.set_weather_event(Some(glow));
         self.apply_owned(renderer, &frame);
         self.apply_fx(renderer, &frame);
         math::assign_str(&mut self.want_sky, &frame.sky_texture);
@@ -234,6 +268,11 @@ mod tests {
         assert!(clip.sample(&mut sample, 22.0));
         assert_eq!(sample.sky_texture, "sky_b");
         assert!(!clip.sample(&mut sample, 25.0));
+        assert_eq!(clip.surge_glow(&sample, 15.0), 0.);
+        sample.name = "fx_blowout_night".into();
+        assert_eq!(clip.surge_glow(&sample, 5.0), 0.);
+        assert!(clip.surge_glow(&sample, 15.0) > 0.7);
+        assert_eq!(clip.surge_glow(&sample, 25.0), 0.);
         assert!(parse("clip", config, Some("absent")).is_none());
         assert!(parse("clip", &config.replace("00:00:30=a", "00:00:00=a"), None).is_none());
         assert!(load(".", "../clip").is_none());

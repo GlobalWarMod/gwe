@@ -77,7 +77,10 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("skinned_batch_gbuffer", false),
     ("skinned_gbuffer", false),
     ("sky", true),
+    ("sky_moon", false),
     ("sky_sampling", false),
+    ("sky_stars", false),
+    ("sky_twilight", false),
     ("terrain_detail", false),
     ("tonemap_finish", false),
     ("tonemap_quad", false),
@@ -147,7 +150,7 @@ impl ShaderSourceRegistry {
                 "cloud_sky_functions" | "local_volume" | "ray_gather" | "ray_indirect"
                 | "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover"
                 | "models_lense_scope" | "models_scope_glass" | "scope_material"
-                | "terrain_detail" | "water_sky"
+                | "terrain_detail" | "water_sky" | "sky_moon" | "sky_stars" | "sky_twilight"
             ) {
                 priority += 1;
             }

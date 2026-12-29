@@ -1053,7 +1053,7 @@ mod tests {
             "o.g0 = vec4<f32>(albedo, gloss / 256.0);",
             "o.g1 = vec4<f32>(safe_normalize(n), sun_factor);",
             "o.g2 = vec4<f32>(static_light, spec_factor);",
-            "static_light = 2.0 * (lm.rgb + env.ambient.rgb * (0.6 + 0.4 * hm.a));",
+            "static_light = 2.0 * (lm.rgb * (1.0 - env.lamp_count.y * hm.a) + env.ambient.rgb * (0.6 + 0.4 * hm.a));",
             "sun_factor = 2.0 * hm.g;",
             "spec_factor = spec_weight * hm.g;",
             "dpdx(in.world_pos)",

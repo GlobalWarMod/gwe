@@ -490,6 +490,11 @@ impl WeatherRuntime {
         generation: u64,
     ) -> bool {
         let _z = gwe_profiler::zone!("weather/frame");
+        if self.cycle_secs > 0.0 {
+            renderer.set_sky_hour(t / self.cycle_secs * 24.0);
+        } else if self.last_opts_rev != opts_rev || self.last_generation != generation {
+            renderer.set_sky_hour(opts.weather_hour as f32);
+        }
         if self.play_effect(renderer, opts, t, dt, generation) {
             return true;
         }

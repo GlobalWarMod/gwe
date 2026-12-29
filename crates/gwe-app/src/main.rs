@@ -2534,6 +2534,7 @@ fn apply_sky_options(renderer: &mut Renderer, cfg: &Config) {
         }
     }
     renderer.set_sky(sky);
+    renderer.set_sky_hour(cfg.weather_hour as f32);
     renderer.set_authored_sky(weather.as_ref().is_some_and(weather_app::authored_sky));
     renderer.set_rain(rain);
     // Weather effects v2 (`--weather-fx low|high`): the `thunderbolt.ltx`
