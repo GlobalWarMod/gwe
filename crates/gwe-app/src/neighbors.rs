@@ -82,8 +82,7 @@ impl Neighbors {
                 draw_colliders: cfg.draw_colliders,
                 pbr: cfg.pbr,
                 strict_geometry: cfg.strict_geom,
-                prop_doors: false,
-                probe_box: None,
+                ..Default::default()
             },
         }
     }
