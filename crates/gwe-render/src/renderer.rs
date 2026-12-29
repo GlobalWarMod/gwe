@@ -17333,6 +17333,17 @@ pub(crate) mod tests {
         controls.water_rain_rings = 1.;
         r.set_sky_controls(controls);
         assert!(drops == render_scene_bytes(&mut r, &device, 2));
+        // Compare the ring contribution at two times, cancelling rain streaks
+        // and wind motion by subtracting a matching no-ring frame each time.
+        r.set_time(1.37);
+        let later = render_scene_bytes(&mut r, &device, 2);
+        controls.water_rain_rings = 0.;
+        r.set_sky_controls(controls);
+        let background = render_scene_bytes(&mut r, &device, 2);
+        let moving = drops.iter().zip(&plain).zip(later.iter().zip(&background))
+            .filter(|&((&a, &b), (&c, &d))| i16::from(a) - i16::from(b) != i16::from(c) - i16::from(d))
+            .count();
+        assert!(moving > 8, "stationary rain profile");
         assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
     }
 
