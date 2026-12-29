@@ -728,6 +728,49 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_reflections_validate_screen_crossings_before_the_only_ray() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.extend([("ray_query", "1"), ("rt_rough", "1")]);
+        let ordinary = load_shader("lighting.wgsl", false, &vars);
+        assert!(!ordinary.contains("reflection_screen_t("));
+        assert!(!ordinary.contains("reflection_outdoor("));
+        assert!(!ordinary.contains("floor_lobe"));
+
+        vars.push(("rt_hybrid", "1"));
+        let src = load_shader("ray_reflections.wgsl", false, &vars);
+        assert_eq!(src.matches("rayQueryInitialize(").count(), 1);
+        let mut tail = src.as_str();
+        for marker in [
+            "select(6u, 8u, detailed)",
+            "reflection_depth_confidence(pixel, -hit.z",
+            "dot(surface, dir)",
+            "return candidate",
+            "env.torch_dir.w > 0.0 || primitive >= plane",
+            "rt_energy[plane + primitive]",
+            "if (quality > 0u)",
+            "let t = reflection_screen_t(",
+            "if (t > 0.0) { return ReflectionHit(",
+            "rayQueryInitialize(",
+            "if (hit.instance_index == 0u)",
+            "reflection_outdoor(hit.primitive_index, baked)",
+        ] {
+            tail = tail
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("missing or misplaced hybrid reflection step: {marker}"))
+                .1;
+        }
+        for hdr in [false, true] {
+            if hdr {
+                vars.extend([("ray_temporal", "1"), ("rt_gi_extra", "1"), ("reduced_gi", "1")]);
+            }
+            let src = load_shader("lighting.wgsl", hdr, &vars).replace("RT_RADIUS_METRES", "16.0");
+            assert!(src.contains("floor_lobe"));
+            assert!(src.contains("smoothstep(8.0, 64.0, gloss)"));
+            validate_with("hybrid_reflections", &src, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
     fn reflection_strength_and_silhouette_recovery_respect_the_ray_budget() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("ray_query", "1"));

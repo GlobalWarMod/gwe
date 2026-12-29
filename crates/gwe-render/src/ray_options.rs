@@ -21,6 +21,8 @@ pub struct RayOptions {
     pub shadow_radius: f32,
     /// Limit occlusion to the shadowed lamp contribution.
     pub shadow_isolation: bool,
+    /// Prefer nearby screen hits, with a ray query for unreliable or missing samples.
+    pub reflection_hybrid: bool,
     /// Gloss-dependent reflection filtering.
     pub roughness: f32,
     /// Reproject nearby skinned receivers using bone motion.
@@ -51,6 +53,7 @@ impl Default for RayOptions {
             gi_second_strength: 1.0,
             shadow_radius: 1.0,
             shadow_isolation: false,
+            reflection_hybrid: false,
             roughness: 0.0,
             motion_vectors: false,
             resolution_scale: 1.0,
@@ -90,6 +93,7 @@ impl Renderer {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Variant {
     extra: bool,
+    hybrid: bool,
     rough: bool,
     motion: bool,
     disk: bool,
@@ -103,6 +107,7 @@ impl Variant {
     pub(super) fn add_defines(self, vars: &mut Vec<(&'static str, &'static str)>, history: bool) {
         for (name, enabled) in [
             ("rt_gi_extra", self.extra),
+            ("rt_hybrid", self.hybrid),
             ("rt_rough", self.rough),
             ("rt_motion_vectors", history && self.motion),
             ("rt_disk", self.disk),
@@ -127,10 +132,12 @@ impl RayOptions {
 
     pub(super) fn variant(self, flags: u32) -> Variant {
         let gi = flags & VISUAL_RT_GI != 0;
+        let reflections = flags & VISUAL_RT_REFLECTIONS != 0;
         let temporal = flags & VISUAL_RT_TEMPORAL != 0;
         Variant {
             extra: gi && (self.gi_dynamic || self.bounce_limit() > 1),
-            rough: flags & VISUAL_RT_REFLECTIONS != 0 && self.roughness > 0.0,
+            hybrid: reflections && self.reflection_hybrid,
+            rough: reflections && (self.roughness > 0.0 || self.reflection_hybrid),
             motion: temporal && self.motion_vectors,
             disk: self.shadow_radius != 1.0 || self.shadow_isolation,
             volume: self.volume != 0,
@@ -279,6 +286,27 @@ fn specialize_only_active_expensive_paths() {
     assert!(opt.variant(flags).disk);
     opt.denoiser = true;
     assert!(opt.variant(flags).gather);
+}
+
+#[test]
+fn hybrid_reflections_specialize_only_with_reflections_and_reuse_the_rough_filter() {
+    let base = RayOptions::default();
+    let mut opt = RayOptions {
+        reflection_hybrid: true,
+        ..base
+    };
+    assert_eq!(base.variant(VISUAL_RT_GI), opt.variant(VISUAL_RT_GI));
+    let active = opt.variant(VISUAL_RT_REFLECTIONS);
+    assert_ne!(base.variant(VISUAL_RT_REFLECTIONS), active);
+    let mut vars = Vec::new();
+    active.add_defines(&mut vars, false);
+    assert!(vars.contains(&("rt_hybrid", "1")));
+    assert!(vars.contains(&("rt_rough", "1")));
+    opt.roughness = 1.5;
+    assert_eq!(active, opt.variant(VISUAL_RT_REFLECTIONS));
+    opt.reflection_hybrid = false;
+    let rough_only = opt.variant(VISUAL_RT_REFLECTIONS);
+    assert!(rough_only.rough && !rough_only.hybrid);
 }
 
 #[test]
