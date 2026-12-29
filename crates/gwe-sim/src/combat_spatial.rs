@@ -10,6 +10,7 @@ const MAX_CELLS: usize = 262_144;
 pub(super) struct Search {
     pub(super) queries: Vec<(usize, Option<u32>)>,
     grid: Grid,
+    grid_valid: Option<bool>,
     #[cfg(test)]
     check: bool,
 }
@@ -133,12 +134,52 @@ impl Grid {
 }
 
 impl Search {
+    pub(super) fn invalidate_grid(&mut self) {
+        self.grid_valid = None;
+    }
+
+    fn ensure_grid(&mut self, pos: &[Vec3], alive: &[u8]) -> bool {
+        *self.grid_valid.get_or_insert_with(|| self.grid.build(pos, alive))
+    }
+
+    pub(super) fn visit_box(
+        &mut self,
+        pos: &[Vec3],
+        alive: &[u8],
+        min: Vec3,
+        max: Vec3,
+        mut visit: impl FnMut(usize),
+    ) {
+        if !self.ensure_grid(pos, alive) {
+            for (i, (&p, &live)) in pos.iter().zip(alive).enumerate() {
+                if live != 0 && p.x >= min.x && p.x <= max.x && p.z >= min.z && p.z <= max.z {
+                    visit(i);
+                }
+            }
+            return;
+        }
+        let grid = &self.grid;
+        let (x0, z0) = cell(min);
+        let (x1, z1) = cell(max);
+        let (ox, oz) = grid.origin;
+        let height = (grid.heads.len() / grid.width) as i32;
+        for z in z0.saturating_sub(oz).max(0)..=z1.saturating_sub(oz).min(height - 1) {
+            for x in x0.saturating_sub(ox).max(0)..=x1.saturating_sub(ox).min(grid.width as i32 - 1) {
+                let mut i = grid.heads[z as usize * grid.width + x as usize];
+                while i != EMPTY {
+                    visit(i as usize);
+                    i = grid.next[i as usize];
+                }
+            }
+        }
+    }
+
     pub(super) fn solve(&mut self, agents: &[AgentSim], pos: &[Vec3], alive: &[u8]) {
         if self.queries.is_empty() {
             return;
         }
-        let grid = &mut self.grid;
-        let indexed = self.queries.len() >= 8 && grid.build(pos, alive);
+        let indexed = self.queries.len() >= 8 && self.ensure_grid(pos, alive);
+        let grid = &self.grid;
         let query = |item: &mut (usize, Option<u32>)| {
             let i = item.0;
             item.1 = grid.nearest(indexed, pos, alive, i, |j| {
