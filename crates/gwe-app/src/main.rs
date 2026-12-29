@@ -165,6 +165,7 @@ struct Config {
     ui: Option<String>,
     /// Localization language of the UI screen (`--ui-lang`, default `rus`).
     ui_lang: String,
+    lua_ui_scale: f32,
     /// Lua UI module to load (`--ui-lua <module>`):
     /// `<root>/gamedata/scripts/<module>/main.lua`.
     ui_lua: Option<String>,
@@ -463,6 +464,7 @@ impl Default for Config {
             sim_combat: false,
             ui: None,
             ui_lang: "rus".to_string(),
+            lua_ui_scale: 1.0,
             ui_lua: None,
             ui_screen: None,
             no_cull: false,
@@ -646,6 +648,7 @@ fn print_help() {
     println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
+    println!("  --lua-ui-scale N      Lua screen accessibility multiplier, 0.75..2 (default 1)");
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
     println!("  --ui-hud            attach the Rust HUD + inventory overlay (with --ui-lua)");
     println!("  --hud-inventory     start with the HUD inventory panel open");
@@ -1294,6 +1297,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.ui_lang = lang;
             }
             "--ui-lua" => cfg.ui_lua = Some(next("--ui-lua")?),
+            "--lua-ui-scale" => cfg.lua_ui_scale = ui_lua_app::parse_scale(&next("--lua-ui-scale")?)?,
             "--ui-screen" => cfg.ui_screen = Some(next("--ui-screen")?),
             "--ui-hud" => cfg.ui_hud = true,
             "--hud-inventory" => cfg.hud_inventory = true,
@@ -8367,6 +8371,7 @@ fn main() {
                         t.elapsed().as_secs_f64() * 1000.0
                     );
                     let mut app = app;
+                    app.set_user_scale(cfg.lua_ui_scale);
                     // `--ui-hud`: attach the Rust HUD + inventory overlay
                     // (reads the live shared gameplay state, same UI frame).
                     if cfg.ui_hud {
