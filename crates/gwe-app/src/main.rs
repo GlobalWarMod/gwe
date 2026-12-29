@@ -3118,7 +3118,7 @@ fn upload_paced(
 ) -> Result<gwe_render::ViewFocus, String> {
     let _z = gwe_profiler::zone!("assets/upload");
     let t = Instant::now();
-    renderer.set_next_dynamic_vertices(assets.moving_prop.as_ref().map(|p| p.vertices.clone()));
+    renderer.set_next_dynamic_ranges(assets.moving_prop.iter().flat_map(|p| p.vertex_ranges()));
     let stats = renderer
         .upload_world_paced(
             &assets.mesh, &assets.textures, &assets.batches, assets.rain_cover.as_ref(),

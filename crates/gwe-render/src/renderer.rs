@@ -87,6 +87,8 @@ pub mod visibility_probe;
 
 #[path = "floor_probes.rs"]
 mod floor_probes;
+#[path = "rt_objects.rs"]
+mod rt_objects;
 #[path = "scope_material.rs"]
 mod scope_material;
 use floor_probes::FloorProbes;
@@ -816,7 +818,7 @@ mod lamp_blockers;
 /// GPU side of the world mesh (static level geometry) uploaded via
 /// [`Renderer::set_world`] / [`Renderer::set_world_batches`].
 struct WorldGpu {
-    dynamic: Option<std::ops::Range<usize>>,
+    dynamic: rt_objects::Objects,
     rays: Option<(BindGroupLayout, BindGroup, u32)>,
     blockers: lamp_blockers::Blockers,
     floor_probes: Option<FloorProbes>,
@@ -1539,7 +1541,7 @@ pub struct Renderer {
     ui: UiGpu,
 
     /// Optional static world geometry (real level) drawn in every view.
-    next_dynamic: Option<std::ops::Range<usize>>,
+    next_dynamic: Vec<std::ops::Range<usize>>,
     ray_lighting: Option<LightingPipelines>,
     ray_history: Option<ray_history::History>,
     ray_budget: f32,
@@ -4688,7 +4690,7 @@ impl Renderer {
             ui_pipeline,
             ui_uniform,
             ui: UiGpu::new(),
-            next_dynamic: None,
+            next_dynamic: Vec::new(),
             ray_lighting: None,
             ray_history: None,
             ray_budget: 1.0,
@@ -4978,7 +4980,7 @@ impl Renderer {
         #[cfg(target_endian = "big")]
         let bytes = staging.as_slice();
         // A static BLAS must never cast the old silhouette after a move.
-        if world.dynamic.as_ref().is_none_or(|r| vertices.start < r.start || vertices.end > r.end) {
+        if !world.dynamic.update(vertices.clone(), data) {
             world.rays = None;
         }
         self.device.write_buffer(&world.vb, offset, bytes);
@@ -5017,6 +5019,7 @@ impl Renderer {
         mut charge: impl FnMut(&dyn Device, usize) -> Result<(), RhiError>,
     ) -> Result<WorldStats, RhiError> {
         let _z = gwe_profiler::zone!("render/world_upload");
+        let mut dynamic = rt_objects::Objects::new(std::mem::take(&mut self.next_dynamic));
         if mesh.is_empty() || batches.is_empty() {
             self.clear_world();
             return Ok(WorldStats::default());
@@ -5481,7 +5484,6 @@ impl Renderer {
             })
             .collect();
         let resolver = RangeResolver::new(generation, index_count, batch_entries, material_flags);
-        let dynamic = self.next_dynamic.take();
         let rays = if self.device.capabilities().rt {
             let positions: Vec<[f32;3]> = mesh.vertices.chunks_exact(WORLD_VERTEX_FLOATS)
                 .map(|v| [v[0], v[1], v[2]]).collect();
@@ -5493,20 +5495,13 @@ impl Renderer {
                 if materials[batch.material as usize].blend == WorldBlendMode::Opaque {
                     let start = batch.index_start as usize;
                     let part = &mesh.indices[start..start + batch.index_count as usize];
-                    if let Some(range) = &dynamic {
-                        for tri in part.chunks_exact(3) {
-                            if !tri.iter().any(|&v| range.contains(&(v as usize))) {
-                                indices.extend_from_slice(tri);
-                            }
-                        }
-                    } else {
-                        indices.extend_from_slice(part);
-                    }
+                    dynamic.split(part, &mut indices);
                     floor_probes::append_energy(mesh, textures, &batches[batch.source_batch as usize],
                         &indices[first..], &mut energy);
                 }
             }
             log::info!(target: "gwe_render::renderer::floor_probes", "RT static energy {} bytes, indices and lighting {:?}", energy.len() * 4, start_energy.elapsed());
+            dynamic.finish(&positions);
             self.device.ray_scene(bytemuck::cast_slice(&positions), bytemuck::cast_slice(&indices), bytemuck::cast_slice(&energy))
                 .unwrap_or_else(|e| { eprintln!("RT scene disabled: {e}"); None })
         } else { None };
@@ -5840,6 +5835,7 @@ impl Renderer {
 
     /// Drops the uploaded world mesh (back to the procedural test scene only).
     pub fn clear_world(&mut self) {
+        self.next_dynamic.clear();
         self.ray_history = None;
         self.ray_lighting = None;
         self.world = None;
@@ -8752,7 +8748,19 @@ impl Renderer {
     // extra pair only on first use, including the combined bounce variant.
     /// Exclude a moving vertex range from the next static acceleration structure.
     pub fn set_next_dynamic_vertices(&mut self, range: Option<std::ops::Range<usize>>) {
-        self.next_dynamic = range;
+        self.set_next_dynamic_ranges(range);
+    }
+
+    /// Declare private moving vertex spans for the next world upload only.
+    pub fn set_next_dynamic_ranges(&mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) {
+        self.next_dynamic = ranges.into_iter().collect();
+    }
+
+    pub(crate) fn rt_object_triangles(&self) -> (&[[f32; 3]], &[u32]) {
+        match &self.world {
+            Some(world) => world.dynamic.triangles(),
+            None => (&[], &[]),
+        }
     }
 
     fn refresh_ray_lighting(&mut self) {
