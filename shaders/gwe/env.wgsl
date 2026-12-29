@@ -31,10 +31,17 @@ fn vertex_light(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(0.0);
 }
 
-fn local_lamp_light(pos: vec3<f32>, normal: vec3<f32>, e: EnvironmentUniform) -> vec3<f32> {
-    if (e.lamp_count.x == 0.0) { return vec3<f32>(0.0); }
+struct LampSample {
+    total: vec3<f32>,
+    direct: vec3<f32>,
+    delta: vec3<f32>,
+};
+
+fn local_lamp_light(pos: vec3<f32>, normal: vec3<f32>, e: EnvironmentUniform) -> LampSample {
+    var result: LampSample;
+    if (e.lamp_count.x == 0.0) { return result; }
     var lamps = e.lamps;
-    var light = vec3<f32>(0.0);
+    var peak = 0.0;
     for (var i = 0u; i < u32(e.lamp_count.x); i++) {
         let lamp = lamps[2u * i];
         let delta = lamp.xyz - pos;
@@ -43,10 +50,17 @@ fn local_lamp_light(pos: vec3<f32>, normal: vec3<f32>, e: EnvironmentUniform) ->
         if (d2 < radius2) {
             let diffuse = max(dot(normal, delta) * inverseSqrt(max(d2, 1e-6)), 0.0);
             let fade = 1.0 - d2 / radius2;
-            light += lamps[2u * i + 1u].rgb * diffuse * fade * fade;
+            let rgb = lamps[2u * i + 1u].rgb * diffuse * fade * fade;
+            result.total += rgb;
+            let power = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            if (power > peak) {
+                peak = power;
+                result.direct = rgb;
+                result.delta = delta;
+            }
         }
     }
-    return light;
+    return result;
 }
 
 const HEIGHT_FOG_EPS: f32 = 1e-3;
@@ -228,7 +242,7 @@ fn shade_surface(
     let l = safe_normalize(env.sun_dir.xyz);
     let ndl = max(dot(n, l), 0.0);
     let light = env.ambient.rgb + env.sun_color.rgb * (env.sun_dir.w * ndl * shadow_vis);
-    let lit = albedo * (light + torch_light(world_pos, n, env) + local_lamp_light(world_pos, n, env));
+    let lit = albedo * (light + torch_light(world_pos, n, env) + local_lamp_light(world_pos, n, env).total);
     let density = max(env.fog_color.w, 0.0);
     let fog = clamp(1.0 - exp(-density * max(depth, 0.0)), 0.0, 1.0);
     var fogged = mix(lit, env.fog_color.rgb, fog);
