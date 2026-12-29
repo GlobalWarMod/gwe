@@ -126,6 +126,91 @@ impl WorldSim {
         }
         Ok(slots)
     }
+    /// Snapshot mobile residents without changing the source. Keep bounded
+    /// candidate lists and gather whole squads in one pass, even when their
+    /// slots are far apart. A later departure must be applied before catch-up.
+    pub fn resident_parties(&self, limit: usize) -> Vec<Vec<Vec<u8>>> {
+        let n = self.agents.len();
+        if n == 0 || limit == 0 {
+            return Vec::new();
+        }
+        let mut squads = std::collections::BTreeMap::<u32, Vec<usize>>::new();
+        let mut singles = Vec::new();
+        // Rotate the scan so repeated visits do not always pick slot zero.
+        let first = (self.tick % n as u64) as usize;
+        for offset in 0..n {
+            let i = (first + offset) % n;
+            let a = &self.agents[i];
+            if a.removed || !a.combat.alive {
+                continue;
+            }
+            if let Some(label) = a.squad {
+                if squads.len() < limit || squads.contains_key(&label) {
+                    let members = squads.entry(label).or_default();
+                    // A seventeenth member disqualifies the entire squad.
+                    if members.len() <= 16 {
+                        members.push(i);
+                    }
+                }
+            } else if singles.len() < limit {
+                singles.push(i);
+            }
+        }
+        squads
+            .into_values()
+            .filter(|v| v.len() <= 16)
+            .chain(singles.into_iter().map(|i| vec![i]))
+            .filter_map(|indices| {
+                indices
+                    .into_iter()
+                    .map(|i| self.member_packet(i))
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
+            })
+            .take(limit)
+            .collect()
+    }
+
+    /// Validate every tombstone before touching physics or ALife bindings.
+    /// A stale marker cannot remove a new occupant or split a live party.
+    pub fn remove_departed(&mut self, identities: &[(u32, u32)]) -> Result<(), String> {
+        if identities.is_empty() {
+            return Ok(());
+        }
+        if identities.len() > self.agents.len() {
+            return Err("too many departures".into());
+        }
+        let mut selected = vec![false; self.agents.len()];
+        let mut labels = std::collections::BTreeSet::new();
+        for &(id, generation) in identities {
+            let i = id as usize;
+            if self.agent_identity(i) != Some((id, generation))
+                || !self.alife_slot_live(i)
+                || selected[i]
+            {
+                return Err("duplicate or stale resident departure".into());
+            }
+            selected[i] = true;
+            if let Some(label) = self.agents[i].squad {
+                labels.insert(label);
+            }
+        }
+        if !labels.is_empty()
+            && self.agents.iter().enumerate().any(|(i, a)| {
+                !selected[i]
+                    && !a.removed
+                    && a.combat.alive
+                    && a.squad.is_some_and(|s| labels.contains(&s))
+            })
+        {
+            return Err("partial resident squad departure".into());
+        }
+        for &(id, _) in identities {
+            assert!(self.remove_agent(id as usize));
+        }
+        Ok(())
+    }
+
     pub fn party_size(&self, index: usize) -> Result<usize, String> {
         self.party_indices(index).map(|v| v.len())
     }
@@ -374,4 +459,49 @@ fn npc_travel_party_atomic_and_persistent() {
         restored.agent_squad(slots[0]),
         restored.agent_squad(slots[1])
     );
+}
+
+#[test]
+fn npc_travel_residents_are_atomic_and_generation_checked() {
+    let root = std::env::var("GWE_TEST_ROOT").unwrap_or_else(|_| r"D:\Games\GlobalWarRust".into());
+    if !std::path::Path::new(&root)
+        .join("gamedata/levels/labx8/level.cform")
+        .is_file()
+    {
+        return;
+    }
+    let cfg = SimConfig {
+        root,
+        level: "labx8".into(),
+        agents: 8,
+        ..SimConfig::default()
+    };
+    let mut sim = WorldSim::new(&cfg).unwrap();
+    sim.reserve_travel_slots(2).unwrap();
+    sim.form_travel_party(&[0, 4]).unwrap();
+    let frozen = sim.save_snapshot().unwrap();
+    let parties = sim.resident_parties(2);
+    assert_eq!(parties.len(), 2);
+    assert_eq!(parties[0].len(), 2);
+    assert_eq!(
+        sim.resident_parties(8).iter().map(Vec::len).sum::<usize>(),
+        6
+    );
+    assert_eq!(sim.save_snapshot().unwrap(), frozen);
+    let ids: Vec<_> = parties[0]
+        .iter()
+        .map(|p| WorldSim::npc_packet_identity(p).unwrap())
+        .collect();
+    let mut sim = WorldSim::from_snapshot(&cfg, &frozen).unwrap();
+    assert!(sim.remove_departed(&ids[..1]).is_err());
+    assert!(sim.remove_departed(&[ids[0], ids[0]]).is_err());
+    assert!(sim
+        .remove_departed(&[ids[0], (ids[1].0, ids[1].1 + 1)])
+        .is_err());
+    assert!(!sim.agent_removed(0) && !sim.agent_removed(4));
+    sim.remove_departed(&ids).unwrap();
+    assert!(sim.remove_departed(&ids).is_err());
+    sim.advance_offline(600).unwrap();
+    let warm = WorldSim::from_snapshot(&cfg, &sim.save_snapshot().unwrap()).unwrap();
+    assert!(warm.agent_removed(0) && warm.agent_removed(4));
 }
