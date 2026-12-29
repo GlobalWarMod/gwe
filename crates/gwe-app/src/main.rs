@@ -655,7 +655,7 @@ fn print_help() {
     println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
-    println!("  --moving-prop interactive  Interact within 2 m to swing a door or push a physics prop");
+    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it");
     println!("  --moving-prop all     all physics props and doors, or inventory boxes on maps without either");
     println!("  --moving-prop boxes   test paper boxes at every inventory box spawn");
     println!("  --moving-prop auto|door|body|ID|box@ID|all|boxes  drive spawn bodies in offline --play or --sim (120-tick cycle)");
@@ -7097,6 +7097,9 @@ fn run_windowed(
                         // the restored state before advancing either clock.
                         st.input.clear();
                         early_input.clear();
+                        if let Some(props) = st.prop.as_mut() {
+                            props.release();
+                        }
                         st.owner_tail = None;
                         st.motion = Default::default();
                         st.sim_shots = st.sim_shots.take().map(|_| Default::default());
@@ -7169,6 +7172,13 @@ fn run_windowed(
                             owner_input.jump_mark = st.frame_stats.timeline.owner_input(input.jump);
                         }
                     }
+                    let props_available = st.prop.is_some()
+                        && st.items.as_ref().is_none_or(|app| app.actor().snapshot().hp > 0.);
+                    if !props_available {
+                        if let Some(props) = st.prop.as_mut() {
+                            props.release();
+                        }
+                    }
                     // 1b) pickup (`Interact` / E): nearest world item within
                     // reach in front of the player; hides its static visuals
                     // in the culler and dispatches `item_picked` to Lua.
@@ -7178,7 +7188,7 @@ fn run_windowed(
                         // item rejects the pick; characters are ignored.
                         let shared = st.sim.as_ref().map(|rt| &rt.sim.physics);
                         let used_prop = match (st.player.as_ref(), st.prop.as_mut()) {
-                            (Some(pl), Some(props)) => pl.physics_world(shared).is_some_and(|world| {
+                            (Some(pl), Some(props)) if props_available => pl.physics_world(shared).is_some_and(|world| {
                                 props.interact(world, weapon_app::aim_from_player(pl))
                             }),
                             _ => false,
