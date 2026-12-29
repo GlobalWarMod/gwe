@@ -1057,11 +1057,27 @@ struct SkyGpu {
     /// Weather `sky_texture` cube atlas (3x2 faces) and `clouds_texture`.
     sky_texture: Option<TextureResource>,
     clouds_texture: Option<TextureResource>,
+    event: EventSky,
+}
+
+#[derive(Default)]
+struct EventSky {
+    names: [String; 2],
+    next: Option<TextureResource>,
+    blend: f32,
+    phase: f32,
+}
+
+impl SkyGpu {
+    // When one DDS is missing, keep the other for the whole interval.
+    fn atlas(&self) -> Option<&TextureResource> {
+        self.sky_texture.as_ref().or(self.event.next.as_ref())
+    }
 }
 
 /// GPU side of the cloud layer system (wave 21, `clouds.rs`): the 256x256
 /// procedural noise tile (256 KB, uploaded once) and one `CloudUniform`
-/// (224 bytes) per view, shared by the sky pass (group 0 binding 6) and the
+/// (256 bytes) per view, shared by the sky pass (group 0 binding 6) and the
 /// per-view shadow group (bindings 5/6/7 = uniform, noise, repeat sampler).
 struct CloudsGpu {
     /// Tileable `R` domes / `G` smooth FBM / `B` fine / `A` ridged noise.
@@ -1326,6 +1342,7 @@ struct WaterPipelines {
 }
 
 struct WaterSsrGpu {
+    clouds: BindGroup,
     opaque: TextureResource,
     pipelines: WaterPipelines,
     depth_group: BindGroup,
@@ -2062,6 +2079,7 @@ fn make_water_bind_group(
     sampler_repeat: &Sampler,
     sky_tex: &TextureResource,
     normal_tex: &TextureResource,
+    next_sky: &TextureResource,
 ) -> Result<BindGroup, RhiError> {
     device.create_bind_group(&BindGroupDesc {
         label: "water-bg".to_string(),
@@ -2090,6 +2108,10 @@ fn make_water_bind_group(
             BindGroupEntry {
                 binding: 4,
                 resource: BindingResource::Sampler(sampler_repeat.clone()),
+            },
+            BindGroupEntry {
+                binding: 8,
+                resource: BindingResource::Texture(next_sky.clone()),
             },
         ],
     })
@@ -2711,6 +2733,11 @@ impl Renderer {
                     binding: 4,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::SamplerFiltering,
+                },
+                BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
                 },
             ],
         })?;
@@ -3904,36 +3931,10 @@ impl Renderer {
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
         device.write_buffer(&water_uniform, 0, &[0u8; WATER_UNIFORM_BYTES as usize]);
-        let water_bind_group = device.create_bind_group(&BindGroupDesc {
-            label: "water-bg".to_string(),
-            layout: water_layout.clone(),
-            entries: vec![
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::UniformBuffer {
-                        buffer: water_uniform.clone(),
-                        offset: 0,
-                        size: WATER_UNIFORM_BYTES,
-                    },
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Texture(water_fallback.clone()),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(world_lmap_sampler.clone()),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::Texture(water_normal_fallback.clone()),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: BindingResource::Sampler(world_sampler.clone()),
-                },
-            ],
-        })?;
+        let water_bind_group = make_water_bind_group(
+            &*device, &water_layout, &water_uniform, &world_lmap_sampler, &world_sampler,
+            &water_fallback, &water_normal_fallback, &water_fallback,
+        )?;
 
         // --- rain streak resources (wave 20B, second layer wave 24) --------
         // One reusable vertex buffer per view of `RAIN_BUFFER_QUADS` quads
@@ -4164,7 +4165,7 @@ impl Renderer {
         let mut batch_pass_bgs: Vec<Vec<BindGroup>> = Vec::with_capacity(n_views);
         // --- clouds (wave 21, `clouds.rs`) -----------------------------------
         // One 256x256 tileable noise tile (256 KB, generated once in Rust) and
-        // one `CloudUniform` (224 bytes) per view, shared by the sky pass
+        // one `CloudUniform` (256 bytes) per view, shared by the sky pass
         // (group 0 binding 6) and the shadow sample group (5/6/7).
         let clouds_noise = upload_world_texture(
             &*device,
@@ -4364,6 +4365,7 @@ impl Renderer {
             bind_groups: sky_bind_groups,
             fallback: sky_fallback,
             sky_texture: None,
+            event: EventSky::default(),
             clouds_texture: None,
         };
 
@@ -7200,10 +7202,9 @@ impl Renderer {
     }
 
     /// Update local time without replacing the selected weather file.
+    /// Each complete 24-hour cycle advances the optional sky calendar.
     pub fn set_sky_hour(&mut self, hour: f32) {
-        let hour = if hour.is_finite() { hour.rem_euclid(24.) } else { 12. };
-        if self.sky_clock.hour != Some(hour) {
-            self.sky_clock.hour = Some(hour);
+        if self.sky_clock.set_hour(hour) {
             self.env_visual_dirty = true;
         }
     }
@@ -7266,12 +7267,79 @@ impl Renderer {
         };
         let sky_tex = upload("sky-atlas", &textures.sky)?;
         let clouds_tex = upload("sky-clouds", &textures.clouds)?;
+        self.sky_gpu.event = EventSky::default();
         self.sky_gpu.sky_texture = sky_tex;
         self.sky_gpu.clouds_texture = clouds_tex;
         self.sky_cube_bound = self.sky_gpu.sky_texture.is_some();
         self.clouds_bound = self.sky_gpu.clouds_texture.is_some();
         self.rebuild_sky_bind_groups()?;
         self.rebuild_water_bind_group()
+    }
+
+    /// Advance the timed sky without keeping a CPU cache of the whole clip.
+    /// GPU handles are reused in either order (A-B-A), including repeated keys.
+    /// Returns true only when the bindings changed.
+    pub fn set_event_sky_textures(
+        &mut self,
+        pair: [&str; 2],
+        position: f32,
+        phase: f32,
+        mut load: impl FnMut(&str) -> Option<WorldTexture>,
+    ) -> Result<bool, RhiError> {
+        let width = self.sky_clock.controls.surge_blend.clamp(0., 1.);
+        let (names, blend) = if pair[0] == pair[1] || width == 0. {
+            ([pair[usize::from(position >= 0.5)], ""], 0.)
+        } else {
+            // Compress the crossfade about the original nearest-key switch.
+            let t = ((position - 0.5) / width + 0.5).clamp(0., 1.);
+            (pair, t * t * (3. - 2. * t))
+        };
+        let gpu = &self.sky_gpu;
+        if gpu.event.names == names {
+            self.sky_gpu.event.blend = blend;
+            self.sky_gpu.event.phase = phase;
+            return Ok(false);
+        }
+        let mut resolve = |name: &str| -> Result<Option<TextureResource>, RhiError> {
+            if name.is_empty() {
+                return Ok(None);
+            }
+            if name == gpu.event.names[0] {
+                return Ok(gpu.sky_texture.clone());
+            }
+            if name == gpu.event.names[1] {
+                return Ok(gpu.event.next.clone());
+            }
+            load(name).filter(WorldTexture::is_valid)
+                .map(|texture| upload_world_texture(&*self.device, "event-sky", &texture))
+                .transpose()
+        };
+        let first = resolve(names[0])?;
+        let next = resolve(names[1])?;
+        self.sky_gpu.sky_texture = first;
+        self.sky_gpu.clouds_texture = None;
+        self.sky_gpu.event = EventSky { names: names.map(str::to_owned), next, phase, blend };
+        self.sky_cube_bound = self.sky_gpu.atlas().is_some();
+        self.clouds_bound = false;
+        self.rebuild_sky_bind_groups()?;
+        self.rebuild_water_bind_group()?;
+        Ok(true)
+    }
+
+    // Only the authored atlas branch reads these values. The cloud tint
+    // (sky) and gradient zenith (water) are both unused in that branch.
+    fn event_sky_params(&self) -> Option<[f32; 4]> {
+        if self.underground || !self.authored_sky || !self.sky_cube_bound {
+            return None;
+        }
+        let envelope = self.sky_clock.effect?;
+        let event = &self.sky_gpu.event;
+        let controls = self.sky_clock.controls;
+        let blend = if self.sky_gpu.sky_texture.is_some() && event.next.is_some() {
+            event.blend
+        } else { 0. };
+        Some([blend, event.phase, envelope * controls.surge_front,
+              envelope * controls.surge_arcs * self.fx_flash_intensity])
     }
 
     /// Rebuilds the sky pass bind groups from the bound sky atlas, the
@@ -7282,10 +7350,12 @@ impl Renderer {
     fn rebuild_sky_bind_groups(&mut self) -> Result<(), RhiError> {
         let sky_ref = self
             .sky_gpu
-            .sky_texture
-            .as_ref()
+            .atlas()
             .unwrap_or(&self.sky_gpu.fallback);
-        let clouds_ref = if self.clouds_legacy {
+        // Both cloud paths are suspended while an event owns the sky.
+        let clouds_ref = if let Some(next) = &self.sky_gpu.event.next {
+            next
+        } else if self.clouds_legacy {
             self.sky_gpu
                 .clouds_texture
                 .as_ref()
@@ -7636,7 +7706,8 @@ impl Renderer {
         self.water_high_retired.retain(|(marker, _)| !marker.ready(now));
     }
 
-    fn build_water_pipelines(&self, ssr: bool) -> Result<WaterPipelines, RhiError> {
+    fn build_water_pipelines(&self, cloud_layout: Option<&BindGroupLayout>) -> Result<WaterPipelines, RhiError> {
+        let ssr = cloud_layout.is_some();
         let device = self.device.clone();
         let vars = if ssr { crate::water::VARS_WATER_SSR } else { VARS_NONE };
         let scene_color_format = if self.hdr {
@@ -7653,7 +7724,7 @@ impl Renderer {
             label: "water_depth_copy.wgsl".to_string(),
             source: shader_source(device.as_ref(), "water_depth_copy.wgsl", false, vars)?,
         })?;
-        // --- group 3 layout (same 5 slots + the depth copy) ----------------
+        // --- group 3 layout (shared sky and normal bindings + depth) ----------------
         let mut surface = BindGroupLayoutDesc {
             label: "water-high-layout".to_string(),
             entries: vec![
@@ -7686,6 +7757,11 @@ impl Renderer {
                     binding: 5,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Texture2DUnfilterable,
+                },
+                BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
                 },
             ],
         };
@@ -7730,7 +7806,7 @@ impl Renderer {
             layout: vec![
                 self.world_layout.clone(),
                 self.world_texture_layout.clone(),
-                self.shadow_sample_layout.clone(),
+                cloud_layout.unwrap_or(&self.shadow_sample_layout).clone(),
                 layout.clone(),
             ],
             vertex: VertexState {
@@ -7819,7 +7895,45 @@ impl Renderer {
         if !self.water_budget_allows(need) {
             return Err(RhiError::Backend("water SSR exceeds the GPU memory budget".into()));
         }
-        let pipelines = self.build_water_pipelines(true)?;
+        // The extra weather atlas would put the SSR pipeline above the
+        // portable limit of 16 sampled textures if it inherited the whole
+        // shadow group. SSR only reads the primary cloud deck in group 2.
+        let entry = |binding, ty| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::FRAGMENT,
+            ty,
+        };
+        let layout = self.device.create_bind_group_layout(&BindGroupLayoutDesc {
+            label: "water-ssr-clouds".into(),
+            entries: vec![
+                entry(5, BindingType::UniformBuffer),
+                entry(6, BindingType::Texture2D),
+                entry(7, BindingType::SamplerFiltering),
+            ],
+        })?;
+        let pipelines = self.build_water_pipelines(Some(&layout))?;
+        let clouds = self.device.create_bind_group(&BindGroupDesc {
+            label: "water-ssr-clouds".into(),
+            layout,
+            entries: vec![
+                BindGroupEntry {
+                    binding: 5,
+                    resource: BindingResource::UniformBuffer {
+                        buffer: self.clouds_gpu.uniforms[PRIMARY_VIEW_INDEX].clone(),
+                        offset: 0,
+                        size: CLOUD_UNIFORM_BYTES,
+                    },
+                },
+                BindGroupEntry {
+                    binding: 6,
+                    resource: BindingResource::Texture(self.clouds_gpu.noise.clone()),
+                },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: BindingResource::Sampler(self.world_sampler.clone()),
+                },
+            ],
+        })?;
         let opaque = self.device.create_texture(&TextureDesc::new(
             "water-ssr-opaque",
             target.width,
@@ -7843,6 +7957,7 @@ impl Renderer {
             texture(7, &self.gbuffer[PRIMARY_VIEW_INDEX].g1),
         ]);
         Ok(WaterSsrGpu {
+            clouds,
             opaque,
             pipelines,
             depth_group: self.device.create_bind_group(&copy)?,
@@ -7854,7 +7969,7 @@ impl Renderer {
     fn build_water_high(&self, generation: &WaterGeneration) -> Result<WaterHighGpu, RhiError> {
         let device = self.device.clone();
         let WaterPipelines { pipeline, depth_copy_pipeline, layout, depth_copy_layout } =
-            self.build_water_pipelines(false)?;
+            self.build_water_pipelines(None)?;
         let mut ssr_inputs = None;
         let views = generation.sizes.len();
         let mut depth_copies = Vec::with_capacity(views);
@@ -7865,8 +7980,8 @@ impl Renderer {
         let usage = TextureUsage::RENDER_ATTACHMENT | TextureUsage::TEXTURE_BINDING;
         let sky_tex = self
             .sky_gpu
-            .sky_texture
-            .clone()
+            .atlas()
+            .cloned()
             .unwrap_or_else(|| self.water_fallback.clone());
         let normal_tex = self
             .water_normal_tex
@@ -7972,6 +8087,12 @@ impl Renderer {
                     BindGroupEntry {
                         binding: 5,
                         resource: BindingResource::Texture(copy.clone()),
+                    },
+                    BindGroupEntry {
+                        binding: 8,
+                        resource: BindingResource::Texture(
+                            self.sky_gpu.event.next.as_ref().unwrap_or(&sky_tex).clone(),
+                        ),
                     },
                 ],
             };
@@ -8127,8 +8248,8 @@ impl Renderer {
     fn rebuild_water_bind_group(&mut self) -> Result<(), RhiError> {
         let sky_tex = self
             .sky_gpu
-            .sky_texture
-            .clone()
+            .atlas()
+            .cloned()
             .unwrap_or_else(|| self.water_fallback.clone());
         let normal_tex = self
             .water_normal_tex
@@ -8142,6 +8263,7 @@ impl Renderer {
             &self.world_sampler,
             &sky_tex,
             &normal_tex,
+            self.sky_gpu.event.next.as_ref().unwrap_or(&sky_tex),
         )?;
         // The `high` water group shares the sky atlas / normal map: bump the
         // binding generation so a complete set is rebuilt (temporary object,
@@ -8545,12 +8667,12 @@ impl Renderer {
         }
     }
 
-    /// Packs the per-frame `WaterUniform` (8 `vec4` = 32 floats = 128 bytes):
-    /// `params` (time, rain density, sky atlas flag, water intensity),
+    /// Packs the per-frame `WaterUniform` (10 `vec4` = 160 bytes):
+    /// `params` (time, rain density, sky atlas flag, wind ripple gain),
     /// `misc` (sky rotation, wind speed, wind direction xz), `zenith`,
     /// `horizon`, `ground`, `sky_color` (sky gradient / tint) and `wave`
     /// (amplitude, roughness, foam, absorption scale) + `extra` (sky sun
-    /// colour and the procedural cloud reflection switch).
+    /// colour and the procedural cloud reflection switch), stars and moon.
     fn water_uniform_floats(&self) -> [f32; WATER_UNIFORM_FLOATS] {
         let s = self.sky_for_background().sanitized();
         let rain = if self.rain.enabled && !self.underground {
@@ -8568,7 +8690,9 @@ impl Renderer {
         out[0] = self.anim_time;
         out[1] = if rain.is_finite() { rain } else { 0.0 };
         out[2] = if self.sky_cube_bound { 1.0 } else { 0.0 };
-        out[3] = self.water_intensity;
+        // Absorption is already packed in wave.w. Use the duplicate slot
+        // for the micro-slope gain without growing the water bind group.
+        out[3] = self.sky_clock.controls.water_ripples.clamp(0., 2.);
         out[4] = s.sky_rotation;
         out[5] = wp.wind_speed;
         out[6] = wp.wind_dir[0];
@@ -8578,14 +8702,13 @@ impl Renderer {
         out[12..15].copy_from_slice(&s.horizon_color);
         out[15] = s.haze;
         out[16..19].copy_from_slice(&s.ground_color);
-        out[19] = self.sky_background_mode(self.clear_weather_sky());
+        let clear = self.clear_weather_sky();
+        out[19] = self.sky_background_mode(clear);
         out[20..23].copy_from_slice(&s.sky_color);
         out[23] = self.sky_horizon_mode();
-        if let Some(hour) = self.sky_clock.hour.filter(|_| self.clear_weather_sky()) {
-            // No atlas rotation / horizon remap in the gradient path.
-            out[4] = hour + 1.;
-            out[23] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
-            out[2] = self.sky_clock.controls.twilight;
+        if let Some(event) = self.event_sky_params() {
+            out[2] = 2.;
+            out[8..12].copy_from_slice(&event);
         }
         out[24] = wp.amplitude;
         out[25] = wp.roughness;
@@ -8595,6 +8718,25 @@ impl Renderer {
         out[31] = u8::from(
             self.visual_flags & VISUAL_WATER_CLOUDS != 0 && s.enabled && !self.underground,
         ) as f32;
+        if clear {
+            let controls = self.sky_clock.controls;
+            let sample = self.sky_clock.sample();
+            crate::sky::pack_atmosphere(&mut out[8..16], controls, sample.map_or(0., |s| s.night));
+            // No atlas rotation / horizon remap in the gradient path.
+            out[4] = 0.;
+            if let Some(sample) = sample {
+                let open = self.sky_open();
+                out[4] = sample.hour + 1.;
+                out[23] = self.sky_clock.palette(1. - open, self.rain.density);
+                out[2] = sample.twilight(controls.twilight);
+                if s.enabled && !self.underground && sample.night > 0.001 {
+                    let night = crate::water::night_reflection(
+                        sample, controls, wp.roughness, open, out[31] > 0.,
+                    );
+                    out[32..].copy_from_slice(&night);
+                }
+            }
+        }
         out
     }
 
@@ -8616,6 +8758,8 @@ impl Renderer {
             self.write_env_uniform(&env);
             self.env_visual_dirty = false;
         }
+        // The reflected discharge must use the same flash as the sky.
+        self.prepare_weather_fx(frame_index);
         if self.water_enabled {
             let packed = self.water_uniform_floats();
             let device = self.device.clone();
@@ -8670,7 +8814,6 @@ impl Renderer {
                 }
             }
         }
-        self.prepare_weather_fx(frame_index);
     }
 
     /// Packs and uploads the cutaway uniform (`CutawayUniform`, 544 bytes)
@@ -8718,7 +8861,8 @@ impl Renderer {
             // the flare use the direction *towards* the sun (`y > 0` daytime);
             // `Weather::sun_dir_vector` already negates X-Ray's downward
             // `sun_dir` light direction.
-            let sky_sun = self.sky.sun_dir;
+            let sample = self.sky_clock.sample().filter(|_| self.clear_weather_sky());
+            let sky_sun = sample.and_then(|s| s.sun).unwrap_or(self.sky.sun_dir);
             let sun_dir = if sky_sun == [0.0, 0.0, 0.0] {
                 let ep = self.environment.pack();
                 [ep[0], ep[1], ep[2]]
@@ -8726,9 +8870,11 @@ impl Renderer {
                 sky_sun
             };
             let sun_color = self.sky.sun_color;
-            let sun_intensity = if self.clear_weather_sky()
-                && self.sky_clock.hour.is_some_and(|h| crate::celestial::night(h) > 0.5)
-            { 0.0 } else { self.sky.sun_intensity };
+            let sun_intensity = if sample.is_some_and(|s| s.night > 0.5) {
+                0.0
+            } else {
+                self.sky.sun_intensity
+            };
             let mut staging = std::mem::take(&mut self.fx_gpu.staging);
             let view_count = self.views.len().min(self.fx_gpu.vbs.len());
             for vi in 0..view_count {
@@ -10838,17 +10984,30 @@ impl Renderer {
                 sky_sun = Some([packed[20], packed[21], packed[22], packed[23]]);
                 let clear = self.clear_weather_sky();
                 packed[39] = self.sky_background_mode(clear);
-                if let Some(hour) = self.sky_clock.hour.filter(|_| clear) {
+                packed[51] = self.sky_horizon_mode();
+                if let Some(event) = self.event_sky_params() {
+                    packed[41] = 2.; // Event atlas, separate from ordinary weather cubes.
+                    packed[44..48].copy_from_slice(&event);
+                }
+                let sample = self.sky_clock.sample().filter(|_| clear);
+                if clear {
+                    crate::sky::pack_atmosphere(
+                        &mut packed[28..36], self.sky_clock.controls, sample.map_or(0., |s| s.night),
+                    );
+                }
+                if let Some(sample) = sample {
                     let controls = self.sky_clock.controls;
                     // Reuse inactive legacy texture parameters in gradient mode.
-                    packed[19] = hour + 1.;
+                    packed[19] = sample.hour + 1.;
                     packed[27] = controls.stars;
+                    packed[40] = sample.sidereal;
+                    packed[41] = controls.milky;
                     packed[44] = controls.moon;
-                    packed[45] = controls.phase;
+                    packed[45] = sample.phase;
                     packed[46] = self.sky_clock.palette(1. - self.sky_open(), self.rain.density);
-                    packed[47] = controls.twilight;
+                    packed[47] = sample.twilight(controls.twilight);
+                    packed[51] = controls.twinkle;
                 }
-                packed[51] = self.sky_horizon_mode();
                 self.device.write_buffer(buf, 0, &f32_bytes(&packed));
             }
         }
@@ -10874,6 +11033,10 @@ impl Renderer {
                     packed[16] = 0.0;
                 }
                 self.cloud_convection.apply(&mut packed, sun);
+                crate::cloud_motion::apply(&mut packed, self.cloud_profile.kind, self.sky_clock.controls);
+                let lunar = self.sky_clock.sample().is_some_and(|s| s.night > 0.5);
+                crate::cloud_motion::apply_lunar(&mut packed, self.sky_clock.controls.moon_shadow, lunar);
+                if self.underground { packed[57] = 0.0; }
             } else {
                 // A hidden sky must not leave moving cloud shadows or water reflections.
                 packed[2] = 0.0;
@@ -12073,6 +12236,11 @@ impl Renderer {
                 _ => &self.world_additive_pipeline,
             };
             pe.set_pipeline(pipeline);
+            if *bound_pipeline == 4 && self.water_ssr_for_view(view_index).is_some() {
+                if let Some(bg) = self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)) {
+                    pe.set_bind_group(2, bg, &[]);
+                }
+            }
             if code == 3 {
                 // Water group: uniform + sky atlas + `water_normal`.
                 pe.set_bind_group(3, &self.water_bind_group, &[]);
@@ -12084,7 +12252,10 @@ impl Renderer {
                     .and_then(|wh| wh.water_bind_groups.get(view_index))
                 {
                     Some(bg) => {
-                        let group = self.water_ssr_for_view(view_index).map_or(bg, |ssr| &ssr.water_group);
+                        let group = if let Some(ssr) = self.water_ssr_for_view(view_index) {
+                            pe.set_bind_group(2, &ssr.clouds, &[]);
+                            &ssr.water_group
+                        } else { bg };
                         pe.set_bind_group(3, group, &[]);
                     }
                     None => return,
@@ -16526,6 +16697,85 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn event_sky_shares_adjacent_atlases_with_water_and_releases_them_on_restore() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let eye = Vec3::new(0.0, 100.0, 0.0);
+        r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 0.45, 1.0), 16.);
+        r.set_sky(SkySettings { sun_intensity: 0., haze: 0., ..Default::default() });
+        let base = render_bytes(&mut r, &device, 2);
+        r.set_authored_sky(true);
+        r.set_weather_event(Some(0.));
+        let mut loads = Vec::new();
+        let mut load = |name: &str| {
+            loads.push(name.to_owned());
+            let v: u8 = if name == "a" { 32 } else { 205 };
+            Some(WorldTexture::rgba8(12, 8, [v, v, v, 255].repeat(96)))
+        };
+        let pair = ["a", "b"];
+        assert!(r.set_event_sky_textures(pair, 0., 0., &mut load).unwrap());
+        let dark = mean_lum(&render_bytes(&mut r, &device, 2));
+        let generation = r.water_bindings_gen;
+        assert!(!r.set_event_sky_textures(pair, 0.5, 0.3, &mut load).unwrap());
+        let mid = mean_lum(&render_bytes(&mut r, &device, 2));
+        assert_eq!(r.water_uniform_floats()[8..12], [0.5, 0.3, 0., 0.]);
+        assert!(!r.set_event_sky_textures(pair, 1., 0.5, &mut load).unwrap());
+        assert_eq!(r.water_bindings_gen, generation);
+        let bright = mean_lum(&render_bytes(&mut r, &device, 2));
+        assert!(dark < mid && mid < bright, "{dark} < {mid} < {bright}");
+        r.set_event_sky_textures(["b", "a"], 0., 0.5, &mut load).unwrap();
+        assert!((mean_lum(&render_bytes(&mut r, &device, 2)) - bright).abs() < 1.0);
+        r.set_event_sky_textures(["a", "a"], 0., 0.5, &mut load).unwrap();
+        assert!(r.sky_gpu.event.next.is_none());
+        assert_eq!(loads, ["a", "b"]);
+
+        r.set_weather_event(Some(1.));
+        let front = render_bytes(&mut r, &device, 2);
+        r.sky_clock.controls.surge_front = 0.;
+        let no_front = render_bytes(&mut r, &device, 2);
+        assert!(front != no_front);
+        r.set_weather_fx(WeatherFxSettings {
+            mode: crate::WeatherFxMode::High,
+            thunderbolt: crate::ThunderboltSettings::parse_ltx("[collection_surge]\nsurge_01 =\n"),
+            thunderbolt_collection: "collection_surge".into(),
+            bolt_period: 3.,
+            bolt_duration: 0.25,
+            ..Default::default()
+        });
+        // Use the peak of an actual deterministic flash with the test
+        // period, independent of the timings in a particular game track.
+        let peak = (0..3000).map(|ms| ms as f32 * 0.001)
+            .filter_map(|t| flash_at(t, 3., 0.25, 0.).map(|f| (t, f.intensity)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("first storm cycle includes a flash").0;
+        assert!(r.fx.lightning_enabled());
+        r.set_time(peak);
+        let arcs = render_bytes(&mut r, &device, 2);
+        assert!(r.water_uniform_floats()[11] > 0.5);
+        r.sky_clock.controls.surge_arcs = 0.;
+        assert!(arcs != render_bytes(&mut r, &device, 2));
+        r.set_underground(true);
+        assert!(r.event_sky_params().is_none());
+        r.set_underground(false);
+        r.set_weather_fx(WeatherFxSettings::default());
+        r.set_time(0.);
+        r.set_event_sky_textures(["missing", "a"], 0.1, 0.6, |_| None).unwrap();
+        assert!(r.sky_cube_bound());
+        assert_eq!(r.event_sky_params().unwrap()[0], 0.);
+        r.sky_clock.controls.surge_blend = 0.;
+        r.set_event_sky_textures(["missing", "a"], 0.5, 0.6, |_| panic!()).unwrap();
+        assert!(r.sky_cube_bound() && r.sky_gpu.event.next.is_none());
+        r.set_weather_event(None);
+        r.set_authored_sky(false);
+        r.set_sky_textures(SkyTextures::default()).unwrap();
+        assert!(r.event_sky_params().is_none() && r.sky_gpu.atlas().is_none());
+        assert!(base == render_bytes(&mut r, &device, 2));
+    }
+
+    #[test]
     fn wave20b_sky_textures_change_the_sky_and_clearing_restores_the_gradient() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
@@ -16634,6 +16884,80 @@ pub(crate) mod tests {
             .zip(b.chunks_exact(4))
             .filter(|(p, q)| p != q)
             .count()
+    }
+
+    #[test]
+    fn atmosphere_changes_both_clear_sky_and_water_without_rebinding() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else { return };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.views_mut()[0].camera = crate::view::Camera::look_at(
+            Vec3::new(0., 3., 5.), Vec3::new(0., 1., 0.), 60.,
+        );
+        r.set_sky(SkySettings { sun_dir: [0., 0.5, -0.866], ..Default::default() });
+        r.set_sky_hour(12.);
+        r.set_water(true);
+        for mode in [WaterMode::Xray, WaterMode::High] {
+            r.set_water_mode(mode).unwrap();
+            let mut controls = crate::celestial::SkyControls::default();
+            r.set_sky_controls(controls);
+            let day = render_scene_bytes(&mut r, &device, 2);
+            let resources = (fault.texture_calls(), fault.bind_group_calls());
+            controls.scattering = 0.;
+            r.set_sky_controls(controls);
+            let gradient = render_scene_bytes(&mut r, &device, 2);
+            // Top rows see the sky, bottom centre sees the water quad.
+            let row = 128 * 4;
+            assert_ne!(day[..8 * row], gradient[..8 * row], "{mode:?} sky");
+            let water_changed = (35..65).any(|y| {
+                let lake = y * row + 44 * 4..y * row + 84 * 4;
+                day[lake.clone()] != gradient[lake]
+            });
+            assert!(water_changed, "{mode:?} water");
+            assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
+        }
+    }
+
+    #[test]
+    fn lunar_path_tracks_the_mirrored_moon_and_switches_without_rebinding() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else { return };
+        let (mesh, textures, batches) = water_test_world();
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_sky(SkySettings::default());
+        r.set_sky_hour(0.);
+        r.set_water(true);
+        // The small test target must still resolve centimetre ripples.
+        let eye = Vec3::new(0., 1.65, 1.);
+        let [x, y, z] = r.sky_clock.sample().unwrap().moon;
+        r.views_mut()[0].camera = crate::view::Camera::look_at(eye, eye + Vec3::new(x, -y, z), 60.);
+        for mode in [WaterMode::Xray, WaterMode::High] {
+            r.set_water_mode(mode).unwrap();
+            let mut controls = crate::celestial::SkyControls::default();
+            controls.water_stars = 0.;
+            r.set_sky_controls(controls);
+            let path = render_scene_bytes(&mut r, &device, 2);
+            let resources = (fault.texture_calls(), fault.bind_group_calls());
+            controls.moon_path = 0.;
+            r.set_sky_controls(controls);
+            let disc = render_scene_bytes(&mut r, &device, 2);
+            let brighter = (30..42).any(|row| (58..70).any(|col| {
+                let blue = (row * 128 + col) * 4 + 2;
+                path[blue] > disc[blue]
+            }));
+            assert!(brighter, "{mode:?} missing lunar glints");
+            controls.moon_path = 1.;
+            controls.water_ripples = 0.;
+            r.set_sky_controls(controls);
+            let calm = render_scene_bytes(&mut r, &device, 2);
+            assert_eq!(r.water_uniform_floats()[3], 0.);
+            assert!(path != calm, "{mode:?} missing wind ripples");
+            controls.water_ripples = 1.;
+            r.set_sky_controls(controls);
+            assert!(path == render_scene_bytes(&mut r, &device, 2), "{mode:?} unstable water");
+            assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
+        }
     }
 
     #[test]

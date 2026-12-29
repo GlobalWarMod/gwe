@@ -3,7 +3,7 @@
 //! Up to three altitude decks share a wind-driven density field with
 //! translucent ground shadows. Optional cumulus integration samples a
 //! height-dependent volume in sky pixels only. All modes reuse one
-//! 256x256 RGBA8 tile and a 224-byte uniform per view.
+//! 256x256 RGBA8 tile and a 256-byte uniform per view.
 //!
 //! * [`CloudSettings`] — engine settings / presets (`stalker`, `cinematic`,
 //!   `rts`, `clear-to-high`), see plan §1.9;
@@ -18,9 +18,9 @@
 pub const CLOUD_NOISE_SIZE: u32 = 256;
 /// Maximum layer decks evaluated per pixel.
 pub const CLOUD_LAYERS_MAX: usize = 3;
-/// Floats of the per-view `CloudUniform` (14 `vec4`).
-pub const CLOUD_UNIFORM_FLOATS: usize = 56;
-/// Size in bytes of the per-view `CloudUniform` (224 ≤ 256 budget).
+/// Floats of the per-view `CloudUniform` (16 `vec4`).
+pub const CLOUD_UNIFORM_FLOATS: usize = 64;
+/// Size in bytes of the per-view `CloudUniform` (256-byte budget).
 pub const CLOUD_UNIFORM_BYTES: u64 = (CLOUD_UNIFORM_FLOATS * 4) as u64;
 /// `clouds.params.x` value of the legacy `sky_oblaka` 2-layer path.
 pub const CLOUD_MODE_LEGACY: f32 = 2.0;

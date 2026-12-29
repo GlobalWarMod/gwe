@@ -216,7 +216,7 @@ pub fn sky_wgsl(hdr: bool) -> String {
 // ---------------------------------------------------------------------------
 
 /// Size of the per-frame `WaterUniform` shared by both water modes
-/// (8 `vec4`, 128 bytes ≤ 256 budget, defined in `crate::water`).
+/// (10 `vec4`, 160 bytes ≤ 256 budget, defined in `crate::water`).
 pub use crate::water::WATER_UNIFORM_BYTES;
 
 /// Water shader (X-Ray `water_soft` port, see [`crate::water`]): base texture
