@@ -16617,6 +16617,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn event_sky_shares_adjacent_atlases_with_water_and_releases_them_on_restore() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let eye = Vec3::new(0.0, 100.0, 0.0);
+        r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0.0, 0.45, 1.0), 16.);
+        r.set_sky(SkySettings { sun_intensity: 0., haze: 0., ..Default::default() });
+        let base = render_bytes(&mut r, &device, 2);
+        r.set_authored_sky(true);
+        r.set_weather_event(Some(0.));
+        let mut loads = Vec::new();
+        let mut load = |name: &str| {
+            loads.push(name.to_owned());
+            let v: u8 = if name == "a" { 32 } else { 205 };
+            Some(WorldTexture::rgba8(12, 8, [v, v, v, 255].repeat(96)))
+        };
+        let pair = ["a", "b"];
+        assert!(r.set_event_sky_textures(pair, 0., 0., &mut load).unwrap());
+        let dark = mean_lum(&render_bytes(&mut r, &device, 2));
+        let generation = r.water_bindings_gen;
+        assert!(!r.set_event_sky_textures(pair, 0.5, 0.3, &mut load).unwrap());
+        let mid = mean_lum(&render_bytes(&mut r, &device, 2));
+        assert_eq!(r.water_uniform_floats()[8..12], [0.5, 0.3, 0., 0.]);
+        assert!(!r.set_event_sky_textures(pair, 1., 0.5, &mut load).unwrap());
+        assert_eq!(r.water_bindings_gen, generation);
+        let bright = mean_lum(&render_bytes(&mut r, &device, 2));
+        assert!(dark < mid && mid < bright, "{dark} < {mid} < {bright}");
+        r.set_event_sky_textures(["b", "a"], 0., 0.5, &mut load).unwrap();
+        assert!((mean_lum(&render_bytes(&mut r, &device, 2)) - bright).abs() < 1.0);
+        r.set_event_sky_textures(["a", "a"], 0., 0.5, &mut load).unwrap();
+        assert!(r.sky_gpu.event.next.is_none());
+        assert_eq!(loads, ["a", "b"]);
+
+        r.set_weather_event(Some(1.));
+        let front = render_bytes(&mut r, &device, 2);
+        r.sky_clock.controls.surge_front = 0.;
+        let no_front = render_bytes(&mut r, &device, 2);
+        assert!(front != no_front);
+        r.set_weather_fx(WeatherFxSettings {
+            mode: crate::WeatherFxMode::High,
+            thunderbolt: crate::ThunderboltSettings::parse_ltx("[collection_surge]\nsurge_01 =\n"),
+            thunderbolt_collection: "collection_surge".into(),
+            bolt_period: 3.,
+            bolt_duration: 0.25,
+            ..Default::default()
+        });
+        r.set_time(180.033);
+        let arcs = render_bytes(&mut r, &device, 2);
+        assert!(r.water_uniform_floats()[11] > 0.5);
+        r.sky_clock.controls.surge_arcs = 0.;
+        assert!(arcs != render_bytes(&mut r, &device, 2));
+        r.set_underground(true);
+        assert!(r.event_sky_params().is_none());
+        r.set_underground(false);
+        r.set_weather_fx(WeatherFxSettings::default());
+        r.set_time(0.);
+        r.set_event_sky_textures(["missing", "a"], 0.1, 0.6, |_| None).unwrap();
+        assert!(r.sky_cube_bound());
+        assert_eq!(r.event_sky_params().unwrap()[0], 0.);
+        r.sky_clock.controls.surge_blend = 0.;
+        r.set_event_sky_textures(["missing", "a"], 0.5, 0.6, |_| panic!()).unwrap();
+        assert!(r.sky_cube_bound() && r.sky_gpu.event.next.is_none());
+        r.set_weather_event(None);
+        r.set_authored_sky(false);
+        r.set_sky_textures(SkyTextures::default()).unwrap();
+        assert!(r.event_sky_params().is_none() && r.sky_gpu.atlas().is_none());
+        assert!(base == render_bytes(&mut r, &device, 2));
+    }
+
+    #[test]
     fn wave20b_sky_textures_change_the_sky_and_clearing_restores_the_gradient() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {

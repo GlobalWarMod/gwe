@@ -221,12 +221,11 @@ impl WeatherRuntime {
     }
 
     pub(super) fn sync_sky_textures(&mut self, renderer: &mut Renderer) {
-        if !self.texture_key_valid {
-            self.texture_key.0.clear();
-            self.texture_key.1.clear();
-            self.texture_key_valid = true;
-        }
-        if self.texture_key.0 == self.want_sky && self.texture_key.1 == self.want_clouds {
+        // An empty pair is a valid gradient-only weather. After an event
+        // it must still unbind both atlases, even when both names are empty.
+        if self.texture_key_valid
+            && self.texture_key.0 == self.want_sky && self.texture_key.1 == self.want_clouds
+        {
             return;
         }
         let sky_tex = self.cached_texture(true, &self.want_sky.clone());
@@ -236,6 +235,7 @@ impl WeatherRuntime {
             clouds: clouds_tex,
         }) {
             Ok(()) => {
+                self.texture_key_valid = true;
                 assign_str(&mut self.texture_key.0, &self.want_sky.clone());
                 assign_str(&mut self.texture_key.1, &self.want_clouds.clone());
                 self.texture_reloads += 1;
