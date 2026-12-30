@@ -9,7 +9,13 @@ local function dispatch(name, ...)
     end
     stat.subscribers = event_bus.callback_count(name)
     stat.dispatches = stat.dispatches + 1
-    stat.delivered = stat.delivered + event_bus.emit(name, ...)
+    local delivered
+    if name == "save_state" then
+        delivered = event_bus._snapshot(...)
+    else
+        delivered = event_bus.emit(name, ...)
+    end
+    stat.delivered = stat.delivered + delivered
     if event_bus.callback_errors(name) ~= before then error("campaign callback failed: " .. name) end
 end
 
