@@ -174,6 +174,16 @@ impl Search {
         }
     }
 
+    pub(super) fn alternate(
+        &mut self, agents: &[AgentSim], pos: &[Vec3], alive: &[u8],
+        i: usize, excluded: &[u32],
+    ) -> Option<u32> {
+        let indexed = self.ensure_grid(pos, alive);
+        self.grid.nearest(indexed, pos, alive, i, |j| {
+            !excluded.contains(&(j as u32)) && WorldSim::agents_hostile(agents, i, j)
+        })
+    }
+
     pub(super) fn solve(&mut self, agents: &[AgentSim], pos: &[Vec3], alive: &[u8]) {
         if self.queries.is_empty() {
             return;

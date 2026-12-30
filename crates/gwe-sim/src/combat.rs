@@ -1921,16 +1921,37 @@ impl WorldSim {
         if let Some(metrics) = &mut self.combat.tactics_metrics {
             metrics.acquire_wait.extend(granted.iter().map(|&(since, _)| tick.saturating_sub(since)));
         }
+        // A wall in front of the nearest hostile must not hide an exposed
+        // neighbour indefinitely. Only spend unused search rays, never the
+        // fire reserve. Preserve the order of the primary requests.
+        let mut extra = 0;
         for (&(_, i), (t, hit)) in granted.iter().zip(hits) {
             let i = i as usize;
             if record_los(hit, counters) {
                 self.combat_acquire(i, t as usize, tick, counters);
-            } else {
-                self.agents[i].combat.los_candidate = None;
-                self.agents[i].combat.candidate_since_tick = 0;
+                continue;
+            }
+            self.agents[i].combat.los_candidate = None;
+            self.agents[i].combat.candidate_since_tick = 0;
+            let mut tried = [t; 4];
+            for index in 1..tried.len() {
+                if used + extra >= quota { break; }
+                let Some(next) = self.combat.search.alternate(
+                    &self.agents, &self.combat.pos, &self.combat.scan_alive, i, &tried[..index],
+                ) else { break };
+                let j = next as usize;
+                if self.combat_pos_dist(i, j) > self.combat.weapons[i].range { break; }
+                tried[index] = next;
+                extra += 1;
+                if record_los(combat_ray(&self.physics, self.combat.pos[i], self.combat.pos[j]), counters) {
+                    self.combat_acquire(i, j, tick, counters);
+                    break;
+                }
             }
         }
-        self.combat.los_budget = self.combat.los_budget.saturating_sub(used);
+        self.combat.los_requests_acquire += extra as u64;
+        self.combat.los_granted_acquire += extra as u64;
+        self.combat.los_budget = self.combat.los_budget.saturating_sub(used + extra);
         drop(acquire_zone);
         self.combat.acquire_reqs = acq;
         // Wave 18C: refresh the ALife snapshot behind `gwe.alife.*` for Lua.
