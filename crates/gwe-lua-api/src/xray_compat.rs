@@ -197,6 +197,7 @@ pub(crate) fn install(
     host.eval(&db_compat::prelude())?;
     host.eval(include_str!("campaign_enums.lua"))?;
     host.eval(include_str!("campaign_values.lua"))?;
+    host.eval(include_str!("campaign_data.lua"))?;
     host.eval(include_str!("campaign_ui.lua"))?;
     Ok(())
 }
@@ -475,12 +476,13 @@ function axr_main.callback_errors(name)
   end
   return callback_errors[name] or 0
 end
-function axr_main.make_callback(name, ...)
+local function dispatch_callbacks(strict_save, name, ...)
   local list = callbacks[name]
   if list == nil or #list == 0 then
     return 0
   end
-  local now = time_global()
+  -- Strict snapshots must serialize all listeners without native clock access.
+  local now
   local snapshot = {}
   for i = 1, #list do
     snapshot[i] = list[i]
@@ -492,13 +494,14 @@ function axr_main.make_callback(name, ...)
     -- that threw does not abort the loop (plan 54 X3).
     if not entry.removed then
       local run = true
-      if entry.throttle ~= nil and entry.throttle > 0 and entry.last ~= nil then
-        if (now - entry.last) < entry.throttle then
+      if entry.throttle ~= nil and entry.throttle > 0 and not strict_save then
+        now = now or time_global()
+        if entry.last ~= nil and (now - entry.last) < entry.throttle then
           run = false
         end
       end
       if run then
-        entry.last = now
+        if not strict_save then entry.last = now end
         local ok, err = pcall(entry.fn, ...)
         if ok then
           delivered = delivered + 1
@@ -509,6 +512,9 @@ function axr_main.make_callback(name, ...)
     end
   end
   return delivered
+end
+function axr_main.make_callback(name, ...)
+  return dispatch_callbacks(false, name, ...)
 end
 _G.axr_main = axr_main
 
@@ -524,6 +530,7 @@ if rawget(_G, "event_bus") == nil then
     callback_errors = axr_main.callback_errors,
     callback_count = axr_main.callback_count,
     emit = axr_main.make_callback,
+    _snapshot = function(state) return dispatch_callbacks(true, "save_state", state) end,
   }
   function bus.declare(name, schema)
     if type(name) ~= "string" or name == "" or type(schema) ~= "string" then return false end
