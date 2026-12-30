@@ -360,3 +360,67 @@ fn campaign_defense_real_manager() {
         )
         .unwrap();
 }
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn campaign_lastline_rebinds_without_reissuing() {
+    let mut sim = WorldSim::new(&SimConfig {
+        root: std::env::var("GWE_ROOT").unwrap(),
+        level: "factory".into(),
+        agents: 16,
+        hz: 60,
+        lua_module: Some("gwe_campaign".into()),
+        lua_tick_interval: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let api = &sim.lua().unwrap().api;
+    let initial = api.inventory().money();
+    api.eval(
+        r#"
+        gw_game_state.set("sector","vs_monster")
+        data_bus.set("test/volatile", true)
+        data_bus.set("test/state", {1, false}, true)
+        data_bus.set("test/state", {2, false})
+        local t = CGameTask()
+        t:set_id("gw_lastline_conquest")
+        t:set_priority(123)
+        assert(db.actor:give_task(t,0,true,0))
+        assert(not task_manager.get_task_manager().task_info[t:get_id()])
+    "#,
+    )
+    .unwrap();
+    for pass in 0..3 {
+        if pass != 0 {
+            let bytes = sim.save_snapshot().unwrap();
+            sim.load_snapshot(&bytes).unwrap();
+        }
+        sim.tick();
+        let lua = sim.lua().unwrap();
+        assert_eq!(lua.events_failed, 0);
+        let api = &lua.api;
+        api.eval(
+            r#"
+            assert(gw_game_state.sector_faction()=="monster")
+            local t = assert(db.actor:get_task("gw_lastline_conquest"))
+            assert(db.actor:is_active_task(t) and t:get_priority()==123)
+            local tasks = task_manager.get_task_manager().task_info
+            assert(tasks[t:get_id()].t == t)
+            local n = 0
+            for _, row in pairs(tasks) do if row.t == t then n=n+1 end end
+            assert(n==1)
+            local a=data_bus.get("test/state")
+            assert(a[1]==2 and a[2]==false)
+            a[1]=0
+            assert(data_bus.get("test/state")[1]==2)
+            assert(event_bus.callback_errors()==0)
+        "#,
+        )
+        .unwrap();
+        if pass > 0 {
+            api.eval("assert(not data_bus.has('test/volatile'))")
+                .unwrap();
+        }
+        assert_eq!(api.inventory().money(), initial);
+    }
+}

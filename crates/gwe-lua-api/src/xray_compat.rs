@@ -197,6 +197,7 @@ pub(crate) fn install(
     host.eval(&db_compat::prelude())?;
     host.eval(include_str!("campaign_enums.lua"))?;
     host.eval(include_str!("campaign_values.lua"))?;
+    host.eval(include_str!("campaign_data.lua"))?;
     host.eval(include_str!("campaign_ui.lua"))?;
     Ok(())
 }
@@ -480,7 +481,9 @@ function axr_main.make_callback(name, ...)
   if list == nil or #list == 0 then
     return 0
   end
-  local now = time_global()
+  -- Strict save/load hooks cannot call native clocks. Only throttled
+  -- listeners on gameplay events need the timestamp.
+  local now
   local snapshot = {}
   for i = 1, #list do
     snapshot[i] = list[i]
@@ -492,8 +495,9 @@ function axr_main.make_callback(name, ...)
     -- that threw does not abort the loop (plan 54 X3).
     if not entry.removed then
       local run = true
-      if entry.throttle ~= nil and entry.throttle > 0 and entry.last ~= nil then
-        if (now - entry.last) < entry.throttle then
+      if entry.throttle ~= nil and entry.throttle > 0 and name ~= "save_state" and name ~= "load_state" then
+        now = now or time_global()
+        if entry.last ~= nil and (now - entry.last) < entry.throttle then
           run = false
         end
       end
