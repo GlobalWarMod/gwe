@@ -273,6 +273,7 @@ pub struct HudApp {
     // ---- UI state --------------------------------------------------------
     inventory_open: bool,
     optic_visible: bool,
+    crosshair_offset: [f32; 2],
     selected: usize,
     rendered_bag: Vec<(String, Option<u64>)>,
     scroll: f32,
@@ -329,6 +330,7 @@ impl HudApp {
             last_visual_rev: 0,
             inventory_open: false,
             optic_visible: false,
+            crosshair_offset: [0.0; 2],
             selected: 0,
             rendered_bag: Vec::new(),
             scroll: 0.0,
@@ -639,6 +641,13 @@ impl HudApp {
         }
     }
 
+    pub(crate) fn set_crosshair_offset(&mut self, offset: [f32; 2]) {
+        if self.crosshair_offset != offset {
+            self.crosshair_offset = offset;
+            self.mark_dirty();
+        }
+    }
+
     fn hud_model(&self) -> HudModel {
         let snap = self.actor.snapshot();
         let hints = if self.inventory_open {
@@ -765,6 +774,14 @@ impl HudApp {
         let mut tree = UiTree::new(self.theme.clone());
         let root = tree.root();
         let hud_nodes = build_hud(&mut tree, root, &hud_model);
+        if self.crosshair_offset != [0.0; 2] {
+            let dp = gwe_ui::units::UiScale::from_viewport(self.viewport, self.user_scale).dp(1.0);
+            let [x, y] = self.crosshair_offset;
+            let anchor = Anchor::center().with_offset(x * self.viewport[0] / dp, y * self.viewport[1] / dp);
+            for &node in &hud_nodes.crosshair {
+                tree.node_mut(node).anchor = Some(anchor);
+            }
+        }
         self.build_net_badge(&mut tree, root);
         let inv_nodes = if self.inventory_open {
             Some(build_inventory(&mut tree, root, &inv_model))
