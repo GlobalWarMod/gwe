@@ -1794,6 +1794,17 @@ fn splitmix64(mut z: u64) -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn p115_residual_depth_counts_ticks_separately_from_pairs() {
+        let mut totals = ContactTotals::default();
+        for (pairs, depth) in [(0, 0.), (3, 0.005), (1, 0.05), (2, 0.051)] {
+            totals.add(&ContactReport {
+                residual_pairs: pairs, max_pen_after: depth, ..Default::default()
+            }, 0.);
+        }
+        assert_eq!((totals.residual_pairs, totals.residual_ticks, totals.deep_ticks), (6, 3, 1));
+    }
+
     fn agent(i: usize, id: u32, old: Vec3, proposed: Vec3) -> ContactAgent {
         ContactAgent {
             agent: i,

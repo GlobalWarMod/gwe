@@ -727,6 +727,9 @@ fn real_stance_reduces_horizontal_slip() {
     }
     eprintln!("stance drift: 40 -> {:.2} mm", error * 1000.);
     assert!(error < 0.04);
+    assert!(batch.solved_feet > 0 && batch.flat_samples > 0);
+    assert_eq!((batch.failed_feet, batch.invalid_feet), (0, 0));
+    assert!(batch.max_axis_error.sqrt() < 0.0001);
     let corrected = batch.skin(0, &skins[0])[foot];
     for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
         assert!(corrected.transform_vector3(axis)
