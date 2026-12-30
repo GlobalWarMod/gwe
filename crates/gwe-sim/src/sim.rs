@@ -8672,7 +8672,7 @@ mod combat;
 mod life;
 pub use life::{CivilianDuty, DogProfile, DogPose};
 /// Public combat diagnostics snapshot (see [`WorldSim::combat_summary`]).
-pub use combat::CombatSummary;
+pub use combat::{CombatSummary, MutantSupportMetrics};
 /// Shot/Bullet Manager simulation core: weapon fire/ammo/reload/bullets/hits/events.
 #[path = "shots/mod.rs"]
 mod shots;

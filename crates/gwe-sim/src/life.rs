@@ -177,6 +177,10 @@ pub(super) struct LifeState {
 }
 
 impl LifeState {
+    pub(super) fn is_dog(&self, slot: usize) -> bool {
+        self.dogs.contains_key(&slot)
+    }
+
     pub(super) fn controls_slot(&self, slot: usize) -> bool {
         self.dogs.contains_key(&slot) || self.civilians.contains_key(&slot)
     }
