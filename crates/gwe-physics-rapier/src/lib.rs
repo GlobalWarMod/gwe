@@ -1596,8 +1596,6 @@ impl ColliderCounts {
 struct ColliderUpdate {
     handle: ColliderHandle,
     position: Vector,
-    // Invalid bounds require the original, unfiltered Rapier batch.
-    escaped: Option<bool>,
 }
 
 // Each filter job owns a compact run. Reuse its capacity across ticks,
@@ -2012,7 +2010,7 @@ impl CrowdStep {
                 !tree.leaf_node(ch.collider.into_raw_parts().0)
                     .is_some_and(|node| node.contains_aabb(&bounds))
             });
-            Some(ColliderUpdate { handle: ch.collider, position: ch.position, escaped })
+            Some((ColliderUpdate { handle: ch.collider, position: ch.position }, escaped))
         };
         // Keep the edit/target boundary outside the hot loop. Each job
         // owns disjoint output slots, including the final partial block.
@@ -2024,11 +2022,12 @@ impl CrowdStep {
             block.escapes.clear();
             block.valid = true;
             for &id in ids {
-                if let Some(update) = change(id, target) {
-                    if update.escaped == Some(true) {
+                if let Some((update, escaped)) = change(id, target) {
+                    if escaped == Some(true) {
                         block.escapes.push(update.handle);
                     }
-                    block.valid &= update.escaped.is_some();
+                    // Invalid bounds require the original, unfiltered Rapier batch.
+                    block.valid &= escaped.is_some();
                     block.rows.push(update);
                 }
             }
@@ -2157,17 +2156,31 @@ impl CrowdStep {
             for block in staged.active() {
                 if padding == 0 {
                     modified.extend_from_slice(&block.escapes);
-                } else {
-                    for change in &block.rows {
-                        if change.escaped != Some(true) {
-                            if padding == 0 {
-                                continue;
-                            }
-                            padding -= 1;
+                    continue;
+                }
+                // Only one block can straddle the padding boundary. Keep
+                // the other pose rows compact and copy whole runs of handles.
+                let contained = block.rows.len() - block.escapes.len();
+                if padding >= contained {
+                    modified.extend(block.rows.iter().map(|row| row.handle));
+                    padding -= contained;
+                    continue;
+                }
+                // The escape list is an ordered subsequence of unique rows.
+                // Emit the required prefix, then just the remaining escapes.
+                let mut escapes = block.escapes.as_slice();
+                for row in &block.rows {
+                    modified.push(row.handle);
+                    if escapes.first() == Some(&row.handle) {
+                        escapes = &escapes[1..];
+                    } else {
+                        padding -= 1;
+                        if padding == 0 {
+                            break;
                         }
-                        modified.push(change.handle);
                     }
                 }
+                modified.extend_from_slice(escapes);
             }
         };
         if colliders.len() >= LARGE_CROWD_BODIES && count >= 4096 {
@@ -2187,23 +2200,23 @@ impl CrowdStep {
         {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
             const BLOCK: usize = 32;
-            for block in staged.active() {
-                for (i, rows) in block.rows.chunks(BLOCK).enumerate() {
-                    let start = (i + 1) * BLOCK;
-                    if let Some(next) = block.rows.get(start..) {
-                        for change in next.iter().take(BLOCK) {
-                            let co = &colliders[change.handle];
-                            // SAFETY: SSE is enabled. Both addresses point into
-                            // a live collider, and prefetch does not write to it.
-                            unsafe {
-                                _mm_prefetch(std::ptr::from_ref(co).cast(), _MM_HINT_T0);
-                                _mm_prefetch(std::ptr::from_ref(co.position()).cast(), _MM_HINT_T0);
-                            }
+            // Carry lookahead over partial and empty staging blocks.
+            // Sparse edits often leave fewer than BLOCK rows per input block.
+            let mut chunks = staged.active().iter().flat_map(|b| b.rows.chunks(BLOCK)).peekable();
+            while let Some(rows) = chunks.next() {
+                if let Some(&next) = chunks.peek() {
+                    for change in next {
+                        let co = &colliders[change.handle];
+                        // SAFETY: SSE is enabled. Both addresses point into
+                        // a live collider, and prefetch does not write to it.
+                        unsafe {
+                            _mm_prefetch(std::ptr::from_ref(co).cast(), _MM_HINT_T0);
+                            _mm_prefetch(std::ptr::from_ref(co.position()).cast(), _MM_HINT_T0);
                         }
                     }
-                    for change in rows.iter() {
-                        colliders[change.handle].set_translation(change.position);
-                    }
+                }
+                for change in rows.iter() {
+                    colliders[change.handle].set_translation(change.position);
                 }
             }
         }
