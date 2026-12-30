@@ -1,10 +1,11 @@
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::Arc,
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 
+use gwe_alife::{GameGraph, SpawnFile};
 use gwe_assets::{ltx::LtxDocument, AssetRoot};
 use gwe_lua_api::{QuestJournalEntry, SharedDialogs};
 use gwe_ui::{
@@ -45,12 +46,21 @@ struct MapLayer {
 struct LevelArea {
     bounds: [f32; 4],
     layer: Layer,
+    heading: f32,
+    local_bounds: Option<[f32; 4]>,
 }
 
 #[derive(Default)]
 struct MapCatalog {
     layers: BTreeMap<Layer, MapLayer>,
     levels: BTreeMap<String, LevelArea>,
+    targets: BTreeMap<String, TargetPoint>,
+}
+
+struct TargetPoint {
+    level: String,
+    layer: Layer,
+    uv: [f32; 2],
 }
 
 fn bounds(raw: &str) -> Option<[f32; 4]> {
@@ -68,16 +78,24 @@ fn bounds(raw: &str) -> Option<[f32; 4]> {
 }
 
 impl MapCatalog {
-    fn load(root: &Path) -> Self {
-        match AssetRoot::open(root)
-            .and_then(|root| LtxDocument::load(&root, "configs/game_maps_single.ltx"))
-        {
-            Ok(document) => Self::from_document(&document),
-            Err(error) => {
-                log::debug!("PDA map catalog unavailable: {error}");
-                Self::default()
-            }
+    fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let root = AssetRoot::open(path)?;
+        let document = LtxDocument::load(&root, "configs/game_maps_single.ltx")?;
+        let mut catalog = Self::from_document(&document);
+        for (name, area) in &mut catalog.levels {
+            let Ok(level) = LtxDocument::load(&root, &format!("levels/{name}/level.ltx")) else {
+                continue;
+            };
+            area.local_bounds = level
+                .section(name)
+                .and_then(|section| section.get("bound_rect"))
+                .or_else(|| level.section("level_map")?.get("bound_rect"))
+                .and_then(bounds);
         }
+        if let Err(error) = catalog.load_targets(&root) {
+            log::debug!("PDA quest target index unavailable: {error}");
+        }
+        Ok(catalog)
     }
 
     fn from_document(document: &LtxDocument) -> Self {
@@ -116,34 +134,95 @@ impl MapCatalog {
                     LevelArea {
                         bounds: bounds(section.get("global_rect")?)?,
                         layer,
+                        heading: section
+                            .get("pda_map_heading")
+                            .and_then(|heading| heading.parse::<f32>().ok())
+                            .unwrap_or(0.0),
+                        local_bounds: None,
                     },
                 ))
             })
             .collect();
-        Self { layers, levels }
+        Self {
+            layers,
+            levels,
+            targets: BTreeMap::new(),
+        }
     }
 
-    /// The current journal provides a level and a target ID. Draw a level
-    /// marker in the visible area without implying a local target coordinate.
-    fn marker(&self, entry: &QuestJournalEntry) -> Option<(Layer, [f32; 2])> {
-        entry
-            .target
-            .as_ref()
-            .filter(|target| target.as_str() != "-")?;
-        let area = self.levels.get(entry.level.as_deref()?)?;
-        let [left, top, right, bottom] = self.layers.get(&area.layer)?.bounds;
+    fn load_targets(&mut self, root: &AssetRoot) -> Result<(), Box<dyn std::error::Error>> {
+        let path = root.find("spawns/all.spawn")?;
+        let (graph, _) = GameGraph::load_from_spawn_file(&path)?;
+        let spawn = SpawnFile::load_all_spawn_file(&path)?;
+        let configs = LtxDocument::load(root, "configs/system.ltx").ok();
+        for object in &spawn.objects {
+            let Some(name) = object
+                .story_name
+                .as_deref()
+                .or_else(|| configs.as_ref()?.section(&object.section)?.get("story_id"))
+            else {
+                continue;
+            };
+            let Some(level) = object
+                .game_vertex
+                .and_then(|vertex| graph.vertex(vertex.into()))
+                .and_then(|vertex| graph.level(vertex.level_id))
+            else {
+                continue;
+            };
+            let [x, _, z] = object.position;
+            if let Some(point) = self.project(&level.name, [x, z]) {
+                self.targets
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert(point);
+            }
+        }
+        Ok(())
+    }
+
+    fn project(&self, level: &str, [x, z]: [f32; 2]) -> Option<TargetPoint> {
+        let area = self.levels.get(level)?;
+        let [min_x, min_z, max_x, max_z] = area.local_bounds?;
         let [x0, y0, x1, y1] = area.bounds;
-        let visible = Rect::new(x0, y0, x1 - x0, y1 - y0).intersect(&Rect::new(
-            left,
-            top,
-            right - left,
-            bottom - top,
-        ))?;
-        let [x, y] = visible.center();
-        Some((
-            area.layer,
-            [(x - left) / (right - left), (y - top) / (bottom - top)],
-        ))
+        let width = x1 - x0;
+        let height = y1 - y0;
+        let u = (x - min_x) / (max_x - min_x);
+        let v = (max_z - z) / (max_z - min_z);
+        let heading = area.heading;
+        let heading_near = |degrees: f32| (heading - degrees).abs() < 0.1;
+        // X-Ray CUILevelMap::ConvertRealToLocal swaps dimensions for quarter
+        // turns. The unrotated map uses a uniform zoom derived from its height.
+        let [dx, dy] = if heading_near(90.0) {
+            [v * height, (1.0 - u) * width]
+        } else if heading_near(-90.0) {
+            [(1.0 - v) * height, u * width]
+        } else if (heading.abs() - 180.0).abs() < 0.1 {
+            [(1.0 - u) * width, (1.0 - v) * height]
+        } else if heading_near(0.0) || heading_near(360.0) || heading_near(-360.0) {
+            [(x - min_x) * (height / (max_z - min_z)), v * height]
+        } else {
+            return None;
+        };
+        let [left, top, right, bottom] = self.layers.get(&area.layer)?.bounds;
+        let uv = [
+            (x0 + dx - left) / (right - left),
+            (y0 + dy - top) / (bottom - top),
+        ];
+        uv.iter()
+            .all(|coordinate| (0.0..=1.0).contains(coordinate))
+            .then(|| TargetPoint {
+                level: level.to_owned(),
+                layer: area.layer,
+                uv,
+            })
+    }
+
+    fn marker(&self, entry: &QuestJournalEntry) -> Option<&TargetPoint> {
+        let target = entry.target.as_deref()?;
+        if entry.stage != "active" || matches!(target, "-" | "nil" | "never") {
+            return None;
+        }
+        self.targets.get(&target.to_ascii_lowercase())
     }
 }
 
@@ -155,6 +234,7 @@ enum Hit {
 
 pub(crate) struct PdaApp {
     catalog: MapCatalog,
+    catalog_loading: Option<mpsc::Receiver<MapCatalog>>,
     dialogs: SharedDialogs,
     strings: Arc<StringTable>,
     entries: Vec<QuestJournalEntry>,
@@ -174,8 +254,22 @@ pub(crate) struct PdaApp {
 
 impl PdaApp {
     pub fn new(root: &Path, dialogs: SharedDialogs, strings: Arc<StringTable>) -> Self {
+        let (send, receive) = mpsc::channel();
+        let root = root.to_owned();
+        let catalog_loading = std::thread::Builder::new()
+            .name("pda-map-catalog".into())
+            .spawn(move || match MapCatalog::load(&root) {
+                Ok(catalog) => {
+                    let _ = send.send(catalog);
+                }
+                Err(error) => log::debug!("PDA map catalog unavailable: {error}"),
+            })
+            .map(|_| receive)
+            .map_err(|error| log::warn!("PDA map loader could not start: {error}"))
+            .ok();
         Self {
-            catalog: MapCatalog::load(root),
+            catalog: MapCatalog::default(),
+            catalog_loading,
             dialogs,
             strings,
             entries: Vec::new(),
@@ -215,12 +309,12 @@ impl PdaApp {
 
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.entries.len().saturating_sub(1));
-        if let Some((layer, _)) = self
+        if let Some(point) = self
             .entries
             .get(self.selected)
             .and_then(|entry| self.catalog.marker(entry))
         {
-            self.layer = layer;
+            self.layer = point.layer;
         }
         self.dirty = true;
     }
@@ -304,6 +398,17 @@ impl PdaApp {
                 self.dirty = false;
             }
             return;
+        }
+        if let Some(loader) = &self.catalog_loading {
+            match loader.try_recv() {
+                Ok(catalog) => {
+                    self.catalog = catalog;
+                    self.catalog_loading = None;
+                    self.select(self.selected);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.catalog_loading = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
         }
         let now = Instant::now();
         if self
@@ -482,9 +587,11 @@ impl PdaApp {
             if entry.ready { "ready" } else { &entry.stage }
         );
         let stage = self.localized(&stage_key, if entry.ready { "Ready" } else { &entry.stage });
-        let location = entry
-            .level
-            .as_deref()
+        let location = self
+            .catalog
+            .marker(entry)
+            .map(|point| point.level.as_str())
+            .or(entry.level.as_deref())
             .map(|level| self.localized(level, level));
         let mut summary = stage.to_owned();
         if let Some(location) = location {
@@ -536,10 +643,11 @@ impl PdaApp {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| Some((index, self.catalog.marker(entry)?)))
-            .filter(|(_, (layer, _))| *layer == self.layer);
+            .filter(|(_, point)| point.layer == self.layer);
         let mut selected = None;
         let mut drawn = std::collections::BTreeSet::new();
-        for (index, (_, point)) in markers {
+        for (index, target) in markers {
+            let point = target.uv;
             if index == self.selected {
                 selected = Some(point);
             } else if drawn.insert(point.map(f32::to_bits)) {
@@ -644,8 +752,8 @@ mod tests {
     }
 
     #[test]
-    fn quest_pin_uses_visible_level_bounds_and_layer() {
-        let catalog = MapCatalog::from_document(&LtxDocument::parse(
+    fn quest_pin_uses_target_level_and_quarter_turn() {
+        let mut catalog = MapCatalog::from_document(&LtxDocument::parse(
             r"
 [global_map]
 bound_rect = 0,0,100,200
@@ -656,36 +764,94 @@ outside =
 bunker =
 fake =
 [bunker]
-global_rect = -20,40,20,60
+global_rect = 10,40,50,60
 pda_map_layer = underground
+pda_map_heading = 90
 [outside]
 global_rect = 100,40,110,60
 [fake]
 global_rect = 10,20,10,20
 ",
         ));
+        catalog.levels.get_mut("bunker").unwrap().local_bounds = Some([0.0, 0.0, 4.0, 2.0]);
+        let point = catalog.project("bunker", [1.0, 0.5]).unwrap();
+        catalog.targets.insert("stash".into(), point);
         let mut entry = QuestJournalEntry {
             id: "quest".into(),
             stage: "active".into(),
             ready: false,
             deadline_ms: None,
             reward: 0,
-            level: Some("bunker".into()),
-            target: Some("stash".into()),
+            level: Some("surface_quest_giver".into()),
+            target: Some("STASH".into()),
             title: None,
             description: None,
             icon: None,
         };
-        assert_eq!(
-            catalog.marker(&entry),
-            Some((Layer::Underground, [0.1, 0.25]))
-        );
-        for level in ["outside", "fake", "unknown"] {
-            entry.level = Some(level.into());
-            assert!(catalog.marker(&entry).is_none());
-        }
-        entry.level = Some("bunker".into());
-        entry.target = None;
+        let marker = catalog.marker(&entry).unwrap();
+        assert_eq!(marker.level, "bunker");
+        assert_eq!(marker.layer, Layer::Underground);
+        assert_eq!(marker.uv, [0.25, 0.35]);
+        catalog.levels.get_mut("outside").unwrap().local_bounds = Some([0.0, 0.0, 1.0, 1.0]);
+        assert!(catalog.project("outside", [0.5, 0.5]).is_none());
+        assert!(catalog.project("bunker", [f32::NAN, 0.0]).is_none());
+        assert!(catalog.project("fake", [0.0, 0.0]).is_none());
+        entry.stage = "completed".into();
         assert!(catalog.marker(&entry).is_none());
+        entry.stage = "active".into();
+        entry.target = Some("unknown".into());
+        assert!(catalog.marker(&entry).is_none());
+    }
+
+    #[test]
+    fn real_quest_pin_tracks_target_branches_across_levels() {
+        let root = [
+            Path::new(r"D:\Games\GlobalWarRust"),
+            Path::new(r"C:\Games\stalker\GW\GlobalWar"),
+        ]
+        .into_iter()
+        .find(|root| root.join("gamedata/spawns/all.spawn").is_file());
+        let Some(root) = root else { return };
+        let catalog = MapCatalog::load(root).unwrap();
+        let api = gwe_lua_api::LuaApi::open(root, gwe_lua_api::LuaApiConfig::default()).unwrap();
+        api.eval(r#"assert(gwe.quests.accept_catalog("sar_monolith_destroy", "l12_stancia"))"#)
+            .unwrap();
+
+        let check = |level, layer, uv: [f32; 2]| {
+            let entries = api.dialogs().quest_journal(None);
+            let marker = catalog.marker(&entries[0]).unwrap();
+            assert_eq!(marker.level, level);
+            assert_eq!(marker.layer, layer);
+            assert!((marker.uv[0] - uv[0]).abs() < 0.00001, "{:?}", marker.uv);
+            assert!((marker.uv[1] - uv[1]).abs() < 0.00001, "{:?}", marker.uv);
+        };
+        check("l12u_sarcofag", Layer::Underground, [0.4103981, 0.0920061]);
+        api.eval(
+            r#"
+            gwe.dialogs.set_info("sar2_actor_in_monolith_room", true)
+            gwe.dialogs.set_info("sar2_monolith_end", true)
+        "#,
+        )
+        .unwrap();
+        assert!(catalog
+            .marker(&api.dialogs().quest_journal(None)[0])
+            .is_none());
+        api.eval(r#"gwe.dialogs.set_info("sar_monolith_off", true)"#)
+            .unwrap();
+        check("l13u_warlab", Layer::Underground, [0.2950746, 0.0095225]);
+        api.eval(
+            r#"
+            gwe.dialogs.set_info("warlab_deactivate_generators_done", true)
+            assert(gwe.quests.turn_in("sar_monolith_destroy"))
+        "#,
+        )
+        .unwrap();
+        assert!(catalog
+            .marker(&api.dialogs().quest_journal(None)[0])
+            .is_none());
+        eprintln!(
+            "Global War PDA: {} projected story targets",
+            catalog.targets.len()
+        );
     }
 }
