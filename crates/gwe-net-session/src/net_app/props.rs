@@ -516,6 +516,39 @@ mod tests {
     };
 
     #[test]
+    fn grenade_damage_is_confirmed_by_host_and_blocks_dead_player_actions() {
+        let root = map_root("grenade-peer-damage");
+        let map = session_map(&root.to_string_lossy(), &WorldMap::ready("map1"))
+            .unwrap()
+            .with_props();
+        let mut host = NetSession::host_map(0, 4, "Host", map.clone()).unwrap();
+        host.install_server_players(flat_session_players()).unwrap();
+        let mut client = NetSession::client_map(&loopback_addr(&host), "Client", map).unwrap();
+        assert!(pump(&mut host, &mut client, |h, c| h.joined_count() == 1 && c.is_connected()));
+        let peer = client.assigned_peer().unwrap();
+
+        let eye = host.prop_peer_aim(peer).unwrap().0;
+        host.damage_prop_players(|position| {
+            assert_eq!(position, eye);
+            25.
+        });
+        host.send_props(b"same props").unwrap();
+        assert!(pump(&mut host, &mut client, |_, c| c.props.health == Some(75.)));
+        assert_eq!(client.take_player_health(), Some(75.));
+
+        host.damage_prop_players(|_| 100.);
+        host.send_props(b"same props").unwrap();
+        assert!(pump(&mut host, &mut client, |_, c| c.props.health == Some(0.)));
+        assert_eq!(client.take_player_health(), Some(0.));
+        assert!(host.prop_peer_aim(peer).is_none());
+        let state = host.server_players().unwrap().state_of(peer).unwrap();
+        assert_eq!(state.flags & super::super::players::PLAYER_FLAG_ALIVE, 0);
+        client.send_grenade_throw().unwrap();
+        assert!(host.take_grenade_throw().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn grenade_pickup_requests_are_validated_and_confirmed_to_the_client() {
         let root = map_root("grenade-pickup");
         let map = session_map(&root.to_string_lossy(), &WorldMap::ready("map1"))
