@@ -47,6 +47,7 @@ fn installed_campaign_lifecycle() {
                 "axr_main",
                 "modules",
                 "task_manager",
+                "dialog_manager",
                 "bind_stalker",
             ];
             let loaded: Vec<_> = scripts
@@ -110,11 +111,13 @@ fn campaign_world() {
                 "modules",
                 "bind_stalker",
                 "task_manager",
+                "dialog_manager",
             ] {
                 assert!(api.script_namespace_loaded(name).unwrap(), "{name}");
             }
             api.eval(
                 r#"
+                assert(gwe_campaign.task_labels == "st_ordered_task_accept|st_ordered_task_next|st_ordered_task_query_finished|st_ordered_task_query_cancel")
                 first, updates = 0, 0
                 assert(event_bus.callback_errors() == 0)
                 assert(event_bus.callback_count("actor_on_first_update") >= 1)

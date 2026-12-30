@@ -1,6 +1,7 @@
 //! One-shot quests persisted alongside dialogue information flags.
 pub(super) mod dynamic;
 pub(super) mod live;
+pub(super) mod stash;
 pub(super) mod offer;
 use super::legacy_quests::{Definition, Outcome};
 use super::*;
@@ -27,7 +28,7 @@ const ACTIVE: &str = "active";
 
 #[derive(Default)]
 pub(super) struct QuestTimers {
-    now: Option<u128>,
+    pub(super) now: Option<u128>,
     pending: BTreeSet<(u128, String)>,
 }
 
@@ -94,7 +95,7 @@ impl SharedDialogs {
 
 fn records(facts: &BTreeSet<String>) -> impl Iterator<Item = &String> {
     facts
-        .range(PREFIX.to_owned()..)
+        .range::<str,_>((std::ops::Bound::Included(PREFIX),std::ops::Bound::Unbounded))
         .take_while(|v| v.starts_with(PREFIX))
 }
 
@@ -244,6 +245,13 @@ pub(super) fn quest_finish(
         return Ok(ScriptValue::Bool(false));
     }
     let pay = matches!(args.get(1), Some(ScriptValue::Bool(true)));
+    if matches!(kind, "gw_fetch" | "gw_bounty") {
+        if pay {return Ok(ScriptValue::Bool(false));}
+        let now = inner.quest_timers.now;
+        let secs=catalog(&mut inner).get(id,"repeat_timeout").and_then(|v|v.parse::<u64>().ok()).unwrap_or(86400);
+        live::finish(&mut inner.facts, &record, "cancelled", now.map(|v|v.saturating_add(u128::from(secs)*1000)));
+        return Ok(ScriptValue::Bool(true));
+    }
     let definition = if kind == "catalog" {
         catalog(&mut inner);
         let Some(definition) = inner.quest_definitions.get(id).cloned() else {
@@ -328,6 +336,7 @@ impl SharedDialogs {
                     && (deadline.is_none() || inner.quest_timers.now.is_some())
                     && match kind {
                         "info" => inner.infos.contains(condition),
+                        "gw_bounty" => condition.ends_with(":done"),
                         "gw_fetch" => live::requirement(condition)
                             .is_some_and(|(section, count)| inner.inventory.count(section) >= count),
                         "item" => inner.inventory.count(condition) > 0,
@@ -344,7 +353,7 @@ impl SharedDialogs {
                     .get(id)
                     .filter(|_| kind == "catalog");
                 let project = |name| definition?.project(name, &inner.infos, &inner.inventory);
-                let target = if kind == "catalog"
+                let target = if kind=="gw_bounty" && !ready { Some(condition) } else if kind == "catalog"
                     && (condition == "auto_target"
                         || (condition == "-"
                             && section.and_then(|section| section.get("target")) == Some(target)))
@@ -368,7 +377,7 @@ impl SharedDialogs {
                     id: id.into(),
                     stage: stage.into(),
                     ready,
-                    deadline_ms: deadline,
+                    deadline_ms: deadline.filter(|_|active),
                     reward: reward.parse().ok()?,
                     level: active.then(|| level.into()),
                     target: target.filter(|_| active).map(str::to_owned),

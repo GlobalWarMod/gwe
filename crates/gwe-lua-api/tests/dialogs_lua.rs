@@ -1297,3 +1297,172 @@ fn live_delivery_follows_the_original_giver_and_rejects_recycled_slots() {
         assert_eq!(d.live_delivery().unwrap().0,id);
     }
 }
+
+#[test]
+#[ignore = "requires installed GW campaign and dynamic dialogue XML"]
+fn gw_orders_observe_death_cooldown_and_bounty_identity() {
+    let root = std::env::var("GWE_ROOT").unwrap();
+    let inv = SharedInventory::empty();
+    let d = SharedDialogs::from_root(&root, inv.clone());
+    let giver = Some(("factory", 42, 3));
+    let targets = [("bandit", 90, 2)];
+    d.advance_quest_clock(Some(5000));
+    d.bind_campaign_giver(giver, "stalker", &targets);
+    d.open("gwe_dynamic").unwrap();
+    d.select(0).unwrap();
+    let current = d.open("gwe_dynamic").unwrap();
+    d.observe_quest_actors("labx8", |_| Some((3, false)));
+    d.observe_quest_actors("factory", |_| None);
+    assert_eq!(d.quest_journal(None)[0].stage, "active");
+    d.observe_quest_actors("factory", |_| Some((3, false)));
+    assert_eq!(d.quest_journal(None)[0].stage, "failed");
+    assert!(d.select_presented(1, current.revision).is_err());
+    let mut w = gwe_save::Writer::new();
+    d.encode_state(&mut w);
+    let bytes = w.into_vec();
+    let d = SharedDialogs::from_root(&root, inv.clone());
+    d.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+    let new_giver = Some(("factory", 42, 4));
+    let find = |id: &str| {
+        d.bind_campaign_giver(new_giver, "stalker", &targets);
+        d.open("gwe_dynamic").unwrap();
+        for _ in 0..16 {
+            if d.live_delivery().unwrap().0 == id {
+                return true;
+            }
+            if d.select(3).is_err() {
+                break;
+            }
+        }
+        false
+    };
+    d.advance_quest_clock(Some(5000 + 86_400_000 - 1));
+    assert!(!find("simulation_task_1") || !d.current().unwrap().replies[0].available);
+    d.advance_quest_clock(Some(5000 + 86_400_000));
+    assert!(find("simulation_task_1"));
+    d.select(0).unwrap();
+    d.open("gwe_dynamic").unwrap();
+    d.select(4).unwrap();
+    assert_eq!(d.quest_journal(None)[0].stage, "cancelled");
+    assert!(find("simulation_task_11"));
+    d.select(0).unwrap();
+    d.observe_quest_actors("factory", |id| {
+        if id == 90 {
+            Some((3, false))
+        } else {
+            Some((4, true))
+        }
+    });
+    assert_eq!(inv.money(), 0);
+    assert_eq!(
+        d.quest_journal(None)
+            .iter()
+            .find(|q| q.id == "simulation_task_11")
+            .unwrap()
+            .stage,
+        "failed"
+    );
+    assert!(find("simulation_task_12"));
+    d.select(0).unwrap();
+    d.observe_quest_actors("factory", |id| {
+        if id == 90 {
+            Some((2, false))
+        } else {
+            Some((4, true))
+        }
+    });
+    assert!(find("simulation_task_12"));
+    d.select(1).unwrap();
+    assert_eq!(inv.count("wpn_sig550"), 1);
+    assert_eq!(inv.count("vodka"), 1);
+    assert!(d.select(1).is_err());
+}
+
+#[test]
+#[ignore = "requires installed GW campaign and dynamic dialogue XML"]
+fn gw_orders_all_simulation_templates_and_saved_stash() {
+    let root = std::env::var("GWE_ROOT").unwrap();
+    let inv = SharedInventory::empty();
+    let mut d = SharedDialogs::from_root(&root, inv.clone());
+    let mut time = 1000u128;
+    let mut collected = 0;
+    for (number, community) in [
+        (1, "stalker"),
+        (2, "freedom"),
+        (3, "stalker"),
+        (4, "stalker"),
+        (5, "stalker"),
+        (6, "dolg"),
+        (11, "stalker"),
+        (12, "stalker"),
+        (13, "bandit"),
+        (14, "army"),
+        (15, "army"),
+        (16, "bandit"),
+        (17, "army"),
+        (18, "killer"),
+    ] {
+        let task = format!("simulation_task_{number}");
+        let giver = Some(("factory", 42, 3));
+        let targets = [("bandit", 91, 2), ("stalker", 92, 1)];
+        d.advance_quest_clock(Some(time));
+        d.bind_campaign_giver(giver, community, &targets);
+        d.open("gwe_dynamic").unwrap();
+        for _ in 0..12 {
+            if d.live_delivery().unwrap().0 == task {
+                break;
+            }
+            d.select(3).unwrap_or_else(|e| panic!("{task}: {e}"));
+        }
+        let (id, item, count, reward, _) = d.live_delivery().unwrap();
+        assert_eq!(id, task);
+        let money = inv.money();
+        d.select(0).unwrap();
+        if item.starts_with("npc:") {
+            d.observe_quest_actors("factory", |id| match id {
+                91 => Some((2, false)),
+                92 => Some((1, false)),
+                _ => Some((3, true)),
+            });
+        } else {
+            inv.add(&item, count);
+        }
+        let mut writer = gwe_save::Writer::new();
+        d.encode_state(&mut writer);
+        d = SharedDialogs::from_root(&root, inv.clone());
+        d.decode_state(&mut gwe_save::Reader::new(&writer.into_vec()))
+            .unwrap();
+        d.advance_quest_clock(Some(time));
+        d.bind_campaign_giver(giver, community, &targets);
+        assert!(
+            d.open("gwe_dynamic").unwrap().replies[1].available,
+            "{task}"
+        );
+        let prizes = d.live_prizes();
+        let before = inv.count("ammo_5.56x45_ap");
+        d.select(1).unwrap();
+        if number == 1 {
+            assert_eq!(inv.count("ammo_5.56x45_ap"), before + 2);
+        }
+        assert!(reward > 0 || !prizes.is_empty(), "{task}");
+        assert_eq!(inv.money(), money + i64::from(reward));
+        assert!(d
+            .quest_journal(None)
+            .iter()
+            .any(|q| q.id == task && q.stage == "completed"));
+        let mut writer = gwe_save::Writer::new();
+        d.encode_state(&mut writer);
+        d.decode_state(&mut gwe_save::Reader::new(&writer.into_vec()))
+            .unwrap();
+        d.advance_quest_clock(Some(time));
+        d.bind_campaign_giver(giver, community, &targets);
+        if d.open("gwe_dynamic").unwrap().replies[5].available {
+            d.select(5).unwrap();
+            assert!(!d.open("gwe_dynamic").unwrap().replies[5].available);
+            collected += 1;
+        }
+        time += 1903;
+    }
+    assert!(collected > 0);
+    println!("GW templates=14 caches={collected}");
+}
