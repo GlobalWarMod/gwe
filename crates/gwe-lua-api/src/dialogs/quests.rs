@@ -13,12 +13,11 @@ fn key(args: &[ScriptValue], i: usize) -> ScriptResult<&str> {
     Ok(v)
 }
 
-fn lookup<'a>(facts: &'a BTreeSet<String>, id: &str) -> Option<&'a String> {
+fn matching_records<'a>(facts: &'a BTreeSet<String>, id: &str) -> impl Iterator<Item = &'a String> {
     let k = format!("{PREFIX}{id}|");
     facts
         .range(k.clone()..)
-        .next()
-        .filter(|v| v.starts_with(&k))
+        .take_while(move |v| v.starts_with(&k))
 }
 
 const ACTIVE: &str = "active";
@@ -62,7 +61,7 @@ impl SharedDialogs {
             let Some(([id, ACTIVE, _, _, kind, _, _], _)) = fields(&record) else {
                 continue;
             };
-            if !inner.facts.contains(&record) {
+            if !inner.facts.contains(&record) || matching_records(&inner.facts, id).nth(1).is_some() {
                 continue;
             }
             if kind == "catalog" {
@@ -122,7 +121,9 @@ fn accept(
     duration: Option<u128>,
     definition: Option<&Definition>,
 ) -> bool {
-    if lookup(&inner.facts, id).is_some() || inner.facts.len() >= MAX_SAVE_DIALOG_LIST {
+    if matching_records(&inner.facts, id).next().is_some()
+        || inner.facts.len() >= MAX_SAVE_DIALOG_LIST
+    {
         return false;
     }
     let deadline = if let Some(duration) = duration {
@@ -206,16 +207,20 @@ pub(super) fn quest_finish(
     let id_arg = key(args, 0)?;
     let mut inner = shared.lock();
     let canonical = id_arg.to_ascii_lowercase();
-    let Some(record) = lookup(&inner.facts, id_arg)
-        .or_else(|| {
-            lookup(&inner.facts, &canonical).filter(|record| {
-                fields(record).is_some_and(|([_, _, _, _, kind, _, _], _)| kind == "catalog")
-            })
-        })
-        .cloned()
-    else {
+    let mut matches = matching_records(&inner.facts, id_arg);
+    let mut record = matches.next();
+    if record.is_none() && canonical != id_arg {
+        matches = matching_records(&inner.facts, &canonical);
+        record = matches.next().filter(|record| {
+            fields(record).is_some_and(|([_, _, _, _, kind, _, _], _)| kind == "catalog")
+        });
+    }
+    // A save can contain both an active and a terminal record for the same ID.
+    // Refuse to apply effects when we cannot identify a single current stage.
+    let Some(record) = record.filter(|_| matches.next().is_none()).cloned() else {
         return Ok(ScriptValue::Bool(false));
     };
+    drop(matches);
     let Some(([id, ACTIVE, _, _, kind, condition, reward], deadline)) = fields(&record) else {
         return Ok(ScriptValue::Bool(false));
     };
@@ -311,6 +316,7 @@ impl SharedDialogs {
                     return None;
                 }
                 let ready = active
+                    && matching_records(&inner.facts, id).nth(1).is_none()
                     && (deadline.is_none() || inner.quest_timers.now.is_some())
                     && match kind {
                         "info" => inner.infos.contains(condition),
@@ -561,5 +567,86 @@ impl SharedDialogs {
         let mut fields = rows.next()?.strip_prefix(&prefix)?.split('|');
         let result = (fields.next()?.to_owned(), fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
         (fields.next().is_none() && !rows.next().is_some_and(|s| s.starts_with(&prefix))).then_some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn_in(shared: &SharedDialogs, id: &str) -> bool {
+        matches!(
+            quest_finish(shared, &[ScriptValue::Str(id.into()), ScriptValue::Bool(true)])
+                .unwrap(),
+            ScriptValue::Bool(true)
+        )
+    }
+
+    #[test]
+    fn refused_quest_reward_preserves_item_and_allows_one_retry() {
+        let shared = SharedDialogs::empty();
+        let args = ["delivery", "factory", "trader", "item", "bread"];
+        let args: Vec<_> = args
+            .into_iter()
+            .map(|arg| ScriptValue::Str(arg.into()))
+            .chain([ScriptValue::Int(5)])
+            .collect();
+        assert!(matches!(
+            quest_accept(&shared, &args).unwrap(),
+            ScriptValue::Bool(true)
+        ));
+        let inventory = shared.lock().inventory.clone();
+        inventory.add("bread", 2);
+        inventory.set_money(i64::MAX);
+        let revision = inventory.revision();
+
+        assert!(!turn_in(&shared, "delivery"));
+        assert_eq!(inventory.count("bread"), 2);
+        assert_eq!(inventory.money(), i64::MAX);
+        assert_eq!(inventory.revision(), revision);
+        assert_eq!(shared.quest_journal(None)[0].stage, "active");
+
+        inventory.set_money(10);
+        assert!(turn_in(&shared, "delivery"));
+        assert!(!turn_in(&shared, "delivery"));
+        assert_eq!(inventory.count("bread"), 1);
+        assert_eq!(inventory.money(), 15);
+    }
+
+    #[test]
+    fn conflicting_saved_quest_stages_cannot_pay_or_expire() {
+        let shared = SharedDialogs::empty();
+        let document = LtxDocument::parse(
+            "[delivery]\ntarget = trader\ncondlist_0 = complete\nreward_money = 5\non_fail = %+expired%\n",
+        );
+        let definition = Definition::parse(document.section("delivery").unwrap()).unwrap();
+        {
+            let mut inner = shared.lock();
+            inner.quest_catalog = Some(document);
+            inner.quest_definitions.insert("delivery".into(), definition);
+        }
+        let mut save = gwe_save::Writer::new();
+        save.bool(false);
+        save.u32(0); // Events
+        save.u32(0); // Info flags
+        save.u32(2); // Facts
+        save.str("@gwe/quest/1/delivery|active|factory|trader|catalog|custom_target|0|100");
+        save.str("@gwe/quest/1/delivery|completed|factory|trader|catalog|custom_target|0");
+        save.i32(0); // Relation
+        save.bool(false); // Faction
+        shared
+            .decode_state(&mut gwe_save::Reader::new(&save.into_vec()))
+            .unwrap();
+
+        shared.advance_quest_clock(Some(99));
+        let journal = shared.quest_journal(None);
+        assert_eq!(journal.len(), 2);
+        assert!(journal.iter().all(|quest| !quest.ready));
+        assert!(!turn_in(&shared, "delivery"));
+        assert!(!turn_in(&shared, "DELIVERY"));
+        shared.advance_quest_clock(Some(100));
+        let inner = shared.lock();
+        assert_eq!(inner.inventory.money(), 0);
+        assert!(!inner.infos.contains("expired"));
     }
 }
