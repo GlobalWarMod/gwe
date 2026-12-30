@@ -180,6 +180,7 @@ impl NetSession {
             .checked_add(1)
             .ok_or("travel counter overflow")?;
         let peers = self.joined_peers();
+        self.props.clear_pending();
         self.travel.pending = Some(Pending {
             start: Instant::now(),
             level: level.into(),
@@ -424,6 +425,7 @@ impl NetSession {
         self.world_ms = None;
         self.wave22c.pending_intents.clear();
         self.wave22c.pending_game_events.clear();
+        self.props = super::props::PropStream::default();
         self.wave22c.authority.configure_items(&[], |_| Vec::new());
         Ok(())
     }
@@ -502,6 +504,7 @@ impl NetSession {
                 }
                 self.travel.ticket = ticket;
                 self.travel.serial = seq;
+                self.props.clear_pending();
                 self.travel.pending = Some(Pending {
                     start: Instant::now(),
                     level: level.into(),

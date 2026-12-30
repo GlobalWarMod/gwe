@@ -406,6 +406,10 @@ impl ServerPlayers {
         &self.world
     }
 
+    pub(super) fn world_mut(&mut self) -> &mut RapierPhysicsWorld {
+        &mut self.world
+    }
+
     /// Adds a connected client peer: spawns its `PlayerSystem` in the shared level world at the
     /// level focus and registers the initial state (`acked_seq = 0`).
     pub fn add_peer(&mut self, peer: PeerId) -> Result<(), String> {
