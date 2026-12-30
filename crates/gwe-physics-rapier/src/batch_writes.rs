@@ -283,6 +283,55 @@ fn large_reordered_batches_preserve_state_across_removal_teleport_and_step() {
 }
 
 #[test]
+fn spawn_cache_is_live_after_terrain_step_and_rechecks_inputs() {
+    const DT: f32 = 1. / 60.;
+    let make = || {
+        let mut world = RapierPhysicsWorld::new();
+        world.guard_npc_walks(true);
+        world.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(12., 0.5, 12.))
+                .at(Vec3::new(0., 7.5, 0.)),
+        ).unwrap();
+        world.step(DT);
+        let ids = [0., 3., 6.].map(|x| {
+            let mut desc = CharacterControllerDesc::human(Vec3::new(x, 8.92, 0.));
+            desc.mode = ControllerMode::Fast;
+            world.create_character(&desc).unwrap()
+        });
+        (world, ids)
+    };
+    let (mut warm, ids) = make();
+    let (mut cold, _) = make();
+    warm.warm_spawn_moves(&ids, DT);
+    let id = ids[0];
+    let row = warm.batch_computed[0].as_ref().unwrap();
+    let entry = warm.character(id).unwrap();
+    assert!(row.cached_result(id, DT, entry, Vector::ZERO).is_some());
+    assert!(row.cached_result(id, DT, entry, Vector::X).is_none());
+    assert!(row.cached_result(id, DT * 0.5, entry, Vector::ZERO).is_none());
+    assert!(row.cached_result(ids[1], DT, entry, Vector::ZERO).is_none());
+    let mut req = ids.map(|id| CharacterMoveRequest::new(id, Vec3::ZERO));
+    req[1].desired_velocity = Vec3::Z;
+    for world in [&mut warm, &mut cold] {
+        world.translate_character(ids[2], Vec3::new(7., 8.92, 0.)).unwrap();
+    }
+    for _ in 0..2 {
+        let a = warm.move_characters_batch(&req, DT).unwrap();
+        let b = cold.move_characters_batch(&req, DT).unwrap();
+        for (lhs, rhs) in a.iter().zip(&b) {
+            assert_eq!(lhs.position, rhs.position);
+            assert_eq!(lhs.velocity, rhs.velocity);
+            assert_eq!(lhs.grounded, rhs.grounded);
+            assert_eq!(lhs.collision_count, rhs.collision_count);
+        }
+        warm.step(DT);
+        cold.step(DT);
+    }
+    warm.warm_spawn_moves(&[], DT);
+    assert_eq!(warm.batch_computed.len(), ids.len());
+}
+
+#[test]
 fn resting_batch_rechecks_state_and_static_scene() {
     const DT: f32 = 1.0 / 60.0;
     let mut world = RapierPhysicsWorld::new();
