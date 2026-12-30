@@ -251,6 +251,7 @@ pub fn state_from_player_opt(
 struct ServerPeer {
     system: PlayerSystem,
     collision_active: bool,
+    dead: bool,
     queue: VecDeque<InputCommand>,
     /// Server tick each queued command was accepted at (plan 66 I2 command age).
     queue_ticks: VecDeque<u64>,
@@ -453,6 +454,7 @@ impl ServerPlayers {
             ServerPeer {
                 system,
                 collision_active: true,
+                dead: false,
                 queue: VecDeque::new(),
                 queue_ticks: VecDeque::new(),
                 last_accepted_seq: None,
@@ -546,7 +548,7 @@ impl ServerPlayers {
         let Some(peer_state) = self.peers.get_mut(&peer) else {
             return 0;
         };
-        if peer_state.last_state.flags & PLAYER_FLAG_ALIVE == 0 {
+        if peer_state.dead {
             return 0;
         }
         let accepted_tick = self.tick;
@@ -598,7 +600,8 @@ impl ServerPlayers {
 
     pub(super) fn set_peer_dead(&mut self, peer: PeerId) {
         if let Some(entry) = self.peers.get_mut(&peer) {
-            if entry.last_state.flags & PLAYER_FLAG_ALIVE != 0 {
+            if !entry.dead {
+                entry.dead = true;
                 entry.last_state.flags &= !PLAYER_FLAG_ALIVE;
                 let _ = clear_control(entry);
                 self.world.publish_character_collision(entry.system.character, false);
@@ -609,7 +612,7 @@ impl ServerPlayers {
 
     pub(super) fn set_peer_collision(&mut self, peer: PeerId, active: bool) {
         if let Some(entry) = self.peers.get_mut(&peer) {
-            let active = active && entry.last_state.flags & PLAYER_FLAG_ALIVE != 0;
+            let active = active && !entry.dead;
             entry.collision_active = active;
             self.world.publish_character_collision(entry.system.character, active);
         }
@@ -645,7 +648,7 @@ impl ServerPlayers {
         let prepare = gwe_profiler::zone!("net/players/prepare");
         requests.clear();
         for (&peer, state) in peers.iter_mut() {
-            if state.last_state.flags & PLAYER_FLAG_ALIVE == 0 {
+            if state.dead {
                 continue;
             }
             let Some((input, seq)) = next_peer_input(state, self.tick, config, stats) else {
@@ -880,6 +883,7 @@ impl ServerPlayers {
             let mut entry = ServerPeer {
                 system,
                 collision_active: false,
+                dead: false,
                 queue: VecDeque::new(),
                 queue_ticks: VecDeque::new(),
                 last_accepted_seq: saved_peer.last_accepted_seq,
