@@ -3287,6 +3287,13 @@ impl WorldSim {
             ));
         }
         d.life.validate(n, d.sim.tick, d.sim.hz, |slot| d.sim.agents[slot].generation)?;
+        for (slot, agent) in d.sim.agents.iter().enumerate() {
+            let active = agent.order.active && agent.order.source == OrderSource::Life;
+            let pending = agent.pending_order.is_some_and(|o| o.source == OrderSource::Life);
+            if (active || pending) && !d.life.has_owner(slot) {
+                return Err(format!("Life order without a resident at slot {slot}"));
+            }
+        }
         if d.sim.hz != self.hz {
             return Err(format!(
                 "snapshot tick rate mismatch inside Sim section: {} Hz vs world {} Hz",

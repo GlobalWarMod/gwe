@@ -195,6 +195,10 @@ impl LifeState {
         serde_json::from_slice(&bytes[1..]).map_err(|e| format!("Life section: {e}"))
     }
 
+    pub(super) fn has_owner(&self, slot: usize) -> bool {
+        self.civilians.contains_key(&slot) || self.dogs.contains_key(&slot)
+    }
+
     pub(super) fn validate(
         &self,
         n: usize,
@@ -794,6 +798,39 @@ mod tests {
         }
         assert_eq!(sim.agent_hp(1), 100.0);
         assert_eq!(sim.agent_hp(2), 100.0);
+    }
+
+    #[test]
+    fn patrol_advances_at_its_waypoint_and_switches_to_camp_at_night() {
+        let room = Room::new("patrol");
+        let mut sim = room.world(1);
+        sim.configure_campaign_clock(22 * 3_600_000 - 1000, 1)
+            .unwrap();
+        relocate(&mut sim, 0, [0.0, 0.92, 0.0]);
+        sim.life.routes.insert(
+            "sentry".into(),
+            vec![
+                Waypoint {
+                    p: [0.0, 0.0, 0.0],
+                    next: Some(1),
+                },
+                Waypoint {
+                    p: [5.0, 0.0, 0.0],
+                    next: Some(0),
+                },
+            ],
+        );
+        sim.add_camp_place([0.0, 0.92, 0.0]).unwrap();
+        sim.assign_civilian(0, Some("sentry")).unwrap();
+        sim.tick();
+        assert_eq!(sim.life.civilians[&0].1.cursor, 1);
+        assert_eq!(sim.agent_goal(0).unwrap().x, 5.0);
+        for _ in 0..70 {
+            sim.tick();
+        }
+        assert_eq!(sim.life.civilians[&0].1.cursor, 1);
+        assert_eq!(sim.life.civilians[&0].1.place, Some(0));
+        assert_eq!(sim.agent_goal(0).unwrap().x, 0.0);
     }
 
     #[test]
