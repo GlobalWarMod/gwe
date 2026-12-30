@@ -7569,9 +7569,9 @@ fn run_windowed(
                             let store = save_store_for_handler.borrow();
                             match (store.level(), st.player.as_ref(), st.ui_lua.as_ref(), st.net.as_mut()) {
                                 (Some(level), Some(player), Some(ui), Some(net)) => {
-                                    let eye = player.controller.eye().to_array();
+                                    let feet = player.controller.player.position.to_array();
                                     ui.lua_dialogs().pending_stashes(level).iter().any(|(_, p)| {
-                                        (0..3).map(|i| (p[i]-eye[i]).powi(2)).sum::<f32>() <= 4.84
+                                        (0..3).map(|i| (p[i] - feet[i]).powi(2)).sum::<f32>() <= 4.84
                                     }) && net.request_order(11)
                                 }
                                 _ => false,
