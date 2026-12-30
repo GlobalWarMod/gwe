@@ -1,11 +1,13 @@
 """Sample GWE thread states from a separate process on 64-bit Windows.
 
 python tools/mt_scheduler.py samples.csv path/to/gwe.exe [arguments...]
+python tools/mt_scheduler.py --summary samples.csv run.log
 Set GWE_MT_PHASE_TICKS=60 and use --profile metrics to correlate the slow
 tick log. Ready means runnable at the sampling instant. A sample is not a
 context switch event or a measurement of how long a thread was preempted.
 """
 
+from collections import Counter
 import csv
 import ctypes as ct
 import struct
@@ -105,7 +107,45 @@ class Sampler:
             time.sleep(0.005)
 
 
+def correlate(samples, log, output):
+    """Report only observations fully enclosed by each slow tick."""
+    observations = {}
+    for row in csv.DictReader(samples):
+        observations.setdefault(row["name"], []).append(
+            (int(row["start_ns"]), int(row["end_ns"]), int(row["state"]))
+        )
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(("tick", "sim_ms", "coordinator", "running", "ready", "waiting", "other",
+                     "owner_ready", "owner_waiting"))
+    for line in log:
+        if not line.startswith("sim slow: "):
+            continue
+        fields = dict(item.split("=", 1) for item in line.split() if "=" in item)
+        name = fields.get("coordinator")
+        if not name or not fields.get("end_unix_ns"):
+            continue
+        end = int(fields["end_unix_ns"])
+        start = end - round(float(fields["sim_ms"]) * 1e6)
+
+        def states(label):
+            return Counter(state for a, b, state in observations.get(label, ())
+                           if start <= a <= b <= end)
+
+        # Windows KTHREAD_STATE. Preserve standby, deferred-ready and other
+        # states separately from Ready rather than inferring a wait cause.
+        worker = states(name)
+        owner = states("gwe-sim-owner")
+        other = sum(worker.values()) - worker[1] - worker[2] - worker[5]
+        writer.writerow((fields["tick"], fields["sim_ms"], name, worker[2], worker[1],
+                         worker[5], other, owner[1], owner[5]))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--summary":
+        with open(sys.argv[2], encoding="utf-8", newline="") as samples:
+            with open(sys.argv[3], encoding="utf-8", errors="replace") as log:
+                correlate(samples, log, sys.stdout)
+        sys.exit(0)
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     sampler = Sampler()

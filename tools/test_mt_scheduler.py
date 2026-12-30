@@ -1,9 +1,10 @@
 """Validate the Windows x64 process record parser without querying the OS."""
 
+import io
 import struct
 import unittest
 
-from mt_scheduler import threads
+from mt_scheduler import correlate, threads
 
 
 def process(pid, states):
@@ -22,6 +23,21 @@ class SchedulerTests(unittest.TestCase):
         data = other + process(234, [1, 2, 5])
         self.assertEqual(list(threads(data, 234)), [(40, 1), (41, 2), (42, 5)])
         self.assertEqual(list(threads(data, 42)), [])
+
+    def test_only_complete_observations_of_the_named_worker(self):
+        samples = io.StringIO(
+            "start_ns,end_ns,tid,name,state\n"
+            "99,110,1,gwe-rayon-1,2\n"
+            "100,120,1,gwe-rayon-1,1\n"
+            "105,130,2,gwe-rayon-2,2\n"
+            "110,130,3,gwe-sim-owner,5\n"
+            "125,150,1,gwe-rayon-1,3\n"
+            "180,201,1,gwe-rayon-1,2\n"
+        )
+        log = ["sim slow: tick=7 sim_ms=0.0001 coordinator=gwe-rayon-1 end_unix_ns=200"]
+        result = io.StringIO()
+        correlate(samples, log, result)
+        self.assertEqual(result.getvalue().splitlines()[-1], "7,0.0001,gwe-rayon-1,0,1,0,1,0,1")
 
     def test_malformed_record(self):
         valid = process(12, [1])
