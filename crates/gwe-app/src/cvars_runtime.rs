@@ -903,6 +903,7 @@ mod tests {
     #[test]
     fn climate_changes_refresh_the_live_weather_settings() {
         let registry = cvars_app::new_registry();
+        cvars_app::lock(&registry).set("g_swim_npc", "1").unwrap();
         let mut runtime = RuntimeCvars::new(&registry);
         for (name, value) in [
             ("r_snow_mesh", "2"),
@@ -914,9 +915,9 @@ mod tests {
             ("g_ice_support", "1"),
             ("g_ice_min_cm", "8"),
             ("g_ice_load_kg", "120"),
-            ("g_ice_npc_exit", "0"),
             ("g_ice_npc_exit_time", "1.5"),
             ("g_ice_npc_exit_reach", "2"),
+            ("g_ice_npc_exit", "0"),
             ("g_water_current_x", "1"),
             ("g_water_current_z", "-1"),
             ("g_ice_break_radius", "0.8"),
