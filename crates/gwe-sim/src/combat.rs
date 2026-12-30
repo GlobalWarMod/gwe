@@ -2307,6 +2307,10 @@ impl WorldSim {
         if !self.agents[victim].combat.alive {
             return;
         }
+        if let Some(deaths) = self.offline_deaths.as_mut() {
+            let agent = &self.agents[victim];
+            deaths.push((agent.id, agent.generation));
+        }
         let entity = self.agents[victim].entity;
         {
             let a = &mut self.agents[victim].combat;

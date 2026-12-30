@@ -12,4 +12,5 @@
     <string id="gwe_dynamic_stash"><text>Collect the stash.</text></string>
     <string id="gwe_dynamic_bounty"><text>Target {item} · {reward} rubles</text></string>
     <string id="gwe_dynamic_goods"><text>Item reward</text></string>
+    <string id="gwe_dynamic_stash_title"><text>Stash</text></string>
 </string_table>

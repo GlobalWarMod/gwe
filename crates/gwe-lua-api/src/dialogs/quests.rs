@@ -322,7 +322,18 @@ impl SharedDialogs {
     /// Returns the same projection as the Lua journal. A level filter selects
     /// active markers on that level.
     pub fn quest_journal(&self, level_filter: Option<&str>) -> Vec<QuestJournalEntry> {
+        self.project_journal(level_filter, |entry, _| entry)
+    }
+
+    fn project_journal<T>(
+        &self,
+        level_filter: Option<&str>,
+        project_entry: impl Fn(QuestJournalEntry, Option<&str>) -> T,
+    ) -> Vec<T> {
         let mut inner = self.lock();
+        if records(&inner.facts).next().is_none() {
+            return Vec::new();
+        }
         catalog(&mut inner);
         records(&inner.facts)
             .filter_map(|record| {
@@ -353,6 +364,7 @@ impl SharedDialogs {
                     .get(id)
                     .filter(|_| kind == "catalog");
                 let project = |name| definition?.project(name, &inner.infos, &inner.inventory);
+                let giver = matches!(kind, "gw_fetch" | "gw_bounty").then_some(target);
                 let target = if kind=="gw_bounty" && !ready { Some(condition) } else if kind == "catalog"
                     && (condition == "auto_target"
                         || (condition == "-"
@@ -373,7 +385,7 @@ impl SharedDialogs {
                     };
                     value.map(str::to_owned)
                 };
-                Some(QuestJournalEntry {
+                Some(project_entry(QuestJournalEntry {
                     id: id.into(),
                     stage: stage.into(),
                     ready,
@@ -384,7 +396,7 @@ impl SharedDialogs {
                     title: text("title"),
                     description: text("descr"),
                     icon: text("icon"),
-                })
+                }, giver))
             })
             .collect()
     }
@@ -399,9 +411,13 @@ pub(super) fn quest_journal(
         Some(_) => Some(key(args, 0)?),
     };
     let string = |value: Option<String>| value.map_or(ScriptValue::Nil, ScriptValue::Str);
+    // Release the VM lock before reading a separate UI journal.
+    let owner = shared.lock().campaign_journal.upgrade().map(|inner| SharedDialogs { inner });
+    let shared = owner.as_ref().unwrap_or(shared);
     Ok(array(
-        shared.quest_journal(level_filter).into_iter().map(|entry| {
+        shared.project_journal(level_filter, |entry, giver| {
             table(vec![
+                ("giver", string(giver.map(str::to_owned))),
                 ("title", string(entry.title)),
                 ("descr", string(entry.description)),
                 ("icon", string(entry.icon)),
@@ -413,7 +429,7 @@ pub(super) fn quest_journal(
                 ("level", string(entry.level)),
                 ("target", string(entry.target)),
             ])
-        }).collect(),
+        }),
     ))
 }
 

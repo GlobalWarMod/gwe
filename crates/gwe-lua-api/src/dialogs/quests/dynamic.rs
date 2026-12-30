@@ -24,7 +24,7 @@ pub(in crate::dialogs) struct Catalog {
 }
 
 impl Catalog {
-    pub(super) fn load(path: &Path) -> Result<Self, String> {
+    pub(super) fn load(path: &Path, stashes: &mut stash::Catalog) -> Result<Self, String> {
         let root = AssetRoot::open(path).map_err(|e| e.to_string())?;
         let tasks = LtxDocument::load(&root, "configs/misc/tasks/tm_dynamic.ltx")
             .map_err(|e| e.to_string())?;
@@ -32,6 +32,7 @@ impl Catalog {
             .read_text("scripts/xr_effects/main.lua")
             .map_err(|e| e.to_string())?;
         let system = LtxDocument::load(&root, "configs/system.ltx").map_err(|e| e.to_string())?;
+        stashes.prepare_data(&root, &system);
         Ok(Self::from_sources(tasks, &source, &system))
     }
 

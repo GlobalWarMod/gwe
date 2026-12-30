@@ -762,7 +762,7 @@ impl ItemsApp {
 /// within [`PICKUP_LOS_ENDPOINT_TOLERANCE`] of `to` (the floor the item rests
 /// on, its own surface) does not block either. Mirrored by the server
 /// (`net_app::intents::pickup_line_clear`).
-fn pickup_line_clear(
+pub(crate) fn pickup_line_clear(
     physics: &dyn PhysicsWorld,
     from: [f32; 3],
     to: [f32; 3],

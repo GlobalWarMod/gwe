@@ -2036,6 +2036,8 @@ pub struct WorldSim {
     scheme_rt: Vec<SchemeRuntime>,
     /// One FIFO per world. Its index is the sequence within the next delivery tick.
     facts: Vec<WorldFact>,
+    // Present only while advancing an unloaded level.
+    offline_deaths: Option<Vec<(u32, u32)>>,
     fact_epoch: u64,
     /// Lua switch rules synced from `LuaApi::logic` (`from section`, selector index, `to`).
     lua_rules: Vec<(u32, usize, u32)>,
@@ -2739,6 +2741,7 @@ impl WorldSim {
             logic,
             scheme_rt,
             facts: Vec::new(),
+            offline_deaths: None,
             fact_epoch: 1,
             lua_rules: Vec::new(),
             lua_selector_names: Vec::new(),
@@ -3742,7 +3745,16 @@ impl WorldSim {
     /// and combat are sampled with ordinary collision-safe fixed steps.
     /// Never extrapolate a capsule over an untested segment.
     pub fn advance_offline(&mut self, elapsed_ticks: u64) -> Result<(), String> {
-        if elapsed_ticks == 0 { return Ok(()); }
+        self.advance_offline_steps(elapsed_ticks, false).map(|_| ())
+    }
+
+    /// Advances an unloaded level and reports the exact identities killed during catch-up.
+    pub fn advance_offline_with_deaths(&mut self, elapsed_ticks: u64) -> Result<Vec<(u32, u32)>, String> {
+        self.advance_offline_steps(elapsed_ticks, true)
+    }
+
+    fn advance_offline_steps(&mut self, elapsed_ticks: u64, capture_deaths: bool) -> Result<Vec<(u32, u32)>, String> {
+        if elapsed_ticks == 0 { return Ok(Vec::new()); }
         let start = self.tick;
         let end = start.checked_add(elapsed_ticks).ok_or("offline tick overflow")?;
         if end > u64::MAX - u64::from(u32::MAX) || self.hz == 0 || self.alife_rate == 0 {
@@ -3754,6 +3766,7 @@ impl WorldSim {
         // Strategic time already paid at the start of tick t. Tick zero
         // consumes a single tick, then the scheduler pays every full interval.
         let paid = |t: u64| if t == 0 { 0 } else { 1 + ((t - 1) / rate) * rate };
+        self.offline_deaths = capture_deaths.then(Vec::new);
         for step in 1..=samples {
             let at = start + (u128::from(elapsed_ticks) * u128::from(step) / u128::from(samples)) as u64 - 1;
             let missing = paid(at) - paid(self.tick);
@@ -3767,7 +3780,7 @@ impl WorldSim {
             self.tick();
         }
         debug_assert_eq!(self.tick, end);
-        Ok(())
+        Ok(self.offline_deaths.take().unwrap_or_default())
     }
 
     /// Runs one fixed tick and returns its counters (also accumulated in
@@ -9601,6 +9614,34 @@ return mod
         // battle and exercise healing in a second, denser encounter.
         let heals = check_combat_encounter(48) + check_combat_encounter(96);
         assert!(heals > 0, "wounded agents must finish healing");
+    }
+
+    #[test]
+    fn offline_catchup_reports_combat_deaths_and_ignores_departures() {
+        if !level_available() {
+            return;
+        }
+        let mut config = combat_config(48, 16);
+        config.combat = true;
+        let mut sim = WorldSim::new(&config).unwrap();
+        let deaths = (0..1200)
+            .find_map(|_| {
+                let deaths = sim.advance_offline_with_deaths(1).unwrap();
+                (!deaths.is_empty()).then_some(deaths)
+            })
+            .expect("combat must kill an NPC during catch-up");
+        for &(id, generation) in &deaths {
+            assert_eq!(sim.agent_identity(id as usize), Some((id, generation)));
+            assert!(!sim.agent_alive(id as usize));
+            assert!(!sim.agent_removed(id as usize));
+        }
+        let slot = (0..sim.agent_count()).find(|&slot| sim.agent_alive(slot)).unwrap();
+        let departed = sim.agent_identity(slot).unwrap();
+        sim.remove_departed(&[departed]).unwrap();
+        let new_deaths = sim.advance_offline_with_deaths(1).unwrap();
+        assert!(!new_deaths.contains(&departed));
+        assert!(deaths.iter().all(|death| !new_deaths.contains(death)));
+        assert!(sim.advance_offline_with_deaths(0).unwrap().is_empty());
     }
 
     fn check_combat_encounter(count: usize) -> u64 {

@@ -1314,7 +1314,10 @@ fn gw_orders_observe_death_cooldown_and_bounty_identity() {
     d.observe_quest_actors("labx8", |_| Some((3, false)));
     d.observe_quest_actors("factory", |_| None);
     assert_eq!(d.quest_journal(None)[0].stage, "active");
-    d.observe_quest_actors("factory", |_| Some((3, false)));
+    d.observe_quest_actor_deaths("labx8", &[(42, 3)]);
+    d.observe_quest_actor_deaths("factory", &[(42, 4)]);
+    assert_eq!(d.quest_journal(None)[0].stage, "active");
+    d.observe_quest_actor_deaths("factory", &[(42, 3)]);
     assert_eq!(d.quest_journal(None)[0].stage, "failed");
     assert!(d.select_presented(1, current.revision).is_err());
     let mut w = gwe_save::Writer::new();
@@ -1364,13 +1367,10 @@ fn gw_orders_observe_death_cooldown_and_bounty_identity() {
     );
     assert!(find("simulation_task_12"));
     d.select(0).unwrap();
-    d.observe_quest_actors("factory", |id| {
-        if id == 90 {
-            Some((2, false))
-        } else {
-            Some((4, true))
-        }
-    });
+    d.observe_quest_actor_deaths("factory", &[(90, 3)]);
+    assert!(find("simulation_task_12"));
+    assert!(!d.current().unwrap().replies[1].available);
+    d.observe_quest_actor_deaths("factory", &[(90, 2)]);
     assert!(find("simulation_task_12"));
     d.select(1).unwrap();
     assert_eq!(inv.count("wpn_sig550"), 1);
@@ -1456,13 +1456,39 @@ fn gw_orders_all_simulation_templates_and_saved_stash() {
             .unwrap();
         d.advance_quest_clock(Some(time));
         d.bind_campaign_giver(giver, community, &targets);
-        if d.open("gwe_dynamic").unwrap().replies[5].available {
-            d.select(5).unwrap();
-            assert!(!d.open("gwe_dynamic").unwrap().replies[5].available);
+        assert_eq!(d.open("gwe_dynamic").unwrap().replies.len(), 5);
+        for (spawn_id, [x, y, z]) in d.pending_stashes("factory") {
+            assert_eq!(d.collect_nearby_stash("labx8", [x, y, z]).unwrap(), None);
+            assert_eq!(d.collect_nearby_stash("factory", [x, y + 3.0, z]).unwrap(), None);
+            assert_eq!(d.collect_nearby_stash("factory", [x, y, z]).unwrap(), Some(spawn_id));
+            assert_eq!(d.collect_nearby_stash("factory", [x, y, z]).unwrap(), None);
             collected += 1;
         }
+        let mut writer = gwe_save::Writer::new();
+        d.encode_state(&mut writer);
+        d.decode_state(&mut gwe_save::Reader::new(&writer.into_vec())).unwrap();
+        assert!(d.pending_stashes("factory").is_empty());
         time += 1903;
     }
     assert!(collected > 0);
     println!("GW templates=14 caches={collected}");
+}
+
+#[test]
+fn campaign_journal_reads_from_player_across_vm_replacement() {
+    let (ui, root) = api_with_branch("campaign_player");
+    let sim = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+    let next = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+    sim.dialogs().bind_campaign_journal(ui.dialogs());
+    next.dialogs().inherit_campaign_journal(sim.dialogs());
+    ui.eval("assert(gwe.quests.accept('job','factory','giver','item','bread',10))").unwrap();
+    for bridge in [&sim, &next] {
+        assert_eq!(eval_str(bridge, "return gwe.quests.journal()[1].stage"), "active");
+        assert!(bridge.dialogs().quest_journal(None).is_empty());
+    }
+    ui.eval("assert(gwe.quests.cancel('job'))").unwrap();
+    assert_eq!(eval_str(&next, "return gwe.quests.journal()[1].stage"), "cancelled");
+    drop(ui);
+    assert_eq!(eval_int(&next, "return #gwe.quests.journal()"), 0);
+    let _ = std::fs::remove_dir_all(root);
 }

@@ -4142,6 +4142,7 @@ fn run_headless(
                 &mut neighbors,
                 journey::Active {
                     net: net.as_mut(),
+                    dialogs: None,
                     player: &mut player,
                     sim: &mut sim,
                     props: &mut prop,
@@ -7326,6 +7327,7 @@ fn run_windowed(
                             &mut neighbors,
                             journey::Active {
                                 net: st.net.as_mut(),
+                                dialogs: st.ui_lua.as_ref().map(|ui| ui.lua_dialogs()),
                                 player: &mut st.player,
                                 sim: &mut st.sim,
                                 props: &mut st.prop,
@@ -7495,7 +7497,38 @@ fn run_windowed(
                         // (plan 55 B5): a wall or closed door between the eye and the
                         // item rejects the pick; characters are ignored.
                         let shared = st.sim.as_ref().map(|rt| &rt.sim.physics);
-                        let used_prop = match (st.player.as_ref(), st.prop.as_mut()) {
+                        let used_stash = if st.net.is_none() {
+                            let store = save_store_for_handler.borrow();
+                            match (store.level(), st.player.as_ref(), st.ui_lua.as_ref()) {
+                                (Some(level), Some(player), Some(ui)) => {
+                                    let eye = player.controller.eye().to_array();
+                                    match ui.lua_dialogs().collect_reachable_stash(
+                                        level,
+                                        player.controller.player.position.to_array(),
+                                        |[x, y, z]| player.physics_world(shared).is_some_and(|world| {
+                                            // Some boxes have their spawn origin inside baked geometry.
+                                            [0.0, 0.45, 0.9].into_iter().any(|dy| {
+                                                items_app::pickup_line_clear(world, eye, [x, y + dy, z], None)
+                                            })
+                                        }),
+                                    ) {
+                                        Ok(Some(spawn_id)) => {
+                                            log::info!("quest stash: collected {level}/{spawn_id}");
+                                            true
+                                        }
+                                        Ok(None) => false,
+                                        Err(error) => {
+                                            log::warn!("quest stash: {error}");
+                                            true
+                                        }
+                                    }
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        let used_prop = used_stash || match (st.player.as_ref(), st.prop.as_mut()) {
                             (Some(pl), Some(props)) if props_available => pl.physics_world(shared).is_some_and(|world| {
                                 let aim = weapon_app::aim_from_player(pl);
                                 if predicted {
@@ -9591,6 +9624,9 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                 let dialogs = app.lua_dialogs();
                 app.enable_dialog(dialogs.clone());
                 if let Some(bridge) = sim.as_ref().and_then(|rt|rt.sim.lua()) {
+                    if bridge.module == "gwe_campaign" {
+                        bridge.api.dialogs().bind_campaign_journal(&dialogs);
+                    }
                     if let Ok(value)=bridge.api.eval("return gwe_campaign and gwe_campaign.task_labels") {
                         if let (Some(labels),Some(panel))=(value.as_str(),app.dialog_mut()) {
                             panel.set_task_labels(labels);

@@ -13,6 +13,7 @@ struct Prepared {
     map: net_app::SessionMap,
     gate: u32,
     frozen: Option<Vec<u8>>,
+    deaths: Vec<(u32, u32)>,
 }
 
 pub(super) struct Rotation {
@@ -60,6 +61,7 @@ fn prepare(
     let l = &cfg.level;
     let map = net_app::session_map(r, &net_app::WorldMap::ready(l)).map_err(|e| e.to_string())?;
     let mut sim = WorldSim::new(&cfg).map_err(|e| e.to_string())?;
+    let mut deaths = Vec::new();
     let frozen = if let Some(section) = frozen {
         let gone = departures(&section)?;
         let (snapshot, loot) = unpack(&section, save::save_fingerprint(map.identity()))?;
@@ -68,7 +70,7 @@ fn prepare(
         // Catch up the private copy only. A cancelled transfer must leave the
         // archived world intact. The residual streaming time is aligned at commit.
         let debt = sim.offline_ticks_until(target.ok_or("invalid campaign clock")?)?;
-        sim.advance_offline(debt)?;
+        deaths = sim.advance_offline_with_deaths(debt)?;
         emit(&format!(
             "dedicated: offline {} elapsed_ticks={debt}",
             cfg.level
@@ -108,6 +110,7 @@ fn prepare(
         map,
         gate,
         frozen,
+        deaths,
     })
 }
 
@@ -254,6 +257,20 @@ impl Rotation {
             lan.beacon.level_hash = p.map.network_identity().combined_hash();
         }
         let old = std::mem::replace(&mut host.sim, p.sim);
+        // The network barrier has succeeded and the player journal is now
+        // installed. Never publish deaths from an abandoned preparation.
+        if let Some(lua) = host.sim.lua() {
+            let shared = lua.api.net().clone();
+            session.install_net_shared(shared.clone());
+            host.lua_net = Some(shared);
+            if !p.deaths.is_empty() {
+                let dialogs = lua.api.dialogs();
+                dialogs.advance_quest_clock(host.sim.campaign_time().map(|t| {
+                    u128::from(t.day) * 86_400_000 + u128::from(t.day_ms)
+                }));
+                dialogs.observe_quest_actor_deaths(&host.level, &p.deaths);
+            }
+        }
         session.sync_world_clock(host.sim.tick, host.sim.hz);
         session.configure_items(&p.items);
         if let Some((target, section, items)) = campaign {

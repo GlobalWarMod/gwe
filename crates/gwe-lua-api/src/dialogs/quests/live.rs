@@ -120,13 +120,14 @@ impl SharedDialogs {
         }
         let target = format!("npc:{slot}:{generation}");
         if inner.supplies.is_none() {
-            if let Some(root) = inner.root.as_deref() {
-                match dynamic::Catalog::load(root) {
+            if let Some(root) = inner.root.clone() {
+                match dynamic::Catalog::load(&root, &mut inner.stashes) {
                     Ok(data) => inner.supplies = Some(data),
                     Err(e) => log::warn!("supplies catalog unavailable: {e}"),
                 }
             }
         }
+        stash::prepare(&mut inner, level);
         // Keep the first offer stable through reopen. A completed cycle changes
         // the seed only when the player is allowed to accept another job.
         let cycle = records(&inner.facts)
@@ -303,6 +304,24 @@ impl SharedDialogs {
         level: &str,
         mut lookup: impl FnMut(u32) -> Option<(u32, bool)>,
     ) {
+        self.update_quest_actors(level, |id, _| lookup(id));
+    }
+
+    /// Apply confirmed deaths even if the slot has since been reused.
+    pub fn observe_quest_actor_deaths(&self, level: &str, deaths: &[(u32, u32)]) {
+        if !deaths.is_empty() {
+            let deaths: std::collections::BTreeSet<_> = deaths.iter().copied().collect();
+            self.update_quest_actors(level, |id, generation| {
+                deaths.contains(&(id, generation)).then_some((generation, false))
+            });
+        }
+    }
+
+    fn update_quest_actors(
+        &self,
+        level: &str,
+        mut lookup: impl FnMut(u32, u32) -> Option<(u32, bool)>,
+    ) {
         let mut inner = self.lock();
         let mut changes = Vec::new();
         for r in records(&inner.facts) {
@@ -315,11 +334,11 @@ impl SharedDialogs {
             let Some((id, generation)) = identity(giver) else {
                 continue;
             };
-            let failed = lookup(id).is_some_and(|(g, alive)| !alive || g != generation);
+            let failed = lookup(id, generation).is_some_and(|(g, alive)| !alive || g != generation);
             let mut lost = failed;
             if !lost && kind == "gw_bounty" && !condition.ends_with(":done") {
                 if let Some((id, generation)) = identity(condition) {
-                    if let Some((g, alive)) = lookup(id) {
+                    if let Some((g, alive)) = lookup(id, generation) {
                         lost = g != generation;
                         if !lost && !alive {
                             changes.push((
