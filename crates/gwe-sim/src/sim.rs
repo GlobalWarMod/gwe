@@ -12351,6 +12351,32 @@ return mod
     }
 
     #[test]
+    fn npc_swim_aborts_climb_when_the_opening_refreezes() {
+        let y = 1.65;
+        let assets = TempVfs::new("npc-swim-refreeze");
+        let mut sim = npc_water_fixture(&assets, y);
+        for _ in 0..100 {
+            sim.tick_with_npc_water_motion(
+                1, [1.2, 0.0, 1.4], [0.; 2], Some([0.8, 1.5]),
+                &mut |_, _, _| false, &|x, _| Some((y, x >= 0.55)),
+            );
+            if sim.npc_climbing_ice(0) {
+                break;
+            }
+        }
+        assert!(sim.npc_climbing_ice(0));
+        let before = sim.character_position(0).unwrap();
+        sim.tick_with_npc_water_motion(
+            1, [1.2, 0.0, 1.4], [0.; 2], Some([0.8, 1.5]),
+            &mut |_, _, _| panic!("the aborted climb must not transfer weight"),
+            &|_, _| Some((y, true)),
+        );
+        assert!(!sim.npc_climbing_ice(0));
+        assert!(!sim.character_supported(0));
+        assert!((sim.character_position(0).unwrap() - before).length() < 0.001);
+    }
+
+    #[test]
     fn npc_ice_uses_physical_support_and_commits_the_fall() {
         let (x, y) = (0.0, 0.7);
         let assets = TempVfs::new("npc-ice");
