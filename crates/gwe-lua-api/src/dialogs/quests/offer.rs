@@ -15,7 +15,12 @@ pub(in crate::dialogs) fn predicate(
     args: &[&str],
 ) -> Option<bool> {
     match (name, args) {
-        ("gwe_offer.available", [id]) => Some(valid_key(id) && matching_records(host.facts, id).next().is_none()),
+        ("gwe_offer.available", [id]) => {
+            Some(valid_key(id) && matching_records(host.facts, id).next().is_none())
+        }
+        ("gwe_offer.missing", [id]) => {
+            Some(active_item(host, id).is_some_and(|(_, item, _)| host.item_count(item) == 0))
+        }
         ("gwe_offer.ready", [id]) => {
             Some(active_item(host, id).is_some_and(|(_, item, _)| host.item_count(item) > 0))
         }
@@ -30,7 +35,9 @@ fn active_item<'a>(host: &'a HostState<'_>, id: &str) -> Option<(&'a str, &'a st
     }
     let mut records = matching_records(host.facts, id);
     let record = records.next()?;
-    if records.next().is_some() {return None;}
+    if records.next().is_some() {
+        return None;
+    }
     let ([_, ACTIVE, _, _, "item", item, reward], None) = fields(record)? else {
         return None;
     };
@@ -40,7 +47,9 @@ fn active_item<'a>(host: &'a HostState<'_>, id: &str) -> Option<(&'a str, &'a st
 pub(in crate::dialogs) fn apply(host: &mut HostState<'_>, name: &str, args: &[&str]) -> bool {
     match (name, args) {
         (ACCEPT, [id, level, target, item, amount]) => {
-            if !args[..4].iter().all(|v| valid_key(v)) || matching_records(host.facts, id).next().is_some() {
+            if !args[..4].iter().all(|v| valid_key(v))
+                || matching_records(host.facts, id).next().is_some()
+            {
                 return false;
             }
             let Ok(reward) = amount.parse::<u32>() else {

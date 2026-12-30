@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <string_table>
+    <string id="gwe_supply"><text>Припасы для интенданта. Принести один бинт за 500 рублей</text></string>
     <string id="gwe_supply_intro"><text>Как дела с припасами?</text></string>
     <string id="gwe_supply_accept"><text>Принесу один бинт за 500 рублей.</text></string>
     <string id="gwe_supply_return"><text>Вот бинт. Давай расчёт.</text></string>
     <string id="gwe_supply_exit"><text>До встречи.</text></string>
     <string id="gwe_supply_taken"><text>Договорились. Возвращайся с бинтом.</text></string>
     <string id="gwe_supply_paid"><text>Спасибо. Вот твои 500 рублей.</text></string>
+    <string id="gwe_supply_search"><text>Проверю старый медицинский шкаф.</text></string>
+    <string id="gwe_supply_found"><text>В глубине шкафа нашёлся запечатанный бинт.</text></string>
 </string_table>

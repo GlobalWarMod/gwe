@@ -4,7 +4,7 @@
         <phrase_list>
             <phrase id="0">
                 <text>gwe_supply_intro</text>
-                <next>1</next><next>2</next><next>3</next>
+                <next>1</next><next>2</next><next>3</next><next>6</next>
             </phrase>
             <phrase id="1">
                 <precondition>{=gwe_offer.available(gwe_supply)}</precondition>
@@ -21,6 +21,15 @@
             <phrase id="3"><text>gwe_supply_exit</text></phrase>
             <phrase id="4"><text>gwe_supply_taken</text></phrase>
             <phrase id="5"><text>gwe_supply_paid</text></phrase>
+            <phrase id="6">
+                <precondition>{=gwe_offer.missing(gwe_supply)}</precondition>
+                <dont_has_info>gwe_supply_locker_searched</dont_has_info>
+                <text>gwe_supply_search</text>
+                <give_info>gwe_supply_locker_searched</give_info>
+                <action>{actor_give_item(bandage,1)}</action>
+                <next>7</next>
+            </phrase>
+            <phrase id="7"><text>gwe_supply_found</text></phrase>
         </phrase_list>
     </dialog>
 </game_dialogs>

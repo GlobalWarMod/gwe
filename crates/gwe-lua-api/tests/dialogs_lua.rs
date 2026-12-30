@@ -1212,7 +1212,10 @@ fn campaign_respawn_requires_matching_identity_and_survives_reload() {
 #[test]
 fn supply_dialog_rechecks_delivery_and_rolls_back_overflow() {
     let root = temp_root("supply");
-    write_dialogs(&root, include_str!("../../../samples/campaign/gamedata/configs/gameplay/dialogs_gwe_supply.xml"));
+    write_dialogs(
+        &root,
+        include_str!("../../../samples/campaign/gamedata/configs/gameplay/dialogs_gwe_supply.xml"),
+    );
     let api = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
     let d = api.dialogs();
     let inv = api.inventory();

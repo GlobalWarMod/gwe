@@ -880,7 +880,11 @@ mod tests {
         app.selected = 0;
         app.choose_selected();
         app.close_dialog();
-        inv.add("bandage", 1);
+        app.open_dialog("gwe_supply").unwrap();
+        app.selected = 3;
+        app.choose_selected();
+        app.close_dialog();
+        assert_eq!(inv.count("bandage"), 1);
         app.open_dialog("gwe_supply").unwrap();
         app.selected = 1;
         app.choose_selected();
