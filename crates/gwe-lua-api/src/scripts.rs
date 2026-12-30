@@ -281,8 +281,10 @@ impl LuaApi {
     /// stays in Lua `package.loaded`; the host only learns that it loaded). A
     /// root name the layout manifest classifies loads as that X-Ray script.
     pub fn require_script(&self, name: &str) -> Result<(), LuaApiError> {
+        // eval tries an implicit return for expressions. Force a statement
+        // so callable exports remain in Lua, even for nested module tables.
         self.host
-            .eval(&format!("return require({})", lua_literal(name)))
+            .eval(&format!("do require({}) end", lua_literal(name)))
             .map(|_| ())
             .map_err(LuaApiError::from)
     }

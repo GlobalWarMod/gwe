@@ -159,6 +159,20 @@ impl UserData for Vector {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        // X-Ray's mutating setter returns the same userdata for chaining.
+        methods.add_function("set", |lua, (this, args): (mlua::AnyUserData, Variadic<Value>)| {
+            let value = match args.as_slice() {
+                [other] => vector_from_lua(other)?,
+                [x, y, z] => Vector::new(
+                    f32::from_lua(x.clone(), lua)?,
+                    f32::from_lua(y.clone(), lua)?,
+                    f32::from_lua(z.clone(), lua)?,
+                ),
+                _ => return Err(mlua::Error::runtime("vector:set expects (vector) or (x,y,z)")),
+            };
+            *this.borrow_mut::<Vector>()? = value;
+            Ok(this)
+        });
         methods.add_method("length", |_, v, ()| Ok(v.length()));
         methods.add_method("squared_length", |_, v, ()| Ok(v.squared_length()));
         methods.add_method("normalize", |_, v, ()| Ok(v.normalize()));
