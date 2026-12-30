@@ -72,6 +72,22 @@ const ROLE_CANDIDATES: &[(&str, &[&str])] = &[
         ],
     ),
     ("detector_beep", &["gamedata/sounds/detectors/art_beep1.ogg"]),
+    ("swim_enter", &[
+        "gamedata/sounds/material/water/walk/f_inwater.ogg",
+        "gamedata/sounds/material/actor/step/n_water_1.ogg",
+    ]),
+    ("swim_left", &[
+        "gamedata/sounds/material/water/walk/f_lwading.ogg",
+        "gamedata/sounds/material/actor/step/n_water_2.ogg",
+    ]),
+    ("swim_right", &[
+        "gamedata/sounds/material/water/walk/f_rwading.ogg",
+        "gamedata/sounds/material/actor/step/n_water_3.ogg",
+    ]),
+    ("swim_exit", &[
+        "gamedata/sounds/material/water/walk/f_outwater.ogg",
+        "gamedata/sounds/material/actor/step/n_water_4.ogg",
+    ]),
     (
         "ambient",
         &[
@@ -116,6 +132,66 @@ impl FootstepCursor {
 }
 
 const NPC_STEPS_PER_FRAME: usize = 4;
+
+const SWIM_STROKE_DISTANCE: f32 = 1.15;
+
+#[derive(Clone, Copy)]
+struct SwimSample {
+    epoch: u64,
+    swimming: bool,
+    position: glam::Vec3,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SwimCue {
+    Enter,
+    Left,
+    Right,
+    Exit,
+}
+
+#[derive(Default)]
+struct SwimCursor {
+    sample: Option<SwimSample>,
+    distance: f32,
+    right: bool,
+}
+
+impl SwimCursor {
+    fn advance(&mut self, sample: Option<SwimSample>, paused: bool) -> Option<SwimCue> {
+        let previous = std::mem::replace(&mut self.sample, sample);
+        let (Some(previous), Some(sample)) = (previous, sample) else {
+            self.distance = 0.;
+            self.right = false;
+            return None;
+        };
+        let delta = sample.position.distance(previous.position);
+        let continuous = previous.epoch == sample.epoch && delta.is_finite() && delta <= 3.;
+        if paused || !continuous || previous.swimming != sample.swimming {
+            self.distance = 0.;
+            self.right = false;
+            if !paused && continuous {
+                return match (previous.swimming, sample.swimming) {
+                    (false, true) => Some(SwimCue::Enter),
+                    (true, false) => Some(SwimCue::Exit),
+                    _ => None,
+                };
+            }
+            return None;
+        }
+        if !sample.swimming {
+            return None;
+        }
+        self.distance += delta;
+        if self.distance < SWIM_STROKE_DISTANCE {
+            return None;
+        }
+        // A delayed frame plays at most one stroke.
+        self.distance %= SWIM_STROKE_DISTANCE;
+        self.right = !self.right;
+        Some(if self.right { SwimCue::Left } else { SwimCue::Right })
+    }
+}
 
 #[derive(Clone, Copy)]
 struct NpcStep {
@@ -282,6 +358,7 @@ pub struct AudioApp {
     local_shot_roles: [Vec<String>; 2],
     listener: ListenerPose,
     footstep_cursor: FootstepCursor,
+    swim_cursor: SwimCursor,
     npc_step_tick: Option<(u64, u64)>,
     npc_steps_frame_skipped: u64,
     callback_frames_at_start: u64,
@@ -297,6 +374,7 @@ pub struct AudioApp {
     previous_snow: [Option<SoundId>; 2],
     previous_npc_step: Option<SoundId>,
     trace_steps: bool,
+    trace_swim: bool,
     /// Chosen role -> file lines (logged at start, repeated in the summary).
     role_lines: Vec<String>,
     fallback: bool,
@@ -322,12 +400,16 @@ impl AudioApp {
     /// Opt-in headless diagnostic. Identical asset loading, contact cursor
     /// and voice selection, without opening a device or a window.
     pub fn headless_trace(root: &str, no_audio: bool, shot_samples: Option<&[Vec<String>; 2]>) -> Option<Self> {
-        if no_audio || !Self::trace_enabled() { return None }
+        if no_audio || !(Self::trace_enabled() || Self::swim_trace_enabled()) { return None }
         Self::open(root, 0.0, true, shot_samples)
     }
 
     fn trace_enabled() -> bool {
         std::env::var("GWE_TRACE_STEPS").as_deref() == Ok("1")
+    }
+
+    fn swim_trace_enabled() -> bool {
+        std::env::var("GWE_TRACE_SWIM").as_deref() == Ok("1")
     }
 
     fn open(root: &str, master_volume: f32, force_null: bool, shot_samples: Option<&[Vec<String>; 2]>) -> Option<Self> {
@@ -483,6 +565,7 @@ impl AudioApp {
             local_shot_roles,
             listener: ListenerPose::default(),
             footstep_cursor: FootstepCursor::default(),
+            swim_cursor: SwimCursor::default(),
             npc_step_tick: None,
             npc_steps_frame_skipped: 0,
             callback_frames_at_start,
@@ -500,6 +583,7 @@ impl AudioApp {
             previous_snow: [None; 2],
             previous_npc_step: None,
             trace_steps: Self::trace_enabled(),
+            trace_swim: Self::swim_trace_enabled(),
             role_lines,
             fallback,
             device_name: device.name.clone(),
@@ -537,6 +621,42 @@ impl AudioApp {
     pub(crate) fn update_blast_listener(&mut self, alive: bool) {
         if std::mem::replace(&mut self.blast_listener_alive, alive) && !alive {
             self.clear_blast_muffle();
+        }
+    }
+
+    pub(crate) fn update_swim(
+        &mut self,
+        vars: &gwe_core::SharedCVars,
+        paused: bool,
+        player: Option<PlayerState>,
+        swimming: bool,
+        epoch: u64,
+    ) {
+        let (enabled, volume) = {
+            let vars = crate::cvars_app::lock(vars);
+            (
+                vars.get_bool("g_swim").unwrap_or(false)
+                    && vars.get_bool("g_swim_sound").unwrap_or(true),
+                vars.get_f32("g_swim_sound_volume").unwrap_or(1.),
+            )
+        };
+        let sample = player.filter(|_| enabled).map(|p| SwimSample {
+            epoch,
+            swimming,
+            position: glam::Vec3::from_array(p.position),
+        });
+        let Some(cue) = self.swim_cursor.advance(sample, paused || self.detach_pending) else {
+            return;
+        };
+        let (role, gain) = match cue {
+            SwimCue::Enter => ("swim_enter", 0.8),
+            SwimCue::Left => ("swim_left", 0.55),
+            SwimCue::Right => ("swim_right", 0.55),
+            SwimCue::Exit => ("swim_exit", 0.75),
+        };
+        let played = self.director.play_swim(role, gain * volume);
+        if self.trace_swim {
+            println!("audio swim: cue={role} epoch={epoch} played={played} volume={volume:.2}");
         }
     }
 
@@ -578,6 +698,7 @@ impl AudioApp {
         self.clear_blast_muffle();
         self.last_flyby = [None; 4];
         self.footstep_cursor = FootstepCursor::default();
+        self.swim_cursor = SwimCursor::default();
         self.npc_step_tick = None;
         self.previous_step = None;
         self.previous_snow = [None; 2];
@@ -970,6 +1091,44 @@ mod tests {
         assert!(!cursor.crossed(Some((1, 0.1)), false));
         assert!(!cursor.crossed(Some((2, 8.3)), false));
         assert!(cursor.crossed(Some((2, 8.5)), false));
+    }
+
+    #[test]
+    fn swimming_sounds_follow_transitions_and_alternate_with_distance() {
+        let mut cursor = SwimCursor::default();
+        let mut advance = |swimming, x| cursor.advance(Some(SwimSample {
+            epoch: 1,
+            swimming,
+            position: glam::Vec3::new(x, 0., 0.),
+        }), false);
+        assert_eq!(advance(false, 0.), None);
+        assert_eq!(advance(true, 0.1), Some(SwimCue::Enter));
+        assert_eq!(advance(true, 0.1), None);
+        assert_eq!(advance(true, 0.7), None);
+        assert_eq!(advance(true, 1.3), Some(SwimCue::Left));
+        assert_eq!(advance(true, 2.5), Some(SwimCue::Right));
+        assert_eq!(advance(true, 2.5), None);
+        assert_eq!(advance(false, 2.5), Some(SwimCue::Exit));
+        assert_eq!(advance(false, 2.5), None);
+    }
+
+    #[test]
+    fn swimming_sounds_rebase_after_pause_world_change_and_teleport() {
+        let mut cursor = SwimCursor::default();
+        let sample = |epoch, swimming, x| Some(SwimSample {
+            epoch,
+            swimming,
+            position: glam::Vec3::new(x, 0., 0.),
+        });
+        assert_eq!(cursor.advance(sample(1, false, 0.), false), None);
+        assert_eq!(cursor.advance(sample(1, true, 0.), true), None);
+        assert_eq!(cursor.advance(sample(1, true, 0.), false), None);
+        assert_eq!(cursor.advance(sample(2, false, 0.), false), None);
+        assert_eq!(cursor.advance(sample(2, true, 20.), false), None);
+        assert_eq!(cursor.advance(None, false), None);
+        assert_eq!(cursor.advance(sample(2, true, 20.), false), None);
+        assert_eq!(cursor.advance(sample(2, true, 21.2), false), Some(SwimCue::Left));
+        assert_eq!(cursor.advance(sample(2, false, 21.2), false), Some(SwimCue::Exit));
     }
 
     #[test]

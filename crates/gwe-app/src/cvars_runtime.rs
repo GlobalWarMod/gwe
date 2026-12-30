@@ -207,6 +207,11 @@ const TRACKED_CVARS: &[&str] = &[
     "g_swim_npc_depth",
     "g_swim_npc_speed",
     "g_swim_npc_vertical",
+    "g_ice_npc_exit",
+    "g_ice_npc_exit_time",
+    "g_ice_npc_exit_reach",
+    "g_water_current_x",
+    "g_water_current_z",
     "g_ice_exit",
     "g_ice_exit_time",
     "g_ice_exit_reach",
@@ -343,6 +348,11 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_swim_npc_depth"
         | "g_swim_npc_speed"
         | "g_swim_npc_vertical"
+        | "g_ice_npc_exit"
+        | "g_ice_npc_exit_time"
+        | "g_ice_npc_exit_reach"
+        | "g_water_current_x"
+        | "g_water_current_z"
         | "g_ice_exit"
         | "g_ice_exit_time"
         | "g_ice_exit_reach"
@@ -893,6 +903,7 @@ mod tests {
     #[test]
     fn climate_changes_refresh_the_live_weather_settings() {
         let registry = cvars_app::new_registry();
+        cvars_app::lock(&registry).set("g_swim_npc", "1").unwrap();
         let mut runtime = RuntimeCvars::new(&registry);
         for (name, value) in [
             ("r_snow_mesh", "2"),
@@ -904,6 +915,11 @@ mod tests {
             ("g_ice_support", "1"),
             ("g_ice_min_cm", "8"),
             ("g_ice_load_kg", "120"),
+            ("g_ice_npc_exit_time", "1.5"),
+            ("g_ice_npc_exit_reach", "2"),
+            ("g_ice_npc_exit", "0"),
+            ("g_water_current_x", "1"),
+            ("g_water_current_z", "-1"),
             ("g_ice_break_radius", "0.8"),
             ("r_ice_snow", "0.5"),
             ("g_water_initial_c", "0"),

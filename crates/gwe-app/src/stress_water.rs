@@ -120,7 +120,11 @@ impl Route {
             };
             println!("water sample: frame={frame} {:?} x={x:.4} y={y:.4} z={z:.4} swimming={} closed={} damage={} climbing={}",
                 self.target, swimming, tracks.ice_closed(x, z), tracks.ice_damage().len(),
-                self.target == Target::Player && pl.climbing_ice());
+                match self.target {
+                    Target::Player => pl.climbing_ice(),
+                    Target::Npc => sim.as_deref().is_some_and(|rt| rt.sim.npc_climbing_ice(0)),
+                    Target::Prop => false,
+                });
         }
     }
 }

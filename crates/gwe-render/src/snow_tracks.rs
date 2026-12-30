@@ -36,6 +36,8 @@ impl SnowFooting {
 /// Copy the controls once per simulation tick. No CVar reads inside the contact loop.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WaterMotion {
+    pub npc_exit: Option<[f32; 2]>,
+    pub current: [f32; 2],
     pub swim: Option<[f32; 3]>,
     /// NPC minimum depth, horizontal speed and vertical speed.
     pub npc_swim: Option<[f32; 3]>,
