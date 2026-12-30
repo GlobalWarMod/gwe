@@ -85,12 +85,12 @@ fn registry_key(cvars: &SharedCVars) -> usize {
 /// A repeated load of the same slot (even with a byte-identical state
 /// string) gets a new generation and is applied again.
 pub(crate) fn note_load_state(cvars: &SharedCVars, state: &str) {
-    if state.is_empty() {
-        return;
-    }
-    let gen = LOAD_EVENT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    // Static weather and pre-climate saves still need to replace the snow
+    // layer. Publish the generation while holding the map lock so that a
+    // concurrent frame cannot acknowledge it before its entry is installed.
     let events = LOAD_EVENTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = events.lock().unwrap_or_else(|poison| poison.into_inner());
+    let gen = LOAD_EVENT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let key = registry_key(cvars);
     if map.len() >= MAX_PENDING_LOADS && !map.contains_key(&key) {
         if let Some(oldest) = map
@@ -492,7 +492,7 @@ impl WeatherRuntime {
             drop(map);
             if entry_gen > self.created_load_gen && entry_gen > self.last_applied_load_gen {
                 self.climate.load(cvars, true);
-                self.pending_load = Some((entry_gen, state));
+                self.pending_load = (!state.is_empty()).then_some((entry_gen, state));
                 self.surface_wetness = None;
             }
         }

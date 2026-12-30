@@ -6336,7 +6336,9 @@ jump_speed = 1\n";
                     (-dir.x).atan2(-dir.z),
                     Vec3::new(cx, cy, cz),
                     dir,
-                    dist,
+                    // The centroid can be metres above the capsule. For a
+                    // leaning or tapered trunk use the measured approach ray.
+                    hray.distance,
                 ));
                 break;
             }
