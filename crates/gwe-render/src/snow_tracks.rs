@@ -37,6 +37,12 @@ impl SnowFooting {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WaterMotion {
     pub swim: Option<[f32; 3]>,
+    /// NPC minimum depth, horizontal speed and vertical speed.
+    pub npc_swim: Option<[f32; 3]>,
+    /// Time to climb and reach of the player at a stable ice edge.
+    pub ice_exit: Option<[f32; 2]>,
+    /// Effective density scale and linear/angular drag rates for free bodies.
+    pub buoyancy: Option<[f32; 3]>,
     pub npc_kg: f32,
     pub npc_budget: usize,
     pub prop_scale: f32,

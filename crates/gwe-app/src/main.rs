@@ -9345,7 +9345,8 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
     cfg.prepare_local_ice = cfg.play && !cfg.net_host && cfg.net_connect.is_none()
         && (cfg.load.is_some() || {
             let reg = cvars_app::lock(&cvars);
-            reg.get_bool("g_ice_support").unwrap_or(false) || reg.get_bool("g_swim").unwrap_or(false)
+            ["g_ice_support", "g_swim", "g_swim_npc", "g_buoyancy"]
+                .iter().any(|key| reg.get_bool(key).unwrap_or(false))
         });
     let actual_level: Option<String> = assets.as_ref().map(|a| a.level_name.clone());
     let mut save_store = save_app::SaveStore::new(&cfg.root, actual_level.as_deref());
