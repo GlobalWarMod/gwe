@@ -105,6 +105,15 @@ enum CandidateCheck {
     Queue(u64),
 }
 
+// The post-volley scan reads immutable health, tier and target data.
+// Apply only accepted plans, in stable slot order, after the scan joins.
+#[derive(Clone, Copy)]
+struct Reaction {
+    slot: usize,
+    hp: f32,
+    rounds: u32,
+}
+
 // An ongoing fire action can sync its own GOAP facts on the worker.
 // The owner rechecks attempts against targets that healed in earlier slots.
 // No damage, event, RNG draw or LOS query runs during preparation.
@@ -475,7 +484,7 @@ pub(crate) struct CombatCtx {
     pub(super) zone_policy: Option<gwe_configs::zone_tactics::Policy>,
     zone_stats: [u64; 4],
     tactical_slots: Vec<Vec<usize>>,
-    reaction_slots: Vec<Vec<usize>>,
+    reaction_slots: Vec<Vec<Reaction>>,
     // Hearing also requires a free LOS candidate. Keep this subset
     // through the volley so only the first eligible shot wins.
     hearing_slots: Vec<u64>,
@@ -1773,45 +1782,51 @@ impl WorldSim {
     fn combat_reactions(&mut self, tick: u64) {
         let _zone = gwe_profiler::zone!("combat/reactions");
         let mut reactions = std::mem::take(&mut self.combat.reaction_slots);
-        // Reactions only write their own plan after the last shot.
-        // Index both sets in one pass, including maps without nav.
-        tactics::index_reservations(
-            &self.agents,
-            &self.brains,
-            tick,
-            &mut self.combat.tactical_slots,
-            &mut reactions,
-        );
-        for &i in reactions.iter().flatten() {
-            let c = &self.agents[i].combat;
-            let Some(t) = c.target.map(|t| t as usize) else {
-                continue;
-            };
-            if !c.alive
-                || self.agents[i].removed
-                || self.combat_is_panicking(i)
-                || !self
-                    .brains
-                    .tier(i)
-                    .is_some_and(|tier| tier != Tier::Offline)
-                || !self.combat_hostile(i, t)
-                || !self.agents[t].combat.alive
-                || self.combat_pos_dist(i, t) > self.combat.weapons[i].range
-            {
-                continue;
-            }
-            let t_hp = self.combat_hp(t);
-            let ammo = c.ammo;
-            let brain = self.brains.brain_mut(i).unwrap();
-            let rounds = (t_hp / npc::FIRE_DAMAGE).ceil();
-            if !brain.ws.get_fact(npc::F_ALERT)
+        let agents = &self.agents;
+        let brains = &self.brains;
+        let pos = &self.combat.pos;
+        let weapons = &self.combat.weapons;
+        let now = self.tick;
+        let world = &self.world;
+        // Only the shooter's own plan changes below. No reaction observes
+        // another plan, so validate against one snapshot while indexing
+        // tactical reservations, without a second parallel dispatch.
+        let prepare = |i: usize, target: u32| {
+            let brain = brains.brain(i)?;
+            let c = &agents[i].combat;
+            let t = target as usize;
+            if !brain.dirty
+                || brain.goal.is_some_and(|g| g != npc::GOAL_COMBAT)
+                || !c.alive
+                || agents[i].removed
+                || (c.panic && now < c.panic_until_tick)
+                || !brains.tier(i).is_some_and(|tier| tier != Tier::Offline)
+                || !brain.ws.get_fact(npc::F_ALERT)
                 || brain.ws.get_fact(npc::F_LOW_HP)
                 || brain.ws.get_fact(npc::F_ENEMY_DEAD)
                 || brain.ws.get_fact(npc::F_OUT_OF_RANGE)
-                || !(1.0..=COMBAT_MAGAZINE as f32).contains(&rounds)
+                || !Self::agents_hostile(agents, i, t)
+                || !agents[t].combat.alive
+                || Self::scan_distance(pos, i, t) > weapons[i].range
             {
-                continue;
+                return None;
             }
+            let hp = world.get::<Agent>(agents[t].entity)?.hp;
+            let rounds = (hp / npc::FIRE_DAMAGE).ceil();
+            (1.0..=COMBAT_MAGAZINE as f32).contains(&rounds)
+                .then_some(Reaction { slot: i, hp, rounds: rounds as u32 })
+        };
+        tactics::index_reservations(
+            agents,
+            tick,
+            &mut self.combat.tactical_slots,
+            &mut reactions,
+            prepare,
+        );
+        let _apply = gwe_profiler::zone!("combat/reactions/apply");
+        for &Reaction { slot: i, hp: t_hp, rounds } in reactions.iter().flatten() {
+            let ammo = agents[i].combat.ammo;
+            let brain = self.brains.brain_mut(i).unwrap();
             brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
             brain.ws.set_num(npc::N_AMMO, ammo as f32);
             brain.mark_dirty();
@@ -1819,7 +1834,7 @@ impl WorldSim {
             if !brain.ws.get_fact(npc::F_IN_COMBAT) {
                 brain.plan.push(npc::ACT_ENGAGE);
             }
-            for shot in 0..rounds as u32 {
+            for shot in 0..rounds {
                 if shot == ammo {
                     brain.plan.push(npc::ACT_RELOAD);
                 }
@@ -4479,6 +4494,40 @@ mod tests {
         pool.install(|| sim.combat_tactics(11, &mut counts));
         assert!(sim.agents[0].combat.maneuver.is_none());
         assert_eq!(sim.combat.tactical_slots.iter().flatten().copied().collect::<Vec<_>>(), [0]);
+    }
+
+    #[test]
+    fn post_volley_reactions_match_across_workers_and_partial_blocks() {
+        if !combat_assets_available() {
+            return;
+        }
+        let run = |width| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(width).build().unwrap();
+            pool.install(|| {
+                let mut sim = tactical_test_world(CROWD_MIN + 1, false);
+                let slots = [0, CROWD_CHUNK, CROWD_MIN];
+                let y = sim.nav_y_offset;
+                for i in slots {
+                    place_agent(&mut sim, i, 0., y, 0.);
+                }
+                begin_combat_tick(&mut sim, 3);
+                for i in slots {
+                    sim.agents[i].combat.ammo = 0;
+                    sim.combat_acquire(i, 1, 3, &mut TickCounters::default());
+                }
+                sim.brains.set_tier(CROWD_CHUNK, Tier::Offline);
+                sim.combat_reactions(3);
+                assert_eq!(
+                    sim.combat.reaction_slots.iter().flatten().map(|r| r.slot).collect::<Vec<_>>(),
+                    [0, CROWD_MIN]
+                );
+                let plans = slots.map(|i| sim.brains.brain(i).unwrap().plan.clone());
+                sim.combat_reactions(4);
+                assert!(sim.combat.reaction_slots.iter().all(Vec::is_empty));
+                plans
+            })
+        };
+        assert_eq!(run(1), run(4));
     }
 
     #[test]
