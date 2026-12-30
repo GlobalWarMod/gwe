@@ -62,6 +62,7 @@ struct FrameKey {
     hud_rev: u64,
     /// Dialogue panel revision (0 when no dialog panel is attached).
     dialog_rev: u64,
+    pda_rev: u64,
     /// Console / statistics overlay panels revision (0 = no overlay drawn).
     overlay_rev: u64,
     /// Save menu revision (0 when no save menu is attached).
@@ -162,6 +163,7 @@ pub struct LuaUiApp {
     overlays: crate::overlays_ui::OverlayPanels,
     /// from the shared `gwe.dialogs` state and appended after the HUD.
     dialog: Option<crate::dialog_app::DialogApp>,
+    pda: Option<crate::pda_app::PdaApp>,
     /// Save / load menu panel (plan 44D; draws nothing while closed).
     save_menu: Option<crate::save_menu_app::SaveMenuApp>,
 }
@@ -304,6 +306,7 @@ impl LuaUiApp {
             report,
             hud: None,
             dialog: None,
+            pda: None,
             overlays: crate::overlays_ui::OverlayPanels::new(),
             save_menu: None,
         })
@@ -392,6 +395,7 @@ impl LuaUiApp {
             overlays: crate::overlays_ui::OverlayPanels::new(),
             save_menu: None,
             dialog: None,
+            pda: None,
         })
     }
 
@@ -490,6 +494,23 @@ impl LuaUiApp {
         match self.hud.as_mut() {
             Some(hud) => hud.send_event(viewport, event),
             None => false,
+        }
+    }
+
+    pub fn pda_open(&self) -> bool {
+        self.pda.as_ref().is_some_and(|pda| pda.is_open())
+    }
+
+    pub fn toggle_pda(&mut self) {
+        if self.pda.is_none() {
+            self.pda = Some(crate::pda_app::PdaApp::new(
+                &self.gamedata,
+                self.lua_dialogs(),
+                self.api.strings(),
+            ));
+        }
+        if let Some(pda) = &mut self.pda {
+            pda.toggle();
         }
     }
 
@@ -620,6 +641,9 @@ impl LuaUiApp {
         pressed: bool,
         repeat: bool,
     ) -> bool {
+        if self.pda.as_mut().is_some_and(|pda| pda.key(key, pressed, repeat)) {
+            return true;
+        }
         match self.dialog.as_mut() {
             Some(dialog) => dialog.handle_key(key, pressed, repeat),
             None => false,
@@ -628,6 +652,9 @@ impl LuaUiApp {
     /// Forwards one pointer/wheel event to the dialogue panel; `true` when the
     /// panel consumed it (it is open).
     pub fn send_dialog_event(&mut self, viewport: [f32; 2], event: UiEvent) -> bool {
+        if self.pda.as_mut().is_some_and(|pda| pda.event(event)) {
+            return true;
+        }
         match self.dialog.as_mut() {
             Some(dialog) => dialog.send_event(viewport, event),
             None => false,
@@ -716,6 +743,10 @@ impl LuaUiApp {
             None => 0,
         };
 
+        let pda_rev = self.pda.as_mut().map_or(0, |pda| {
+            pda.sync(viewport, self.user_scale, &mut self.shaper);
+            pda.revision()
+        });
         let save_menu_rev = match self.save_menu.as_mut() {
             Some(menu) => {
                 menu.sync(viewport, dt, &mut self.shaper);
@@ -768,6 +799,7 @@ impl LuaUiApp {
                 height,
                 hud_rev,
                 dialog_rev,
+                pda_rev,
                 overlay_rev: self.overlays.revision(),
                 save_menu_rev,
             };
@@ -787,6 +819,7 @@ impl LuaUiApp {
                 append_overlays(
                     &self.hud,
                     &self.dialog,
+                    self.pda.as_ref().map(|pda| pda.draw()),
                     &self.save_menu,
                     &self.overlays,
                     &mut collected,
@@ -806,6 +839,7 @@ impl LuaUiApp {
                 height,
                 hud_rev,
                 dialog_rev,
+                pda_rev,
                 overlay_rev: self.overlays.revision(),
                 save_menu_rev,
             };
@@ -816,6 +850,7 @@ impl LuaUiApp {
                 append_overlays(
                     &self.hud,
                     &self.dialog,
+                    self.pda.as_ref().map(|pda| pda.draw()),
                     &self.save_menu,
                     &self.overlays,
                     &mut collected,
@@ -1325,6 +1360,7 @@ fn empty_collected() -> CollectedDraw {
 fn append_overlays(
     hud: &Option<crate::hud_app::HudApp>,
     dialog: &Option<crate::dialog_app::DialogApp>,
+    pda: Option<&UiDrawList>,
     save_menu: &Option<crate::save_menu_app::SaveMenuApp>,
     overlays: &crate::overlays_ui::OverlayPanels,
     collected: &mut CollectedDraw,
@@ -1357,6 +1393,9 @@ fn append_overlays(
                 0,
             );
         }
+    }
+    if let Some(draw) = pda.filter(|draw| !draw.indices.is_empty()) {
+        append_draw(collected, draw, textures, texture_index, gamedata, 0);
     }
     // Save / load menu panel (plan 44D): empty draw list while closed.
     if let Some(menu) = save_menu.as_ref() {

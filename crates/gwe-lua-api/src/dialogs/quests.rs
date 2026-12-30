@@ -282,6 +282,89 @@ pub(super) fn quest_finish(
     Ok(ScriptValue::Bool(result.is_ok()))
 }
 
+/// Current journal entry projected from the saved quest and live player facts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestJournalEntry {
+    pub id: String,
+    pub stage: String,
+    pub ready: bool,
+    pub deadline_ms: Option<u128>,
+    pub reward: i64,
+    pub level: Option<String>,
+    pub target: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub icon: Option<String>,
+}
+
+impl SharedDialogs {
+    /// Returns the same projection as the Lua journal. A level filter selects
+    /// active markers on that level.
+    pub fn quest_journal(&self, level_filter: Option<&str>) -> Vec<QuestJournalEntry> {
+        let mut inner = self.lock();
+        catalog(&mut inner);
+        records(&inner.facts)
+            .filter_map(|record| {
+                let ([id, stage, level, target, kind, condition, reward], deadline) = fields(record)?;
+                let active = stage == ACTIVE;
+                if level_filter.is_some_and(|filter| !active || filter != level) {
+                    return None;
+                }
+                let ready = active
+                    && (deadline.is_none() || inner.quest_timers.now.is_some())
+                    && match kind {
+                        "info" => inner.infos.contains(condition),
+                        "item" => inner.inventory.count(condition) > 0,
+                        "catalog" => inner
+                            .quest_definitions
+                            .get(id)
+                            .and_then(|def| def.matching(&inner.infos, &inner.inventory))
+                            .is_some_and(|(outcome, _)| outcome == Outcome::Complete),
+                        _ => false,
+                    };
+                let section = inner.quest_catalog.as_ref()?.section(id);
+                let definition = inner
+                    .quest_definitions
+                    .get(id)
+                    .filter(|_| kind == "catalog");
+                let project = |name| definition?.project(name, &inner.infos, &inner.inventory);
+                let target = if kind == "catalog"
+                    && (condition == "auto_target"
+                        || (condition == "-"
+                            && section.and_then(|section| section.get("target")) == Some(target)))
+                {
+                    project("target")
+                } else {
+                    Some(target)
+                };
+                if level_filter.is_some() && target.is_none() {
+                    return None;
+                }
+                let text = |name| {
+                    let value = if definition.is_some() && matches!(name, "title" | "descr") {
+                        project(name)
+                    } else {
+                        section.and_then(|section| section.get(name))
+                    };
+                    value.map(str::to_owned)
+                };
+                Some(QuestJournalEntry {
+                    id: id.into(),
+                    stage: stage.into(),
+                    ready,
+                    deadline_ms: deadline,
+                    reward: reward.parse().ok()?,
+                    level: active.then(|| level.into()),
+                    target: target.filter(|_| active).map(str::to_owned),
+                    title: text("title"),
+                    description: text("descr"),
+                    icon: text("icon"),
+                })
+            })
+            .collect()
+    }
+}
+
 pub(super) fn quest_journal(
     shared: &SharedDialogs,
     args: &[ScriptValue],
@@ -290,85 +373,23 @@ pub(super) fn quest_journal(
         Some(ScriptValue::Nil) | None => None,
         Some(_) => Some(key(args, 0)?),
     };
-    let mut inner = shared.lock();
-    catalog(&mut inner);
-    let entries = records(&inner.facts)
-        .filter_map(|record| {
-            let ([id, stage, level, target, kind, condition, reward], deadline) = fields(record)?;
-            let active = stage == ACTIVE;
-            if level_filter.is_some_and(|filter| !active || filter != level) {
-                return None;
-            }
-            let ready = active
-                && (deadline.is_none() || inner.quest_timers.now.is_some())
-                && match kind {
-                    "info" => inner.infos.contains(condition),
-                    "item" => inner.inventory.count(condition) > 0,
-                    "catalog" => inner
-                        .quest_definitions
-                        .get(id)
-                        .and_then(|def| def.matching(&inner.infos, &inner.inventory))
-                        .is_some_and(|(outcome, _)| outcome == Outcome::Complete),
-                    _ => false,
-                };
-            let section = inner.quest_catalog.as_ref()?.section(id);
-            let definition = inner
-                .quest_definitions
-                .get(id)
-                .filter(|_| kind == "catalog");
-            let project = |name| definition?.project(name, &inner.infos, &inner.inventory);
-            let target = if kind == "catalog"
-                && (condition == "auto_target"
-                    || (condition == "-"
-                        && section.and_then(|section| section.get("target")) == Some(target)))
-            {
-                project("target")
-            } else {
-                Some(target)
-            };
-            if level_filter.is_some() && target.is_none() {
-                return None;
-            }
-            let text = |name| {
-                let value = if definition.is_some() && matches!(name, "title" | "descr") {
-                    project(name)
-                } else {
-                    section.and_then(|section| section.get(name))
-                };
-                value.map_or(ScriptValue::Nil, |value| ScriptValue::Str(value.into()))
-            };
-            Some(table(vec![
-                ("title", text("title")),
-                ("descr", text("descr")),
-                ("icon", text("icon")),
-                ("id", ScriptValue::Str(id.into())),
-                ("stage", ScriptValue::Str(stage.into())),
-                ("ready", ScriptValue::Bool(ready)),
-                (
-                    "deadline_ms",
-                    deadline
-                        .map(|ms| ScriptValue::Str(ms.to_string()))
-                        .unwrap_or(ScriptValue::Nil),
-                ),
-                ("reward", ScriptValue::Int(reward.parse().ok()?)),
-                (
-                    "level",
-                    if active {
-                        ScriptValue::Str(level.into())
-                    } else {
-                        ScriptValue::Nil
-                    },
-                ),
-                (
-                    "target",
-                    target
-                        .filter(|_| active)
-                        .map_or(ScriptValue::Nil, |target| ScriptValue::Str(target.into())),
-                ),
-            ]))
-        })
-        .collect();
-    Ok(array(entries))
+    let string = |value: Option<String>| value.map_or(ScriptValue::Nil, ScriptValue::Str);
+    Ok(array(
+        shared.quest_journal(level_filter).into_iter().map(|entry| {
+            table(vec![
+                ("title", string(entry.title)),
+                ("descr", string(entry.description)),
+                ("icon", string(entry.icon)),
+                ("id", ScriptValue::Str(entry.id)),
+                ("stage", ScriptValue::Str(entry.stage)),
+                ("ready", ScriptValue::Bool(entry.ready)),
+                ("deadline_ms", string(entry.deadline_ms.map(|ms| ms.to_string()))),
+                ("reward", ScriptValue::Int(entry.reward)),
+                ("level", string(entry.level)),
+                ("target", string(entry.target)),
+            ])
+        }).collect(),
+    ))
 }
 
 fn catalog(inner: &mut DialogInner) -> &LtxDocument {

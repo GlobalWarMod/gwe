@@ -148,7 +148,7 @@ pub use logic::{
 /// writer/reader and the `Lua` section blocks ([`LuaSave`]).
 pub use save::{LoadReport, LuaSave, SaveCollection, SaveHookFailure, UnconsumedBlock};
 pub use dialogs::{
-    DialogReplyInfo, DialogSnapshot, DialogStepInfo, SharedDialogs, MAX_DIALOG_ACTIONS,
+    DialogReplyInfo, DialogSnapshot, DialogStepInfo, QuestJournalEntry, SharedDialogs, MAX_DIALOG_ACTIONS,
     MAX_DIALOG_PREDICATES,
 };
 pub use trade::SharedTrade;
