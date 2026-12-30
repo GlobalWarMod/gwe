@@ -78,7 +78,7 @@ impl Corpse {
                         .with_rotation(gwe_physics::Quat::from_array(rotation.to_array()))
                         .with_material(0.9, 0.0)
                         .with_damping(0.7, 1.6)
-                        .with_ccd(true),
+                        .with_ccd(),
                 )?;
                 bodies.push(body);
                 let lean = rotation * Vec3::Z * (OFFSETS[i].y - OFFSETS[0].y);
