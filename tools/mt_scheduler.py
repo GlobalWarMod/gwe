@@ -1,0 +1,115 @@
+"""Sample GWE thread states from a separate process on 64-bit Windows.
+
+python tools/mt_scheduler.py samples.csv path/to/gwe.exe [arguments...]
+Set GWE_MT_PHASE_TICKS=60 and use --profile metrics to correlate the slow
+tick log. Ready means runnable at the sampling instant. A sample is not a
+context switch event or a measurement of how long a thread was preempted.
+"""
+
+import csv
+import ctypes as ct
+import struct
+import subprocess
+import sys
+import time
+
+
+def threads(data, pid):
+    """Walk winternl.h SYSTEM_PROCESS_INFORMATION and its thread array (x64)."""
+    pos = 0
+    while pos + 256 <= len(data):
+        step, count = struct.unpack_from("<II", data, pos)
+        end = pos + step if step else len(data)
+        if end > len(data) or end < pos + 256 + 80 * count:
+            raise ValueError("unexpected Windows process information layout")
+        if struct.unpack_from("<Q", data, pos + 80)[0] == pid:
+            for i in range(count):
+                # Validate ClientId before trusting the SYSTEM_THREAD_INFORMATION
+                # offsets. Do not retain names or data from other processes.
+                owner, tid, state = struct.unpack_from("<QQ12xI", data, pos + 256 + 80 * i + 40)
+                if owner != pid:
+                    raise ValueError("unexpected Windows thread information layout")
+                yield tid, state
+            return
+        if not step:
+            return
+        pos = end
+    raise ValueError("truncated Windows process information")
+
+
+class Sampler:
+    def __init__(self):
+        if sys.platform != "win32" or ct.sizeof(ct.c_void_p) != 8:
+            raise RuntimeError("requires a 64-bit Python interpreter on Windows")
+        self.query = ct.WinDLL("ntdll").NtQuerySystemInformation
+        self.query.argtypes = [ct.c_ulong, ct.c_void_p, ct.c_ulong, ct.POINTER(ct.c_ulong)]
+        self.query.restype = ct.c_uint32
+        k = self.kernel = ct.WinDLL("kernel32")
+        k.OpenThread.argtypes = [ct.c_ulong, ct.c_int, ct.c_ulong]
+        k.OpenThread.restype = ct.c_void_p
+        k.GetThreadDescription.argtypes = [ct.c_void_p, ct.POINTER(ct.c_wchar_p)]
+        k.LocalFree.argtypes = [ct.c_void_p]
+        k.LocalFree.restype = ct.c_void_p
+        k.CloseHandle.argtypes = [ct.c_void_p]
+        self.data = bytearray(2 << 20)
+        self.names = {}
+
+    def name(self, tid):
+        k = self.kernel
+        handle = k.OpenThread(0x0800, False, tid)  # THREAD_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            label = ct.c_wchar_p()
+            if k.GetThreadDescription(handle, ct.byref(label)) < 0:
+                return ""
+            try:
+                return label.value or ""
+            finally:
+                k.LocalFree(label)
+        finally:
+            k.CloseHandle(handle)
+
+    def sample(self, pid, writer):
+        size = ct.c_ulong()
+        while True:
+            start = time.time_ns()
+            code = self.query(5, ct.byref(ct.c_char.from_buffer(self.data)),
+                              len(self.data), ct.byref(size))
+            stop = time.time_ns()
+            if code == 0:
+                break
+            if code != 0xc0000004 or len(self.data) >= 64 << 20:
+                raise OSError(f"SystemProcessInformation returned {code:#x}")
+            self.data = bytearray(2 * len(self.data))
+
+        current = {}
+        for tid, state in threads(memoryview(self.data)[:size.value], pid):
+            cached = self.names.get(tid)
+            # A new worker may still be starting. Retry blank descriptions
+            # and periodically refresh to guard against thread ID reuse.
+            if not cached or start >= cached[1]:
+                label = self.name(tid)
+                cached = (label, start + (1_000_000_000 if label else 100_000_000))
+            current[tid] = cached
+            label = cached[0]
+            if label == "gwe-sim-owner" or label.startswith("gwe-rayon-"):
+                writer.writerow((start, stop, tid, label, state))
+        self.names = current
+
+    def capture(self, process, output):
+        writer = csv.writer(output)
+        writer.writerow(("start_ns", "end_ns", "tid", "name", "state"))
+        while process.poll() is None:
+            self.sample(process.pid, writer)
+            time.sleep(0.005)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    sampler = Sampler()
+    with open(sys.argv[1], "x", newline="", encoding="utf-8") as out:
+        with subprocess.Popen(sys.argv[2:]) as child:
+            sampler.capture(child, out)
+            sys.exit(child.wait())
