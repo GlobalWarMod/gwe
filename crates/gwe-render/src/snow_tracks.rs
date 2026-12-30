@@ -58,7 +58,7 @@ struct State {
     underground: bool,
     anchor: [f32; 3],
     candidates: Vec<(u32, u64, usize)>,
-    previous: Vec<(u64, u8)>,
+    previous: Vec<(u64, u8, u16)>,
     previous_strength: f32,
     depth: f32,
     compaction: f32,
@@ -86,6 +86,16 @@ impl Stamp {
     fn near(&self, p: [f32; 3], radius: f32) -> bool {
         (self.p[1] - p[1]).abs() < 0.18
             && (self.p[0] - p[0]).powi(2) + (self.p[2] - p[2]).powi(2) < radius * radius
+    }
+
+    // Millimetres of displaced snow. Unlike the shading response, the
+    // geometry must keep changing for depressions deeper than 4 cm.
+    fn relief_mm(&self) -> u16 {
+        ((self.packed * (2. / 3.) - self.fill).max(0.) * 10.).round() as u16
+    }
+
+    fn gpu_key(&self) -> (u64, u8, u16) {
+        (self.order, self.visibility(), self.relief_mm())
     }
 
     fn visibility(&self) -> u8 {
@@ -216,12 +226,11 @@ impl State {
             for i in (0..self.stamps.len()).rev() {
                 let step = &mut self.stamps[i];
                 let exposure = if step.canopy { 0.68 } else { 1. };
-                let prev = step.visibility();
+                let prev = step.gpu_key();
                 step.packed = step.packed.min(depth * exposure);
                 step.fill = (step.fill + delta * exposure).max(0.);
-                let next = step.visibility();
-                self.dirty |= prev != next;
-                if next == 0 {
+                self.dirty |= prev != step.gpu_key();
+                if step.visibility() == 0 {
                     self.remove(i);
                 }
             }
@@ -281,6 +290,12 @@ impl SnowTracks {
     /// Reuse the level's static water grid without coupling the renderer to the session crate.
     pub fn set_water_test(&self, submerged: impl Fn([f32; 3]) -> bool + Send + 'static) {
         self.lock().submerged = Some(Box::new(submerged));
+    }
+
+    // A worker visits only the newly exposed strip. Never hold the
+    // contact-history lock across a terrain query or a grid rebuild.
+    pub(crate) fn mesh_exposure(&self, p: [f32; 3]) -> f32 {
+        self.lock().exposure(p)
     }
 
     pub(crate) fn set_cover(&self, cover: Option<RainCover>) {
@@ -503,8 +518,7 @@ impl SnowTracks {
                 .iter()
                 .copied()
                 .eq(s.candidates.iter().map(|&(_, _, id)| {
-                    let m = &s.stamps[id];
-                    (m.order, m.visibility())
+                    s.stamps[id].gpu_key()
                 }))
         {
             return None;
@@ -514,7 +528,7 @@ impl SnowTracks {
         out.fill(0);
         for (i, &(_, _, id)) in s.candidates.iter().enumerate() {
             let m = &s.stamps[id];
-            s.previous.push((m.order, m.visibility()));
+            s.previous.push(m.gpu_key());
             let [x, y, z] = m.p;
             let (sin, cos) = m.yaw.sin_cos();
             let start = GRID * GRID * 4 + i * 32;
@@ -526,7 +540,7 @@ impl SnowTracks {
                 sin,
                 cos,
                 m.side,
-                0.,
+                m.relief_mm() as f32 * 0.001,
             ]) {
                 dst.copy_from_slice(&f.to_le_bytes());
             }
@@ -675,6 +689,23 @@ mod tests {
     }
     const FOOT: [f32; 3] = [-4., 0., -3.];
     #[test]
+    fn mesh_relief_keeps_filling_after_material_visibility_saturates() {
+        let t = field(22., false);
+        t.footstep(FOOT, 0., false);
+        let mut bytes = [0; GPU_BYTES];
+        let stamp = GRID * GRID * 4;
+        let depth = |data: &[u8]| f32::from_le_bytes(data[stamp + 28..stamp + 32].try_into().unwrap());
+        assert_eq!(t.take_gpu(FOOT, &mut bytes), Some(true));
+        assert!((depth(&bytes) - 0.059).abs() < 0.0001);
+        assert_eq!(t.take_gpu(FOOT, &mut bytes), None);
+        let shade = bytes[stamp + 12..stamp + 16].to_vec();
+        t.update(23., 0.4, 0.1, 1., false);
+        assert_eq!(t.take_gpu(FOOT, &mut bytes), Some(true));
+        assert_eq!(&bytes[stamp + 12..stamp + 16], shade.as_slice());
+        assert!((depth(&bytes) - 0.049).abs() < 0.0001);
+    }
+
+    #[test]
     fn drag_follows_mass_and_solid_roofs_even_with_rendering_disabled() {
         let t = field(4., false);
         assert_eq!(t.speed_scale(FOOT), 1.);
@@ -812,7 +843,7 @@ mod tests {
         assert_eq!(t.take_gpu(left, &mut bytes), Some(true));
         let original = bytes;
         assert_eq!(t.history_stats().3, 64);
-        assert!(t.lock().previous.iter().all(|&(i, _)| i <= 64));
+        assert!(t.lock().previous.iter().all(|&(i, ..)| i <= 64));
         assert_eq!(t.take_gpu([-13.4, 1., -13.], &mut bytes), None);
         assert!(t.npc_footstep([10., 0., -12.], 0., true).is_some());
         assert_eq!(t.take_gpu(left, &mut bytes), None);
