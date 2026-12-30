@@ -123,6 +123,9 @@ impl TimedStep {
         let state = &agents[self.slot].combat;
         (self.action == npc::ACT_FIRE
             && state.timed_action == npc::ACT_FIRE
+            // Match combat_prepare_fire before syncing facts or bypassing
+            // the owner's movement gate with an already confirmed request.
+            && state.maneuver.is_none()
             && state.ammo != 0
             && tick >= self.ready_tick
             && distance <= combat.weapons[self.slot].range)
@@ -4146,8 +4149,18 @@ mod tests {
         assert_eq!(sim.agents[0].combat.maneuver.unwrap().support, Some(2));
         assert_eq!(sim.agents[1].combat.pressure_source, Some(2));
         assert!(sim.agents[1].combat.suppressed_until > 10);
+        let shot = TimedStep {
+            slot: 0,
+            action: npc::ACT_FIRE,
+            target: Some((1, 8.)),
+            ready_tick: 10,
+            fire_ready: false,
+        };
+        sim.agents[0].combat.timed_action = npc::ACT_FIRE;
+        assert_eq!(shot.ongoing_shot(&sim.agents, &sim.combat, 10), None);
         sim.forget_combat_agent(2);
         assert!(sim.agents[0].combat.maneuver.is_none());
+        assert_eq!(shot.ongoing_shot(&sim.agents, &sim.combat, 10), Some(1));
         assert!(sim.agents[1].combat.pressure_source.is_none());
     }
 
