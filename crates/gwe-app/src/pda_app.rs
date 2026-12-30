@@ -413,6 +413,23 @@ impl MapCatalog {
         self.story_actors.get(&target.to_ascii_lowercase())
     }
 
+    fn remote_destination(&self, dialogs: &SharedDialogs, entry: &QuestJournalEntry,
+        world: &MarkerWorld<'_>) -> Option<String> {
+        if entry.stage != "active" { return None; }
+        let name = entry.target.as_deref()?;
+        let (home, identity) = if let Some((home, id, generation)) = dialogs.story_actor(name) {
+            (home, (id, generation))
+        } else if let Some(reference) = name.strip_prefix("npc:") {
+            let (id, generation) = reference.split_once(':')?;
+            (entry.level.clone()?, (id.parse().ok()?, generation.parse().ok()?))
+        } else {
+            let actor = self.story_actor(name)?;
+            (actor.home.clone(), actor.identity)
+        };
+        let level = world.traffic.quest_destination(&home, identity)?;
+        (level != world.level && self.levels.contains_key(level)).then(|| level.to_owned())
+    }
+
     fn campaign_marker(
         &self, dialogs: &SharedDialogs, entry: &QuestJournalEntry, world: Option<&MarkerWorld<'_>>,
     ) -> Option<TargetPoint> {
@@ -474,6 +491,7 @@ pub(crate) struct PdaApp {
     strings: Arc<StringTable>,
     entries: Vec<QuestJournalEntry>,
     markers: Vec<Option<TargetPoint>>,
+    destinations: Vec<Option<String>>,
     world_epoch: Option<u64>,
     layer: Layer,
     selected: usize,
@@ -511,6 +529,7 @@ impl PdaApp {
             strings,
             entries: Vec::new(),
             markers: Vec::new(),
+            destinations: Vec::new(),
             world_epoch: None,
             layer: Layer::default(),
             selected: 0,
@@ -688,6 +707,14 @@ impl PdaApp {
                 .iter()
                 .map(|entry| self.catalog.campaign_marker(&self.dialogs, entry, world.as_ref()))
                 .collect();
+            let destinations: Vec<_> = self.entries.iter().zip(&markers).map(|(entry, marker)| {
+                if marker.is_some() { return None; }
+                self.catalog.remote_destination(&self.dialogs, entry, world.as_ref()?)
+            }).collect();
+            if self.destinations != destinations {
+                self.destinations = destinations;
+                self.dirty = true;
+            }
             if self.markers != markers {
                 self.markers = markers;
                 self.dirty = true;
@@ -865,6 +892,7 @@ impl PdaApp {
             .get(self.selected)
             .and_then(Option::as_ref)
             .map(|point| point.level.as_str())
+            .or_else(|| self.destinations.get(self.selected).and_then(Option::as_deref))
             .or_else(|| {
                 if entry.target.as_deref().is_some_and(|target| {
                     target.starts_with("npc:") || self.catalog.story_actor(target).is_some() || self.dialogs.story_actor(target).is_some()
