@@ -835,11 +835,16 @@ mod tests {
         }
 
         fn world(&self, n: usize) -> WorldSim {
+            self.world_with_combat(n, false)
+        }
+
+        fn world_with_combat(&self, n: usize, combat: bool) -> WorldSim {
             WorldSim::new_with_cform(
                 &SimConfig {
                     root: self.root.display().to_string(),
                     level: "life-test".into(),
                     agents: n,
+                    combat,
                     no_nav: true,
                     plan_budget_us: 0,
                     nav_budget_us: 0,
@@ -984,6 +989,86 @@ mod tests {
         assert!(resumed.life.dogs[&0].1.hunt);
         assert!(resumed.life.dogs[&0].1.target.is_none());
         assert_eq!(resumed.agent_hp(2),100.);
+    }
+
+    fn mutant_fixture(room: &Room, mode: gwe_configs::zone_tactics::Mode) -> WorldSim {
+        let mut sim = room.world_with_combat(7, true);
+        let mut policy = gwe_configs::zone_tactics::Policy::parse(
+            include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60,
+        ).unwrap();
+        policy.mode = mode;
+        policy.coordinate = false;
+        sim.combat.zone_policy = Some(policy);
+        for slot in [1, 3, 5] {
+            assert!(sim.remove_agent(slot));
+        }
+        for (slot, x) in [(0, 0.0), (2, 1.1), (4, -5.0), (6, -8.0)] {
+            relocate(&mut sim, slot, [x, 0.92, 0.0]);
+        }
+        // Slot 6 shares synthetic parity and belongs to a different squad.
+        sim.agents[6].squad = Some(super::super::PARTY_BASE + 2);
+        sim.assign_civilian(2, None).unwrap();
+        sim.assign_hunting_dog(0, dog()).unwrap();
+        for _ in 0..15 {
+            sim.tick();
+            if sim.agent_hp(2) < 100.0 {
+                break;
+            }
+        }
+        assert_eq!(sim.agent_hp(2), 85.0);
+        sim
+    }
+
+    #[test]
+    fn zone_mutant_help_observes_and_recruits_only_in_combat() {
+        use gwe_configs::zone_tactics::Mode;
+
+        let room = Room::new("mutant-modes");
+        let off = mutant_fixture(&room, Mode::Off);
+        let observe = mutant_fixture(&room, Mode::Observe);
+        assert_eq!(off.save_snapshot().unwrap(), observe.save_snapshot().unwrap());
+        assert_eq!(off.mutant_support_metrics().threats, 0);
+        assert!(observe.mutant_support_metrics().candidates >= 1);
+        assert_eq!(observe.mutant_support_metrics().assigned, 0);
+
+        let combat = mutant_fixture(&room, Mode::Combat);
+        assert_eq!(combat.mutant_support_metrics().threats, 1);
+        assert_eq!(combat.agent_combat_target(4), Some(0));
+        assert_eq!(combat.agent_combat_target(6), None);
+
+        let mut restored = room.world_with_combat(7, true);
+        restored.combat.zone_policy = combat.combat.zone_policy;
+        restored.load_snapshot(&combat.save_snapshot().unwrap()).unwrap();
+        assert_eq!(restored.agent_combat_target(4), Some(0));
+        assert!(restored.remove_agent(0));
+        assert_eq!(restored.agent_combat_target(4), None);
+    }
+
+    #[test]
+    fn zone_mutant_guard_holds_ammo_for_ally_behind_target() {
+        use gwe_configs::zone_tactics::Mode;
+
+        let room = Room::new("mutant-guard");
+        let mut sim = mutant_fixture(&room, Mode::Combat);
+        let ammo = sim.agent_ammo(4);
+        for _ in 0..24 {
+            sim.tick();
+            if sim.mutant_support_metrics().held_fire_behind != 0 {
+                break;
+            }
+        }
+        assert!(sim.mutant_support_metrics().held_fire_behind > 0);
+        assert_eq!(sim.agent_ammo(4), ammo);
+
+        // Disable the independent guard and let the queued fire action retry.
+        sim.combat.zone_policy.as_mut().unwrap().guard_allies = false;
+        for _ in 0..24 {
+            sim.tick();
+            if sim.agent_ammo(4) < ammo {
+                break;
+            }
+        }
+        assert!(sim.agent_ammo(4) < ammo);
     }
 
     #[test]
