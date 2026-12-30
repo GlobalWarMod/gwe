@@ -31,6 +31,8 @@ mod mt_dispatch;
 mod mt_overlap;
 #[path = "movement_ecs.rs"]
 mod movement_ecs;
+#[path = "npc_ice.rs"]
+mod npc_ice;
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -2091,6 +2093,7 @@ pub struct WorldSim {
     // Tick-local results only, cleared after the ordered commit.
     motion_writes: Vec<MotionWrite>,
     pending_resnap: Vec<usize>,
+    npc_ice: npc_ice::NpcIce,
     motion_blocks: Vec<movement_ecs::MotionBlock>,
     /// Dedup stamps of the workload pass: `seen_stamp[id] == stamp` marks the
     /// `(id, generation)` identity as already counted this tick.
@@ -2792,6 +2795,7 @@ impl WorldSim {
             contacts,
             contact_agents: Vec::new(),
             contact_positions: Vec::new(),
+            npc_ice: npc_ice::NpcIce::default(),
             contact_totals: agent_contacts::ContactTotals::default(),
             contact_last: agent_contacts::ContactReport::default(),
             workload_stamp: 0,
@@ -3801,6 +3805,22 @@ impl WorldSim {
     /// Runs one fixed tick and returns its counters (also accumulated in
     /// [`WorldSim::counters`]).
     pub fn tick(&mut self) -> TickCounters {
+        self.tick_with_ice(None)
+    }
+
+    /// Runs one offline tick with bounded NPC ice contact sampling. The
+    /// callback receives the liquid support point, downward speed (m/s) and
+    /// the tick duration (s). It returns whether the ice still carries the
+    /// NPC after applying its load.
+    pub fn tick_with_npc_ice(
+        &mut self,
+        budget: usize,
+        contact: &mut (dyn FnMut(Vec3, f32, f32) -> bool + Send),
+    ) -> TickCounters {
+        self.tick_with_ice(Some((budget, contact)))
+    }
+
+    fn tick_with_ice(&mut self, ice: Option<npc_ice::IceTick<'_>>) -> TickCounters {
         self.shots.flight_segments.clear();
         let _z = gwe_profiler::zone!("sim/tick");
         let start = Instant::now();
@@ -3810,14 +3830,14 @@ impl WorldSim {
         if self.lua.is_none() && crowd_parallel(self.agents.len())
             && rayon::current_thread_index().is_none()
         {
-            let (counters, handoff) = dispatch::tick(|| self.tick_inner(start));
+            let (counters, handoff) = dispatch::tick(|| self.tick_inner(start, ice));
             self.slow_ticks.handoff(self.tick, handoff);
             return counters;
         }
-        self.tick_inner(start)
+        self.tick_inner(start, ice)
     }
 
-    fn tick_inner(&mut self, tick_t0: Instant) -> TickCounters {
+    fn tick_inner(&mut self, tick_t0: Instant, ice: Option<npc_ice::IceTick<'_>>) -> TickCounters {
         #[cfg(windows)]
         let profile = self.slow_ticks.profile();
         self.contacts.reset_dispatch();
@@ -3949,6 +3969,7 @@ impl WorldSim {
         }
         // A single owner-to-pool round trip for dense navigation crowds.
         // Outer handoffs remain in tick residual, outside the three phase clocks.
+        self.prepare_npc_ice(ice.as_ref().map_or(0, |(budget, _)| *budget));
         let (mut outcomes, moves_ns, move_batch_ns) =
             if fuse {
                 let _batch = gwe_profiler::zone!("sim/motion_batch");
@@ -3960,6 +3981,9 @@ impl WorldSim {
             } else {
                 self.move_and_resolve(fuse, &mut counters, dt)
             };
+        if let Some((_, contact)) = ice {
+            self.resolve_npc_ice(&mut outcomes, contact);
+        }
         let (world_step_ns, overlap) = self.step_physics(&outcomes, &mut counters);
 
         // f) commit -----------------------------------------------------------------------
@@ -5213,6 +5237,11 @@ impl WorldSim {
             }
             let pos = out.position;
             if !pos.is_finite() {
+                continue;
+            }
+            if self.npc_ice.falling(i) && pos.y >= self.aabb_min.y - 1.0 {
+                // The controller is descending through the liquid sheet.
+                // Let it find the bed without ordinary lost-ground recovery.
                 continue;
             }
             // Actual vertical velocity of the controller (not the clipped
@@ -12139,6 +12168,77 @@ return mod
         assert_eq!(pair.curr.tick, sim.tick, "snapshot carries the completed tick");
         assert!(pair.curr.path >= pair.prev.path, "path is monotonic");
         assert_eq!(pair.curr.position.x, last.x, "snapshot is the committed position");
+    }
+
+    #[test]
+    fn npc_ice_uses_physical_support_and_commits_the_fall() {
+        use gwe_assets_xray::level::CformFace;
+
+        let assets = TempVfs::new("npc-ice");
+        let mut config = small_config(2, 0);
+        config.root = assets.root.to_string_lossy().into_owned();
+        config.no_nav = true;
+        let (x, y, z) = (0.0, 1.0, 0.0);
+        let mesh = CformMesh {
+            version: 4,
+            declared_verts: 4,
+            declared_faces: 2,
+            aabb: [-100.0, 0.0, -100.0, 100.0, 0.0, 100.0],
+            vertices: vec![
+                [-100.0, 0.0, -100.0], [100.0, 0.0, -100.0],
+                [100.0, 0.0, 100.0], [-100.0, 0.0, 100.0],
+            ],
+            faces: vec![
+                CformFace { v: [0, 2, 1], ..CformFace::default() },
+                CformFace { v: [0, 3, 2], ..CformFace::default() },
+            ],
+            ..CformMesh::default()
+        };
+        let mut sim = WorldSim::new_with_cform(&config, Some((&mesh, 0))).unwrap();
+        sim.physics.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(1.0, 0.1, 8.0))
+                .at(Vec3::new(x + 3.0, y + 0.9, z)),
+        ).expect("bridge");
+        let water = sim.physics.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(8.0, 0.01, 8.0))
+                .at(Vec3::new(x, y - 0.01, z)),
+        ).expect("water");
+        sim.physics.mark_liquid_sheet(water).unwrap();
+        sim.physics.enable_local_ice();
+        sim.physics.step(sim.dt);
+        for (index, pos) in [
+            Vec3::new(x, y + 0.92, z),
+            Vec3::new(x + 3.0, y + 1.92, z),
+        ].into_iter().enumerate() {
+            assert!(sim.remove_agent(index));
+            assert!(sim.respawn_agent(index, Some(pos)));
+        }
+        let mut contacts = Vec::new();
+        sim.tick_with_npc_ice(0, &mut |_, _, _| panic!("zero budget called ice"));
+        assert!(sim.character_supported(0));
+        sim.tick();
+        assert!(sim.character_supported(0));
+        for _ in 0..4 {
+            sim.tick_with_npc_ice(2, &mut |point, speed, dt| {
+                contacts.push((point, speed, dt));
+                true
+            });
+        }
+        assert_eq!(contacts.len(), 4);
+        assert!(contacts.iter().all(|(p, speed, dt)| {
+            (p.x - x).abs() < 0.15 && (p.y - y).abs() < 0.001 && *speed >= 0.0 && *dt > 0.0
+        }));
+        let supported = sim.character_position(0).unwrap();
+        assert!(sim.character_supported(0));
+        sim.tick_with_npc_ice(2, &mut |_, _, _| false);
+        assert!(sim.character_position(0).unwrap().y < supported.y);
+        assert!(!sim.character_supported(0));
+        for _ in 0..45 {
+            sim.tick_with_npc_ice(2, &mut |_, _, _| false);
+        }
+        assert!((sim.character_step_position(0).unwrap().y - (y - 1.0)).abs() < 0.001);
+        assert!((sim.character_step_position(1).unwrap().y - (y + 1.0)).abs() < 0.001);
+        assert!(sim.ecs_physics_max_error() < 0.001);
     }
 
     #[test]
