@@ -6490,13 +6490,18 @@ impl WorldSim {
                             if self.alife_member_generation[m] != self.agents[si].generation {
                                 continue;
                             }
+                            // A companion cannot lead the strategic order.
+                            // Continue looking for the next eligible squad member.
+                            if self.escort_owns_movement(si) {
+                                continue;
+                            }
                             leader = Some(si);
                             break;
                         }
                     }
                 }
                 let next_cursor = (cursor + 1) % online;
-                let Some(leader_idx) = leader.filter(|&slot| !self.escort_owns_movement(slot)) else {
+                let Some(leader_idx) = leader else {
                     cursor = next_cursor;
                     continue;
                 };

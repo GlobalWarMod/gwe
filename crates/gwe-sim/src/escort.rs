@@ -1,3 +1,4 @@
+use crate::attitude;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -187,8 +188,8 @@ impl WorldSim {
                 EscortOrder::Watch(_) => (assignment.anchor, 0.75),
             };
             let at_goal = match assignment.order {
-                EscortOrder::Follow(_) => current.distance_squared(player) <= distance * distance,
-                EscortOrder::Watch(_) => current.distance_squared(goal) <= distance * distance,
+                EscortOrder::Follow(_) => (current - player).length_squared() <= distance * distance,
+                EscortOrder::Watch(_) => (current - goal).length_squared() <= distance * distance,
             };
             if at_goal {
                 self.cancel_escort_route(slot);
@@ -257,12 +258,12 @@ impl WorldSim {
             };
             if player.is_some_and(|id| id != owner)
                 || sound.is_some_and(|(source, radius)| {
-                    pose.distance_squared(source) > radius * radius
+                    (pose - source).length_squared() > radius * radius
                         || self
                             .world
                             .get::<Position>(agents[slot].entity)
                             .is_none_or(|p| {
-                                Vec3::new(p.0.x, p.0.y, p.0.z).distance_squared(source)
+                                (Vec3::new(p.0.x, p.0.y, p.0.z) - source).length_squared()
                                     > radius * radius
                             })
                 })
