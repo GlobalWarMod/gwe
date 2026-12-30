@@ -231,6 +231,10 @@ impl MapCatalog {
             Err(AssetError::NotFound(_)) => return Ok(()),
             Err(error) => return Err(error.to_string()),
         };
+        self.parse_story_actors(&source)
+    }
+
+    fn parse_story_actors(&mut self, source: &str) -> Result<(), String> {
         let lines = source.lines().enumerate().map(|(index, line)| (index + 1, line.trim()));
         let mut rows = lines.filter(|(_, line)| !line.is_empty() && !line.starts_with('#'));
         let Some((header_line, header)) = rows.next() else {
@@ -1114,6 +1118,80 @@ global_rect = 10,20,10,20
         entry.stage = "active".into();
         entry.target = Some("unknown".into());
         assert!(catalog.marker(&entry).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires GWE_CAMPAIGN_ROOT with the full Global War campaign"]
+    fn campaign_nimble_order_tracks_bound_story_actor() {
+        const HOME: &str = "l01_escape";
+        const STORY: &str = "esc_2_12_stalker_nimble";
+        let root = std::env::var("GWE_CAMPAIGN_ROOT").expect("full Global War installation");
+        let root = Path::new(&root);
+        let assets = AssetRoot::open(root).unwrap();
+        let sections = LtxDocument::load(
+            &assets,
+            "configs/creatures/spawn_sections/spawn_sections_escape.ltx",
+        )
+        .unwrap();
+        assert_eq!(sections.section(STORY).unwrap().get("story_id"), Some(STORY));
+
+        let mut catalog = MapCatalog::load(root).unwrap();
+        // The campaign defines the story key. The slot here belongs to the test NPC.
+        catalog
+            .parse_story_actors(&format!(
+                "story_id,home_level,slot,generation\n{STORY},{HOME},1,3\n"
+            ))
+            .unwrap();
+        let api = gwe_lua_api::LuaApi::open(root, gwe_lua_api::LuaApiConfig::default()).unwrap();
+        api.eval(
+            r#"
+            gwe.dialogs.set_info("esc_2_12_order_in_process", true)
+            assert(gwe.quests.accept_catalog("esc_2_12_nimble_items", "l01_escape"))
+        "#,
+        )
+        .unwrap();
+        let journal = || {
+            api.dialogs()
+                .quest_journal(None)
+                .into_iter()
+                .find(|entry| entry.id == "esc_2_12_nimble_items")
+                .unwrap()
+        };
+        let [min_x, min_z, max_x, max_z] = catalog.levels[HOME].local_bounds.unwrap();
+        let z = (min_z + max_z) * 0.5;
+        let x_at = |fraction| min_x + (max_x - min_x) * fraction;
+        let traffic = Traffic::default();
+        let mut store = WorldViewStore::new(1);
+        let mut publish_and_read = |tick, generation, x| {
+            let view = store.publish(tick, 1.0, 2, |index| {
+                (index == 1).then(|| {
+                    let mut row = AgentView {
+                        identity: (1, generation),
+                        alive: true,
+                        ..Default::default()
+                    };
+                    row.pair.curr.position = gwe_physics::Vec3::new(x, 0.0, z);
+                    row
+                })
+            });
+            catalog.resolve_marker(
+                &journal(),
+                Some(&MarkerWorld {
+                    level: HOME,
+                    view,
+                    traffic: &traffic,
+                }),
+            )
+        };
+        assert!(publish_and_read(1, 3, x_at(0.25)).is_none());
+        api.eval(r#"gwe.dialogs.set_info("esc_2_12_order_ready_task", true)"#).unwrap();
+        assert_eq!(journal().target.as_deref(), Some(STORY));
+        let original = publish_and_read(2, 3, x_at(0.25)).unwrap();
+        assert_eq!(original, catalog.project(HOME, [x_at(0.25), z]).unwrap());
+        let moved = publish_and_read(3, 3, x_at(0.75)).unwrap();
+        assert_eq!(moved, catalog.project(HOME, [x_at(0.75), z]).unwrap());
+        assert_ne!(original, moved);
+        assert!(publish_and_read(4, 4, x_at(0.75)).is_none());
     }
 
     #[test]

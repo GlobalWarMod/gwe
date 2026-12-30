@@ -112,6 +112,7 @@ fn collect_npc_contacts(
                 view.npc_contacts.push(*contact);
             }
         }
+        gwe_profiler::plot("world_view/npc_contact_material_queries", 0.0);
         return;
     }
 
@@ -169,10 +170,15 @@ fn collect_npc_contacts(
             view.npc_contacts.push(*contact);
         }
     }
-    for (_, index) in probes.into_iter().take_while(|probe| probe.0.is_finite()) {
-        let contact = &mut view.npc_contacts[index];
-        contact.material = material_at_contact(contact.index as usize);
+    let count = probes.partition_point(|probe| probe.0.is_finite());
+    if count > 0 {
+        let _zone = gwe_profiler::zone!("world_view/npc_contact_materials");
+        for &(_, index) in &probes[..count] {
+            let contact = &mut view.npc_contacts[index];
+            contact.material = material_at_contact(contact.index as usize);
+        }
     }
+    gwe_profiler::plot("world_view/npc_contact_material_queries", count as f64);
 }
 
 fn sample(
@@ -712,6 +718,87 @@ mod tests {
         collect_npc_contacts(&mut view, None, Some([34., 0., 0.]), |_| panic!("at or beyond radius"));
         assert!(view.npc_contacts().iter().all(|contact| contact.material.is_none()));
         collect_npc_contacts(&mut view, None, None, |_| panic!("missing listener"));
+    }
+
+    #[test]
+    #[ignore = "requires GWE_ROOT and factory"]
+    fn factory_npc_footstep_probe_cost() {
+        const SAMPLES: usize = 100;
+        const CROWD: usize = 1_000;
+        let mut sim = WorldSim::new(&gwe_headless::sim::SimConfig {
+            root: std::env::var("GWE_ROOT").unwrap(),
+            level: "factory".into(),
+            agents: CROWD,
+            ..Default::default()
+        })
+        .unwrap();
+        for _ in 0..10 {
+            sim.tick();
+        }
+        let supported: Vec<_> = (0..sim.agent_count())
+            .filter(|&index| sim.character_step_material(index).is_some())
+            .take(NPC_MATERIAL_PROBES_PER_PUBLICATION)
+            .collect();
+        assert_eq!(supported.len(), NPC_MATERIAL_PROBES_PER_PUBLICATION);
+
+        // Force simultaneous crossings to exercise the selection cap on every
+        // sample. Each selected request still runs the factory collision query
+        // from a real supported controller.
+        let mut store = WorldViewStore::new(1);
+        let mut view = store
+            .publish(10, 0.0, CROWD, |index| {
+                let x = 1.0 + index as f32 * 0.01;
+                let mut row = agent_view(9, 10, x, 0);
+                row.alive = true;
+                row.grounded = true;
+                row.pair.actual_speed = 2.0;
+                row.pair.prev.path = 0.74;
+                row.pair.curr.path = 0.76;
+                Some(row)
+            })
+            .clone();
+        let mut times = [[0.0; SAMPLES]; 3];
+        for frame in 0..(SAMPLES + 5) {
+            for offset in 0..times.len() {
+                let mode = (frame + offset) % times.len();
+                let mut queries = 0;
+                let start = Instant::now();
+                collect_npc_contacts(&mut view, None, (mode != 0).then_some([0.; 3]), |index| {
+                    queries += 1;
+                    if mode == 2 {
+                        sim.character_step_material(supported[index])
+                    } else {
+                        std::hint::black_box(None)
+                    }
+                });
+                let elapsed = start.elapsed().as_secs_f64() * 1e6;
+                assert_eq!(queries, if mode == 0 { 0 } else { supported.len() });
+                assert_eq!(view.npc_contacts().len(), CROWD);
+                assert_eq!(
+                    view.npc_contacts()
+                        .iter()
+                        .filter(|contact| contact.material.is_some())
+                        .count(),
+                    if mode == 2 { queries } else { 0 },
+                );
+                if frame >= 5 {
+                    times[mode][frame - 5] = elapsed;
+                }
+            }
+        }
+        let mut probe_cost = std::array::from_fn::<_, SAMPLES, _>(|frame| {
+            times[2][frame] - times[1][frame]
+        });
+        for (mode, samples) in ["no_listener", "selection", "material", "material_delta"]
+            .into_iter()
+            .zip(times.iter_mut().chain(std::iter::once(&mut probe_cost)))
+        {
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "factory footstep mode={mode} contacts={CROWD} p50_us={:.2} p95_us={:.2}",
+                samples[49], samples[94]
+            );
+        }
     }
 
     #[test]
