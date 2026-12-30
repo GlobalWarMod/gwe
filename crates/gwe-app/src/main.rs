@@ -4445,7 +4445,10 @@ fn run_headless(
                 frames_done + 1
             };
             lua_ui.push_sim_tick(tick);
-            if let Err(e) = lua_ui.frame(fixed_dt, &mut renderer) {
+            let marker_world = save_store.level().zip(published).map(|(level, view)| {
+                pda_app::MarkerWorld { level, view, traffic: &journey.traffic }
+            });
+            if let Err(e) = lua_ui.frame(fixed_dt, &mut renderer, marker_world) {
                 log::warn!("ui_lua frame failed: {e}");
             }
         }
@@ -7774,7 +7777,12 @@ fn run_windowed(
                                 ));
                             }
                             lua_ui.sync_panels(Some(console), viewport);
-                            if let Err(e) = lua_ui.frame(dt, renderer) {
+                            let store = save_store_for_handler.borrow();
+                            let marker_world = store.level().zip(frame_world.as_deref())
+                                .map(|(level, view)| pda_app::MarkerWorld {
+                                    level, view, traffic: &journey.traffic,
+                                });
+                            if let Err(e) = lua_ui.frame(dt, renderer, marker_world) {
                                 log::warn!("ui_lua frame failed: {e}");
                             }
                         }

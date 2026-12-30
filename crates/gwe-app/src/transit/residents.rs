@@ -290,8 +290,8 @@ impl Traffic {
             self.politics.assign(&mut msg, &tracker.4);
             for slot in slots {
                 self.politics.remove(&slot);
-                self.aliases.remove(&slot);
                 d.gone.push((slot.1, slot.2));
+                self.unbind(slot);
             }
             log::info!(
                 "NPC frozen departure {} -> {} members={} total_removed={}",
