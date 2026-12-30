@@ -21,6 +21,10 @@ pub enum Mode {
 pub struct Policy {
     /// Server mode.
     pub mode: Mode,
+    /// Hold a shot while another friendly occupies the corridor.
+    pub guard_allies: bool,
+    /// Run scheduled pair selection instead of individual maneuver selection.
+    pub coordinate: bool,
     /// Maximum scheduled groups per tick.
     pub squads: usize,
     /// Maximum considered members per group.
@@ -68,7 +72,8 @@ impl Policy {
         let mut keys = std::collections::BTreeSet::new();
         for section in doc.sections() {
             let allowed = match section.name.as_str() {
-                GENERAL => "schema enabled observe_only extra_enabled",
+                GENERAL => "schema enabled observe_only extra_enabled guard_allies coordinate",
+                "gwe_zt_server" => "enabled observe_only guard_allies coordinate",
                 SQUAD => {
                     "pairs_per_squad monster_help monster_help_dist escort_alert update_interval_ms role_ttl_ms contact_ms close_combat_dist engage_dist squad_radius cover_radius flank_step min_spacing max_floor_delta stuck_ms retry_ms squads_per_tick members_per_squad temporary_covers cover_limit cover_interval_ms"
                 }
@@ -89,7 +94,7 @@ impl Policy {
             };
             for (key, value) in section.items() {
                 let valid = match key.as_str() {
-                    "enabled" | "observe_only" | "extra_enabled" | "monster_help"
+                    "guard_allies" | "coordinate" | "enabled" | "observe_only" | "extra_enabled" | "monster_help"
                     | "escort_alert" | "temporary_covers" | "wounds" | "medkits" | "zombied"
                     | "fx" | "reports" | "refill" | "strategy" | "campfires" | "assault_gather"
                     | "battle_turns" => value.parse::<bool>().is_ok(),
@@ -113,9 +118,14 @@ impl Policy {
         if doc.get(GENERAL, "extra_enabled") == Some("true") {
             return Err("Extra is unsupported".into());
         }
-        let mode = match doc.get(GENERAL, "enabled") {
+        // The optional authority layer is in the manifest on every peer.
+        if doc.get(GENERAL, "enabled").is_none() {
+            return Err("missing enabled".into());
+        }
+        let setting = |key| doc.get("gwe_zt_server", key).or_else(|| doc.get(GENERAL, key));
+        let mode = match setting("enabled") {
             Some("false") => Mode::Off,
-            Some("true") if doc.get(GENERAL, "observe_only") == Some("true") => Mode::Observe,
+            Some("true") if setting("observe_only") == Some("true") => Mode::Observe,
             Some("true") => Mode::Combat,
             _ => return Err("missing enabled".into()),
         };
@@ -142,6 +152,8 @@ impl Policy {
         }
         Ok(Self {
             mode,
+            guard_allies: setting("guard_allies") != Some("false"),
+            coordinate: setting("coordinate") != Some("false"),
             squads: count("squads_per_tick", 64)?,
             members,
             pairs,
@@ -182,6 +194,11 @@ mod tests {
             )
             .is_err()
         );
+        let layered = format!("{PROFILE}\n[gwe_zt_server]\nenabled = true\ncoordinate = false\n");
+        let p = Policy::parse(&layered, 60).unwrap();
+        assert_eq!(p.mode, Mode::Combat);
+        assert!(p.guard_allies && !p.coordinate);
+        assert!(Policy::parse(&format!("{layered}guard_allies = 2"), 60).is_err());
         let active = PROFILE.replacen("enabled = false", "enabled = true", 1);
         assert_eq!(Policy::parse(&active, 60).unwrap().mode, Mode::Combat);
         assert_eq!(

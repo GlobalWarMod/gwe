@@ -2459,7 +2459,7 @@ impl WorldSim {
     fn squad_fire_unsafe(&mut self, shooter: usize, target: usize) -> bool {
         let agents = &self.agents;
         if agents[shooter].squad.is_none() ||
-            !self.combat.zone_policy.is_some_and(|p| p.mode == gwe_configs::zone_tactics::Mode::Combat) {
+            !self.combat.zone_policy.is_some_and(|p| p.guard_allies && p.mode == gwe_configs::zone_tactics::Mode::Combat) {
             return false;
         }
         let positions = &self.combat.pos;
