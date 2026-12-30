@@ -806,7 +806,7 @@ impl ServerPlayers {
         } else {
             None
         };
-        Some((super::shot_audio::ConfirmedShot {
+        Some((super::shot_audio::ConfirmedShot { flight: None,
             source: shooter.peer,
             contact: victim,
             from: origin.to_array(),

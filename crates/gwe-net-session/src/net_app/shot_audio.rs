@@ -15,6 +15,7 @@ const MAX_AGE: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ConfirmedShot {
+    pub flight: Option<(u64, bool)>,
     pub source: PeerId,
     pub contact: Option<PeerId>,
     pub from: [f32; 3],
@@ -163,6 +164,9 @@ impl NetSession {
         let shots: Vec<_> = pending
             .into_iter()
             .map(|shot| {
+                if let Some((id, _)) = shot.flight {
+                    return ((id & ((1 << 62) - 1)) | (1 << 62), shot);
+                }
                 self.shot_audio.serial = self.shot_audio.serial.wrapping_add(1);
                 (self.shot_audio.serial | (1 << 63), shot)
             })
@@ -185,7 +189,7 @@ impl NetSession {
             for &(bullet, shot) in &shots {
                 if shot.source != peer && shot.contact != Some(peer) {
                     if let Some((point, distance_sq)) =
-                        closest_pass(shot.from.into(), shot.to.into(), eye, false)
+                        closest_pass(shot.from.into(), shot.to.into(), eye, shot.flight.is_some_and(|(_, continues)| continues))
                     {
                         candidates.push((distance_sq, bullet, point));
                     }
@@ -385,6 +389,32 @@ mod tests {
         other.poll();
         assert!(other.take_shot_flybys().is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn guest_ray_ignores_own_mirror_and_identifies_the_host() {
+        use super::super::{players, tests::flat_session_players};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let mut server = flat_session_players();
+        let peer = PeerId::FIRST_CLIENT;
+        server.add_peer(peer).unwrap();
+        let mut shooter = server.state_of(peer).unwrap();
+        shooter.yaw = 0.;
+        shooter.pitch = 0.;
+        let mut host = shooter;
+        host.position[2] -= 5.;
+        server.set_host_state(Some(host));
+        server.world_mut().step(1. / 60.);
+        let mut sim = RapierPhysicsWorld::with_gravity(gwe_physics::Vec3::ZERO);
+        let pose = players::collision_pose(&shooter, server.config()).unwrap();
+        players::sync_collision_poses(&mut sim, server.config(), &[pose]).unwrap();
+        sim.step(1. / 60.);
+        let (shot, victim) = server.trace_aimed_shot(shooter, 0., 0., &sim, 120.).unwrap();
+        assert_eq!(victim, Some(PeerId::SERVER));
+        assert_eq!(shot.contact, victim);
+        server.set_host_state(None);
+        server.world_mut().step(1. / 60.);
+        assert_eq!(server.trace_aimed_shot(shooter, 0., 0., &sim, 120.).unwrap().1, None);
     }
 
     #[test]

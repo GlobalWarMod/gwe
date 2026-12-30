@@ -252,14 +252,16 @@ impl NetSession {
             return;
         }
         let Some(server) = self.server_players.as_mut() else { return };
-        for segment in segments.iter().filter(|segment| !segment.continues) {
-            let Some(victim) = segment.contact
+        for segment in segments {
+            let contact = segment.contact
                 .and_then(|character| world.network_character_owner(character))
                 .and_then(|owner| u16::try_from(owner).ok())
-                .map(PeerId::new)
-            else {
-                continue;
-            };
+                .map(PeerId::new);
+            self.shot_audio.queue(super::shot_audio::ConfirmedShot {
+                source: PeerId::SERVER, contact, from: segment.from, to: segment.to,
+                flight: Some((segment.bullet, segment.continues)),
+            });
+            let Some(victim) = contact.filter(|_| !segment.continues) else { continue };
             if self.wave22c.authority.damage_peer(victim, super::intents::NET_SHOT_DAMAGE) == Some(0.) {
                 server.set_peer_dead(victim);
                 self.props.releases.insert(victim);
