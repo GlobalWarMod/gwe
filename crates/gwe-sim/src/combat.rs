@@ -1597,12 +1597,18 @@ impl WorldSim {
             blocks.truncate(n / 8);
         } else if parallel {
             self.combat.listener_blocks.clear();
-            positions.par_chunks_mut(CROWD_CHUNK).zip(alive.par_chunks_mut(CROWD_CHUNK))
+            let lanes = positions.par_chunks_mut(CROWD_CHUNK).zip(alive.par_chunks_mut(CROWD_CHUNK))
                 .zip(brains.par_chunks_mut(CROWD_CHUNK))
-                .enumerate().for_each(|(chunk, ((p, live), b))| {
+                .enumerate();
+            dispatch::timed_lanes(
+                lanes,
+                &mut self.dispatch_samples,
+                dispatch::batch_names!("mt/sensor_scan"),
+                |(chunk, ((p, live), b))| {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan_facts");
                     gather(chunk * CROWD_CHUNK, p, live, b, &mut []);
-                });
+                },
+            );
         } else {
             self.combat.listener_blocks.clear();
             gather(0, positions, alive, brains, &mut []);
@@ -2095,7 +2101,7 @@ impl WorldSim {
             let t = agents[i].combat.los_candidate.expect("validated candidate");
             *out = (t, combat_ray(physics, positions[i], positions[t as usize]));
         };
-        if used >= 256 && crowd_parallel(n) && rayon::current_num_threads() >= 8 {
+        if used >= 64 && crowd_parallel(n) && rayon::current_num_threads() >= 8 {
             // Rays against the same snapshot are independent. Bound each
             // lane even when the last few rays hit complex static geometry.
             let lanes = hits[..used].par_chunks_mut(4).zip(granted.par_chunks(4));

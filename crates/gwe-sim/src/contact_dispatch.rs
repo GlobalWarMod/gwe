@@ -25,7 +25,7 @@ where
 {
     let len = lanes.len();
     let width = rayon::current_num_threads();
-    if len < 64 || width < 8 {
+    if len < 16 || width < 8 {
         return lanes.for_each(process);
     }
 
@@ -108,12 +108,21 @@ where
                 grain: usize,
                 process: &'a (impl Fn(P::Item) + Sync),
             ) {
-                while len > grain {
+                // Split large producers in parallel. Publish the last few
+                // grains directly so a preempted parent cannot strand an
+                // entire small batch. Keep one grain on the calling thread.
+                while len.div_ceil(grain) > 8 {
                     let mid = len / 2;
                     let (left, right) = part.split_at(mid);
                     scope.spawn(move |s| launch(s, right, len - mid, grain, process));
                     part = left;
                     len = mid;
+                }
+                while len > grain {
+                    let (left, right) = part.split_at(grain);
+                    scope.spawn(move |_| left.into_iter().for_each(process));
+                    part = right;
+                    len -= grain;
                 }
                 part.into_iter().for_each(process);
             }
@@ -267,7 +276,7 @@ mod tests {
         use rayon::prelude::*;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
         pool.install(|| {
-            for n in [0, 1, 63, 64, 98, 196] {
+            for n in [0, 1, 15, 16, 20, 63, 64, 65, 98, 196, 521] {
                 let mut a = vec![0; n];
                 let mut b = vec![0; n * 3 + 1];
                 for_each_lane(
@@ -282,6 +291,21 @@ mod tests {
                 assert!(b.iter().enumerate().all(|(i, &v)| v == i / 3 + 1));
             }
         });
+    }
+
+    #[test]
+    fn scoped_grains_include_both_sides_of_every_split() {
+        use rayon::prelude::*;
+        for width in [1, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(width).build().unwrap();
+            pool.install(|| {
+                for n in [0, 7, 23, 24, 25, 197] {
+                    let mut data = vec![0; n];
+                    scoped_lanes(data.par_iter_mut().enumerate(), 3, |(i, v)| *v += i + 1);
+                    assert!(data.iter().copied().eq(1..=n));
+                }
+            });
+        }
     }
 
     #[test]
