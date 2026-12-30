@@ -905,6 +905,7 @@ pub struct PlayerController {
     // Completed locomotion cycles at the start and end of the last physics tick.
     // These are presentation state only and never enter a save or a packet.
     pub(crate) gait_cycles: [f64; 2],
+    last_effort: MovementEffort,
     /// Remaining jump buffer time (s): a jump pressed while airborne (or while
     /// the grounded flag flickered) fires on the first grounded tick.
     jump_buffer: f32,
@@ -922,6 +923,21 @@ pub struct PlayerController {
     /// and the one-shot jump decision of plan 96b §3; `None` before the first).
     last_jump_ticks: Option<u8>,
     charged: Option<ChargedJump>,
+}
+
+/// Physical effort confirmed by the last controller step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MovementEffort {
+    pub ground: Option<GroundEffort>,
+    pub jumped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroundEffort {
+    Stand,
+    Walk,
+    Run,
+    Sprint,
 }
 
 // Only for rewind to a locally predicted ACK. Save/load, respawn and
@@ -973,6 +989,7 @@ pub(crate) struct PreparedMove {
     assist_on: bool,
     was_grounded: bool,
     jumped: bool,
+    ground_effort: GroundEffort,
 }
 
 /// Persistent locomotion at a completed tick. Held input is deliberately
@@ -1070,6 +1087,7 @@ impl PlayerController {
             cfg,
             prev_position: spawn_feet,
             gait_cycles: [0.0; 2],
+            last_effort: MovementEffort::default(),
             jump_buffer: 0.0,
             edge_grace: 0.0,
             jump_input: crate::jump_input::JumpInput::default(),
@@ -1077,6 +1095,10 @@ impl PlayerController {
             last_jump_ticks: None,
             charged: None,
         }
+    }
+
+    pub fn last_effort(&self) -> MovementEffort {
+        self.last_effort
     }
 
     /// Applies a mouse look delta (raw device units) to yaw/pitch.
@@ -1276,6 +1298,15 @@ impl PlayerController {
             &self.cfg,
             speed_scale,
         ));
+        let ground_effort = if wish.length_squared() <= 1.0e-8 {
+            GroundEffort::Stand
+        } else if input.sprint {
+            GroundEffort::Sprint
+        } else if input.run {
+            GroundEffort::Run
+        } else {
+            GroundEffort::Walk
+        };
         let mut hv = horizontal_part(self.player.horizontal_velocity);
         // Horizontal speed the previous tick actually applied: a capsule pressed
         // against an obstacle has (almost) none, and the step assist must not
@@ -1421,7 +1452,7 @@ impl PlayerController {
         }
         Ok(PreparedMove {
             hv, before_center, start_center, dir, adv, dt, rise_budget, pre_lift,
-            max_drop, supported, step_ahead, assist_on, was_grounded, jumped,
+            max_drop, supported, step_ahead, assist_on, was_grounded, jumped, ground_effort,
         })
     }
 
@@ -1433,7 +1464,7 @@ impl PlayerController {
     ) -> MoveOutcome {
         let PreparedMove {
             hv, before_center, start_center, dir, adv, dt, rise_budget, pre_lift,
-            max_drop, supported, step_ahead, assist_on, was_grounded, jumped,
+            max_drop, supported, step_ahead, assist_on, was_grounded, jumped, ground_effort,
         } = plan;
         let charged = self.charged.is_some();
         let offset = self.cfg.capsule_center_offset();
@@ -1698,13 +1729,19 @@ impl PlayerController {
         }
         let after = self.gait_cycles[1];
         self.gait_cycles[0] = after;
+        let travel = horizontal_part(self.player.position - self.prev_position)
+            .dot(dir)
+            .clamp(0.0, adv);
+        self.last_effort = MovementEffort {
+            ground: (was_grounded && outcome.grounded && !jumped).then_some(
+                if travel > 0.0001 { ground_effort } else { GroundEffort::Stand }
+            ),
+            jumped,
+        };
         if was_grounded && outcome.grounded && !jumped && adv > 0.15 * dt {
             // Credit only the part of the confirmed travel along the motor's
             // intended motion, capped at its requested distance. Air travel,
             // passive movement and position changes outside this tick add no steps.
-            let travel = horizontal_part(self.player.position - self.prev_position)
-                .dot(dir)
-                .clamp(0.0, adv);
             let speed = adv / dt;
             // Two contacts per cycle: around 2/s at walk speed, with a
             // gradual cadence increase through running and sprinting.
@@ -1722,6 +1759,7 @@ impl PlayerController {
         self.player.position = feet;
         self.prev_position = feet;
         self.gait_cycles = [0.0; 2];
+        self.last_effort = MovementEffort::default();
         self.player.velocity = Vec3::ZERO;
         self.player.horizontal_velocity = Vec3::ZERO;
         self.player.grounded = false;
