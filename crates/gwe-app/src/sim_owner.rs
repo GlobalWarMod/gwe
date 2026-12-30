@@ -213,6 +213,7 @@ pub(super) struct Frame {
     pub body: Option<body_app::BodyInput>,
     pub weapon_visual: Option<weapon_app::WeaponVisualFrame>,
     pub listener: Option<gwe_sound::PlayerState>,
+    pub swimming: bool,
     pub motion_sample: crate::camera_motion::MotionSample,
     pub step_materials: [Option<u16>; 2],
     pub step_snow: [gwe_render::snow_tracks::SnowFooting; 2],
@@ -422,6 +423,7 @@ impl World {
                 .pin(self.rt.world_epoch())
                 .expect("MT6 initial publication"),
             listener: pl.map(audio_app::player_state),
+            swimming: pl.is_some_and(player::PlayerSystem::swimming),
             motion_sample: pl.map(crate::camera_motion::motion_sample).unwrap_or_default(),
             water_contact: pl.and_then(player::PlayerSystem::water_contact),
             step_snow: pl.map(player::PlayerSystem::step_snow).unwrap_or_default(),

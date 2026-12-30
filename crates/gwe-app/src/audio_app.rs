@@ -628,7 +628,8 @@ impl AudioApp {
         &mut self,
         vars: &gwe_core::SharedCVars,
         paused: bool,
-        player: Option<&PlayerSystem>,
+        player: Option<PlayerState>,
+        swimming: bool,
         epoch: u64,
     ) {
         let (enabled, volume) = {
@@ -641,8 +642,8 @@ impl AudioApp {
         };
         let sample = player.filter(|_| enabled).map(|p| SwimSample {
             epoch,
-            swimming: p.swimming(),
-            position: p.controller.player.position,
+            swimming,
+            position: glam::Vec3::from_array(p.position),
         });
         let Some(cue) = self.swim_cursor.advance(sample, paused || self.detach_pending) else {
             return;
