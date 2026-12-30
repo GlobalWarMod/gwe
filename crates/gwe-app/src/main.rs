@@ -3281,7 +3281,7 @@ fn upload_paced(
 ) -> Result<gwe_render::ViewFocus, String> {
     let _z = gwe_profiler::zone!("assets/upload");
     let t = Instant::now();
-    renderer.snow_tracks().set_level(&assets.level_name);
+    assets.bind_snow_surface(&renderer.snow_tracks());
     renderer.set_next_dynamic_ranges(assets.moving_prop.iter().flat_map(|p| p.vertex_ranges()));
     let stats = renderer
         .upload_world_paced(

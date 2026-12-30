@@ -51,7 +51,7 @@ pub struct WaterField {
     cells_z: u32,
     /// Per-cell water surface height (`NEG_INFINITY` = dry); row-major `z`
     /// then `x`.
-    heights: Vec<f32>,
+    heights: std::sync::Arc<[f32]>,
     /// Horizontal water triangles rasterized into the grid.
     triangles: u32,
     /// Wet cells (cells with a finite surface height).
@@ -199,7 +199,7 @@ impl WaterField {
             origin_z,
             cells_x,
             cells_z,
-            heights,
+            heights: heights.into(),
             triangles: tris.len() as u32,
             wet_cells,
             bounds: Some([min_x, max_x, min_z, max_z]),

@@ -374,7 +374,7 @@ fn run(
                         },
                     )
                     .map_err(|e| e.to_string())?;
-                    renderer.snow_tracks().set_level(&data.level_name);
+                    data.bind_snow_surface(&renderer.snow_tracks());
                     let catalogue = std::path::Path::new(&root).join("gamedata/configs/game_maps_single.ltx");
                     let underground = std::fs::read(catalogue).is_ok_and(|bytes|
                         gwe_net_session::player::underground_map(&String::from_utf8_lossy(&bytes), &data.level_name));

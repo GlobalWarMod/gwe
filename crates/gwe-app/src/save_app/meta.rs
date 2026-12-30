@@ -1942,6 +1942,12 @@ mod tests {
         let bytes = encode_weather(&registry).unwrap();
         let pairs = decode_weather(&bytes).unwrap();
         assert!(pairs.iter().any(|(k, v)| k == crate::climate::SNOW_STATE && v == &state));
+        let page = format!("0123456789abcdef{row}");
+        let full = format!("v1;10;-5.25;1234.125;p2:{}", page.repeat(1024));
+        cvars_app::lock(&registry).set(crate::climate::SNOW_STATE, &full).unwrap();
+        let pairs = decode_weather(&encode_weather(&registry).unwrap()).unwrap();
+        assert!(pairs.iter().any(|(k, v)| k == crate::climate::SNOW_STATE && v == &full));
+        assert!(validate_weather_value(crate::climate::SNOW_STATE, &format!("{full}{page}")).is_err());
         for value in ["v2;1;2;3;", "v1;NaN;2;3;", "v1;1;2;31536000;", "v1;1;2;3;garbage",
                       &format!("v1;10;0;0;{}", row.repeat(65)), &format!("v1;0;0;0;{row}")] {
             assert!(validate_weather_value(crate::climate::SNOW_STATE, value).is_err());

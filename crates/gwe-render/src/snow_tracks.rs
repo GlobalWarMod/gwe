@@ -45,6 +45,7 @@ struct Shared {
 #[derive(Default)]
 struct State {
     cover: Option<RainCover>,
+    submerged: Option<Box<dyn Fn([f32; 3]) -> bool + Send>>,
     stamps: Vec<Stamp>,
     pages: BTreeMap<Page, Vec<usize>>,
     level: u64,
@@ -107,7 +108,7 @@ fn page(level: u64, [x, y, z]: [f32; 3]) -> Page {
 
 impl State {
     fn exposure(&self, p: [f32; 3]) -> f32 {
-        if self.underground {
+        if self.underground || self.submerged.as_ref().is_some_and(|wet| wet(p)) {
             return 0.;
         }
         self.cover.as_ref().map_or(0., |c| c.snow_exposure(p))
@@ -277,6 +278,11 @@ impl SnowTracks {
         s.dirty = true;
     }
 
+    /// Reuse the level's static water grid without coupling the renderer to the session crate.
+    pub fn set_water_test(&self, submerged: impl Fn([f32; 3]) -> bool + Send + 'static) {
+        self.lock().submerged = Some(Box::new(submerged));
+    }
+
     pub(crate) fn set_cover(&self, cover: Option<RainCover>) {
         let mut s = self.lock();
         s.cover = cover;
@@ -290,6 +296,7 @@ impl SnowTracks {
         let mut current = self.lock();
         let mut target = staged.lock();
         std::mem::swap(&mut current.cover, &mut target.cover);
+        std::mem::swap(&mut current.submerged, &mut target.submerged);
         std::mem::swap(&mut current.level, &mut target.level);
         current.previous.clear();
         target.previous.clear();
@@ -751,6 +758,19 @@ mod tests {
         dst.update(24., 0.4, 0.1, 1., true);
         assert!(dst.snapshot().is_empty());
     }
+    #[test]
+    fn submerged_support_is_dry_for_tracks_and_does_not_stack_movement_penalties() {
+        let t = field(24., false);
+        t.configure(24., cfg(128), false);
+        t.set_water_test(|p| p[1] < 0.2);
+        assert!(t.npc_footstep(FOOT, 0., true).is_none());
+        assert_eq!(t.footstep(FOOT, 0., true), SnowFooting::default());
+        assert_eq!(t.speed_scale(FOOT), 1.);
+        assert!(t.snapshot().is_empty());
+        assert!(t.npc_footstep([-4., 1., -3.], 0., true).is_some());
+        assert_eq!(t.stats().1, 1);
+    }
+
     fn cfg(capacity: usize) -> TrackConfig {
         TrackConfig {
             capacity,
