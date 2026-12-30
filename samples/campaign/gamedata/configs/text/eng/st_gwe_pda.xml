@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<string_table>
+    <string id="st_pda_task_active"><text>In progress</text></string>
+    <string id="st_pda_task_ready"><text>Ready to turn in</text></string>
+    <string id="st_pda_task_completed"><text>Completed</text></string>
+    <string id="st_pda_task_failed"><text>Failed</text></string>
+    <string id="st_pda_task_cancelled"><text>Cancelled</text></string>
+    <string id="st_pda_map_loading"><text>Loading map…</text></string>
+    <string id="st_pda_map_unavailable"><text>Map unavailable</text></string>
+</string_table>

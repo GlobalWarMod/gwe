@@ -54,8 +54,13 @@ fn installed_campaign_lifecycle() {
                 .into_iter()
                 .filter(|n| api.script_namespace_loaded(n).unwrap())
                 .collect();
-            println!("runtime level={level} phase={phase} modules={:?} namespaces={loaded:?} ticks={} delivered={} errors={}",
-                api.module_names().unwrap(),bridge.sim_tick_events-before,bridge.events_delivered-delivered,bridge.events_failed);
+            println!(
+                "runtime level={level} phase={phase} modules={:?} namespaces={loaded:?} ticks={} delivered={} errors={}",
+                api.module_names().unwrap(),
+                bridge.sim_tick_events - before,
+                bridge.events_delivered - delivered,
+                bridge.events_failed
+            );
             assert!(loaded.is_empty());
             assert_eq!(
                 api.eval("return gwe_demo.stats().ticks").unwrap().as_i64(),
@@ -243,4 +248,115 @@ fn campaign_dialog_delivery() {
         }
         assert!(api.script_errors().unwrap().is_empty());
     }
+}
+
+#[test]
+#[ignore = "requires GWE_ORDER_TRAVEL_ROOT with Yantar and campaign Lua"]
+fn campaign_defense_real_manager() {
+    let mut sim = WorldSim::new(&SimConfig {
+        root: std::env::var("GWE_ORDER_TRAVEL_ROOT").unwrap(),
+        level: "l08_yantar".into(),
+        agents: 16,
+        lua_module: Some("gwe_campaign".into()),
+        lua_tick_interval: 1,
+        hz: 60,
+        ..Default::default()
+    })
+    .unwrap();
+    sim.tick();
+    sim.lua()
+        .unwrap()
+        .api
+        .eval(
+            r#"
+        local id = "faction_base_defense"
+        local tm = task_manager.get_task_manager()
+        db.actor:give_info_portion("yantar_faction_base_defense_quest_started")
+        tm:give_task(id)
+        local t = assert(tm.task_info[id])
+        assert(has_alife_info(id.."_active"), "not active")
+        local function check()
+            t.check_time = nil
+            t:check_task(tm)
+        end
+        check()
+        assert(t.current_title == id.."_yantar_name", tostring(t.current_title))
+        assert(not t.last_check_task)
+        db.actor:set_character_rank(123)
+        db.actor:set_character_reputation(-45)
+    "#,
+        )
+        .unwrap();
+    let snapshot = sim.save_snapshot().unwrap();
+    let mut away = WorldSim::new(&SimConfig {
+        root: std::env::var("GWE_ORDER_TRAVEL_ROOT").unwrap(),
+        level: "l01_escape".into(),
+        agents: 16,
+        lua_module: Some("gwe_campaign".into()),
+        lua_tick_interval: 1,
+        hz: 60,
+        ..Default::default()
+    })
+    .unwrap();
+    away.stage_campaign_from(&sim, &snapshot).unwrap();
+    away.lua()
+        .unwrap()
+        .api
+        .eval(
+            r#"
+        local id = "faction_base_defense"
+        assert(db.actor:character_rank() == 123 and db.actor:character_reputation() == -45)
+        assert(has_alife_info(id.."_active"))
+        local t = assert(task_manager.get_task_manager().task_info[id])
+        t.check_time = nil
+        t:check_task()
+        assert(t.last_check_task == "fail", tostring(t.last_check_task))
+    "#,
+        )
+        .unwrap();
+    away.tick();
+    assert_eq!(away.lua().unwrap().events_failed, 0);
+    away.lua()
+        .unwrap()
+        .api
+        .eval(
+            r#"
+        assert(not has_alife_info("faction_base_defense_active"))
+        assert(not db.actor:get_task("faction_base_defense"))
+    "#,
+        )
+        .unwrap();
+    sim.lua()
+        .unwrap()
+        .api
+        .eval(
+            r#"
+        local id = "faction_base_defense"
+        local t = assert(task_manager.get_task_manager().task_info[id])
+        local function check()
+            t.check_time = nil
+            t:check_task()
+        end
+        db.actor:give_info_portion(id.."_enemy_killed")
+        check()
+        assert(has_alife_info(id.."_active"))
+        db.actor:give_info_portion(id.."_2nd_enemy_killed")
+        check()
+        assert(t.last_check_task == "complete", tostring(t.last_check_task))
+    "#,
+        )
+        .unwrap();
+    sim.tick();
+    assert_eq!(sim.lua().unwrap().events_failed, 0);
+    sim.lua()
+        .unwrap()
+        .api
+        .eval(
+            r#"
+        local id = "faction_base_defense"
+        assert(not db.actor:get_task(id))
+        assert(not has_alife_info(id.."_active"), "not completed")
+    "#,
+        )
+        .unwrap();
 }

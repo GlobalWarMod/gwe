@@ -683,6 +683,13 @@ impl ItemsApp {
         self.mark_taken(index)
     }
 
+    pub fn hide_campaign_pickup(&mut self, spawn: u32) -> Vec<u32> {
+        let Some(index) = self.world.iter().position(|item| item.spawn_id == spawn && !item.taken) else {
+            return Vec::new();
+        };
+        self.mark_taken(index)
+    }
+
     fn mark_taken(&mut self, index: usize) -> Vec<u32> {
         if self.detector_scan.signal.is_some_and(|signal| signal.target == index) {
             self.detector_scan = DetectorScan::default();
@@ -695,6 +702,16 @@ impl ItemsApp {
         self.hidden_spawns.insert(spawn_id);
         self.hidden_visuals.extend(visual_ids.iter().copied());
         visual_ids
+    }
+
+    /// Picks up a level.spawn item in an offline world. Network replication
+    /// has no spawn ID for ordinary items, so a client cannot address this
+    /// local entry with an authoritative pickup intent.
+    pub fn take_offline_pickup(&mut self, index: usize, networked: bool) -> Option<Pickup> {
+        if networked || self.world.get(index)?.taken {
+            return None;
+        }
+        Some(self.take_pickup(index))
     }
 
     pub fn take_pickup(&mut self, index: usize) -> Pickup {
@@ -1108,6 +1125,27 @@ mod tests {
             visual_index: None,
             taken: false,
         }
+    }
+
+    #[test]
+    fn network_ordinary_pickup_leaves_the_bag_and_world_untouched() {
+        let mut app = ItemsApp::from_parts(
+            ItemRegistry::empty(),
+            vec![world_item(7, "bread", [0.; 3])],
+            &[(7, 42)],
+        );
+        assert!(app.take_offline_pickup(0, true).is_none());
+        assert_eq!(app.inventory().count("bread"), 0);
+        assert!(!app.world()[0].taken);
+        assert_eq!(app.taken(), 0);
+        assert!(app.hidden_visuals().is_empty());
+
+        let pickup = app.take_offline_pickup(0, false).unwrap();
+        assert_eq!(pickup.visual_ids, vec![42]);
+        assert_eq!(app.inventory().count("bread"), 1);
+        assert!(app.world()[0].taken);
+        assert!(app.hidden_visuals().contains(&42));
+        assert!(app.take_offline_pickup(0, false).is_none());
     }
 
     #[test]

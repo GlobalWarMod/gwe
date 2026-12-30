@@ -39,6 +39,7 @@ mod moving_prop;
 mod trample;
 mod ui_app;
 mod ui_lua_app;
+mod campaign_fx;
 mod ui_router;
 mod viewmodel_app;
 mod weapon_app;
@@ -713,7 +714,7 @@ fn print_help() {
     println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
-    println!("  --lua-campaign        Enable WorldSim and the GlobalWar Lua campaign");
+    println!("  --lua-campaign        Enable the GlobalWar campaign (WorldSim on the host or offline)");
     println!("  --lua-ui-dpi          Use monitor DPI as the minimum base UI scale");
     println!("  --lua-ui-scale N      Lua screen and HUD accessibility multiplier, 0.75..2 (default 1)");
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
@@ -2127,7 +2128,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
     if cfg.ui_screen.is_some() && cfg.ui_lua.is_none() {
         return Err("--ui-screen requires --ui-lua".to_string());
     }
-    if cfg.ui_hud && cfg.ui_lua.is_none() {
+    if cfg.ui_hud && cfg.ui_lua.is_none() && !(cfg.lua_campaign && cfg.play && !cfg.headless) {
         return Err("--ui-hud requires --ui-lua".to_string());
     }
     if cfg.hud_inventory && !cfg.ui_hud {
@@ -4153,6 +4154,7 @@ fn run_headless(
                 &mut neighbors,
                 journey::Active {
                     net: net.as_mut(),
+                    campaign_fx: None,
                     dialogs: None,
                     player: &mut player,
                     sim: &mut sim,
@@ -6665,7 +6667,9 @@ fn run_windowed(
                                     if st.ui_lua.is_some() {
                                         let result = if id == live_dialog::ID {
                                             if let Some(net) = st.net.as_mut() {
-                                                net.request_order(10);
+                                                if net.travel_target().is_none() {
+                                                    net.request_order(10);
+                                                }
                                                 Ok(())
                                             } else {
                                                 st.open_live_dialog(save_store_for_handler.borrow().level(), cfg.dialog.is_some())
@@ -7207,13 +7211,20 @@ fn run_windowed(
                         }
                     }
                     if let (Some(session), Some(items)) = (st.net.as_mut(), st.items.as_mut()) {
+                        while let Some(spawn) = session.take_campaign_pickup() {
+                            let visuals = items.hide_campaign_pickup(spawn);
+                            cull::CullContext::picked(st.cull.as_mut(), &visuals);
+                        }
                         while let Some(spawn) = session.take_picked_grenade() {
                             let visuals = items.hide_picked_grenade(spawn);
                             cull::CullContext::picked(st.cull.as_mut(), &visuals);
                         }
                     }
                     if cfg.lua_campaign || cfg.dialog.as_deref() == Some(live_dialog::ID) {
-                        if let (Some(net), Some(ui)) = (st.net.as_mut(), st.ui_lua.as_mut()) {
+                        if let (Some(net), Some(ui)) = (
+                            st.net.as_mut().filter(|net| net.travel_target().is_none()),
+                            st.ui_lua.as_mut(),
+                        ) {
                             if let Some(panel) = ui.dialog_mut() {
                                 if !net.is_connected() {
                                     panel.orders_synced = false;
@@ -7238,6 +7249,9 @@ fn run_windowed(
                                 route_input!(st.reconcile_input(wref, true));
                             }
                         }
+                    }
+                    if let Some(ui) = st.ui_lua.as_ref() {
+                        ui.campaign_fx.submit(&mut st.renderer);
                     }
                     // Wave 22C: apply queued client intents to the authoritative world and
                     // broadcast the resulting gameplay events; hide picked item visuals.
@@ -7382,6 +7396,7 @@ fn run_windowed(
                             &mut neighbors,
                             journey::Active {
                                 net: st.net.as_mut(),
+                                campaign_fx: st.ui_lua.as_ref().map(|ui| &ui.campaign_fx),
                                 dialogs: st.ui_lua.as_ref().map(|ui| ui.lua_dialogs()),
                                 player: &mut st.player,
                                 sim: &mut st.sim,
@@ -7398,6 +7413,13 @@ fn run_windowed(
                         ) {
                             st.world_generation = epoch;
                             status.borrow_mut().travel_level = neighbors.source_name();
+                            if let Some(panel) = st.ui_lua.as_mut()
+                                .and_then(ui_lua_app::LuaUiApp::dialog_mut)
+                                .filter(|panel| panel.remote)
+                            {
+                                panel.close_dialog();
+                                route_input!(st.reconcile_input(wref, true));
+                            }
                             #[cfg(test)]
                             if GPU_RESTAGED.load(std::sync::atomic::Ordering::Relaxed) {
                                 assert_eq!(neighbors.source_name().as_deref(), Some("l02_garbage"));
@@ -7586,7 +7608,8 @@ fn run_windowed(
                         } else {
                             let store = save_store_for_handler.borrow();
                             match (store.level(), st.player.as_ref(), st.ui_lua.as_ref(), st.net.as_mut()) {
-                                (Some(level), Some(player), Some(ui), Some(net)) => {
+                                (Some(level), Some(player), Some(ui), Some(net))
+                                    if net.travel_target().is_none() => {
                                     let feet = player.controller.player.position.to_array();
                                     ui.lua_dialogs().pending_stashes(level).iter().any(|(_, p)| {
                                         (0..3).map(|i| (p[i] - feet[i]).powi(2)).sum::<f32>() <= 4.84
@@ -7646,9 +7669,16 @@ fn run_windowed(
                                             if !net.claim_local_grenade(candidate.spawn_id) {
                                                 return None;
                                             }
+                                            return Some(app.take_pickup(index));
                                         }
                                     }
-                                    Some(app.take_pickup(index))
+                                    if cfg.lua_campaign {
+                                        if let Some(net) = st.net.as_mut() {
+                                            net.request_campaign_pickup(candidate.spawn_id);
+                                            return None;
+                                        }
+                                    }
+                                    app.take_offline_pickup(index, st.net.is_some())
                                 })()
                             }
                             _ => None,
@@ -9112,10 +9142,6 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
     let mut cfg = cfg;
     cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
     // The CVAR specifies live actors. Add arrival slots only after applying it.
-    if (cfg.level_transitions || cfg.moving_prop.is_some()) && cfg.net_connect.is_some(){
-        // Networked NPCs are replicated from the host, never simulated twice.
-        cfg.sim=false;
-    }
     if cfg.level_transitions {
         if let Err(e) = transit::configure(&mut cfg) {
             eprintln!("travel startup: {e}");
@@ -9633,16 +9659,6 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                     );
                     let mut app = app;
                     app.set_user_scale(cfg.lua_ui_scale);
-                    // `--ui-hud`: attach the Rust HUD + inventory overlay
-                    // (reads the live shared gameplay state, same UI frame).
-                    if cfg.ui_hud {
-                        app.enable_hud();
-                        if cfg.hud_inventory {
-                            if let Some(hud) = app.hud_mut() {
-                                hud.set_inventory_open(true);
-                            }
-                        }
-                    }
                     for line in app.load_report_lines() {
                         println!("  {line}");
                         log::info!("{line}");
@@ -9704,10 +9720,12 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                 }
             }
             if let Some(app) = ui_lua.as_mut() {
+                if !cfg.headless {app.campaign_fx.attach(app.api());}
                 let dialogs = app.lua_dialogs();
                 app.enable_dialog(dialogs.clone());
                 if let Some(bridge) = sim.as_ref().and_then(|rt|rt.sim.lua()) {
                     if bridge.module == "gwe_campaign" {
+                        if !cfg.headless {app.campaign_fx.attach(&bridge.api);}
                         bridge.api.dialogs().bind_campaign_journal(&dialogs);
                     }
                     if let Ok(value)=bridge.api.eval("return gwe_campaign and gwe_campaign.task_labels") {
@@ -9750,6 +9768,12 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                     log::info!("{line}");
                 }
             }
+        }
+    }
+    if let Some(ui) = ui_lua.as_mut().filter(|_| cfg.ui_hud) {
+        ui.enable_hud();
+        if let Some(hud) = ui.hud_mut() {
+            hud.set_inventory_open(cfg.hud_inventory);
         }
     }
     if cfg.items_selftest {
@@ -12396,6 +12420,30 @@ mod tests {
         assert!(net_auto_input(210, true).jump);
         assert!((210..=220).all(|i| net_auto_input(i, true).jump_held));
         assert!(net_auto_input(221, true).jump_release);
+    }
+
+    #[test]
+    fn network_campaign_client_uses_the_host_world() {
+        for (extra, expected_sim) in [
+            (&[][..], true),
+            (&["--host"][..], true),
+            (&["--connect", "127.0.0.1:27015"][..], false),
+            (&["--connect", "127.0.0.1:27015", "--level-transitions"][..], false),
+        ] {
+            let args = ["--play", "--lua-campaign"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let mut cfg = parse_args_from(args.iter().cloned(), None).unwrap();
+            let cvars = cvars_app::new_registry();
+            let cli = cvars_app::cli_cvars_from_args(&normalize_args(args.clone())).unwrap();
+            let mut registry = cvars_app::lock(&cvars);
+            cvars_app::apply_cli(&mut registry, &cli, &cfg.cvars).unwrap();
+            cvars_app::sync_cfg_from_cvars(&mut cfg, &registry);
+            assert!(cfg.play && cfg.lua_campaign);
+            assert_eq!(cfg.sim, expected_sim, "{args:?}");
+        }
     }
 
     #[test]

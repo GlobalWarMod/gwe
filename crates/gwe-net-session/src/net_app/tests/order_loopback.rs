@@ -275,9 +275,27 @@ fn order_loopback_orders_round_trip() {
     host.server_players_mut()
         .unwrap()
         .set_peer_state(peer, floor_state(peer, feet));
+    let mut pickup = feet;
+    pickup[1] += 1.5;
     host.authority_mut()
         .items_mut()
-        .install_inventory(peer, vec![(section, count)]);
+        .add_item(3001, &section, count, pickup);
+    let mut far = pickup;
+    far[0] += 20.;
+    host.authority_mut()
+        .items_mut()
+        .add_item(3002, &section, count, far);
+    for (spawn, ok) in [(3002, false), (3001, true), (3001, false)] {
+        assert!(alice.request_campaign_pickup(spawn));
+        assert!(pump(&mut host, &mut alice, |h, _| !h
+            .order_requests
+            .is_empty()));
+        host.tick_orders(&sim);
+        assert!(pump(&mut host, &mut alice, |_, c| c.order_inbox.is_some()));
+        assert_eq!(alice.receive_order(&ui), Some((false, ok)));
+        assert_eq!(alice.take_campaign_pickup(), ok.then_some(spawn));
+    }
+    assert_eq!(inv.list(), vec![(section, count)]);
     assert!(exchange(&mut host, &mut alice, &sim, &ui, 10).0);
     assert!(exchange(&mut host, &mut alice, &sim, &ui, 1).1);
     assert_eq!(ui.quest_journal(None)[0].stage, "completed");

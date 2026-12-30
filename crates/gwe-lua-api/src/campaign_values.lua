@@ -172,13 +172,125 @@ local function bits_to_float(bits)
   return sign * math.ldexp(fraction + fraction_scale, exponent - 150)
 end
 
+local function float32(value)
+  return bits_to_float(float_to_bits(value))
+end
+
+local function quantize(value, minimum, maximum, levels)
+  value, minimum, maximum = float32(value), float32(minimum), float32(maximum)
+  assert(minimum > -math.huge and maximum < math.huge and minimum < maximum
+    and value >= minimum and value <= maximum, "net_packet quantization range is invalid")
+  local span = float32(maximum - minimum)
+  assert(span < math.huge, "net_packet quantization span is too large")
+  local fraction = float32(float32(value - minimum) / span)
+  return math.floor(float32(float32(fraction * levels) + 0.5))
+end
+
+function packet:w_float_q8(value, minimum, maximum)
+  self:w_u8(quantize(value, minimum, maximum, 255))
+end
+
+function packet:w_float_q16(value, minimum, maximum)
+  self:w_u16(quantize(value, minimum, maximum, 65535))
+end
+
+local function quantization_range(minimum, maximum)
+  minimum, maximum = float32(minimum), float32(maximum)
+  local span = float32(maximum - minimum)
+  assert(minimum <= maximum and span < math.huge, "net_packet quantization range is invalid")
+  return minimum, span
+end
+
+function packet:r_float_q8(minimum, maximum)
+  local base, span = quantization_range(minimum, maximum)
+  -- X-Ray uses 255.0001f to keep the result within the bounds.
+  local fraction = float32(self:r_u8() / float32(255.0001))
+  return float32(float32(fraction * span) + base)
+end
+
+function packet:r_float_q16(minimum, maximum)
+  local base, span = quantization_range(minimum, maximum)
+  local offset = float32(float32(self:r_u16() * span) / 65535)
+  return float32(offset + base)
+end
+
+local full_turn = float32(2 * math.pi)
+
+local function normalize_angle(value)
+  value = float32(value)
+  assert(math.abs(value) < math.huge, "net_packet angle must be finite")
+  if value >= 0 and value <= full_turn then return value end
+  local turns = float32(value / full_turn)
+  local whole_turns = turns > 0 and math.floor(turns) or math.ceil(turns)
+  local fraction = float32(turns - whole_turns)
+  if fraction < 0 then fraction = float32(fraction + 1) end
+  return float32(fraction * full_turn)
+end
+
+function packet:w_angle8(value) self:w_float_q8(normalize_angle(value), 0, full_turn) end
+function packet:w_angle16(value) self:w_float_q16(normalize_angle(value), 0, full_turn) end
+function packet:r_angle8() return self:r_float_q8(0, full_turn) end
+function packet:r_angle16() return self:r_float_q16(0, full_turn) end
+
 function packet:w_float(value) self:w_u32(float_to_bits(value)) end
 function packet:r_float() return bits_to_float(self:r_u32()) end
 
-function packet:w_vec3(value)
-  append(self, encode_int(float_to_bits(value.x), 4)
+-- X-Ray direction encoding: three sign bits and a folded octant triangle.
+local function write_direction(self, v, scaled)
+  local x, y, z = float32(v.x), float32(v.y), float32(v.z)
+  local magnitude = 1
+  if scaled then
+    magnitude = float32(math.sqrt(float32(float32(float32(x*x) + float32(y*y)) + float32(z*z))))
+    assert(magnitude < math.huge, "invalid scaled direction")
+    if magnitude <= 1e-7 then
+      x, y, z, magnitude = 0, 0, 1, 0
+    else
+      local inverse = float32(1 / magnitude)
+      x, y, z = float32(x*inverse), float32(y*inverse), float32(z*inverse)
+    end
+  end
+  local code = 0
+  local ax, ay, az = math.abs(x), math.abs(y), math.abs(z)
+  local sum = float32(float32(ax + ay) + az)
+  assert(sum < math.huge, "invalid packet direction")
+  if math.max(ax, ay, az) >= 1e-7 then
+    local scale = float32(126 / sum)
+    local u, v = math.floor(float32(ax*scale)), math.floor(float32(ay*scale))
+    if u >= 64 then u, v = 127-u, 127-v end
+    code = u*128 + v + (x < 0 and 32768 or 0) + (y < 0 and 16384 or 0) + (z < 0 and 8192 or 0)
+  end
+  local suffix = scaled and encode_int(float_to_bits(magnitude), 4) or ""
+  append(self, encode_int(code, 2) .. suffix)
+end
+
+local function read_direction(self, out, scaled)
+  local bytes = peek(self, scaled and 6 or 2)
+  local code = decode_int(bytes:sub(1,2), false)
+  local u, v = math.floor(code / 128) % 64, code % 128
+  if u + v >= 127 then u, v = 127-u, 127-v end
+  local w = 126-u-v
+  local size = scaled and bits_to_float(decode_int(bytes:sub(3), false)) or 1
+  local scale = size / math.sqrt(u*u + v*v + w*w)
+  out = out or gwe.vector(0,0,0)
+  out.x = (code >= 32768 and -u or u)*scale
+  out.y = (code % 32768 >= 16384 and -v or v)*scale
+  out.z = (code % 16384 >= 8192 and -w or w)*scale
+  self.cursor = self.cursor + #bytes
+  return out
+end
+function packet:w_dir(v) write_direction(self, v, false) end
+function packet:w_sdir(v) write_direction(self, v, true) end
+function packet:r_dir(v) return read_direction(self, v, false) end
+function packet:r_sdir(v) return read_direction(self, v, true) end
+
+local function encode_vec3(value)
+  return encode_int(float_to_bits(value.x), 4)
     .. encode_int(float_to_bits(value.y), 4)
-    .. encode_int(float_to_bits(value.z), 4))
+    .. encode_int(float_to_bits(value.z), 4)
+end
+
+function packet:w_vec3(value)
+  append(self, encode_vec3(value))
 end
 
 function packet:r_vec3(target)
@@ -193,6 +305,51 @@ function packet:r_vec3(target)
   end
   self.cursor = self.cursor + 12
   return target
+end
+
+local client_id = {}
+client_id.__index = client_id
+
+function ClientID()
+  return setmetatable({ id = 0 }, client_id)
+end
+
+function client_id:value() return self.id end
+function client_id:set(value) self.id = decode_int(encode_int(value, 4), false) end
+function client_id.__eq(a, b) return a.id == b.id end
+
+function packet:w_clientID(value)
+  assert(getmetatable(value) == client_id, "net_packet expects a ClientID")
+  self:w_u32(value:value())
+end
+
+function packet:r_clientID()
+  local value = ClientID()
+  value:set(self:r_u32())
+  return value
+end
+
+-- Packet matrices store three basis vectors and a translation.
+function matrix()
+  return {
+    i = gwe.vector(1, 0, 0), j = gwe.vector(0, 1, 0),
+    k = gwe.vector(0, 0, 1), c = gwe.vector(0, 0, 0),
+    _14_ = 0, _24_ = 0, _34_ = 0, _44_ = 1,
+  }
+end
+
+function packet:w_matrix(value)
+  append(self, encode_vec3(value.i) .. encode_vec3(value.j)
+    .. encode_vec3(value.k) .. encode_vec3(value.c))
+end
+
+function packet:r_matrix(target)
+  assert(self:r_elapsed() >= 48, "net_packet read past end")
+  target.i = self:r_vec3(target.i)
+  target.j = self:r_vec3(target.j)
+  target.k = self:r_vec3(target.k)
+  target.c = self:r_vec3(target.c)
+  target._14_, target._24_, target._34_, target._44_ = 0, 0, 0, 1
 end
 
 for _, size in ipairs({ 1, 2 }) do
@@ -211,18 +368,8 @@ for _, size in ipairs({ 1, 2 }) do
   end
 end
 
-for _, method in ipairs({
-  "r_clientID", "w_clientID", "r_dir", "w_dir", "r_sdir", "w_sdir", "r_matrix", "w_matrix",
-  "r_angle8", "w_angle8", "r_angle16", "w_angle16",
-  "r_float_q8", "w_float_q8", "r_float_q16", "w_float_q16",
-}) do
-  packet[method] = function()
-    error("net_packet:" .. method .. " is unavailable in campaign compatibility", 2)
-  end
-end
-
 -- Some scripts construct particle descriptors at module load time. Retain the
--- name and report attempts to use the renderer, which has no Lua binding here.
+-- name until the window attaches a bounded one-shot effect sink.
 local particles = {}
 particles.__index = particles
 local particle_warning = {}
@@ -239,7 +386,10 @@ for _, method in ipairs({
   "play", "play_at_pos", "move_to", "looped", "load_path", "start_path",
   "pause_path", "stop_path", "stop", "stop_deffered",
 }) do
-  particles[method] = function(self)
+  particles[method] = function(self, pos)
+    if method == "play_at_pos" and pos and __gwe_campaign_fx then
+      if __gwe_campaign_fx(self.name, pos.x, pos.y, pos.z) then return true end
+    end
     if not particle_warning[method] then
       particle_warning[method] = true
       report_particle_error("particles_object:" .. method .. " unavailable without a particle renderer: " .. self.name)
