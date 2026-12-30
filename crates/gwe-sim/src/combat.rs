@@ -489,6 +489,7 @@ pub(crate) struct CombatCtx {
     // through the volley so only the first eligible shot wins.
     hearing_slots: Vec<u64>,
     dense_hearing: bool,
+    hearing_ranges: Vec<Vec<u64>>,
     /// `1` for alive agents of the current tick (scan buffer, reused).
     pub scan_alive: Vec<u8>,
     // Perception stays frozen during a volley. Steering observes deaths
@@ -743,6 +744,7 @@ impl CombatCtx {
             reaction_slots: Vec::new(),
             hearing_slots: Vec::new(),
             dense_hearing: false,
+            hearing_ranges: Vec::new(),
             scan_alive: vec![0u8; n],
             steering_alive: vec![0u8; n],
             search: spatial::Search::default(),
@@ -821,6 +823,28 @@ impl ListenerBlock {
     }
 }
 
+const HEAR_RADIUS_SQ: f32 = COMBAT_HEAR_RADIUS * COMBAT_HEAR_RADIUS;
+
+fn hearing_range(blocks: &[ListenerBlock], positions: &[Vec3], origin: Vec3, out: &mut Vec<u64>) {
+    debug_assert_eq!(blocks.len(), positions.len() / 8);
+    out.clear();
+    out.reserve(positions.len().div_ceil(64));
+    for chunk in blocks.chunks(8) {
+        let mut word = 0u64;
+        for (i, block) in chunk.iter().enumerate() {
+            word |= u64::from(block.mask::<false>(origin, HEAR_RADIUS_SQ)) << (8 * i);
+        }
+        out.push(word);
+    }
+    out.resize(positions.len().div_ceil(64), 0);
+    for (i, &p) in positions.iter().enumerate().skip(blocks.len() * 8) {
+        let d = p - origin;
+        if d.x * d.x + d.y * d.y + d.z * d.z <= HEAR_RADIUS_SQ {
+            out[i / 64] |= 1 << (i % 64);
+        }
+    }
+}
+
 /// Keep the large AgentSim records cold for out-of-range listeners. Form a
 /// mask over adjacent positions first, then visit only matching slots. The
 /// query borrows the scan buffer for a single call so a hit may synchronously
@@ -839,6 +863,32 @@ impl ListenerScan {
     fn opponents(team: u8) -> Self {
         const EVEN: u64 = 0x5555_5555_5555_5555;
         Self { excluded: if team == 0 { EVEN } else { !EVEN }, ..Self::default() }
+    }
+
+    // Only geometry can be shared across the volley. A listener may acquire
+    // or lose its target between shots, even inside a single mask word.
+    fn next_audible(
+        &mut self,
+        combat: &CombatCtx,
+        n: usize,
+        origin: Vec3,
+        ranges: &[u64],
+    ) -> Option<usize> {
+        if ranges.is_empty() {
+            return self.next_candidate::<false>(combat, n, origin, HEAR_RADIUS_SQ);
+        }
+        while let Some(&near) = ranges.get(self.base / 64) {
+            let word = combat.hearing_slots[self.base / 64];
+            let pending = near & word & !self.excluded & (u64::MAX << (self.base % 64));
+            let start = self.base & !63;
+            if pending != 0 {
+                let slot = start + pending.trailing_zeros() as usize;
+                self.base = slot + 1;
+                return Some(slot);
+            }
+            self.base = start + 64;
+        }
+        None
     }
 
     /// Walk a conservative set of targetless agents in the same slot order.
@@ -1692,7 +1742,7 @@ impl WorldSim {
     /// without a target consider an in-range shooter for LOS (they
     /// still have to see it), and a `Hear` event is queued for Lua. At most
     /// [`COMBAT_HEAR_BUDGET`] noise events are processed per tick.
-    fn combat_noise(&mut self, shooter: usize) {
+    fn combat_noise(&mut self, shooter: usize, ranges: &[u64]) {
         let n = self.agents.len();
         if self.combat.hear_budget == 0 || shooter >= n {
             return;
@@ -1702,9 +1752,8 @@ impl WorldSim {
         let tick = self.tick;
         let pos = self.combat.pos[shooter];
         let _zone = gwe_profiler::zone!("combat/noise");
-        let r2 = COMBAT_HEAR_RADIUS * COMBAT_HEAR_RADIUS;
         let mut listeners = ListenerScan::opponents(self.agents[shooter].combat.team);
-        while let Some(j) = listeners.next_candidate::<false>(&self.combat, n, pos, r2) {
+        while let Some(j) = listeners.next_audible(&self.combat, n, pos, ranges) {
             if j == shooter {
                 continue;
             }
@@ -2460,12 +2509,17 @@ impl WorldSim {
     // A volley sees one immutable world geometry and one position snapshot.
     // Only batch a prefix that fits *both* budgets even if every ray is
     // consumed. A later casualty can invalidate a result, never grant it.
-    fn volley_los(&self, requests: &[(u64, u32)], rays: &mut [Option<VolleyRay>]) {
+    fn volley_los(
+        &self,
+        requests: &[(u64, u32)],
+        rays: &mut [Option<VolleyRay>],
+        hearing: &mut [Vec<u64>],
+    ) {
         let _zone = gwe_profiler::zone!("combat/volley_los");
         let agents = &self.agents;
         let pos = &self.combat.pos;
         let physics = &self.physics;
-        rays.par_iter_mut()
+        let mut cast = || rays.par_iter_mut()
             .zip(requests)
             .with_min_len(4)
             .for_each_init(
@@ -2482,6 +2536,16 @@ impl WorldSim {
                     });
                 },
             );
+        if hearing.is_empty() {
+            return cast();
+        }
+        let blocks = &self.combat.listener_blocks;
+        rayon::join(cast, || {
+            hearing.par_iter_mut().zip(requests).for_each(|(out, &(_, shooter))| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/hearing_range");
+                hearing_range(blocks, &pos[..agents.len()], pos[shooter as usize], out);
+            });
+        });
     }
 
     // Query the same frozen positions used by the authoritative LOS ray.
@@ -2529,6 +2593,7 @@ impl WorldSim {
     fn combat_fire_attempt(
         &mut self,
         prepared: Option<VolleyRay>,
+        ranges: &[u64],
         i: usize,
         ready_tick: u64,
         tick: u64,
@@ -2663,7 +2728,7 @@ impl WorldSim {
             [0.0, 0.0, -1.0]
         };
         // Wave 18C: the shot is a noise event (`hear`, budgeted per tick).
-        self.combat_noise(i);
+        self.combat_noise(i, ranges);
         let rng_before = self.agents[i].rng;
         let roll = {
             let mut rng = self.agents[i].rng;
@@ -3220,8 +3285,20 @@ impl WorldSim {
         let mut detailed = 0usize;
         let prefix = fire_reqs.len().min(detail_limit);
         let mut rays = [None; COMBAT_FIRE_DETAIL_LIMIT];
-        if prefix >= 16 && prefix <= allowance && prefix <= rays.len() && crowd_parallel(n) {
-            self.volley_los(&fire_reqs[..prefix], &mut rays[..prefix]);
+        let mut ranges = std::mem::take(&mut self.combat.hearing_ranges);
+        let mut prepared_noise = 0;
+        let batch = prefix.min(allowance).min(rays.len());
+        if batch >= 16 && crowd_parallel(n) {
+            // Reserve geometry only for the first possible noise events.
+            // Skipped shots consume no hearing quota. Later shots can still
+            // use the ordinary scan if the prepared prefix was exhausted.
+            if self.combat.dense_hearing && !self.combat.listener_blocks.is_empty() {
+                prepared_noise = batch.min(self.combat.hear_budget as usize);
+                if ranges.len() < prepared_noise {
+                    ranges.resize_with(prepared_noise, Vec::new);
+                }
+            }
+            self.volley_los(&fire_reqs[..batch], &mut rays[..batch], &mut ranges[..prepared_noise]);
         }
         for &(ready_tick, iu) in &fire_reqs[..prefix] {
             if granted >= allowance {
@@ -3229,8 +3306,9 @@ impl WorldSim {
             }
             let i = iu as usize;
             let prepared = rays.get(detailed).copied().flatten();
+            let near = ranges[..prepared_noise].get(detailed).map_or(&[][..], Vec::as_slice);
             detailed += 1;
-            if self.combat_fire_attempt(prepared, i, ready_tick, tick, counters) {
+            if self.combat_fire_attempt(prepared, near, i, ready_tick, tick, counters) {
                 granted += 1;
                 self.combat.los_granted_fire += 1;
             }
@@ -3247,6 +3325,7 @@ impl WorldSim {
         self.combat.listener_slots.clear();
         self.combat.hearing_slots.clear();
         self.combat.dense_hearing = false;
+        self.combat.hearing_ranges = ranges;
         self.combat.fire_reqs = fire_reqs;
     }
 
@@ -4013,6 +4092,36 @@ mod tests {
     }
 
     #[test]
+    fn prepared_hearing_matches_live_scan_across_partial_words_and_target_changes() {
+        let n = 137;
+        let mut c = CombatCtx::new(&SimConfig::default(), n, 60).unwrap();
+        c.pos.fill(Vec3::ZERO);
+        c.pos[7].z = COMBAT_HEAR_RADIUS;
+        c.pos[63].x = COMBAT_HEAR_RADIUS + 0.1;
+        c.pos[130].y = f32::NAN;
+        c.pos[135].z = 200.;
+        c.pos[136].x = COMBAT_HEAR_RADIUS;
+        c.listener_blocks = c.pos.chunks_exact(8).map(ListenerBlock::pack).collect();
+        c.dense_hearing = true;
+        let mut ranges = vec![u64::MAX; 8];
+        for origin in [Vec3::ZERO, Vec3::new(0.0, 0.0, 200.)] {
+            hearing_range(&c.listener_blocks, &c.pos, origin, &mut ranges);
+            assert_eq!(ranges.len(), 3);
+            // The same distance masks must work after losses and acquisitions.
+            for slots in [vec![0, 0, 0], vec![u64::MAX, 1, 0x1ff], vec![1 << 7, 0, 256]] {
+                c.hearing_slots = slots;
+                for team in 0..=1 {
+                    let scan = |m: &[u64]| {
+                        let mut iter = ListenerScan::opponents(team);
+                        std::iter::from_fn(|| iter.next_audible(&c, n, origin, m)).collect::<Vec<_>>()
+                    };
+                    assert_eq!(scan(&ranges), scan(&[]));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn opponent_scans_match_slot_order_in_sparse_dense_and_partial_blocks() {
         let n = 131;
         let mut c = CombatCtx::new(&SimConfig::default(), n, 60).unwrap();
@@ -4074,10 +4183,10 @@ mod tests {
             sim.combat.hear_budget = 2;
             sim.combat.hearing_slots = vec![1];
             sim.combat.dense_hearing = dense;
-            sim.combat_noise(1);
+            sim.combat_noise(1, &[]);
             assert_eq!(sim.combat.hearing_slots[0], 1);
             assert_eq!(sim.agents[0].combat.los_candidate, None);
-            sim.combat_noise(3);
+            sim.combat_noise(3, &[]);
             assert_eq!(sim.combat.hearing_slots[0], 0);
             assert_eq!(sim.agents[0].combat.los_candidate, Some(3));
             assert_eq!(sim.agents[0].combat.candidate_since_tick, 3);
@@ -4096,11 +4205,11 @@ mod tests {
         sim.combat.listener_slots = vec![0];
         sim.combat.hearing_slots = vec![0];
         sim.agents[1].combat.target = Some(0);
-        sim.combat_noise(0);
+        sim.combat_noise(0, &[]);
         assert!(sim.agents[1].combat.los_candidate.is_none());
         sim.combat_drop_target(1, true);
         assert_eq!(sim.combat.hearing_slots, [2]);
-        sim.combat_noise(0);
+        sim.combat_noise(0, &[]);
         assert_eq!(sim.agents[1].combat.los_candidate, Some(0));
         assert_eq!(sim.agents[1].combat.candidate_since_tick, 3);
         assert_eq!(sim.combat.hearing_slots, [0]);
