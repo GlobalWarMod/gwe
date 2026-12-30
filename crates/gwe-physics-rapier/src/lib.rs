@@ -2576,6 +2576,35 @@ impl RapierPhysicsWorld {
         self.insert_body(desc, true)
     }
 
+    /// Teleport a position-based kinematic body and make its collider visible to
+    /// scene queries before the next physics step. The regular step still
+    /// processes body changes and broad-phase pairs.
+    pub fn publish_kinematic_pose(
+        &mut self,
+        id: BodyId,
+        transform: Transform,
+    ) -> Result<(), PhysicsError> {
+        let pose = checked_pose(transform)?;
+        let entry = *self.bodies_by_id.get(&id).ok_or(PhysicsError::InvalidBody(id))?;
+        if entry.kind != BodyKind::Kinematic {
+            return Err(PhysicsError::InvalidArgument("published body must be kinematic"));
+        }
+        if *self.bodies[entry.handle].position() != pose
+            || *self.bodies[entry.handle].next_position() != pose
+        {
+            self.bodies[entry.handle].set_position(pose, true);
+        }
+        if *self.colliders[entry.collider].position() != pose {
+            self.colliders[entry.collider].set_position(pose);
+        }
+        self.broad_phase.set_aabb(
+            &self.integration_parameters,
+            entry.collider,
+            self.colliders[entry.collider].compute_aabb(),
+        );
+        Ok(())
+    }
+
     /// Whether a live body has gone to sleep in the last physics step.
     pub fn body_sleeping(&self, id: BodyId) -> bool {
         self.bodies_by_id
