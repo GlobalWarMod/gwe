@@ -165,12 +165,17 @@ impl MapCatalog {
                 return Err(format!("invalid, duplicate or stale resident {name}"));
             }
             if let Some(prey) = route.strip_prefix("dog:") {
+                if prey.trim() == "*" {
+                    dogs.push((slot, None));
+                    dog_slots.insert(slot);
+                    continue;
+                }
                 let target = self.story_actor(prey.trim()).ok_or_else(|| format!("unknown prey {prey}"))?;
                 let victim = target.identity.0 as usize;
                 if !target.home.eq_ignore_ascii_case(level) || sim.agent_identity(victim) != Some(target.identity) {
                     return Err(format!("invalid or stale prey {prey}"));
                 }
-                dogs.push((slot, victim));
+                dogs.push((slot, Some(victim)));
                 dog_slots.insert(slot);
                 continue;
             }
@@ -181,6 +186,10 @@ impl MapCatalog {
         if !dogs.is_empty() {
             let profile = gwe_headless::sim::DogProfile::load_dog_cute(root)?;
             for (slot, prey) in dogs {
+                let Some(prey) = prey else {
+                    sim.assign_hunting_dog(slot, profile.clone())?;
+                    continue;
+                };
                 if dog_slots.contains(&prey) { return Err("pack member cannot be prey".into()); }
                 sim.assign_dog(slot, profile.clone(), Some(prey))?;
             }

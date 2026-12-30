@@ -155,6 +155,12 @@ struct Bite {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Dog {
+    #[serde(default)]
+    hunt: bool,
+    #[serde(default)]
+    cursor: usize,
+    #[serde(default)]
+    last_contact: u64,
     profile: DogProfile,
     target: Option<Resident>,
     bite: Option<Bite>,
@@ -238,6 +244,7 @@ impl LifeState {
         for (&slot, (g, dog)) in &self.dogs {
             if slot >= n
                 || *g != generation(slot)
+                || dog.last_contact > tick
                 || !dog.profile.valid()
                 || dog.target.is_some_and(|t| t.slot >= n || t.slot == slot)
                 || dog.bite.is_some_and(|bite| {
@@ -359,6 +366,9 @@ impl WorldSim {
             (
                 resident.generation,
                 Dog {
+                    hunt: false,
+                    cursor: 0,
+                    last_contact: 0,
                     profile,
                     target,
                     bite: None,
@@ -366,6 +376,63 @@ impl WorldSim {
             ),
         );
         Ok(())
+    }
+
+    /// Roaming packs can hunt authored residents, never arbitrary crowd slots.
+    pub fn assign_hunting_dog(&mut self, slot: usize, profile: DogProfile) -> Result<(), String> {
+        self.assign_dog(slot, profile, None)?;
+        self.life.dogs.get_mut(&slot).unwrap().1.hunt = true;
+        Ok(())
+    }
+
+    fn hunt_residents(&mut self, slot: usize, dog: &mut Dog) {
+        let period = (u64::from(self.hz) / 4).max(1);
+        if self.tick % period != slot as u64 % period || dog.bite.is_some()
+            || self.critical_action(slot) || self.foreign_life_order(slot) {
+            return;
+        }
+        let from = self.combat_ecs_pos(slot);
+        let visible = |t: Resident, radius: f32| {
+            if self.live_resident(t.slot) != Some(t) || !self.life.civilians.contains_key(&t.slot) {
+                return false;
+            }
+            let p = self.combat_ecs_pos(t.slot);
+            dist_sq3(from, p) <= radius * radius && (from.y - p.y).abs() <= 2.0
+                && self.net_observed_los([from.x, from.y + 0.45, from.z], [p.x, p.y, p.z])
+        };
+        if let Some(t) = dog.target {
+            if visible(t, 35.) {
+                dog.last_contact = self.tick;
+                return;
+            }
+            if self.tick.saturating_sub(dog.last_contact) < 2 * u64::from(self.hz) {
+                return;
+            }
+            dog.target = None;
+            self.stop_life_order(slot);
+            return;
+        }
+        // Rotate a bounded slice of the ordered roster and test at most two rays.
+        let roster = &self.life.civilians;
+        let mut nearest = [(f32::INFINITY, usize::MAX); 2];
+        for (&i, _) in roster.range(dog.cursor..).chain(roster.range(..dog.cursor)).take(32) {
+            dog.cursor = i + 1;
+            let p = self.combat_ecs_pos(i);
+            let d = dist_sq3(from, p);
+            if d <= 25. * 25. && (p.y-from.y).abs() <= 2. && (d,i) < nearest[1] {
+                nearest[1] = (d,i);
+                if nearest[1] < nearest[0] { nearest.swap(0,1); }
+            }
+        }
+        for (_, i) in nearest {
+            if i == usize::MAX { break; }
+            let t = Resident { slot: i, generation: roster[&i].0 };
+            if visible(t, 25.) {
+                dog.target = Some(t);
+                dog.last_contact = self.tick;
+                return;
+            }
+        }
     }
 
     pub fn agent_is_dog(&self, slot: usize) -> bool {
@@ -573,6 +640,7 @@ impl WorldSim {
             for slot in slots {
                 let (g, mut dog) = self.life.dogs[&slot].clone();
                 if self.live_resident(slot).is_some_and(|r| r.generation == g) {
+                    if dog.hunt { self.hunt_residents(slot, &mut dog); }
                     self.step_dog(slot, &mut dog, counters, &mut occupied);
                     self.life.dogs.insert(slot, (g, dog));
                 } else {
@@ -700,7 +768,7 @@ impl WorldSim {
                 contacted: false,
                 start_hp: hp,
             });
-        } else if self.tick % (u64::from(self.hz) / 4).max(1) == 0 {
+        } else if (!dog.hunt || dog.last_contact == self.tick) && (dog.hunt || self.tick % (u64::from(self.hz) / 4).max(1) == 0) {
             self.order_agent_to(slot, to, Some(4.0), true, OrderSource::Life);
         }
     }
@@ -846,6 +914,24 @@ mod tests {
         assert_eq!(sim.life.civilians[&0].1.cursor, 1);
         assert_eq!(sim.life.civilians[&0].1.place, Some(0));
         assert_eq!(sim.agent_goal(0).unwrap().x, 0.0);
+    }
+
+    #[test]
+    fn hunting_dog_ignores_unassigned_slots_and_forgets_recycled_prey() {
+        let room = Room::new("hunter");
+        let mut sim = room.world(3);
+        for (i,x) in [0.,1.,4.].into_iter().enumerate() { relocate(&mut sim, i, [x,0.92,0.]); }
+        sim.assign_civilian(2,None).unwrap();
+        sim.assign_hunting_dog(0,dog()).unwrap();
+        sim.tick();
+        assert_eq!(sim.life.dogs[&0].1.target.unwrap().slot, 2);
+        let mut resumed = room.world(3);
+        resumed.load_snapshot(&sim.save_snapshot().unwrap()).unwrap();
+        relocate(&mut resumed, 2, [1.1,0.92,0.0]);
+        for _ in 0..32 { resumed.tick(); }
+        assert!(resumed.life.dogs[&0].1.hunt);
+        assert!(resumed.life.dogs[&0].1.target.is_none());
+        assert_eq!(resumed.agent_hp(2),100.);
     }
 
     #[test]

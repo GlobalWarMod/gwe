@@ -80,8 +80,9 @@ impl WorldSim {
     }
 
     pub(super) fn combat_mark_covering_fire(&mut self, shooter: usize, tick: u64) {
-        self.agents[shooter].combat.supporting_until =
-            tick.saturating_add(self.combat.timing.cover_ticks);
+        let hold = self.combat.timing.cover_ticks;
+        let ttl = self.zone_combat().map_or(hold, |p| hold.min(p.contact_ticks));
+        self.agents[shooter].combat.supporting_until = tick.saturating_add(ttl);
     }
 
     fn combat_suppress(&mut self, target: usize, shooter: usize, tick: u64) {
