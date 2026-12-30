@@ -16,6 +16,7 @@ pub(super) struct Pose {
     pub aim: weapon_app::WeaponAim,
     pub body: body_app::BodyInput,
     listener: gwe_sound::PlayerState,
+    swimming: bool,
     motion: crate::camera_motion::MotionSample,
     step_materials: [Option<u16>; 2],
     step_snow: [gwe_render::snow_tracks::SnowFooting; 2],
@@ -41,6 +42,7 @@ impl Pose {
                 ..body_app::BodyInput::from_player(p, false)
             },
             listener: audio_app::player_state(p),
+            swimming: p.swimming(),
             motion: crate::camera_motion::motion_sample(p),
             step_materials: p.step_materials(),
             step_snow: p.step_snow(),
@@ -77,6 +79,7 @@ impl Pose {
         frame.body = Some(body_app::BodyInput { feet, gait_cycles, ..self.body });
         frame.eye = Some(self.eye + (feet - self.body.feet));
         frame.listener = Some(self.listener);
+        frame.swimming = self.swimming;
         frame.motion_sample = self.motion;
         frame.step_materials = self.step_materials;
         frame.step_snow = self.step_snow;
