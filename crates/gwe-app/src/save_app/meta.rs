@@ -1953,4 +1953,39 @@ mod tests {
             assert!(validate_weather_value(crate::climate::SNOW_STATE, value).is_err());
         }
     }
+
+    #[test]
+    fn ice_slot_round_trips_with_full_footprint_history() {
+        let registry = cvars_app::new_registry();
+        let row = "000000000000000000000000000000003f8000003f80000000000000";
+        let marks = format!("p2:{}", format!("0123456789abcdef{row}").repeat(1024));
+        let mut ice = crate::ice::Ice::new(4.);
+        ice.advance(86_400., -30., 1., 10.);
+        let state = format!("v2;10;-5.25;1234.125;{marks};4;{}", ice.snapshot());
+        assert!(state.len() <= crate::climate::STATE_MAX);
+        let expected = [
+            ("g_water_freeze", "1"),
+            ("g_ice_heat_exchange", "1.5"),
+            ("g_water_initial_c", "4"),
+            (crate::climate::SNOW_STATE, state.as_str()),
+        ];
+        {
+            let mut reg = cvars_app::lock(&registry);
+            for (name, value) in expected {
+                reg.set(name, value).unwrap();
+            }
+        }
+        let pairs = decode_weather(&encode_weather(&registry).unwrap()).unwrap();
+        for (name, value) in expected {
+            assert!(pairs.iter().any(|(k, v)| k == name && v == value), "{name}");
+        }
+        for invalid in [
+            format!("v2;10;-5.25;1234.125;{marks};4"),
+            format!("v2;10;-5.25;1234.125;{marks};31;{}", ice.snapshot()),
+            format!("v2;10;-5.25;1234.125;{marks};4;v1,0,NaN,0"),
+            format!("{state};extra"),
+        ] {
+            assert!(validate_weather_value(crate::climate::SNOW_STATE, &invalid).is_err());
+        }
+    }
 }
