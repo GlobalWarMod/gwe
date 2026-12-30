@@ -55,7 +55,11 @@ fn compare(agents: usize, mode: Comparison) {
     let mut scratch = 0;
     let mut ranges = 0;
     let mut sampled = 0;
-    let ticks = std::env::var("GWE_MT_TEST_TICKS").map_or(96, |v| v.parse::<usize>().unwrap());
+    // With sparse spawns no two independent groups may meet in the
+    // initial 96 ticks. Keep the explicit benchmark length authoritative.
+    let default_ticks = if components && agents == 256 { 1085 } else { 96 };
+    let ticks = std::env::var("GWE_MT_TEST_TICKS")
+        .map_or(default_ticks, |v| v.parse::<usize>().unwrap());
     assert!(ticks >= 24);
     for tick in 1..=ticks {
         if mode == Comparison::CellUpdates {

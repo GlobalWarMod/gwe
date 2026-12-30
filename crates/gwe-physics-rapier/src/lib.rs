@@ -1600,6 +1600,46 @@ struct ColliderUpdate {
     escaped: Option<bool>,
 }
 
+// Each filter job owns a compact run. Reuse its capacity across ticks,
+// including empty runs left by direct edits superseding their targets.
+#[cfg(feature = "parallel")]
+const COLLIDER_BLOCK: usize = 256;
+
+#[cfg(feature = "parallel")]
+struct ColliderBlock {
+    rows: Vec<ColliderUpdate>,
+    escapes: Vec<ColliderHandle>,
+}
+
+#[cfg(feature = "parallel")]
+#[derive(Default)]
+struct ColliderStaging {
+    blocks: Vec<ColliderBlock>,
+    used: usize,
+}
+
+#[cfg(feature = "parallel")]
+impl ColliderStaging {
+    fn prepare(&mut self, count: usize) -> &mut [ColliderBlock] {
+        self.used = count;
+        if self.blocks.len() < count {
+            self.blocks.resize_with(count, || ColliderBlock {
+                rows: Vec::with_capacity(COLLIDER_BLOCK),
+                escapes: Vec::new(),
+            });
+        }
+        &mut self.blocks[..count]
+    }
+
+    fn active(&self) -> &[ColliderBlock] {
+        &self.blocks[..self.used]
+    }
+
+    fn updates(&self) -> impl Iterator<Item = &ColliderUpdate> {
+        self.active().iter().flat_map(|b| &b.rows)
+    }
+}
+
 // Position-controlled characters use controllers and the deterministic
 // crowd solver for movement. With just one fixed level, Rapier has no
 // dynamic pair to solve. Keep the same bodies, colliders and query BVH,
@@ -1613,7 +1653,7 @@ struct CrowdStep {
     edits_before_batch: usize,
     modified: Vec<ColliderHandle>,
     #[cfg(feature = "parallel")]
-    staged: Vec<Option<ColliderUpdate>>,
+    staged: ColliderStaging,
     events: Vec<rapier3d::geometry::BroadPhasePairEvent>,
     // IDs with a pending next pose. The last correction wins.
     targets: Vec<CharacterId>,
@@ -1931,7 +1971,7 @@ impl CrowdStep {
     }
 
     fn stage_colliders(
-        staged: &mut Vec<Option<ColliderUpdate>>,
+        staged: &mut ColliderStaging,
         edits: &[CharacterId],
         targets: &[CharacterId],
         chars: &[Option<CharacterEntry>],
@@ -1946,7 +1986,8 @@ impl CrowdStep {
         // Each worker owns a contiguous range in input order. Count
         // escapes there while the staged rows are still hot, so the
         // publisher only has to walk the update list once.
-        staged.resize_with(edits.len() + targets.len(), || None);
+        let edit_blocks = edits.len().div_ceil(COLLIDER_BLOCK);
+        let target_blocks = targets.len().div_ceil(COLLIDER_BLOCK);
         let change = |id: CharacterId, target: bool| {
             let ch = chars[id.0 as usize].as_ref().unwrap();
             if target && ch.edited_step == steps {
@@ -1971,25 +2012,27 @@ impl CrowdStep {
         // Keep the edit/target boundary outside the hot loop. Each job
         // owns disjoint output slots, including the final partial block.
         // Bound its size so another worker can steal the remaining blocks.
-        const BLOCK: usize = 256;
-        let (direct, pending) = staged.split_at_mut(edits.len());
-        edits.par_chunks(BLOCK).zip(direct.par_chunks_mut(BLOCK))
+        let (direct, pending) = staged.prepare(edit_blocks + target_blocks).split_at_mut(edit_blocks);
+        edits.par_chunks(COLLIDER_BLOCK).zip(direct.par_iter_mut())
             .map(|pair| (false, pair))
-            .chain(targets.par_chunks(BLOCK).zip(pending.par_chunks_mut(BLOCK))
+            .chain(targets.par_chunks(COLLIDER_BLOCK).zip(pending.par_iter_mut())
                 .map(|pair| (true, pair)))
             .with_max_len(1)
-            .map(|(target, (ids, rows))| {
+            .map(|(target, (ids, block))| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/stage_colliders");
-                let mut counts = ColliderCounts::EMPTY;
-                for (&id, slot) in ids.iter().zip(rows) {
-                    *slot = change(id, target);
-                    if let Some(update) = slot {
-                        counts.moved += 1;
-                        counts.escapes += usize::from(update.escaped == Some(true));
-                        counts.valid &= update.escaped.is_some();
+                block.rows.clear();
+                block.escapes.clear();
+                let mut valid = true;
+                for &id in ids {
+                    if let Some(update) = change(id, target) {
+                        if update.escaped == Some(true) {
+                            block.escapes.push(update.handle);
+                        }
+                        valid &= update.escaped.is_some();
+                        block.rows.push(update);
                     }
                 }
-                counts
+                ColliderCounts { moved: block.rows.len(), escapes: block.escapes.len(), valid }
             })
             .reduce(
                 || ColliderCounts::EMPTY,
@@ -2041,7 +2084,7 @@ impl CrowdStep {
     }
 
     fn publish_staged(
-        staged: &[Option<ColliderUpdate>],
+        staged: &ColliderStaging,
         colliders: &mut ColliderSet,
         modified: &mut Vec<ColliderHandle>,
         required_prefix: usize,
@@ -2064,7 +2107,7 @@ impl CrowdStep {
             // The complete batch fits its existing leaves. Only the required
             // direct edits belong in the list. Avoid an extra Rayon join and
             // a second scan through all the empty or contained rows.
-            modified.extend(staged.iter().flatten().take(required_prefix).map(|row| row.handle));
+            modified.extend(staged.updates().take(required_prefix).map(|row| row.handle));
             Self::write_staged(staged, colliders);
             return count;
         }
@@ -2083,36 +2126,36 @@ impl CrowdStep {
         // The two counts bound the output exactly, even if a required
         // prefix is longer than the number of contained rows.
         modified.reserve(count.min(escapes + padding));
-        let mut enqueue = |change: &ColliderUpdate| {
-            if change.escaped != Some(true) {
+        // Once the required bulk padding is complete, whole blocks can
+        // supply their compact escape lists directly, in original order.
+        let mut build_list = || {
+            let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_bvh_list");
+            for block in staged.active() {
                 if padding == 0 {
-                    return;
+                    modified.extend_from_slice(&block.escapes);
+                } else {
+                    for change in &block.rows {
+                        if change.escaped != Some(true) {
+                            if padding == 0 {
+                                continue;
+                            }
+                            padding -= 1;
+                        }
+                        modified.push(change.handle);
+                    }
                 }
-                padding -= 1;
             }
-            modified.push(change.handle);
         };
-        // Once the counts are known the BVH input depends only on the
-        // immutable staging rows. Keep both consumers in encounter order.
-        // The BVH itself must still wait for all collider translations.
         if colliders.len() >= LARGE_CROWD_BODIES && count >= 4096 {
-            rayon::join(
-                || Self::write_staged(staged, colliders),
-                || {
-                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_bvh_list");
-                    staged.iter().flatten().for_each(enqueue);
-                },
-            );
+            rayon::join(|| Self::write_staged(staged, colliders), build_list);
         } else {
-            for change in staged.iter().flatten() {
-                colliders[change.handle].set_translation(change.position);
-                enqueue(change);
-            }
+            build_list();
+            Self::write_staged(staged, colliders);
         }
         count
     }
 
-    fn write_staged(staged: &[Option<ColliderUpdate>], colliders: &mut ColliderSet) {
+    fn write_staged(staged: &ColliderStaging, colliders: &mut ColliderSet) {
         // Writes must stay ordered, but the next block's scattered collider
         // poses can be fetched while publishing the current block. Use
         // shared indexing for hints: IndexMut itself records a modification.
@@ -2120,26 +2163,28 @@ impl CrowdStep {
         {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
             const BLOCK: usize = 32;
-            for (i, rows) in staged.chunks(BLOCK).enumerate() {
-                let start = (i + 1) * BLOCK;
-                if let Some(next) = staged.get(start..) {
-                    for change in next.iter().take(BLOCK).flatten() {
-                        let co = &colliders[change.handle];
-                        // SAFETY: SSE is enabled. Both addresses point into
-                        // a live collider, and prefetch does not write to it.
-                        unsafe {
-                            _mm_prefetch(std::ptr::from_ref(co).cast(), _MM_HINT_T0);
-                            _mm_prefetch(std::ptr::from_ref(co.position()).cast(), _MM_HINT_T0);
+            for block in staged.active() {
+                for (i, rows) in block.rows.chunks(BLOCK).enumerate() {
+                    let start = (i + 1) * BLOCK;
+                    if let Some(next) = block.rows.get(start..) {
+                        for change in next.iter().take(BLOCK) {
+                            let co = &colliders[change.handle];
+                            // SAFETY: SSE is enabled. Both addresses point into
+                            // a live collider, and prefetch does not write to it.
+                            unsafe {
+                                _mm_prefetch(std::ptr::from_ref(co).cast(), _MM_HINT_T0);
+                                _mm_prefetch(std::ptr::from_ref(co.position()).cast(), _MM_HINT_T0);
+                            }
                         }
                     }
-                }
-                for change in rows.iter().flatten() {
-                    colliders[change.handle].set_translation(change.position);
+                    for change in rows.iter() {
+                        colliders[change.handle].set_translation(change.position);
+                    }
                 }
             }
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "sse", not(miri))))]
-        for change in staged.iter().flatten() {
+        for change in staged.updates() {
             colliders[change.handle].set_translation(change.position);
         }
     }
@@ -3713,7 +3758,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             self.crowd.modified.reserve(count);
             self.crowd.velocity_masks.reserve(count.div_ceil(64));
             #[cfg(feature = "parallel")]
-            self.crowd.staged.resize_with(count, || None);
+            self.crowd.staged.prepare(count.div_ceil(COLLIDER_BLOCK) + 1);
             let mut tree = self.crowd.prepared.take()
                 .unwrap_or_else(|| Box::new(self.broad_phase.clone()));
             if count == CROWD_STEP_MIN {
