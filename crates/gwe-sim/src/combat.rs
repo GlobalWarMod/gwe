@@ -209,13 +209,13 @@ pub(crate) const COMBAT_LOS_ACQUIRE_QUOTA: usize = COMBAT_LOS_BUDGET - COMBAT_LO
 pub(crate) const COMBAT_STALE_CHECK_QUOTA: usize = 512;
 /// Ready fire requests processed per tick (under overload detailed combat is
 /// bounded; the oldest ready shot is served first).
-pub(crate) const COMBAT_FIRE_DETAIL_LIMIT: usize = 256;
+pub(crate) const COMBAT_FIRE_DETAIL_LIMIT: usize = 512;
 // Scale the two queues independently, keeping a hard cap even for stress
 // populations. Slot count is deterministic across save/load and worker counts.
 const MAX_SEARCH: usize = 1024;
 pub(super) fn ray_limits(n: usize) -> (usize, usize) {
     (n.div_ceil(COMBAT_SENSE_STRIDE).clamp(COMBAT_LOS_ACQUIRE_QUOTA, MAX_SEARCH),
-     n.div_ceil(32).clamp(COMBAT_LOS_FIRE_RESERVE, 256))
+     n.div_ceil(20).clamp(COMBAT_LOS_FIRE_RESERVE, COMBAT_FIRE_DETAIL_LIMIT))
 }
 /// Magazine size (rounds).
 pub(crate) const COMBAT_MAGAZINE: u32 = 30;
