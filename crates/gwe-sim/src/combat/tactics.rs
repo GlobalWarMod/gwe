@@ -545,7 +545,7 @@ impl WorldSim {
 
     // A held shot may translate the shooter sideways by one fixed step.
     // Probe a short supported segment first. Re-evaluate the lane next tick.
-    pub(super) fn try_lane_step(&mut self, slot: usize, target: usize, tick: u64, counters: &mut TickCounters) {
+    pub(super) fn try_lane_step(&mut self, slot: usize, target: usize, tick: u64, preferred: i8, counters: &mut TickCounters) {
         let Some(graph) = self.nav.as_ref() else { return };
         let agent = &self.agents[slot];
         if agent.order.active || agent.combat.retreating || agent.combat.maneuver.is_some()
@@ -559,7 +559,7 @@ impl WorldSim {
         let floor = from.y - self.nav_y_offset;
         let filter = NodeFilter::floor(floor, NAV_ARRIVAL_HEIGHT.min(0.35));
         let Some(start) = graph.nearest_node_filtered([from.x, floor, from.z], 1., &filter) else { return };
-        let sign: i8 = if slot & 1 == 0 { 1 } else { -1 };
+        let sign: i8 = if preferred != 0 { preferred } else if slot & 1 == 0 { 1 } else { -1 };
         for side in [sign, -sign] {
             let to = from + lateral * (side as f32 * 0.8);
             let Some(node) = graph.nearest_node_filtered([to.x, floor, to.z], 0.65, &filter) else { continue };

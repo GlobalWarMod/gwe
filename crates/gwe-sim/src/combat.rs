@@ -2471,11 +2471,11 @@ impl WorldSim {
 
     // Query the same frozen positions used by the authoritative LOS ray.
     // NPCs hold fire without changing the damage rules for stray projectiles.
-    fn squad_fire_unsafe(&mut self, shooter: usize, target: usize) -> bool {
+    fn blocked_lane_side(&mut self, shooter: usize, target: usize) -> Option<i8> {
         let agents = &self.agents;
         if agents[shooter].squad.is_none() ||
             !self.combat.zone_policy.is_some_and(|p| p.guard_allies && p.mode == gwe_configs::zone_tactics::Mode::Combat) {
-            return false;
+            return None;
         }
         let positions = &self.combat.pos;
         let from = positions[shooter];
@@ -2483,13 +2483,13 @@ impl WorldSim {
         let line = to - from;
         let length_sq = line.length_squared();
         if length_sq < 1e-6 {
-            return true;
+            return Some(0);
         }
         let margin = Vec3::splat(0.45);
-        let mut blocked = false;
+        let mut blocked = None;
         self.combat.search.visit_box(positions, &self.combat.scan_alive,
             from.min(to) - margin, from.max(to) + margin, |i| {
-                if blocked || i == shooter || i == target || agents[i].removed
+                if blocked.is_some() || i == shooter || i == target || agents[i].removed
                     || !agents[i].combat.alive || Self::agents_hostile(agents, shooter, i) {
                     return;
                 }
@@ -2497,7 +2497,10 @@ impl WorldSim {
                 let t = offset.dot(line) / length_sq;
                 if t > 0.0 && t < 1.0 {
                     let d = offset - t * line;
-                    blocked = d.x * d.x + d.z * d.z <= 0.45 * 0.45 && (-1.2..=0.6).contains(&d.y);
+                    if d.x * d.x + d.z * d.z <= 0.45 * 0.45 && (-1.2..=0.6).contains(&d.y) {
+                        let cross = line.x * d.z - line.z * d.x;
+                        blocked = Some(if cross > 0. { -1 } else if cross < 0. { 1 } else { 0 });
+                    }
                 }
             });
         blocked
@@ -2589,7 +2592,7 @@ impl WorldSim {
             self.combat.replan_other += 1;
             return true;
         }
-        if self.squad_fire_unsafe(i, t) {
+        if let Some(side) = self.blocked_lane_side(i, t) {
             #[cfg(test)]
             if let Some(metrics) = &mut self.combat.tactics_metrics {
                 metrics.held_fire += 1;
@@ -2599,7 +2602,7 @@ impl WorldSim {
                     *start = (t, tick);
                 }
             }
-            self.try_lane_step(i, t, tick, counters);
+            self.try_lane_step(i, t, tick, side, counters);
             // The LOS ray consumed quota, but the queued action can retry.
             return true;
         }
@@ -4593,7 +4596,7 @@ mod tests {
         sim.agents[0].squad = Some(7);
         sim.agents[0].combat.target = Some(1);
         begin_combat_tick(&mut sim, 3);
-        sim.try_lane_step(0, 1, 3, &mut TickCounters::default());
+        sim.try_lane_step(0, 1, 3, 0, &mut TickCounters::default());
         assert!(sim.combat_velocity(0, Vec3::ZERO).z > 0.);
         sim.tick = 4;
         assert_eq!(sim.combat_velocity(0, Vec3::ZERO).z, 0.);
@@ -4615,7 +4618,7 @@ mod tests {
             for mode in [Mode::Off, Mode::Observe, Mode::Combat] {
                 policy.mode = mode;
                 sim.combat.zone_policy = Some(policy);
-                assert_eq!(sim.squad_fire_unsafe(0, 1), blocked && mode == Mode::Combat);
+                assert_eq!(sim.blocked_lane_side(0, 1).is_some(), blocked && mode == Mode::Combat);
             }
         }
     }
