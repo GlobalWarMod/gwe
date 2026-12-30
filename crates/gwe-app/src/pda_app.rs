@@ -810,7 +810,11 @@ global_rect = 10,20,10,20
             Path::new(r"C:\Games\stalker\GW\GlobalWar"),
         ]
         .into_iter()
-        .find(|root| root.join("gamedata/spawns/all.spawn").is_file());
+        .find(|root| {
+            ["spawns/all.spawn", "levels/l12u_sarcofag/level.ltx", "levels/l13u_warlab/level.ltx"]
+                .iter()
+                .all(|path| root.join("gamedata").join(path).is_file())
+        });
         let Some(root) = root else { return };
         let catalog = MapCatalog::load(root).unwrap();
         let api = gwe_lua_api::LuaApi::open(root, gwe_lua_api::LuaApiConfig::default()).unwrap();
