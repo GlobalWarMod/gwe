@@ -31,6 +31,34 @@ impl Maneuver {
     }
 }
 
+// Support can change during shot confirmation. Take the snapshot after
+// the last shot and before invalidating any existing reservations. Each
+// chunk retains increasing slot order, independent of pool width.
+fn index_reservations(agents: &[AgentSim], tick: u64, chunks: &mut Vec<Vec<usize>>) {
+    let _zone = gwe_profiler::zone!("combat/tactics/index");
+    chunks.resize_with(agents.len().div_ceil(CROWD_CHUNK), Vec::new);
+    let fill = |(block, slots): (usize, &mut Vec<usize>)| {
+        let start = block * CROWD_CHUNK;
+        slots.clear();
+        for (i, agent) in agents[start..(start + CROWD_CHUNK).min(agents.len())].iter().enumerate() {
+            let state = &agent.combat;
+            if state.maneuver.is_some()
+                || (tick < state.supporting_until && agent.squad.is_some() && state.target.is_some())
+            {
+                slots.push(start + i);
+            }
+        }
+    };
+    if crowd_parallel(agents.len()) {
+        chunks.par_iter_mut().enumerate().for_each(|part| {
+            let _zone = gwe_profiler::tracy_zone!(rayon, "worker/combat/tactics_index");
+            fill(part);
+        });
+    } else {
+        chunks.iter_mut().enumerate().for_each(fill);
+    }
+}
+
 impl WorldSim {
     pub(super) fn combat_apply_position_fire(&mut self, shooter: usize, target: usize, tick: u64) {
         self.combat_mark_covering_fire(shooter, tick);
@@ -115,12 +143,15 @@ impl WorldSim {
             return;
         }
 
+        let _zone = gwe_profiler::zone!("combat/tactics");
+        let mut active = std::mem::take(&mut self.combat.tactical_slots);
+        index_reservations(&self.agents, tick, &mut active);
         // A position is reserved by one agent. Validate old reservations before
         // allocating new ones, in stable slot order.
         let mut reserved = BTreeSet::new();
         let mut flanks = BTreeSet::new();
         let mut support = BTreeMap::new();
-        for i in 0..self.agents.len() {
+        for &i in active.iter().flatten() {
             let agent = &self.agents[i];
             let state = &agent.combat;
             if state.maneuver.is_none()
@@ -138,7 +169,7 @@ impl WorldSim {
             }
         }
 
-        for i in 0..self.agents.len() {
+        for &i in active.iter().flatten() {
             let Some(maneuver) = self.agents[i].combat.maneuver else {
                 continue;
             };
@@ -214,6 +245,8 @@ impl WorldSim {
             }
         }
 
+        self.combat.tactical_slots = active;
+        let _assign = gwe_profiler::zone!("combat/tactics/assign");
         let n = self.agents.len();
         let stride = COMBAT_SENSE_STRIDE;
         let offset = ((tick as usize / stride).wrapping_mul(41)) % n;
