@@ -992,29 +992,22 @@ impl Pass<'_> {
             let (a_old, b_old) = (agents[ii].old, agents[jj].old);
             let da = self.disp[ii];
             let db = self.disp[jj];
-            let (min_dist, t_min) = swept_min_distance(a_old, da, b_old, db);
-            // The sweep already includes the start. Only an actual hit
-            // later in the step needs to distinguish an initial overlap
-            // (handled by projection) from a crossing.
-            if min_dist >= MIN_SEPARATION - PENETRATION_EPS
-                || t_min == 0.0
-                || capsule_distance(a_old, b_old) < MIN_SEPARATION - PENETRATION_EPS
-            {
+            let Some(t_min) = crossing_minimum(a_old, da, b_old, db) else {
                 continue;
-            }
+            };
+            // Earlier crossing pairs may already have changed these endpoints.
             let (a_new, b_new) = (positions[ii], positions[jj]);
-            let end_dist = capsule_distance(a_new, b_new);
-            let swapped = horizontal_dot(a_old, b_old, a_new, b_new) < 0.0;
-            if end_dist < MIN_SEPARATION - PENETRATION_EPS && !swapped {
-                continue; // ends in overlap on the same side: projections handle it
+            if capsule_distance_sq(a_new, b_new) < CROSSING_SQ
+                && horizontal_dot(a_old, b_old, a_new, b_new) >= 0.0
+            {
+                continue; // Same-side overlap is handled by projection.
             }
             // First contact time `t_c` in `[0, t_min]` (bisection on the monotone branch).
             let mut lo = 0.0f32;
             let mut hi = t_min;
             for _ in 0..16 {
                 let mid = 0.5 * (lo + hi);
-                let d = capsule_distance(a_old + da * mid, b_old + db * mid);
-                if d >= MIN_SEPARATION {
+                if capsule_distance_sq(a_old + da * mid, b_old + db * mid) >= SEPARATION_SQ {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -1317,9 +1310,9 @@ impl Pass<'_> {
     ) {
         // --- 6) residual diagnostics -----------------------------------------------------
         for (i, j) in watch {
-            let dist = capsule_distance(positions[i as usize], positions[j as usize]);
-            if dist < MIN_SEPARATION {
-                let pen = MIN_SEPARATION - dist;
+            let sq = capsule_distance_sq(positions[i as usize], positions[j as usize]);
+            if sq < SEPARATION_SQ {
+                let pen = MIN_SEPARATION - sq.sqrt();
                 if pen > report.max_pen_after {
                     report.max_pen_after = pen;
                 }
@@ -1596,9 +1589,11 @@ fn can_close((i, j): (u32, u32), positions: &[Vec3], budget: &[f32]) -> bool {
     capsule_distance(positions[a], positions[b]) < reach
 }
 
-// These three f32 squares are exactly the first inputs whose rounded
+// These f32 squares are exactly the first inputs whose rounded
 // square root reaches the corresponding threshold (checked below). Keep
 // variable budgets and time-of-impact ties in distance space.
+const CROSSING_LIMIT: f32 = MIN_SEPARATION - PENETRATION_EPS;
+const CROSSING_SQ: f32 = CROSSING_LIMIT * CROSSING_LIMIT;
 const SEPARATION_SQ: f32 = MIN_SEPARATION * MIN_SEPARATION;
 const WATCH_SQ: f32 = (MIN_SEPARATION + MAX_CORRECTION_M) * (MIN_SEPARATION + MAX_CORRECTION_M);
 const EXTRA_REACH: f32 = MIN_SEPARATION + 2.0 * MAX_CORRECTION_M;
@@ -1714,6 +1709,24 @@ fn interior_time(a0: Vec3, da: Vec3, b0: Vec3, db: Vec3) -> Option<f32> {
         return None;
     };
     (t > 0.0 && t < 1.0).then_some(t)
+}
+
+// The crossing pass only needs a later minimum below the penetration
+// threshold. Initial overlaps go straight to projection. Compare rounded
+// distances only for two actual hits, keeping endpoint priority on ties.
+#[inline]
+fn crossing_minimum(a: Vec3, da: Vec3, b: Vec3, db: Vec3) -> Option<f32> {
+    if capsule_distance_sq(a, b) < CROSSING_SQ {
+        return None;
+    }
+    let end = capsule_distance_sq(a + da, b + db);
+    if let Some(t) = interior_time(a, da, b, db) {
+        let middle = capsule_distance_sq(a + da * t, b + db * t);
+        if middle < CROSSING_SQ && (end >= CROSSING_SQ || middle.sqrt() < end.sqrt()) {
+            return Some(t);
+        }
+    }
+    (end < CROSSING_SQ).then_some(1.0)
 }
 
 /// Minimum capsule distance along the linear motion `a0 -> a0 + da`,
@@ -1928,6 +1941,7 @@ mod tests {
     #[test]
     fn squared_pair_thresholds_preserve_strict_rounded_distance_tests() {
         for (limit, square) in [
+            (CROSSING_LIMIT, CROSSING_SQ),
             (MIN_SEPARATION, SEPARATION_SQ),
             (MIN_SEPARATION + MAX_CORRECTION_M, WATCH_SQ),
             (MIN_SEPARATION + 2.0 * MAX_CORRECTION_M, EXTRA_SQ),
@@ -1991,6 +2005,26 @@ mod tests {
         // Same XZ on a floor 3 m higher: vertical gap 3.0 - 1.1 = 1.9 m.
         let c = Vec3::new(0.0, 3.9, 0.0);
         assert!((capsule_distance(a, c) - 1.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crossing_filter_matches_rounded_sweep_in_dense_and_crossing_pairs() {
+        for x in [0., 0.4, CROSSING_LIMIT, MIN_SEPARATION, 1., 1.5, 2.] {
+            for y in [0., 1.1, 1.6, 3.] {
+                for vx in [-1., 0., 0.125, 0.5, 1., 2., 4.] {
+                    for vy in [0., 0.5, 3.] {
+                        let a = Vec3::ZERO;
+                        let b = Vec3::new(x, y, 0.);
+                        let da = Vec3::new(vx, vy, 0.);
+                        let db = -da;
+                        let (d, t) = swept_min_distance(a, da, b, db);
+                        let hit = t != 0. && d < CROSSING_LIMIT
+                            && capsule_distance(a, b) >= CROSSING_LIMIT;
+                        assert_eq!(crossing_minimum(a, da, b, db), hit.then_some(t));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

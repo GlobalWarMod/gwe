@@ -601,6 +601,17 @@ fn check_filter_order(n: usize) {
             });
             assert_eq!(counts, ColliderCounts { moved: n, escapes, valid: true });
             assert!(crowd.staged[3..6].iter().all(Option::is_none));
+            if escapes == 0 {
+                // The required prefix counts actual publications, even
+                // across holes from edits that superseded their targets.
+                let mut copy = colliders.clone();
+                let mut edits = Vec::new();
+                CrowdStep::publish_staged(
+                    &crowd.staged, &mut copy, &mut edits, 5, Some(n), counts,
+                );
+                assert_eq!(edits, handles[..5]);
+                assert_eq!(copy[handles[n - 1]].position(), world.colliders[handles[n - 1]].position());
+            }
             assert!(crowd.staged.iter().flatten().map(|u| u.handle).eq(handles.iter().copied()));
             crowd.modified.clear();
             let moved = CrowdStep::publish_staged(
@@ -665,6 +676,11 @@ fn check_filter_order(n: usize) {
                 world.steps, tree, &colliders, params.prediction_distance() * 0.5,
             );
             assert_eq!(empty, ColliderCounts::EMPTY);
+            let mut none = Vec::new();
+            assert_eq!(CrowdStep::publish_staged(
+                &crowd.staged, &mut colliders, &mut none, 1, Some(n), empty,
+            ), 0);
+            assert!(none.is_empty());
             assert_eq!(crowd.staged.len(), 1);
             assert!(crowd.staged[0].is_none());
         }
@@ -1097,6 +1113,15 @@ fn compare_crowd_size(dense: bool, spawning: bool, count: usize) {
             assert_eq!(actual.crowd.targets, expected);
         }
         for world in [&mut reference, &mut actual] {
+            if dense && matches!(tick, 1 | 2) {
+                // Correct a quarter of the batch. The second wave covers
+                // both stationary slots and movers whose velocity must clear.
+                let start = if tick == 1 { 100 } else { 100 + count / 8 };
+                for req in &requests[start..start + count / 4] {
+                    let p = world.character_position(req.character).unwrap();
+                    world.translate_character(req.character, p + Vec3::X * 0.125).unwrap();
+                }
+            }
             match tick {
                 1 => {
                     // A correction after the batch writes the body immediately.

@@ -36,25 +36,22 @@ impl Maneuver {
 // chunk retains increasing slot order, independent of pool width.
 pub(super) fn index_reservations(
     agents: &[AgentSim],
-    brains: &BrainSet,
     tick: u64,
     chunks: &mut Vec<Vec<usize>>,
-    reactions: &mut Vec<Vec<usize>>,
+    reactions: &mut Vec<Vec<Reaction>>,
+    prepare: impl Fn(usize, u32) -> Option<Reaction> + Sync,
 ) {
     let _zone = gwe_profiler::zone!("combat/tactics/index");
     chunks.resize_with(agents.len().div_ceil(CROWD_CHUNK), Vec::new);
     reactions.resize_with(chunks.len(), Vec::new);
-    let fill = |(block, (slots, dirty)): (usize, (&mut Vec<usize>, &mut Vec<usize>))| {
-        dirty.clear();
+    let fill = |(block, (slots, plans)): (usize, (&mut Vec<usize>, &mut Vec<Reaction>))| {
+        plans.clear();
         let start = block * CROWD_CHUNK;
         slots.clear();
         for (i, agent) in agents[start..(start + CROWD_CHUNK).min(agents.len())].iter().enumerate() {
             let state = &agent.combat;
-            if state.target.is_some()
-                && brains.brain(start + i)
-                    .is_some_and(|b| b.dirty && b.goal.is_none_or(|g| g == npc::GOAL_COMBAT))
-            {
-                dirty.push(start + i);
+            if let Some(plan) = state.target.and_then(|t| prepare(start + i, t)) {
+                plans.push(plan);
             }
             if state.maneuver.is_some()
                 || (tick < state.supporting_until && agent.squad.is_some() && state.target.is_some())
