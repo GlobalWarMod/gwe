@@ -1696,7 +1696,7 @@ impl WorldSim {
 
     // Reuse the stock domain's unambiguous in-range plan on acquisition
     // and after interruption. Never bypass healing, panic or explicit goals.
-    fn combat_reactions(&mut self) {
+    pub(super) fn combat_reactions(&mut self) {
         for i in 0..self.agents.len() {
             let c = &self.agents[i].combat;
             let Some(t) = c.target.map(|t| t as usize) else {
@@ -2942,7 +2942,6 @@ impl WorldSim {
             self.combat.fire_detail_deferred += deferred;
         }
         self.combat.los_budget = self.combat.los_budget.saturating_sub(granted);
-        self.combat_reactions();
         self.combat.listener_slots.clear();
         self.combat.hearing_slots.clear();
         self.combat.dense_hearing = false;
@@ -4033,6 +4032,32 @@ mod tests {
             place_agent(&mut sim, 2, 0.0, y, 0.0);
         }
         sim
+    }
+
+    #[test]
+    fn reaction_respects_healing_orders_and_empty_magazine() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(2, false);
+        begin_combat_tick(&mut sim, 3);
+        sim.agents[0].combat.ammo = 0;
+        sim.combat_acquire(0, 1, 3, &mut TickCounters::default());
+        let brain = sim.brains.brain_mut(0).unwrap();
+        brain.ws.set_fact(npc::F_LOW_HP);
+        sim.combat_reactions();
+        assert!(sim.brains.brain(0).unwrap().dirty);
+        let brain = sim.brains.brain_mut(0).unwrap();
+        brain.ws.clear_fact(npc::F_LOW_HP);
+        brain.goal = Some(npc::GOAL_PATROL);
+        sim.combat_reactions();
+        assert!(sim.brains.brain(0).unwrap().dirty);
+        sim.brains.brain_mut(0).unwrap().goal = None;
+        sim.combat_reactions();
+        let brain = sim.brains.brain(0).unwrap();
+        assert!(!brain.dirty);
+        assert!(brain.plan.windows(2).any(|p| p == [npc::ACT_RELOAD, npc::ACT_FIRE]));
+        assert_eq!(sim.agents[0].combat.ammo, 0);
     }
 
     #[test]

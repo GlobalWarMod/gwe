@@ -358,7 +358,9 @@ impl Batch {
                 if weight <= 0. {
                     continue;
                 }
-                let target = local + inv.transform_vector3(delta - pelvis);
+                // Fade the ankle target in world space. Blending hip and knee
+                // independently can swing the ankle far outside this segment.
+                let target = local + inv.transform_vector3(delta * weight - pelvis);
                 let pole = self.globals[knee].w_axis.truncate();
                 if gwe_anim::solve_two_bone_ik_with(
                     skeleton,
@@ -368,7 +370,7 @@ impl Batch {
                     foot,
                     target,
                     pole,
-                    weight,
+                    1.,
                     &mut self.globals,
                 ) {
                     if normal.y < 0.9999 {
