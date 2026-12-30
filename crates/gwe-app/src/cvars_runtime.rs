@@ -199,6 +199,16 @@ const TRACKED_CVARS: &[&str] = &[
     "g_water_freeze",
     "g_ice_heat_exchange",
     "g_ice_support",
+    "g_swim",
+    "g_swim_depth",
+    "g_swim_speed",
+    "g_swim_vertical",
+    "g_ice_npc",
+    "g_ice_npc_kg",
+    "g_ice_npc_budget",
+    "g_ice_props",
+    "g_ice_prop_scale",
+    "g_water_fast",
     "g_ice_min_cm",
     "g_ice_load_kg",
     "g_ice_break_radius",
@@ -314,6 +324,16 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
         | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
         | "r_snow_mesh_budget_kib" | "g_water_freeze" | "g_ice_heat_exchange"
+        | "g_swim"
+        | "g_swim_depth"
+        | "g_swim_speed"
+        | "g_swim_vertical"
+        | "g_ice_npc"
+        | "g_ice_npc_kg"
+        | "g_ice_npc_budget"
+        | "g_ice_props"
+        | "g_ice_prop_scale"
+        | "g_water_fast"
         | "g_ice_support" | "g_ice_min_cm" | "g_ice_load_kg" | "g_ice_break_radius" | "r_ice_snow"
         | "g_water_initial_c" | "r_ice_quality" | "r_cold_breath"
         | "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"

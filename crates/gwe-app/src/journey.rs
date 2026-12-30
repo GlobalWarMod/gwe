@@ -277,6 +277,9 @@ impl Local {
                 rt.sim
                     .reserve_travel_slots(super::transit::RESERVE.min(rt.sim.agent_count()))?;
             }
+            if prepare_ice {
+                rt.sim.physics.optimize_split_liquid(cfg.optimize_water);
+            }
             rt.sim.warm_travel_graph();
             rt.sim.warm_travel_contacts();
             Some(rt)

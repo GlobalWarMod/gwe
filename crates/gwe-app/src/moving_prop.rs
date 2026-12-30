@@ -7,6 +7,7 @@ use gwe_render::WORLD_VERTEX_FLOATS as STRIDE;
 use std::{collections::BTreeMap, ops::Range};
 
 mod grenades;
+mod water;
 mod network;
 mod persistence;
 pub(crate) mod ragdolls;
@@ -389,8 +390,21 @@ impl Props {
         steps: usize,
         aim: Option<WeaponAim>,
     ) -> Result<(), String> {
+        self.advance_local_water(world, steps, aim, None)
+    }
+
+    fn advance_local_water(
+        &mut self,
+        world: &mut RapierPhysicsWorld,
+        steps: usize,
+        aim: Option<WeaponAim>,
+        tracks: Option<&gwe_render::snow_tracks::SnowTracks>,
+    ) -> Result<(), String> {
         for _ in 0..steps {
             self.before_tick(world, aim, None)?;
+            if let Some(tracks) = tracks {
+                self.load_ice(world, tracks, 1. / 60.);
+            }
             world.step(1. / 60.);
         }
         Ok(())
@@ -407,11 +421,12 @@ impl Props {
             &mut rt.sim.physics
         } else {
             let aim = player.as_deref().map(crate::weapon_app::aim_from_player);
+            let tracks = player.as_deref().and_then(|pl| pl.climate_tracks()).cloned();
             let world = player
                 .and_then(|pl| pl.physics_world_mut(None))
                 .ok_or("missing physics world")?;
             // Standalone player movement does not advance rigid bodies.
-            self.advance_local(world, steps, aim)?;
+            self.advance_local_water(world, steps, aim, tracks.as_ref())?;
             world
         };
         if let Some(grenades) = &mut self.grenades {
