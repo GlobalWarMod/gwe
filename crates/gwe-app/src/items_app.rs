@@ -69,6 +69,7 @@ pub struct ItemsApp {
     actor: SharedActor,
     fields: std::sync::Arc<crate::actor_environment::Fields>,
     condition_rates: gwe_lua_api::ConditionRates,
+    stamina_rates: crate::actor_environment::StaminaRates,
     world: Vec<WorldItem>,
     /// Static visual ids per `spawn_id` (one per model part).
     visuals_by_spawn: HashMap<u32, Vec<u32>>,
@@ -109,6 +110,10 @@ impl ItemsApp {
             gwe_lua_api::ConditionRates::default,
             |configs| crate::actor_environment::condition_rates(configs),
         );
+        let stamina_rates = registry.configs().map_or_else(
+            crate::actor_environment::StaminaRates::default,
+            |configs| crate::actor_environment::StaminaRates::from_configs(configs),
+        );
         let items = SharedItems::new(registry);
         let inventory = SharedInventory::empty();
         let actor = SharedActor::new(
@@ -128,6 +133,7 @@ impl ItemsApp {
             actor,
             fields: Default::default(),
             condition_rates,
+            stamina_rates,
             world: Vec::new(),
             visuals_by_spawn: HashMap::new(),
             hidden_spawns: BTreeSet::new(),
@@ -273,6 +279,8 @@ impl ItemsApp {
         crate::actor_environment::ActorEnvironment {
             fields: self.fields.clone(),
             rates: self.condition_rates,
+            stamina: self.stamina_rates,
+            items: self.items.clone(),
             actor: self.actor.clone(),
         }
     }
