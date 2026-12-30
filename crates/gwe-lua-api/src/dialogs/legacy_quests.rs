@@ -47,20 +47,48 @@ pub(super) enum Outcome {
 }
 
 #[derive(Clone)]
-struct Branch {
+struct Branch<T> {
     checks: Vec<Check>,
-    outcome: Outcome,
-    effects: Vec<Effect>,
+    value: T,
+}
+
+fn select<'a, T>(
+    alternatives: &'a [Branch<T>],
+    infos: &BTreeSet<String>,
+    inventory: &SharedInventory,
+) -> Option<&'a T> {
+    alternatives
+        .iter()
+        .find(|branch| branch.checks.iter().all(|c| c.passes(infos, inventory)))
+        .map(|branch| &branch.value)
+}
+
+#[derive(Clone, Default)]
+pub(super) struct StageEffects(Vec<Branch<Vec<Effect>>>);
+
+impl StageEffects {
+    pub(super) fn apply(&self, host: &mut HostState<'_>) -> Result<(), String> {
+        if let Some(effects) = select(&self.0, host.infos, host.inventory) {
+            for effect in effects {
+                effect.apply(host)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Definition {
-    rules: Vec<Vec<Branch>>,
-    pub(super) init: Vec<Effect>,
-    pub(super) complete: Vec<Effect>,
-    pub(super) fail: Vec<Effect>,
-    pub(super) cancel: Vec<Effect>,
-    pub(super) reverse: Vec<Effect>,
+    rules: Vec<Vec<Branch<(Outcome, Vec<Effect>)>>>,
+    pub(super) init: StageEffects,
+    pub(super) complete: StageEffects,
+    pub(super) fail: StageEffects,
+    pub(super) cancel: StageEffects,
+    pub(super) reverse: StageEffects,
+    pub(super) rewards: Vec<Effect>,
+    title: Vec<Branch<String>>,
+    descr: Vec<Branch<String>>,
+    target: Vec<Branch<String>>,
 }
 
 impl Definition {
@@ -74,13 +102,10 @@ impl Definition {
         let mut reward_items = Vec::new();
         for (key, value) in section.items() {
             match key.to_ascii_lowercase().as_str() {
-                "title"
-                | "descr"
-                | "target"
-                | "icon"
-                | "prior"
-                | "storyline"
-                | "dont_send_update_news" => {}
+                "title" => def.title = projection(value)?,
+                "descr" => def.descr = projection(value)?,
+                "target" => def.target = projection(value)?,
+                "icon" | "prior" | "storyline" | "dont_send_update_news" => {}
                 "on_init" => def.init = effects(value)?,
                 "on_complete" => def.complete = effects(value)?,
                 "on_fail" => def.fail = effects(value)?,
@@ -94,19 +119,22 @@ impl Definition {
                 }
                 name if name.starts_with("condlist_") => {
                     let index: usize = name.strip_prefix("condlist_")?.parse().ok()?;
-                    if rules.insert(index, alternatives(value)?).is_some() {
+                    if rules.insert(index, branches(value, status)?).is_some() {
                         return None;
                     }
                 }
                 _ => return None,
             }
         }
-        if rules.is_empty() || rules.keys().copied().ne(0..rules.len()) {
+        if rules.is_empty()
+            || rules.keys().copied().ne(0..rules.len())
+            || rules.values().any(Vec::is_empty)
+        {
             return None;
         }
         def.rules = rules.into_values().collect();
-        def.complete.extend(reward);
-        def.complete.extend(reward_items);
+        def.rewards.extend(reward);
+        def.rewards.extend(reward_items);
         Some(def)
     }
 
@@ -116,11 +144,30 @@ impl Definition {
         inventory: &SharedInventory,
     ) -> Option<(Outcome, &[Effect])> {
         self.rules.iter().find_map(|alternatives| {
-            let branch = alternatives
-                .iter()
-                .find(|branch| branch.checks.iter().all(|c| c.passes(infos, inventory)))?;
-            Some((branch.outcome, branch.effects.as_slice()))
+            let (outcome, effects) = select(alternatives, infos, inventory)?;
+            Some((*outcome, effects.as_slice()))
         })
+    }
+
+    pub(super) fn project(
+        &self,
+        field: &str,
+        infos: &BTreeSet<String>,
+        inventory: &SharedInventory,
+    ) -> Option<&str> {
+        let options = match field {
+            "title" => &self.title,
+            "descr" => &self.descr,
+            "target" => &self.target,
+            _ => return None,
+        };
+        select(options, infos, inventory)
+            .map(String::as_str)
+            .filter(|value| !matches!(*value, "nil" | "never"))
+    }
+
+    pub(super) fn has_target(&self) -> bool {
+        !self.target.is_empty()
     }
 }
 
@@ -151,49 +198,66 @@ fn tokens(mut input: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn alternatives(mut value: &str) -> Option<Vec<Branch>> {
+fn branches<T>(
+    value: &str,
+    decode: impl Fn(&str, Option<&str>) -> Option<T>,
+) -> Option<Vec<Branch<T>>> {
     let mut branches = Vec::new();
-    loop {
-        value = value.trim();
-        let checks = if let Some(rest) = value.strip_prefix('{') {
+    if value.trim().is_empty() {
+        return Some(branches);
+    }
+    let mut matched_unconditionally = false;
+    for raw in value.split(',') {
+        let mut raw = raw.trim();
+        let conditions = if let Some(rest) = raw.strip_prefix('{') {
             let (conditions, rest) = rest.split_once('}')?;
-            value = rest.trim_start();
-            let items = tokens(conditions).map(check).collect::<Option<Vec<_>>>()?;
-            if items.is_empty() {
+            if conditions.trim().is_empty() {
                 return None;
             }
-            items
+            raw = rest.trim();
+            Some(conditions)
         } else {
-            Vec::new()
+            None
         };
-
-        let end = value
-            .find(|c: char| c.is_ascii_whitespace() || c == '%' || c == ',')
-            .unwrap_or(value.len());
-        let outcome = match &value[..end] {
-            "complete" => Outcome::Complete,
-            "fail" => Outcome::Fail,
-            "reversed" => Outcome::Reverse,
-            _ => return None,
-        };
-        value = value[end..].trim_start();
-        let actions = if let Some(rest) = value.strip_prefix('%') {
-            let (body, rest) = rest.split_once('%')?;
-            value = rest.trim_start();
-            effect_tokens(body)?
+        let (result, actions) = if let Some((result, actions)) = raw.split_once('%') {
+            (result.trim_end(), Some(actions.strip_suffix('%')?))
         } else {
-            Vec::new()
+            (raw, None)
         };
-        branches.push(Branch {
-            checks,
-            outcome,
-            effects: actions,
-        });
-        if value.is_empty() {
-            return Some(branches);
+        // X-Ray returns after the first matching branch, even for an
+        // effects-only branch. Later alternatives are unreachable.
+        if !matched_unconditionally {
+            let checks = match conditions {
+                Some(conditions) => tokens(conditions).map(check).collect::<Option<Vec<_>>>()?,
+                None => Vec::new(),
+            };
+            branches.push(Branch {
+                checks,
+                value: decode(result, actions)?,
+            });
+            matched_unconditionally = conditions.is_none();
         }
-        value = value.strip_prefix(',')?;
     }
+    Some(branches)
+}
+
+fn status(result: &str, actions: Option<&str>) -> Option<(Outcome, Vec<Effect>)> {
+    let outcome = match result {
+        "complete" => Outcome::Complete,
+        "fail" => Outcome::Fail,
+        "reversed" => Outcome::Reverse,
+        _ => return None,
+    };
+    Some((outcome, effect_tokens(actions.unwrap_or_default())?))
+}
+
+fn projection(value: &str) -> Option<Vec<Branch<String>>> {
+    branches(value, |key, actions| {
+        if actions.is_some() {
+            return None;
+        }
+        Some(id(key)?.into())
+    })
 }
 
 fn id(value: &str) -> Option<&str> {
@@ -248,12 +312,13 @@ fn money(value: &str) -> Option<i64> {
     (amount >= 0).then_some(i64::from(amount))
 }
 
-fn effects(value: &str) -> Option<Vec<Effect>> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Some(Vec::new());
-    }
-    effect_tokens(value.strip_prefix('%')?.strip_suffix('%')?)
+fn effects(value: &str) -> Option<StageEffects> {
+    Some(StageEffects(branches(value, |result, body| {
+        if !result.is_empty() {
+            return None;
+        }
+        effect_tokens(body?)
+    })?))
 }
 
 fn effect_tokens(body: &str) -> Option<Vec<Effect>> {

@@ -1028,10 +1028,43 @@ fn quest_catalog_imports_real_global_war_tasks_when_installed() {
                 found = task.title == "warlab_kill_crazy_entity_title" and task.supported
             end
         end
-        assert(found and supported >= 5 and supported < #entries)
+        assert(found and supported >= 16 and supported < #entries)
+        local q, d = gwe.quests, gwe.dialogs
+        assert(q.accept_catalog("warlab_kill_crazy_entity", "warlab"))
+        assert(#q.markers("warlab") == 0)
+        d.set_info("warlab_kill_crazy_entity_task_started", true)
+        local marker = q.markers("warlab")[1]
+        assert(marker.target == "warlab_invisible_stalker")
+        assert(marker.descr == "warlab_kill_crazy_entity_1")
+        d.set_info("warlab_main_polter_scene_start", true)
+        marker = q.markers("warlab")[1]
+        assert(marker.target == "warlab_main_poltergeist_1")
+        assert(marker.descr == "warlab_kill_crazy_entity_2")
+        d.set_info("warlab_main_polter_dead", true)
+        assert(q.turn_in("warlab_kill_crazy_entity"))
+        assert(not q.turn_in("warlab_kill_crazy_entity"))
         return ("%d/%d"):format(supported, #entries)
     "#);
     eprintln!("Global War LTX quest support: {coverage}");
+
+    api.inventory().add("main_story_1_quest_case", 1);
+    api.eval(r#"
+        local q, d = gwe.quests, gwe.dialogs
+        assert(q.accept_catalog("main_1_search_agr_ug", "l03_agroprom"))
+        d.set_info("main_1_search_agr_ug_task_done", true)
+        d.set_info("main_2_search_labx18_task_done", true)
+        d.set_info("main_3_search_labx16_task_done", true)
+        d.set_info("main_4_search_labx10_task_done", true)
+        d.set_info("main_5_search_labx8_task_done", true)
+        d.set_info("main_6_search_jup_ug_task_done", true)
+        d.set_info("main_7_search_mon_con_task_done", true)
+        assert(q.turn_in("main_1_search_agr_ug"))
+        assert(not q.turn_in("main_1_search_agr_ug"))
+        assert(d.has_info("main_1_search_agr_ug_task_done"))
+        assert(not d.has_info("warlab_password_info"))
+        assert(#q.journal() == 2)
+    "#).unwrap();
+    assert_eq!(api.inventory().count("main_story_1_quest_case"), 1);
 }
 
 
@@ -1056,7 +1089,12 @@ reward_item = medkit
 [cancel_task]
 target = store
 condlist_0 = {+done} complete
-on_cancel = %+cancelled%
+on_cancel = {+started} %+cancelled%, %+cancel_fallback%
+
+[unsupported]
+target = store
+condlist_0 = {+done} complete
+on_complete = {+started} %=unavailable_effect()%, %+done%
 
 [timed_task]
 target = exit
@@ -1069,6 +1107,7 @@ on_fail = %+expired%
         local q, d = gwe.quests, gwe.dialogs
         assert(q.accept_catalog("effects", "factory"))
         assert(q.accept_catalog("cancel_task", "another_level"))
+        assert(not q.accept_catalog("unsupported", "another_level"))
         assert(q.accept_catalog("timed_task", "factory", nil, 100))
         assert(d.has_info("started") and #q.markers("unknown") == 0)
         local m = q.markers("factory")
@@ -1077,6 +1116,7 @@ on_fail = %+expired%
         assert(not q.turn_in("effects"))
         assert(not d.has_info("done") and not d.has_info("branch"))
         assert(q.cancel("cancel_task") and d.has_info("cancelled"))
+        assert(not d.has_info("cancel_fallback"))
     "#).unwrap();
     assert_eq!(api.inventory().money(), 0);
     assert_eq!(api.inventory().count("bread"), 2);
