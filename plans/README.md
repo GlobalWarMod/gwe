@@ -10,6 +10,8 @@
 
 **[Сезоны, температура и снег](seasons-temperature-and-snow.md)** · Календарь и фаза осадков управляют снегом. В одиночной игре работают приминание, следы, сопротивление движению и сохранение слоя.
 
+**30.12.2026 · [Визуальный этап 49](visual-controls-49.md)** Сглаживание края снежной сетки, лимит передачи на GPU и первая часть S8. [Сравнение замерзания и оттепели](file:///D:/Games/gwe-targets/visual-acceptance/stage49/compare.html).
+
 **30.12.2026 · [Визуальный этап 48](visual-controls-48.md)** Объёмный снег, три настройки сетки и глубина следов. [Галерея и замеры](file:///D:/Games/gwe-targets/visual-acceptance/stage48/compare.html). В [плане сезонов](seasons-temperature-and-snow.md) добавлено поэтапное замерзание воды.
 
 **30.12.2026 · [Визуальный этап 47](visual-controls-47.md)** Следы NPC, длина шага, сохранение истории и лимиты звука в бою. [Галерея и замеры](file:///D:/Games/gwe-targets/visual-acceptance/stage47/compare.html).
