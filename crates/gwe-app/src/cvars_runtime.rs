@@ -196,6 +196,9 @@ const TRACKED_CVARS: &[&str] = &[
     "r_lightning",
     "r_flares",
     "g_seasons",
+    "g_water_freeze",
+    "g_ice_heat_exchange",
+    "g_water_initial_c",
     "g_calendar_start_day",
     "g_calendar_day_seconds",
     "g_temperature_offset",
@@ -218,6 +221,8 @@ const TRACKED_CVARS: &[&str] = &[
     "r_snow_mesh",
     "r_snow_mesh_height",
     "r_snow_mesh_tracks",
+    "r_snow_mesh_budget_kib",
+    "r_ice_quality",
     "r_snow_particles",
     // Weather visual / dynamic
     "r_weather_visual",
@@ -300,6 +305,8 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_snow_compaction" | "g_snow_slowdown" | "r_snow_tracks" | "snd_snow_steps"
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
         | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
+        | "r_snow_mesh_budget_kib" | "g_water_freeze" | "g_ice_heat_exchange"
+        | "g_water_initial_c" | "r_ice_quality"
         | "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
         | "r_weather_wet" | "r_weather_rain_layers" | "r_weather_gust"
@@ -833,13 +840,18 @@ mod tests {
     }
 
     #[test]
-    fn snow_mesh_changes_refresh_the_live_weather_settings() {
+    fn snow_mesh_and_ice_changes_refresh_the_live_weather_settings() {
         let registry = cvars_app::new_registry();
         let mut runtime = RuntimeCvars::new(&registry);
         for (name, value) in [
             ("r_snow_mesh", "2"),
             ("r_snow_mesh_height", "1.5"),
             ("r_snow_mesh_tracks", "0.5"),
+            ("r_snow_mesh_budget_kib", "64"),
+            ("g_water_freeze", "1"),
+            ("g_ice_heat_exchange", "20"),
+            ("g_water_initial_c", "0"),
+            ("r_ice_quality", "0"),
         ] {
             assert_eq!(classify_change(name), ChangeKind::WeatherVisual);
             cvars_app::lock(&registry).set(name, value).unwrap();
