@@ -54,6 +54,7 @@ mod diplomacy;
 mod territory;
 mod offline_routes;
 mod climate;
+mod ice;
 mod climate_clock;
 mod climate_temperature;
 mod weather_app;
@@ -4665,6 +4666,10 @@ fn run_headless(
         {
             *primary = rendered;
         }
+        weather_rt.climate.breath(
+            &mut renderer, ui_lua.as_ref(),
+            player.is_some() && cfg.camera.is_none() && !cfg.free_cam, fixed_dt,
+        );
         // First-person body rig (plan 48, wave 2C): the legs of the worn suit
         // at the player's feet, after the camera/player are final and before
         // `renderer.frame`; `None` (flag absent) = no HUD calls at all.
@@ -4833,6 +4838,7 @@ fn run_headless(
         log::info!("{line}");
     }
     println!("{}", renderer.snow_mesh_summary());
+    println!("{}", renderer.water_ice_summary());
     if let Some(line) = weather_rt.climate.summary() {
         println!("{line}");
         log::info!("{line}");
@@ -8258,6 +8264,11 @@ fn run_windowed(
                     {
                         *primary = rendered;
                     }
+                    st.weather.climate.breath(
+                        &mut st.renderer, st.ui_lua.as_ref(),
+                        st.player.is_some() && cfg.camera.is_none() && !cfg.free_cam,
+                        if paused { 0. } else { dt },
+                    );
                     // First-person body rig (plan 48, wave 2C): the legs of the
                     // worn suit at the player's feet, after the camera/player
                     // are final and before `renderer.frame`. Disabled

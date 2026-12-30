@@ -652,6 +652,57 @@ mod d1_load_state {
     }
 
     #[test]
+    fn ice_load_skips_the_first_step_and_underground_pauses_heat_exchange() {
+        let Some(root) = real_root() else { return };
+        let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut renderer) = test_renderer() else { return };
+        let mut h = Harness::new(&root, 30., 2., 7);
+        {
+            let mut reg = cvars_app::lock(&h.cvars);
+            for (name, value) in [
+                ("r_weather_dynamic", "0"),
+                ("g_seasons", "1"),
+                ("g_calendar_day_seconds", "120"),
+                ("g_temperature_override", "-30"),
+                ("g_water_freeze", "1"),
+            ] {
+                reg.set(name, value).unwrap();
+            }
+        }
+        let snow_state = |h: &mut Harness| {
+            h.rt.sync_state(&h.cvars);
+            cvars_app::lock(&h.cvars)
+                .get(crate::climate::SNOW_STATE)
+                .unwrap()
+                .to_owned()
+        };
+        let water_heat = |src: &str| src.rsplit(';').next().unwrap().to_owned();
+        h.step_dt(&mut renderer, 0., true);
+        let initial = snow_state(&mut h);
+        h.step_dt(&mut renderer, 10., true);
+        let cold = snow_state(&mut h);
+        assert!(cold.starts_with("v2;"));
+        assert_ne!(water_heat(&cold), water_heat(&initial));
+        renderer.set_underground(true);
+        h.step_dt(&mut renderer, 10., true);
+        assert_eq!(water_heat(&snow_state(&mut h)), water_heat(&cold));
+        renderer.set_underground(false);
+        h.step_dt(&mut renderer, 10., true);
+        assert_ne!(water_heat(&snow_state(&mut h)), water_heat(&cold));
+
+        cvars_app::lock(&h.cvars).set(crate::climate::SNOW_STATE, &cold).unwrap();
+        h.load_in_place("");
+        h.step_dt(&mut renderer, 10., true);
+        assert_eq!(water_heat(&snow_state(&mut h)), water_heat(&cold));
+        h.step_dt(&mut renderer, 10., true);
+        assert_ne!(water_heat(&snow_state(&mut h)), water_heat(&cold));
+        cvars_app::lock(&h.cvars).set("g_water_freeze", "0").unwrap();
+        assert!(snow_state(&mut h).starts_with("v1;"));
+        h.step_dt(&mut renderer, 10., true);
+        assert!(snow_state(&mut h).starts_with("v1;"));
+    }
+
+    #[test]
     fn climate_live_changes_keep_mass_and_release_the_weather_clock() {
         let Some(root) = real_root() else { return };
         let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());

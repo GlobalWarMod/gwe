@@ -5,6 +5,7 @@ mod cloud_history;
 mod submission;
 mod water_mesh;
 mod snow_mesh;
+mod breath;
 pub use submission::{PassGeometry, ResidentGeometry, SubmittedGeometry};
 
 use std::collections::HashMap;
@@ -1835,6 +1836,9 @@ pub struct Renderer {
     water_bind_group: BindGroup,
     /// Per-frame `WaterUniform` (`WATER_UNIFORM_BYTES`).
     water_uniform: Buffer,
+    ice_uniform: Buffer,
+    water_ice: [f32; 4],
+    uploaded_ice: [f32; 4],
     /// `true` = draw water materials with the water shader (`--no-water`
     /// switches it off: water falls back to the plain alpha-blend pipeline).
     water_enabled: bool,
@@ -1915,6 +1919,7 @@ pub struct Renderer {
     // --- bullet visual FX (tracers, muzzle flashes, impacts) ----------------
     /// CPU pools + settings of the bullet visual FX layer (`bullet_fx.rs`).
     /// Default = empty pools: nothing built, no draw call, frame unchanged.
+    breath: breath::Breath,
     bullet_fx: BulletFx,
     /// Additive bullet FX pipeline (`bullet_fx.wgsl`): tracer ribbons,
     /// muzzle flares, impact sparks (depth-tested, no depth write).
@@ -2183,6 +2188,7 @@ fn make_water_bind_group(
     device: &dyn Device,
     layout: &BindGroupLayout,
     uniform: &Buffer,
+    ice_uniform: &Buffer,
     sampler_clamp: &Sampler,
     sampler_repeat: &Sampler,
     sky_tex: &TextureResource,
@@ -2193,6 +2199,14 @@ fn make_water_bind_group(
         label: "water-bg".to_string(),
         layout: layout.clone(),
         entries: vec![
+            BindGroupEntry {
+                binding: 12,
+                resource: BindingResource::UniformBuffer {
+                    buffer: ice_uniform.clone(),
+                    offset: 0,
+                    size: 16,
+                },
+            },
             BindGroupEntry {
                 binding: 0,
                 resource: BindingResource::UniformBuffer {
@@ -2623,12 +2637,12 @@ impl Renderer {
                 },
                 BindGroupLayoutEntry {
                     binding: 9,
-                    visibility: ShaderStages::FRAGMENT,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
                     ty: BindingType::Texture2DUnfilterable,
                 },
                 BindGroupLayoutEntry {
                     binding: 10,
-                    visibility: ShaderStages::FRAGMENT,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
                     ty: BindingType::UniformBuffer,
                 },
                 BindGroupLayoutEntry {
@@ -2868,6 +2882,11 @@ impl Renderer {
                     binding: 8,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Texture2D,
+                },
+                BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::UniformBuffer,
                 },
             ],
         })?;
@@ -4066,8 +4085,12 @@ impl Renderer {
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
         device.write_buffer(&water_uniform, 0, &[0u8; WATER_UNIFORM_BYTES as usize]);
+        let ice_uniform = device.create_buffer(&BufferDesc::new(
+            "water-ice", 16, BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        ))?;
+        device.write_buffer(&ice_uniform, 0, &[0; 16]);
         let water_bind_group = make_water_bind_group(
-            &*device, &water_layout, &water_uniform, &world_lmap_sampler, &world_sampler,
+            &*device, &water_layout, &water_uniform, &ice_uniform, &world_lmap_sampler, &world_sampler,
             &water_fallback, &water_normal_fallback, &water_fallback,
         )?;
 
@@ -5000,6 +5023,9 @@ impl Renderer {
         water_layout,
         water_bind_group,
         water_uniform,
+        ice_uniform,
+        water_ice: [0.; 4],
+        uploaded_ice: [0.; 4],
         water_enabled: false,
         water_ssr: false,
         water_contacts: [[0., 0., 0., -10.]; 4],
@@ -5032,6 +5058,7 @@ impl Renderer {
         fx_flash: None,
         fx_flash_intensity: 0.0,
         fx_env_flashed: false,
+        breath: Default::default(),
         bullet_fx: BulletFx::new(),
         bullet_fx_pipeline,
         bullet_dust_pipeline,
@@ -5333,6 +5360,10 @@ impl Renderer {
         ordered.sort_by_key(|(_, b)| b.texture);
         let (rain_cover_texture, rain_cover_grid) =
             crate::rain_cover::RainCover::upload(rain_cover, &*self.device)?;
+        // The water shaders have no roof lookup. Reuse those two material
+        // slots for a stationary R8 coastline shared by all water batches.
+        let shore = rain_cover.filter(|c| !self.underground && c.shore_bytes() > 0 && batches.iter().any(|b| b.water))
+            .map(|c| c.upload_shore(&*self.device)).transpose()?;
         let rain_cover_group = bind_rain_cover(
             &*self.device, &self.rain_cover_layout, &rain_cover_texture, &rain_cover_grid,
         )?;
@@ -5481,6 +5512,10 @@ impl Renderer {
             let material = match material_map.get(&key) {
                 Some(&m) => m,
                 None => {
+                    let (rain_cover_texture, rain_cover_grid) = match &shore {
+                        Some((tex, grid)) if b.water => (tex, grid),
+                        _ => (&rain_cover_texture, &rain_cover_grid),
+                    };
                     let mi = materials.len();
                     let uniform = self.device.create_buffer(&BufferDesc::new(
                         &format!("world-material-uniform-{mi}"),
@@ -8085,6 +8120,11 @@ impl Renderer {
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Texture2D,
                 },
+                BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
             ],
         };
         // --- depth copy group layout (uniform + scene depth) ---------------
@@ -8414,6 +8454,14 @@ impl Renderer {
                 layout: layout.clone(),
                 entries: vec![
                     BindGroupEntry {
+                        binding: 12,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: self.ice_uniform.clone(),
+                            offset: 0,
+                            size: 16,
+                        },
+                    },
+                    BindGroupEntry {
                         binding: 0,
                         resource: BindingResource::UniformBuffer {
                             buffer: self.water_uniform.clone(),
@@ -8617,6 +8665,7 @@ impl Renderer {
             &*self.device,
             &self.water_layout,
             &self.water_uniform,
+            &self.ice_uniform,
             &self.world_lmap_sampler,
             &self.world_sampler,
             &sky_tex,
@@ -9112,6 +9161,21 @@ impl Renderer {
         }
     }
 
+    /// Three shore-to-channel thermal bands. Quality never changes thermal time.
+    pub fn set_water_ice(&mut self, cm: [f32; 3], quality: u8) {
+        let [near, mid, far] = cm.map(|v| if v.is_finite() { v.clamp(0., 300.) } else { 0. });
+        self.water_ice = if quality == 0 || near.max(mid).max(far) <= 0. {
+            [0.; 4]
+        } else {
+            [near, mid, far, quality.min(2) as f32]
+        };
+    }
+
+    pub fn water_ice_summary(&self) -> String {
+        let [near, mid, far, quality] = self.uploaded_ice;
+        format!("ice draw: quality {quality} shore_cm {near:.4} middle_cm {mid:.4} deep_cm {far:.4}")
+    }
+
     /// Packs the per-frame `WaterUniform` (16 `vec4` = 256 bytes):
     /// `params` (time, rain density, sky atlas flag, wind ripple gain),
     /// `misc` (sky rotation, wind speed, wind direction xz), `zenith`,
@@ -9230,6 +9294,15 @@ impl Renderer {
             // Stack scratch: no per-frame allocation in the water path.
             let mut scratch = [0u8; WATER_UNIFORM_BYTES as usize];
             write_uniform_f32(&*device, &self.water_uniform, &packed, &mut scratch);
+            let ice = if self.underground || !self.world.as_ref().is_some_and(|w| w.has_water) {
+                [0.; 4]
+            } else {
+                self.water_ice
+            };
+            if ice != self.uploaded_ice {
+                write_uniform_f32(&*device, &self.ice_uniform, &ice, &mut scratch[..16]);
+                self.uploaded_ice = ice;
+            }
         }
         let base_quads = if self.rain.enabled && !self.underground {
             rain_quad_count(self.rain.density)
@@ -9427,7 +9500,7 @@ impl Renderer {
         let active = self.bullet_fx.settings().enabled && !self.bullet_fx.is_empty();
         self.bullet_fx_gpu.view_quads.fill(0);
         self.bullet_fx_gpu.dust_quads.fill(0);
-        if !active {
+        if !active && !self.breath.active() {
             return;
         }
         let (wind, smoke_light) = crate::bullet_fx::smoke_weather(
@@ -9467,6 +9540,12 @@ impl Renderer {
                     torch,
                 );
             }
+            let vapour = if vi == PRIMARY_VIEW_INDEX && self.breath.active() {
+                self.breath.append(&mut staging, quads, cam_pos, wind, smoke_light)
+            } else {
+                0
+            };
+            let (quads, dust) = (quads + vapour, dust + vapour);
             let marks = self.bullet_fx.insert_marks(&mut staging, cam_pos, dust);
             let (quads, dust) = (quads + marks, dust + marks);
             self.bullet_fx_gpu.view_quads[vi] = quads;
@@ -17577,6 +17656,43 @@ pub(crate) mod tests {
             .zip(b.chunks_exact(4))
             .filter(|(p, q)| p != q)
             .count()
+    }
+
+    #[test]
+    fn ice_changes_water_in_place_and_thaw_restores_liquid_pixels() {
+        let _gpu = gpu_test_lock();
+        let Some((fault, device, mut r)) = fault_test_renderer() else { return };
+        let (mesh, textures, batches) = water_test_world();
+        let lake = ([[-4., 1., -4.], [4., 1., -4.], [4., 1., 4.]], false, true);
+        let cover = crate::rain_cover::RainCover::from_surface_triangles(
+            [-4., 0., -4., 4., 1., 4.], [lake],
+        ).unwrap();
+        r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&cover)).unwrap();
+        r.views_mut()[0].camera = crate::view::Camera::look_at(
+            Vec3::new(0., 3., 5.), Vec3::new(0., 1., 0.), 60.,
+        );
+        r.set_water(true);
+        r.set_water_ice([f32::NAN, -1., 400.], 3);
+        assert_eq!(r.water_ice, [0., 0., 300., 2.]);
+        for mode in [WaterMode::Xray, WaterMode::High] {
+            r.set_water_mode(mode).unwrap();
+            r.set_water_ice([8.; 3], 0);
+            let clear = render_scene_bytes(&mut r, &device, 2);
+            let resources = (fault.texture_calls(), fault.bind_group_calls());
+            for quality in [1, 2] {
+                r.set_water_ice([8.; 3], quality);
+                let frozen = render_scene_bytes(&mut r, &device, 2);
+                assert!(frozen != clear, "{mode:?} quality {quality}");
+                assert_eq!(r.uploaded_ice, [8., 8., 8., quality as f32]);
+            }
+            r.set_water_ice([0.; 3], 2);
+            assert!(clear == render_scene_bytes(&mut r, &device, 2));
+            assert_eq!(resources, (fault.texture_calls(), fault.bind_group_calls()));
+        }
+        r.set_water_ice([5.; 3], 1);
+        r.set_underground(true);
+        r.prepare_frame_weather(3);
+        assert_eq!(r.uploaded_ice, [0.; 4]);
     }
 
     #[test]

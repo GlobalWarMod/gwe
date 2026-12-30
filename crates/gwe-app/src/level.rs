@@ -2954,17 +2954,23 @@ fn load_inner(
                             let started = Instant::now();
                             // Only authored foliage materials are permeable. Missing
                             // data must not accidentally convert a concrete roof.
-                            let foliage = cancel.read(&root, "gamemtl.xr").ok()
-                                .and_then(|bytes| gwe_assets_xray::GameMaterials::parse(&bytes).ok())
-                                .map(|table| table.foliage_ids()).unwrap_or_default();
+                            let table = cancel.read(&root, "gamemtl.xr").ok()
+                                .and_then(|bytes| gwe_assets_xray::GameMaterials::parse(&bytes).ok());
+                            let foliage = table.as_ref().map(|t| t.foliage_ids()).unwrap_or_default();
+                            let water: Vec<_> = table.iter().flat_map(|t| &t.materials).filter_map(|m| {
+                                let leaf = m.name.rsplit(['/', '\\']).next()?;
+                                (leaf.eq_ignore_ascii_case("water") || leaf.eq_ignore_ascii_case("water_radiation"))
+                                    .then(|| u16::try_from(m.id).ok()).flatten()
+                            }).collect();
                             let triangles = cf.faces.iter().filter_map(|face| {
                                 let [a, b, c] = face.v.map(|i| cf.vertices.get(i as usize));
-                                Some(([*a?, *b?, *c?], foliage.contains(&face.material)))
+                                Some(([*a?, *b?, *c?], foliage.contains(&face.material), water.contains(&face.material)))
                             });
-                            rain_cover = gwe_render::rain_cover::RainCover::from_classified_triangles(a, triangles);
+                            rain_cover = gwe_render::rain_cover::RainCover::from_surface_triangles(a, triangles);
                             if let Some(cover) = &mut rain_cover {
                                 report.push(format!("  snow: {} leaf batches, foliage materials {foliage:?}", foliage_batches.len()));
                                 cover.set_foliage_batches(foliage_batches);
+                                report.push(format!("ice: water materials {water:?}, shore bytes {}", cover.shore_bytes()));
                                 let [x, z] = cover.dimensions();
                                 report.push(format!("rain cover: {x}x{z} cells, {:.1} ms bake",
                                     started.elapsed().as_secs_f64() * 1000.0));

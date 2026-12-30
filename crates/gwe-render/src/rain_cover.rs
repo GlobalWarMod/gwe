@@ -78,6 +78,8 @@ pub struct RainCover {
     // Optional second plane excludes leaves, never solid roofs below them.
     solid: Option<std::sync::Arc<Vec<f32>>>,
     foliage_batches: Vec<u32>,
+    // Chamfer distance from the edge of authored water, one byte per cell.
+    shore: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl RainCover {
@@ -92,6 +94,14 @@ impl RainCover {
     pub fn from_classified_triangles(
         bounds: [f32; 6],
         triangles: impl IntoIterator<Item = ([[f32; 3]; 3], bool)>,
+    ) -> Option<Self> {
+        Self::from_surface_triangles(bounds, triangles.into_iter().map(|(tri, leaf)| (tri, leaf, false)))
+    }
+
+    /// The two flags identify canopy and water independently of draw order.
+    pub fn from_surface_triangles(
+        bounds: [f32; 6],
+        triangles: impl IntoIterator<Item = ([[f32; 3]; 3], bool, bool)>,
     ) -> Option<Self> {
         let origin = [bounds[0], bounds[2]];
         let span = [bounds[3] - origin[0], bounds[5] - origin[1]];
@@ -108,11 +118,13 @@ impl RainCover {
             size,
             grid: [origin[0], origin[1], inv_cell, cell * 0.65],
             solid: None,
+            shore: None,
             foliage_batches: Vec::new(),
             heights: Default::default(),
         };
         let mut tests = 0;
-        for (tri, foliage) in triangles {
+        let mut water: Option<Vec<f32>> = None;
+        for (tri, foliage, liquid) in triangles {
             let [a, b, c] = tri.map(Vec3::from_array);
             let normal = (b - a).cross(c - a);
             if !normal.is_finite()
@@ -153,6 +165,10 @@ impl RainCover {
                     if u >= -1e-5 && v >= -1e-5 && (u + v) <= 1.0 + 1e-5 {
                         let y = a.y + u * (b.y - a.y) + v * (c.y - a.y);
                         let slot = (z * size[0] + x) as usize;
+                        if liquid {
+                            let mask = water.get_or_insert_with(|| vec![NO_ROOF; heights.len()]);
+                            mask[slot] = mask[slot].max(y);
+                        }
                         if foliage {
                             if solid_plane.is_none() {
                                 solid_plane = Some(heights.clone());
@@ -164,6 +180,16 @@ impl RainCover {
                     }
                 }
             }
+        }
+        if let Some(levels) = water {
+            // Water polygons often extend into a bank. Exclude submerged
+            // margins covered by ground, but leave the channel under bridges.
+            let tops = solid_plane.as_ref().unwrap_or(&heights);
+            let mut field: Vec<u8> = levels.iter().zip(tops).map(|(&y, &top)| {
+                if y <= NO_ROOF || (0.025..1.0).contains(&(top - y)) { 0 } else { 255 }
+            }).collect();
+            shore_distance(&mut field, size[0] as usize);
+            cover.shore = Some(field.into());
         }
         cover.heights = heights.into();
         cover.solid = solid_plane.map(Into::into);
@@ -202,6 +228,31 @@ impl RainCover {
         self.size
     }
 
+    pub fn shore_bytes(&self) -> usize {
+        self.shore.as_ref().map_or(0, |v| v.len())
+    }
+
+    pub(crate) fn upload_shore(
+        &self,
+        device: &dyn gwe_rhi::Device,
+    ) -> Result<(gwe_rhi::TextureResource, gwe_rhi::Buffer), gwe_rhi::RhiError> {
+        use gwe_rhi::{BufferDesc, BufferUsage, Format, TextureDesc, TextureUsage};
+        let pixels = self.shore.as_ref().expect("checked non-empty shore");
+        let texture = device.create_texture_with_data(
+            &TextureDesc::new("water-shore", self.size[0], self.size[1], Format::R8Unorm,
+                TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST),
+            pixels,
+        )?;
+        let buffer = device.create_buffer(&BufferDesc::new(
+            "water-shore-grid", 16, BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        ))?;
+        // Zero Z disables rain sampling if the material takes the opaque path.
+        let grid = [self.grid[0], self.grid[1], 0., self.grid[2]];
+        let packed: Vec<_> = grid.iter().flat_map(|v| v.to_le_bytes()).collect();
+        device.write_buffer(&buffer, 0, &packed);
+        Ok((texture, buffer))
+    }
+
     pub(crate) fn upload(
         cover: Option<&Self>,
         device: &dyn gwe_rhi::Device,
@@ -237,9 +288,57 @@ impl RainCover {
     }
 }
 
+// Two sweeps, 16 units per axial cell. Boundaries outside the map
+// represent unknown water, never a new artificial coastline.
+fn shore_distance(field: &mut [u8], width: usize) {
+    for _ in 0..2 {
+        for i in 0..field.len() {
+            if field[i] == 0 { continue; }
+            let x = i % width;
+            let mut d = field[i];
+            if x != 0 { d = d.min(field[i - 1].saturating_add(16)); }
+            if i >= width {
+                let j = i - width;
+                d = d.min(field[j].saturating_add(16));
+                if x != 0 { d = d.min(field[j - 1].saturating_add(23)); }
+                if x + 1 < width { d = d.min(field[j + 1].saturating_add(23)); }
+            }
+            field[i] = d;
+        }
+        field.reverse();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shore_is_metric_symmetric_and_does_not_wrap_rows() {
+        let mut field = [255; 15];
+        field[5] = 0;
+        shore_distance(&mut field, 5);
+        assert_eq!(&field[..5], &[16, 23, 39, 55, 71]);
+        assert_eq!(&field[5..10], &[0, 16, 32, 48, 64]);
+        assert_eq!(&field[..5], &field[10..]);
+    }
+
+    #[test]
+    fn ramp_cuts_the_shore_but_a_bridge_preserves_the_channel() {
+        let tri = |y| [[0., y, 0.], [6., y, 0.], [0., y, 6.]];
+        for (y, wet) in [(0.2, false), (2., true)] {
+            let water = (tri(0.), false, true);
+            let solid = (tri(y), false, false);
+            for order in [[solid, water], [water, solid]] {
+                let c = RainCover::from_surface_triangles([0.,0.,0.,3.,5.,3.], order).unwrap();
+                assert_eq!(c.shore_bytes(), 36);
+                assert_eq!(c.shore.unwrap()[0] == 255, wet);
+                assert_eq!(c.heights[0], y);
+            }
+        }
+        let dry = RainCover::from_triangles([0.,0.,0.,3.,5.,3.], [tri(0.)]).unwrap();
+        assert_eq!(dry.shore_bytes(), 0);
+    }
 
     #[test]
     fn canopy_does_not_replace_a_solid_roof_in_either_draw_order() {

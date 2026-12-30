@@ -447,6 +447,9 @@ impl Preprocessor<'_> {
         for (idx, raw_line) in text.split('\n').enumerate() {
             let line_no = idx + 1;
             let line = raw_line.trim_end_matches('\r');
+            // V3 adds water bindings. Shared shaders must still load as
+            // plain WGSL comments on builds predating these resources.
+            let line = line.trim_start().strip_prefix("// @gwe-v3 ").unwrap_or(line);
             let active = conds.last().map(|f| f.active).unwrap_or(true);
             let trimmed = line.trim_start();
             // Optional layout extensions are plain comments to older engines
@@ -757,6 +760,17 @@ pub fn shader_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_water_paths_resolve_the_optional_ice_extension() {
+        let resolver = ShaderResolver::new(None, &ShaderFileOptions::default()).unwrap();
+        for file in ["water_high.wgsl", "water_xray.wgsl"] {
+            let src = resolver.load(file, true, &[]).unwrap();
+            assert!(src.contains("fn ice_layer("));
+            assert!(src.contains("let sheet = ice_layer("));
+            assert!(!src.contains("// @gwe-v3"));
+        }
+    }
 
     #[test]
     fn crowd_shader_ignores_stale_working_copy_without_overwriting_it() {

@@ -2,6 +2,8 @@
 //! is independent of every presentation switch, including particle density.
 use crate::climate_clock::{CalendarSample, ClimateClock};
 use crate::climate_temperature::{ClimateTemperature, ThermalConfig, ThermalSample};
+use crate::ice::Ice;
+mod breath;
 use gwe_core::{CVarDef, CVarFlags, CVarKind::*, CVars};
 use gwe_render::Renderer;
 
@@ -13,7 +15,7 @@ pub(crate) fn register(registry: &mut CVars) {
         SNOW_STATE,
         "",
         StrBytes { max_len: STATE_MAX },
-        "Saved climate, snow mass and local footprints (internal, not archived)",
+        "Saved climate, snow mass, local footprints and water heat (internal, not archived)",
     ));
     for (name, default, kind, help) in [
         (
@@ -98,6 +100,24 @@ pub(crate) fn register(registry: &mut CVars) {
             "Initial fresh snow depth in cm, changing it resets the layer",
         ),
         (
+            "g_water_freeze",
+            "0",
+            Bool,
+            "Simulate seasonal cooling and freezing of surface water",
+        ),
+        (
+            "g_ice_heat_exchange",
+            "1",
+            Float { min: 0., max: 20. },
+            "Water heat exchange multiplier, zero pauses freezing and thawing",
+        ),
+        (
+            "g_water_initial_c",
+            "4",
+            Float { min: 0., max: 30. },
+            "Initial water temperature in Celsius, changing it resets the ice",
+        ),
+        (
             "g_snow_slowdown",
             "0.1",
             Float { min: 0., max: 0.2 },
@@ -164,6 +184,24 @@ pub(crate) fn register(registry: &mut CVars) {
             "Footprint depth multiplier for experimental snow geometry",
         ),
         (
+            "r_snow_mesh_budget_kib",
+            "192",
+            Int { min: 0, max: 1024 },
+            "Snow geometry upload budget in KiB per frame, zero is unlimited, minimum active budget is 32",
+        ),
+        (
+            "r_cold_breath",
+            "1",
+            Float { min: 0., max: 2. },
+            "First-person visible exhalation below freezing, zero disables",
+        ),
+        (
+            "r_ice_quality",
+            "2",
+            Int { min: 0, max: 2 },
+            "Visual ice quality: 0 hidden, 1 basic, 2 detailed",
+        ),
+        (
             "r_snow_canopy",
             "0.68",
             Float { min: 0., max: 1. },
@@ -199,6 +237,11 @@ pub(crate) struct ClimateSettings {
     rate: f32,
     melt: f32,
     initial: f32,
+    freeze: bool,
+    heat_exchange: f32,
+    water_initial_c: f32,
+    ice_quality: u8,
+    breath_gain: f32,
     slowdown: f32,
     history: usize,
     npc_radius: f32,
@@ -210,6 +253,7 @@ pub(crate) struct ClimateSettings {
     mesh_quality: u8,
     mesh_height: f32,
     mesh_tracks: f32,
+    mesh_budget_kib: u32,
     particles: f32,
     canopy: f32,
     foliage: f32,
@@ -222,6 +266,7 @@ impl ClimateSettings {
                 .unwrap_or(default)
         };
         let temp = f("g_temperature_override", -80.);
+        let mesh_budget_kib = reg.get_i32("r_snow_mesh_budget_kib").unwrap_or(192) as u32;
         Self {
             enabled: reg.get_bool("g_seasons").unwrap_or(false),
             start_day: reg.get_i32("g_calendar_start_day").unwrap_or(0) as u32,
@@ -233,6 +278,11 @@ impl ClimateSettings {
             rate: f("g_snow_rate", 4.),
             melt: f("g_snow_melt", 0.3),
             initial: f("g_snow_initial", 0.),
+            freeze: reg.get_bool("g_water_freeze").unwrap_or(false),
+            heat_exchange: f("g_ice_heat_exchange", 1.),
+            water_initial_c: f("g_water_initial_c", 4.),
+            breath_gain: f("r_cold_breath", 1.),
+            ice_quality: reg.get_i32("r_ice_quality").unwrap_or(2) as u8,
             slowdown: f("g_snow_slowdown", 0.1),
             history: reg.get_i32("g_snow_history").unwrap_or(512) as usize,
             npc_radius: f("g_snow_npc_radius", 24.),
@@ -244,6 +294,11 @@ impl ClimateSettings {
             mesh_quality: reg.get_i32("r_snow_mesh").unwrap_or(0) as u8,
             mesh_height: f("r_snow_mesh_height", 1.),
             mesh_tracks: f("r_snow_mesh_tracks", 1.),
+            mesh_budget_kib: if mesh_budget_kib == 0 {
+                0
+            } else {
+                mesh_budget_kib.max(32)
+            },
             particles: f("r_snow_particles", 1.),
             canopy: f("r_snow_canopy", 0.68),
             foliage: f("r_snow_foliage", 0.85),
@@ -295,17 +350,56 @@ struct Resume {
     ground: f32,
     year: f64,
     marks: String,
+    ice: Option<WaterHeat>,
+}
+
+struct WaterHeat {
+    initial_c: f32,
+    ice: Ice,
+}
+
+fn encode_snapshot(
+    water: f64,
+    ground: f32,
+    year: f64,
+    marks: &str,
+    ice: Option<&WaterHeat>,
+) -> String {
+    if let Some(heat) = ice {
+        format!(
+            "v2;{water};{ground};{year};{marks};{};{}",
+            heat.initial_c,
+            heat.ice.snapshot()
+        )
+    } else {
+        format!("v1;{water};{ground};{year};{marks}")
+    }
 }
 
 fn parse_snapshot(src: &str) -> Option<Resume> {
-    let mut fields = src.split(';');
-    if fields.next()? != "v1" {
+    if src.len() > STATE_MAX {
         return None;
     }
+    let mut fields = src.split(';');
+    let version = fields.next()?;
     let water = fields.next()?.parse::<f64>().ok()?;
     let ground = fields.next()?.parse::<f32>().ok()?;
     let year = fields.next()?.parse::<f64>().ok()?;
     let marks = fields.next()?;
+    let ice = match version {
+        "v1" => None,
+        "v2" => {
+            let initial_c = fields.next()?.parse::<f32>().ok()?;
+            if !(0.0..=30.0).contains(&initial_c) {
+                return None;
+            }
+            Some(WaterHeat {
+                initial_c,
+                ice: Ice::restore(fields.next()?)?,
+            })
+        }
+        _ => return None,
+    };
     if fields.next().is_some()
         || !(0.0..=100.0).contains(&water)
         || !(-150.0..=150.0).contains(&ground)
@@ -319,6 +413,7 @@ fn parse_snapshot(src: &str) -> Option<Resume> {
         ground,
         year,
         marks: marks.to_owned(),
+        ice,
     })
 }
 
@@ -337,6 +432,8 @@ pub(crate) struct ClimateRuntime {
     temperature: ClimateTemperature,
     thermal: Option<ThermalSample>,
     snow: Snowpack,
+    water_heat: Option<WaterHeat>,
+    face: breath::FaceCover,
     settings: Option<ClimateSettings>,
     seed: u32,
     flux: f32,
@@ -352,26 +449,38 @@ impl ClimateRuntime {
         if force || self.pending.is_some() {
             self.clock = Default::default();
             self.snow = Default::default();
+            self.water_heat = None;
             self.thermal = None;
             self.tracks.update(0., 0., 0., 0., true);
         }
     }
 
     pub fn sync(&self, cvars: &gwe_core::SharedCVars) {
-        if !self.primed || self.pending.is_some() {
+        if !self.primed {
             return;
         }
-        let state = match self.thermal {
-            Some(ref sample) => format!(
-                "v1;{};{};{};{}",
+        let mut reg = crate::cvars_app::lock(cvars);
+        let cfg = ClimateSettings::read(&reg);
+        let keep_heat = |heat: &&WaterHeat| {
+            cfg.enabled && cfg.freeze && heat.initial_c == cfg.water_initial_c
+        };
+        let state = if let Some(saved) = &self.pending {
+            if saved.ice.is_none() || saved.ice.as_ref().filter(keep_heat).is_some() {
+                return;
+            }
+            encode_snapshot(saved.water, saved.ground, saved.year, &saved.marks, None)
+        } else if let Some(sample) = &self.thermal {
+            encode_snapshot(
                 self.snow.water_mm,
                 sample.ground,
                 self.clock.year_seconds,
-                self.tracks.snapshot()
-            ),
-            None => String::new(),
+                &self.tracks.snapshot(),
+                self.water_heat.as_ref().filter(keep_heat),
+            )
+        } else {
+            String::new()
         };
-        if let Err(e) = crate::cvars_app::lock(cvars).set(SNOW_STATE, &state) {
+        if let Err(e) = reg.set(SNOW_STATE, &state) {
             log::warn!("climate save failed: {e}");
         }
     }
@@ -406,6 +515,7 @@ impl ClimateRuntime {
             renderer.set_climate_day(None);
             renderer.set_snowfall(0., 1.);
             renderer.set_snow_cover(0., 0, 0., 0.);
+            renderer.set_water_ice([0.; 3], 0);
             let (quality, height, tracks) = cfg.snow_mesh();
             renderer.set_snow_mesh(quality, height, tracks);
             return true;
@@ -463,7 +573,8 @@ impl ClimateRuntime {
         self.flux = if underground { 0. } else { density };
         let solid = thermal.snow_fraction;
         let reset = now.reset || self.snow.initial != Some(cfg.initial);
-        if let Some(saved) = &self.pending {
+        let saved = self.pending.take();
+        if let Some(saved) = &saved {
             self.snow.initial = Some(cfg.initial);
             self.snow.water_mm = saved.water;
         } else if !underground {
@@ -489,9 +600,18 @@ impl ClimateRuntime {
             },
             reset,
         );
-        if let Some(saved) = self.pending.take() {
+        let ice_elapsed = if underground || saved.is_some() {
+            0.
+        } else {
+            now.elapsed
+        };
+        if let Some(saved) = saved {
             self.tracks.restore(&saved.marks);
+            self.water_heat = saved.ice;
         }
+        self.update_water_heat(cfg, ice_elapsed, thermal.air);
+        let (ice_cm, ice_quality) = self.visible_ice(underground, cfg.ice_quality);
+        renderer.set_water_ice(ice_cm, ice_quality);
         renderer.set_snowfall(solid, cfg.particles);
         renderer.set_snow_cover(
             if underground {
@@ -504,6 +624,7 @@ impl ClimateRuntime {
             cfg.foliage,
         );
         let (quality, height, tracks) = cfg.snow_mesh();
+        renderer.set_snow_mesh_budget(cfg.mesh_budget_kib);
         renderer.set_snow_mesh(quality, height, tracks);
         self.thermal = Some(thermal);
         if underground {
@@ -513,14 +634,49 @@ impl ClimateRuntime {
         }
     }
 
+    fn update_water_heat(&mut self, cfg: ClimateSettings, elapsed: f32, air: f32) {
+        if !cfg.freeze {
+            self.water_heat = None;
+        } else if let Some(heat) = self
+            .water_heat
+            .as_mut()
+            .filter(|heat| heat.initial_c == cfg.water_initial_c)
+        {
+            if elapsed > 0. {
+                heat.ice.advance(elapsed, air, cfg.heat_exchange, self.snow.water_mm as f32);
+            }
+        } else {
+            self.water_heat = Some(WaterHeat {
+                initial_c: cfg.water_initial_c,
+                ice: Ice::new(cfg.water_initial_c),
+            });
+        }
+    }
+
+    fn visible_ice(&self, underground: bool, quality: u8) -> ([f32; 3], u8) {
+        match &self.water_heat {
+            Some(heat) if !underground && quality > 0 => (heat.ice.thickness_cm(), quality),
+            _ => ([0.; 3], 0),
+        }
+    }
+
     pub fn summary(&self) -> Option<String> {
         let now = self.calendar.as_ref()?;
         let s = self.thermal.as_ref()?;
         let (npc_contacts, pages, player_marks, gpu_marks) = self.tracks.history_stats();
         let (contacts, marks, uploads) = self.tracks.stats();
-        Some(format!("climate: day {} hour {:.4} air {:.3} ground {:.3} rain {:.4} snow {:.4} depth_cm {:.5} seasons {:.3}/{:.3}/{:.3}/{:.3} contacts {contacts} marks {marks} uploads {uploads} npc_contacts {npc_contacts} pages {pages} player_marks {player_marks} gpu_marks {gpu_marks}",
+        let mut summary = format!("climate: day {} hour {:.4} air {:.3} ground {:.3} rain {:.4} snow {:.4} depth_cm {:.5} seasons {:.3}/{:.3}/{:.3}/{:.3} contacts {contacts} marks {marks} uploads {uploads} npc_contacts {npc_contacts} pages {pages} player_marks {player_marks} gpu_marks {gpu_marks}",
             now.day.floor(),now.hour,s.air,s.ground,self.flux*(1.-s.snow_fraction),self.flux*s.snow_fraction,
-            self.snow.water_mm,s.season[0],s.season[1],s.season[2],s.season[3]))
+            self.snow.water_mm,s.season[0],s.season[1],s.season[2],s.season[3]);
+        if let Some(heat) = &self.water_heat {
+            use std::fmt::Write;
+            let [shallow_c, middle_c, deep_c] = heat.ice.temperature_c();
+            let [shallow_cm, middle_cm, deep_cm] = heat.ice.thickness_cm();
+            let [near, mid, deep] = heat.ice.reference_cover();
+            let hours = now.elapsed / 3600.;
+            write!(summary, " water_shallow_c {shallow_c:.5} water_middle_c {middle_c:.5} water_deep_c {deep_c:.5} ice_shallow_cm {shallow_cm:.5} ice_middle_cm {middle_cm:.5} ice_deep_cm {deep_cm:.5} ice_ref_shallow {near:.4} ice_ref_middle {mid:.4} ice_ref_deep {deep:.4} step_hours {hours:.6}").unwrap();
+        }
+        Some(summary)
     }
 }
 
@@ -621,6 +777,80 @@ mod tests {
         reg.set("r_snow_quality", "1").unwrap();
         reg.set("g_seasons", "0").unwrap();
         assert_eq!(live(&reg).snow_mesh(), (0, 0., 0.));
+    }
+
+    #[test]
+    fn ice_and_mesh_budget_cvars_validate_and_archive() {
+        let registry = new_registry();
+        let mut reg = lock(&registry);
+        let defaults = ClimateSettings::read(&reg);
+        assert!(!defaults.freeze);
+        assert_eq!(defaults.heat_exchange, 1.);
+        assert_eq!(defaults.water_initial_c, 4.);
+        assert_eq!(defaults.ice_quality, 2);
+        assert_eq!(defaults.mesh_budget_kib, 192);
+        for (name, value) in [
+            ("g_water_freeze", "2"),
+            ("g_ice_heat_exchange", "-0.01"),
+            ("g_ice_heat_exchange", "20.01"),
+            ("g_ice_heat_exchange", "NaN"),
+            ("g_water_initial_c", "-0.01"),
+            ("g_water_initial_c", "30.01"),
+            ("g_water_initial_c", "inf"),
+            ("r_cold_breath", "2.1"),
+            ("r_ice_quality", "3"),
+            ("r_ice_quality", "1.5"),
+            ("r_snow_mesh_budget_kib", "-1"),
+            ("r_snow_mesh_budget_kib", "1025"),
+        ] {
+            assert!(reg.set(name, value).is_err(), "{name} = {value}");
+        }
+        assert_eq!(defaults, ClimateSettings::read(&reg));
+        for (name, value) in [
+            ("g_water_freeze", "1"),
+            ("g_ice_heat_exchange", "20"),
+            ("g_water_initial_c", "0"),
+            ("r_ice_quality", "1"),
+            ("r_snow_mesh_budget_kib", "1"),
+        ] {
+            reg.set(name, value).unwrap();
+        }
+        let live = ClimateSettings::read(&reg);
+        assert!(live.freeze);
+        assert_eq!(live.heat_exchange, 20.);
+        assert_eq!(live.water_initial_c, 0.);
+        assert_eq!(live.ice_quality, 1);
+        assert_eq!(live.mesh_budget_kib, 32);
+        let restored = new_registry();
+        let mut restored = lock(&restored);
+        assert!(restored.apply_archive(&reg.archive_text()).is_empty());
+        assert_eq!(live, ClimateSettings::read(&restored));
+        restored.set("r_snow_mesh_budget_kib", "0").unwrap();
+        assert_eq!(ClimateSettings::read(&restored).mesh_budget_kib, 0);
+    }
+
+    #[test]
+    fn water_heat_live_settings_preserve_or_reset_the_model() {
+        let mut cfg = settings();
+        cfg.freeze = true;
+        let mut rt = ClimateRuntime::default();
+        rt.update_water_heat(cfg, 0., -30.);
+        rt.update_water_heat(cfg, 86_400., -30.);
+        let (thickness, _) = rt.visible_ice(false, cfg.ice_quality);
+        assert!(thickness[0] > 0.);
+        assert_eq!(rt.visible_ice(true, cfg.ice_quality), ([0.; 3], 0));
+        assert_eq!(rt.visible_ice(false, 0), ([0.; 3], 0));
+        cfg.ice_quality = 1;
+        cfg.heat_exchange = 0.;
+        rt.update_water_heat(cfg, 86_400., 20.);
+        assert_eq!(rt.visible_ice(false, cfg.ice_quality), (thickness, 1));
+        cfg.water_initial_c = 8.;
+        rt.update_water_heat(cfg, 86_400., -30.);
+        assert_eq!(rt.visible_ice(false, cfg.ice_quality).0, [0.; 3]);
+        assert_eq!(rt.water_heat.as_ref().unwrap().ice.temperature_c(), [8.; 3]);
+        cfg.freeze = false;
+        rt.update_water_heat(cfg, 0., -30.);
+        assert!(rt.water_heat.is_none());
     }
 
     #[test]
