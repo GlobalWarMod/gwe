@@ -2657,6 +2657,11 @@ impl PlayerSystem {
         self.controller.swim.active
     }
 
+    /// The local player is currently climbing out of open water onto ice.
+    pub fn climbing_ice(&self) -> bool {
+        self.controller.swim.ice_exit.is_some()
+    }
+
     pub fn step_snow(&self) -> [gwe_render::snow_tracks::SnowFooting; 2] {
         self.step_snow
     }
@@ -3360,11 +3365,16 @@ impl PlayerSystem {
             .ok_or_else(|| "player has no physics world".to_string())?;
         let local_climate = self.snow.as_ref()
             .filter(|_| local_ice && world.local_ice_ready());
-        let swim_settings = local_climate.and_then(|snow| snow.swim_settings());
+        let water_motion = local_climate.map(|snow| snow.water_motion()).unwrap_or_default();
+        let swim_settings = water_motion.swim;
         let liquid_passthrough = local_climate
             .filter(|snow| swim_settings.is_some() || snow.ice_enabled());
+        self.controller.swim.exit_consumed &= input.jump || input.jump_held;
         let mut walking_input = *input;
-        if self.controller.swim.active {
+        if self.controller.swim.active
+            || self.controller.swim.ice_exit.is_some()
+            || self.controller.swim.exit_consumed
+        {
             walking_input.jump = false;
             walking_input.jump_held = false;
             walking_input.jump_release = false;
@@ -3372,8 +3382,18 @@ impl PlayerSystem {
         let (outcome, swam) = if let Some(snow) = liquid_passthrough {
             let ice = snow.ice_active().then_some(snow as &dyn IceSurface);
             world.with_liquid_passthrough(|world| {
+                let mut back = RapierPlayerPhysics { world: &mut *world, character };
+                if let Some((ice, settings)) = ice.zip(water_motion.ice_exit) {
+                    if let Some(outcome) = swim::step_ice_exit(
+                        &mut self.controller, &mut back, &self.water, ice,
+                        |x, z| snow.ice_closed(x, z), input, dt, settings,
+                    )? {
+                        return Ok::<_, String>((outcome, true));
+                    }
+                } else {
+                    swim::cancel_ice_exit(&mut self.controller, &mut back)?;
+                }
                 if let Some(settings) = swim_settings {
-                    let mut back = RapierPlayerPhysics { world: &mut *world, character };
                     if let Some(outcome) = swim::step(
                         &mut self.controller, &mut back, &self.water,
                         |x, z| snow.ice_closed(x, z), input, dt, settings,
@@ -3386,6 +3406,7 @@ impl PlayerSystem {
             })?
         } else {
             let mut back = RapierPlayerPhysics { world, character };
+            swim::cancel_ice_exit(&mut self.controller, &mut back)?;
             (self.controller.apply_scaled(&walking_input, dt, &mut back, scale)?, false)
         };
         if swam {
