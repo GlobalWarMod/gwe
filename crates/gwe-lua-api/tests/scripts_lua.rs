@@ -43,13 +43,15 @@ fn eval_str(api: &LuaApi, source: &str) -> String {
 fn require_and_module_layouts_on_the_lua_api() {
     let root = temp_root("require");
     write_script(&root, "scripts/gw_ui/kit.script", "return { name = 'kit' }");
-    write_script(&root, "scripts/group/nested/main.lua", "return { name = 'nested' }");
+    write_script(&root, "scripts/group/nested/main.lua", "return { name = 'nested', ping = function() return 'pong' end }");
     write_script(&root, "scripts/gwe_mod/main.lua", "return { name = 'module' }");
     write_script(&root, "scripts/legacy.lua", "return { name = 'legacy' }");
     let api = LuaApi::open(&root, LuaApiConfig::new()).expect("open LuaApi");
 
     assert_eq!(eval_str(&api, "return require('scripts.gw_ui.kit').name"), "kit");
     assert_eq!(eval_str(&api, "return require('gw_ui.kit').name"), "kit");
+    api.require_script("group.nested").unwrap();
+    assert_eq!(eval_str(&api, "return require('group.nested').ping()"), "pong");
     assert_eq!(eval_str(&api, "return require('group.nested').name"), "nested");
     assert_eq!(eval_str(&api, "return require('gwe_mod').name"), "module");
     assert_eq!(eval_str(&api, "return require('legacy').name"), "legacy");
@@ -684,14 +686,43 @@ fn real_d_migrated_scripts_load_with_the_layout_manifest() {
         .map(|line| line.split('#').next().unwrap_or("").trim())
         .filter(|line| !line.is_empty())
         .collect();
-    assert_eq!(entries.len(), 569, "the D manifest must list 569 GW scripts");
-    assert!(entries.contains(&"global _g"), "`_g` must be classified global");
-    assert!(
-        entries.contains(&"namespace utils") && entries.contains(&"namespace db"),
-        "utils/db must be classified namespaces"
-    );
-    assert!(!entries.iter().any(|line| line.ends_with(" gwe_demo")));
-    assert!(!entries.iter().any(|line| line.ends_with(" hud_demo")));
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    fn collect(root: &Path, dir: &Path, files: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                collect(root, &path, files);
+            } else if entry.file_name() == "main.lua" {
+                let name = dir.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
+                files.insert(name);
+            }
+        }
+    }
+    let mut files = BTreeSet::new();
+    let scripts = manifest.parent().unwrap();
+    collect(scripts, scripts, &mut files);
+    for demo in [
+        "classes_demo", "controls_demo", "dialogs_demo", "events_demo", "gwe_demo",
+        "hud_demo", "inventory_demo", "logic_demo", "mp_demo", "mp_demo/mp_demo",
+        "trade_demo", "ui_demo",
+    ] {
+        files.remove(demo);
+    }
+    let mut declared = BTreeSet::new();
+    for entry in &entries {
+        let mut words = entry.split_whitespace();
+        let kind = words.next().unwrap();
+        let name = words.next().expect("missing script name");
+        assert!(words.next().is_none(), "{entry}");
+        assert_eq!(kind, if name == "_g" { "global" } else { "namespace" }, "{entry}");
+        assert!(declared.insert(name.to_owned()), "duplicate: {name}");
+    }
+    for required in ["_g", "utils", "db", "axr_main", "modules", "bind_stalker", "task_manager"] {
+        assert!(declared.contains(required), "missing {required}");
+    }
+    assert_eq!(declared, files, "manifest and campaign main.lua files drifted");
 
     let api = LuaApi::open(
         &root,
@@ -743,26 +774,13 @@ fn real_d_migrated_scripts_load_with_the_layout_manifest() {
     );
     // The unlisted demo GWE modules stay modules, never lazy namespaces.
 
-    // Report how many of the 569 migrated scripts actually executed in this
-    // smoke: the root namespaces published as globals plus the global script.
-    let root_names: Vec<&str> = entries
-        .iter()
-        .filter_map(|line| line.strip_prefix("namespace "))
-        .filter(|name| !name.contains('/'))
-        .collect();
-    let list = root_names
-        .iter()
-        .map(|name| format!("'{name}'"))
+    // A shim can publish a table without running the corresponding file.
+    let loaded = declared.iter()
+        .filter(|name| name.as_str() != "_g" && !name.contains('/'))
+        .filter(|name| api.script_namespace_loaded(name).unwrap())
+        .cloned()
         .collect::<Vec<_>>()
         .join(", ");
-    let loaded = eval_str(
-        &api,
-        &format!(
-            "local out = {{}}\nfor _, name in ipairs({{{list}}}) do\n\
-             if type(rawget(_G, name)) == 'table' then out[#out + 1] = name end\nend\n\
-             return table.concat(out, ', ')"
-        ),
-    );
     let executed = 1 + loaded.split(", ").filter(|name| !name.is_empty()).count();
     eprintln!(
         "real D smoke: manifest entries {}, files executed {} (loaded: _g, {loaded})",
@@ -786,4 +804,41 @@ fn real_d_migrated_scripts_load_with_the_layout_manifest() {
     assert_eq!(eval_str(&api, "return tostring(gwe_demo == nil)"), "true");
     let errors = api.script_errors().expect("script errors");
     assert!(errors.is_empty(), "loader errors after the smoke: {errors:?}");
+}
+#[test]
+fn campaign_bus_and_values_stay_local_to_the_vm() {
+    let root = temp_root("campaign-bus");
+    for _ in 0..2 {
+        let api = LuaApi::open(
+            &root,
+            LuaApiConfig::new().with_xray_compat(XrayCompat {
+                shim: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        api.eval(r#"
+            assert(event_bus.schema("probe") == nil)
+            assert(event_bus.declare("probe", "I"))
+            assert(event_bus.declare("probe", "I"))
+            assert(not event_bus.declare("probe", "s"))
+            assert(not event_bus.has_subscribers("probe"))
+            local n = 0
+            local function on_probe(v) n = n + v end
+            axr_main.callback_set("probe", on_probe)
+            event_bus.subscribe("probe", on_probe)
+            event_bus.emit("probe", 3)
+            assert(n == 3)
+            event_bus.unsubscribe("probe", on_probe)
+            assert(not event_bus.has_subscribers("probe"))
+            local v = vector():set(1,2,3)
+            local w = vector():set(v)
+            assert(rawequal(v:set(v),v))
+            v:set(4,5,6)
+            assert(w.z == 3 and v.x == 4)
+            assert(not pcall(function() v:set(1,2) end))
+            assert(GetARGB(255,1,2,3) == 0xff010203)
+        "#).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
