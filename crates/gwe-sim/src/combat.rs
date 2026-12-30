@@ -919,6 +919,19 @@ impl WorldSim {
         }
     }
 
+    /// Active NPC reload interval in completed simulation ticks, with an
+    /// exclusive end. The executor starts actions before committing motion.
+    pub fn agent_reload_window(&self, index: usize) -> Option<(u64, u64)> {
+        let agent = self.agents.get(index)?;
+        let combat = &agent.combat;
+        if !self.combat.enabled || agent.removed || !combat.alive || combat.timed_action != npc::ACT_RELOAD {
+            return None;
+        }
+        let start = combat.action_start_tick.saturating_add(1);
+        let end = start.saturating_add(self.combat.timing.reload_ticks);
+        (start <= self.tick && self.tick < end).then_some((start, end))
+    }
+
     /// ECS health of agent `index`.
     pub fn agent_hp(&self, index: usize) -> f32 {
         self.agents
@@ -4818,12 +4831,15 @@ mod tests {
         }
 
         // Reload takes 2 s = 120 ticks at 60 Hz after the action start tick.
+        assert_eq!(sim.agent_reload_window(0), None);
         let mut total_replans = 0u64;
         let mut total_shots = 0u64;
         for tick in 1..=121u64 {
             begin_combat_tick(&mut sim, tick);
             let mut c = TickCounters::default();
             sim.combat_fire(tick, &mut c);
+            sim.tick += 1;
+            assert_eq!(sim.agent_reload_window(0), (tick < 121).then_some((2, 122)));
             total_replans += c.replans;
             total_shots += c.shots;
         }

@@ -615,6 +615,19 @@ impl LayeredAnimator {
         self.base.sync_gait_phase(lib, phase);
     }
 
+    /// Synchronizes the active reload without changing the layered gait.
+    pub fn sync_reload_phase(&mut self, lib: &AnimLibrary, phase: f32) {
+        if self.state == AnimState::Reload {
+            if self.profile.enabled {
+                if let Some(upper) = &mut self.upper {
+                    upper.sync_reload_phase(lib, phase);
+                }
+            } else {
+                self.base.sync_reload_phase(lib, phase);
+            }
+        }
+    }
+
     /// Selects the directional locomotion cycle of the base layer (plan
     /// 57/L5); the upper layer keeps its aim/action clips.
     pub fn set_direction(&mut self, lib: &AnimLibrary, direction: Option<LocomotionDirection>) {

@@ -410,6 +410,15 @@ impl SoundDirector {
     }
 
     fn play_step_sound(&mut self, speed: f32, sample: Option<SoundId>) -> bool {
+        self.play_step(speed, sample, None)
+    }
+
+    /// Plays an NPC contact using the default footstep rotation and positional attenuation.
+    pub fn play_positional_footstep(&mut self, speed: f32, position: [f32; 3], radius: f32) -> bool {
+        self.play_step(speed, None, Some((position, radius)))
+    }
+
+    fn play_step(&mut self, speed: f32, sample: Option<SoundId>, spatial: Option<([f32; 3], f32)>) -> bool {
         let sound = if let Some(id) = sample.filter(|&id| self.bank.audio(id).is_some()) {
             id
         } else if !self.default_steps.is_empty() {
@@ -424,9 +433,16 @@ impl SoundDirector {
             / (self.cfg.step_run_speed - self.cfg.step_min_speed).max(0.1))
         .clamp(0.0, 1.0);
         let volume = self.cfg.step_volume * (0.85 + 0.15 * faster);
-        let desc = VoiceDesc::new(VoiceId(0), sound)
+        let mut desc = VoiceDesc::new(VoiceId(0), sound)
             .with_volume(volume)
             .with_priority(PRIORITY_STEP);
+        if let Some((position, radius)) = spatial {
+            desc = desc.with_spatial(position, Attenuation {
+                min_distance: 1.0,
+                max_distance: radius,
+                rolloff: 1.5,
+            });
+        }
         if self.start_voice(desc).is_some() {
             self.stats.footsteps += 1;
             true

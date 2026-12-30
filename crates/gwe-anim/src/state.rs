@@ -1371,6 +1371,16 @@ impl AnimationStateMachine {
         }
     }
 
+    /// Sample a reload owned by the simulation. The machine retains its
+    /// cross-fade and the simulation owns completion.
+    pub(crate) fn sync_reload_phase(&mut self, lib: &AnimLibrary, phase: f32) {
+        if self.state == AnimState::Reload && phase.is_finite() {
+            let end = (self.current_clip(lib).duration - 1.0 / SAMPLE_FPS).max(0.0);
+            self.time = phase.clamp(0.0, 1.0) * end;
+            self.end_emitted = true;
+        }
+    }
+
     /// Switches to `state` immediately (no fade) and resets the clip time and
     /// counters; used for teleports/respawns.
     pub fn reset(&mut self, lib: &AnimLibrary, state: AnimState) {
