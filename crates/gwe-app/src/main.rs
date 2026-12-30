@@ -4213,6 +4213,9 @@ fn run_headless(
             player_frame::receive_props(net.as_mut(), prop.as_mut(), player.as_mut(), items.as_ref().map(items_app::ItemsApp::actor))?;
         }
         let environment = items.as_ref().filter(|_| net.is_none()).map(items_app::ItemsApp::environment);
+        if cfg.prepare_local_ice {
+            weather_rt.prepare_local_ice(&cvars, renderer.is_underground());
+        }
         if let Some(pl) = player.as_mut().filter(|_| sim.is_none() || predicted) {
             pl.automate(automatic);
             let _z = gwe_profiler::zone!("frame/player");
@@ -7431,6 +7434,9 @@ fn run_windowed(
                     owner_input.step_length = step_length;
                     owner_input.tape = cfg.net_auto_move;
                     owner_input.camera_motion = cfg.camera_motion.is_some() && st.camera_override.is_none();
+                    if cfg.prepare_local_ice {
+                        st.weather.prepare_local_ice(&cvars_for_handler, st.renderer.is_underground());
+                    }
                     let player_zone = gwe_profiler::zone!("frame/player");
                     let predicted = st.net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
                     if predicted {

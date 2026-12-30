@@ -327,6 +327,10 @@ impl SnowTracks {
         self.0.active.store(false, Ordering::Release);
     }
 
+    pub fn travel_pending(&self) -> bool {
+        self.0.travelled.load(Ordering::Acquire)
+    }
+
     pub fn take_travel(&self) -> bool {
         self.0.travelled.swap(false, Ordering::AcqRel)
     }

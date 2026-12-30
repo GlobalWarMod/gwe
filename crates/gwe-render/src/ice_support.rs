@@ -41,9 +41,15 @@ struct Mark {
 
 impl Mark {
     fn contains(&self, xz: [f32; 2]) -> bool {
-        let x = xz[0] - self.xz[0];
-        let z = xz[1] - self.xz[1];
-        x * x + z * z <= self.radius * self.radius
+        // Same fracture planes as ice_surface in water_ice_contact.wgsl.
+        // Leave the maximum east/west extent at the configured radius.
+        let x = (xz[0] - self.xz[0]) / self.radius;
+        let z = (xz[1] - self.xz[1]) / self.radius;
+        x.abs() <= 1.
+            && (0.17 * x + 1.17 * z).abs() <= 1.
+            && (0.89 * x + 0.81 * z).abs() <= 1.
+            && (0.74 * x - 0.77 * z).abs() <= 1.
+            && 0.32 * x - 1.08 * z <= 1.
     }
 
     fn fields(self) -> [f32; 4] {
@@ -451,6 +457,16 @@ mod tests {
         assert_eq!(hole, [0., 0., 1.15, 1.]);
         assert_eq!(tracks.ice_contact([1.15, 2., 0.], 0., 0.02), None);
         assert_eq!(tracks.ice_contact([1.16, 2., 0.], 0., 0.02), Some(2.));
+    }
+
+    #[test]
+    fn ice_fracture_extents_match_the_rendered_facets() {
+        let mark = Mark { xz: [0., 0.], radius: 1., level: 0, damage: 1. };
+        assert!(mark.contains([1., 0.]));
+        assert!(mark.contains([0., 0.85]));
+        assert!(!mark.contains([0., 0.86]));
+        assert!(!mark.contains([0.6, 0.6]));
+        assert!(mark.contains([-0.6, 0.6]));
     }
 
     #[test]

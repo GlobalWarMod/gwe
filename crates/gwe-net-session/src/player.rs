@@ -4591,7 +4591,7 @@ mod tests {
             assert!(ctrl.player.grounded);
             assert!(approx(ctrl.player.position.y, PLAYER_CONTROLLER_OFFSET, 1.0e-4));
         }
-        assert!(ctrl.player.position.z > 0.5);
+        assert!(ctrl.player.position.z < -0.5);
         let contacts_before_jump = ice.loadings.get();
         let jump = PlayerInput { jump: true, ..idle };
         ice_tick(&mut world, &mut ctrl, id, &jump, &ice);

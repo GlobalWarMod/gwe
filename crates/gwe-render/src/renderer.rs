@@ -9331,7 +9331,10 @@ impl Renderer {
             } else {
                 self.water_ice
             };
-            let surface = if ice[3] > 0. { self.ice_surface } else { [0.; ICE_FLOATS - 4] };
+            let mut surface = if ice[3] > 0. { self.ice_surface } else { [0.; ICE_FLOATS - 4] };
+            if surface[0] > 0. && self.snow_visible {
+                surface[2] = 1.;
+            }
             if ice != self.uploaded_ice || surface != self.uploaded_surface {
                 let mut values = [0.; ICE_FLOATS];
                 values[..4].copy_from_slice(&ice);

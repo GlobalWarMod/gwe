@@ -506,9 +506,30 @@ impl ClimateRuntime {
             self.snow = Default::default();
             self.water_heat = None;
             self.tracks.reset_ice();
+            if let Some(saved) = &self.pending {
+                self.tracks.restore_ice(&saved.damage);
+            }
             self.thermal = None;
             self.tracks.update(0., 0., 0., 0., true);
         }
+    }
+
+    /// The player can enter the water before the first weather frame.
+    /// Restore the support plane now, without advancing the calendar or heat.
+    pub(super) fn prime_ice(&mut self, cvars: &gwe_core::SharedCVars, underground: bool) {
+        if self.primed && self.pending.is_none() && !self.tracks.travel_pending() {
+            return;
+        }
+        self.load(cvars, false);
+        let cfg = ClimateSettings::read(&crate::cvars_app::lock(cvars));
+        if !cfg.enabled || !cfg.freeze || !cfg.ice_support || underground {
+            return;
+        }
+        let cm = self.pending.as_ref().and_then(|saved| saved.ice.as_ref())
+            .or(self.water_heat.as_ref())
+            .filter(|heat| heat.initial_c == cfg.water_initial_c)
+            .map_or([0.; 3], |heat| heat.ice.thickness_cm());
+        self.tracks.configure_ice(cm, 0., 0., cfg.ice_min_cm, cfg.ice_load_kg, cfg.ice_break_radius);
     }
 
     pub fn sync(&self, cvars: &gwe_core::SharedCVars) {
@@ -667,7 +688,6 @@ impl ClimateRuntime {
         if let Some(saved) = saved {
             self.tracks.restore(&saved.marks);
             self.water_heat = saved.ice;
-            self.tracks.restore_ice(&saved.damage);
         }
         self.update_water_heat(cfg, ice_elapsed, thermal.air);
         // Graphics settings never change the player's footing. Keep the
