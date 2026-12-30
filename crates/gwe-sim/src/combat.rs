@@ -3098,14 +3098,16 @@ impl WorldSim {
                 self.dispatch_samples.resize(count, Default::default());
             }
             let clock = dispatch::Dispatch::begin();
-            chunks
+            let lanes = chunks
                 .par_iter_mut()
                 .zip(self.brains.brains_mut()[..n].par_chunks_mut(CROWD_CHUNK))
                 .zip(slots.par_chunks_mut(CROWD_CHUNK / 64))
                 .zip(hearing.par_chunks_mut(CROWD_CHUNK / 64))
                 .zip(self.dispatch_samples[..count].par_iter_mut())
-                .enumerate()
-                .for_each(|(chunk, ((((out, brains), mask), hear), sample))| {
+                .enumerate();
+            dispatch::for_each_lane(
+                lanes,
+                |(chunk, ((((out, brains), mask), hear), sample))| {
                     let started = clock.now();
                     mask.fill(0);
                     hear.fill(0);
@@ -3153,7 +3155,8 @@ impl WorldSim {
                         out.push(step);
                     }
                     *sample = clock.end(started);
-                });
+                },
+            );
             self.fire_times = clock.finish(
                 self.dispatch_samples[..count].iter().copied(),
                 dispatch::batch_names!("mt/fire_prepare"),

@@ -14,6 +14,60 @@ pub(crate) struct Dispatch(Option<Instant>);
 const METRICS: usize = 8;
 pub(crate) type Times = Option<[u64; METRICS]>;
 
+/// Run disjoint, indexed lanes with one completion point. Recursive
+/// parallel iterators normally join after every split. A descheduled
+/// parent can then delay propagation even when its children have finished.
+/// Keep normal iterator splitting for small batches to avoid scope costs.
+pub(crate) fn for_each_lane<I, F>(lanes: I, process: F)
+where
+    I: rayon::iter::IndexedParallelIterator,
+    F: Fn(I::Item) + Sync + Send,
+{
+    use rayon::iter::plumbing::{Producer, ProducerCallback};
+
+    let len = lanes.len();
+    let width = rayon::current_num_threads();
+    if len < 64 || width < 8 {
+        return lanes.for_each(process);
+    }
+
+    struct Batch<F> {
+        len: usize,
+        grain: usize,
+        process: F,
+    }
+
+    impl<T, F: Fn(T) + Sync> ProducerCallback<T> for Batch<F> {
+        type Output = ();
+
+        fn callback<P: Producer<Item = T>>(self, producer: P) {
+            fn launch<'a, P: Producer + 'a>(
+                scope: &rayon::Scope<'a>,
+                mut part: P,
+                mut len: usize,
+                grain: usize,
+                process: &'a (impl Fn(P::Item) + Sync),
+            ) {
+                while len > grain {
+                    let mid = len / 2;
+                    let (left, right) = part.split_at(mid);
+                    scope.spawn(move |s| launch(s, right, len - mid, grain, process));
+                    part = left;
+                    len = mid;
+                }
+                part.into_iter().for_each(process);
+            }
+            rayon::in_place_scope(|s| launch(s, producer, self.len, self.grain, &self.process));
+        }
+    }
+
+    lanes.with_producer(Batch {
+        len,
+        grain: len.div_ceil(width * 3),
+        process,
+    });
+}
+
 /// One synchronous handoff per crowd, with nested joins local to the pool.
 pub(crate) fn in_pool<T: Send>(op: impl FnOnce() -> T + Send) -> T {
     #[cfg(test)]
@@ -152,6 +206,28 @@ pub(crate) use batch_names;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scoped_lanes_cover_uneven_zipped_output_once() {
+        use rayon::prelude::*;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        pool.install(|| {
+            for n in [0, 1, 63, 64, 98, 196] {
+                let mut a = vec![0; n];
+                let mut b = vec![0; n * 3 + 1];
+                for_each_lane(
+                    a.par_iter_mut().zip(b.par_chunks_mut(3)).enumerate(),
+                    |(i, (x, y))| {
+                        *x += i + 1;
+                        y.fill(i + 1);
+                    },
+                );
+                assert!(a.iter().copied().eq(1..=n));
+                assert_eq!(b.pop(), Some(0));
+                assert!(b.iter().enumerate().all(|(i, &v)| v == i / 3 + 1));
+            }
+        });
+    }
+
     #[test]
     fn last_finisher_is_not_always_the_longest_task() {
         let early = Sample { start: 1, end: 24 };

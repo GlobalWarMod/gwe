@@ -2075,6 +2075,7 @@ pub struct WorldSim {
     slow_ticks: mt_overlap::History,
     // These batches never overlap. Reuse the same timing slots for both.
     dispatch_samples: Vec<dispatch::Sample>,
+    steer_paths: Vec<(u64, Vec<usize>)>,
     steer_times: dispatch::Times,
     fire_times: dispatch::Times,
     /// Contact resolution external frame of the current tick in nanoseconds:
@@ -2753,6 +2754,7 @@ impl WorldSim {
             phase_detail: PhaseDetail::default(),
             slow_ticks: mt_overlap::History::from_env(),
             dispatch_samples: Vec::new(),
+            steer_paths: Vec::new(),
             steer_times: None,
             fire_times: None,
             contact_frame_ns: [0; 4],
@@ -4342,14 +4344,18 @@ impl WorldSim {
             self.dispatch_samples.resize(chunks, Default::default());
         }
         let clock = dispatch::Dispatch::begin();
-        let paths = agents
+        self.steer_paths.resize_with(chunks, Default::default);
+        let lanes = agents
             .par_chunks_mut(STEER_CHUNK)
             .zip(brains.par_chunks_mut(STEER_CHUNK))
             .zip(requests.par_chunks_mut(STEER_CHUNK))
             .zip(self.request_entities.par_chunks_mut(STEER_CHUNK))
             .zip(self.dispatch_samples[..chunks].par_iter_mut())
-            .enumerate()
-            .map(|(c, ((((ag_chunk, br_chunk), rq_chunk), ids), sample))| {
+            .zip(self.steer_paths.par_iter_mut())
+            .enumerate();
+        dispatch::for_each_lane(
+            lanes,
+            |(c, (((((ag_chunk, br_chunk), rq_chunk), ids), sample), paths))| {
                 let start = clock.now();
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/moves");
                 let base = c * STEER_CHUNK;
@@ -4440,15 +4446,17 @@ impl WorldSim {
                     ids[k] = ag.entity;
                     rq_chunk[k] = CharacterMoveRequest::new(ag.character, velocity);
                 }
+                *paths = local;
                 *sample = clock.end(start);
-                local
-            })
-            .reduce(Default::default, Self::join_paths);
+            },
+        );
         self.steer_times = clock.finish(
             self.dispatch_samples[..chunks].iter().copied(),
             dispatch::batch_names!("mt/steering"),
         );
         if let Some(counters) = follow {
+            // Tickets are assigned in slot order after the last lane.
+            let paths = self.steer_paths.drain(..).fold(Default::default(), Self::join_paths);
             self.finish_paths(counters, paths);
         }
     }
