@@ -50,6 +50,28 @@ fn dense_motion_grain_keeps_full_blocks_when_enough_work_is_available() {
 
 #[cfg(feature = "parallel")]
 #[test]
+fn dense_motion_plan_keeps_inputs_and_outputs_aligned() {
+    for width in [1, 4, 8, 21, 32, 64] {
+        for n in [0, 1, 8191, 8192, 10_000, 32_768, 49_999, 50_000, 50_001] {
+            let plan = MotionPlan::new(n, width);
+            let input: Vec<_> = (0..n).collect();
+            let mut output = vec![usize::MAX; n];
+            let mut count = 0;
+            for (src, dst) in plan.chunks(&input).zip(plan.chunks_mut(&mut output)) {
+                dst.copy_from_slice(src);
+                count += 1;
+            }
+            assert_eq!(output, input);
+            assert_eq!(count, plan.count(n));
+            assert!(count <= n.div_ceil(plan.block) + 2 * width);
+        }
+    }
+    assert_eq!(MotionPlan::new(10_000, 21).count(10_000), 198);
+    assert_eq!(MotionPlan::new(50_000, 21).count(50_000), 563);
+}
+
+#[cfg(feature = "parallel")]
+#[test]
 fn dense_motion_tail_distinguishes_queue_gaps_ties_and_block_time() {
     // Last start need not be the last finish. A gap before a late
     // block starts must not count towards time alone on the pool.

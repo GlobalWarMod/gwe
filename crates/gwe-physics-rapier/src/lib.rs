@@ -1984,6 +1984,44 @@ impl CrowdStep {
     }
 }
 
+// Reduce the amount left on a single worker once there are only two
+// full blocks per worker in the queue. Splitting only the tail keeps the
+// number of extra claims bounded even on very large crowds.
+#[cfg(feature = "parallel")]
+#[derive(Clone, Copy)]
+struct MotionPlan {
+    prefix: usize,
+    block: usize,
+}
+
+#[cfg(feature = "parallel")]
+impl MotionPlan {
+    fn new(n: usize, width: usize) -> Self {
+        let block = CrowdStep::motion_block(n, width);
+        let full = n.div_ceil(block);
+        let prefix = if n >= CROWD_STEP_MIN && width >= 8 && full >= width * 4 {
+            (full - width * 2) * block
+        } else {
+            n
+        };
+        Self { prefix, block }
+    }
+
+    fn count(self, n: usize) -> usize {
+        self.prefix.div_ceil(self.block) + (n - self.prefix).div_ceil(self.block / 2)
+    }
+
+    fn chunks<T>(self, rows: &[T]) -> impl Iterator<Item = &[T]> {
+        let (head, tail) = rows.split_at(self.prefix);
+        head.chunks(self.block).chain(tail.chunks(self.block / 2))
+    }
+
+    fn chunks_mut<T>(self, rows: &mut [T]) -> impl Iterator<Item = &mut [T]> {
+        let (head, tail) = rows.split_at_mut(self.prefix);
+        head.chunks_mut(self.block).chain(tail.chunks_mut(self.block / 2))
+    }
+}
+
 #[cfg(feature = "parallel")]
 impl CrowdStep {
     // One byte per request. Keep the writes in request order and combine
@@ -4765,18 +4803,19 @@ impl RapierPhysicsWorld {
                     if self.crowd.pending && outcomes.len() >= dense_len
                         && dense_len >= CROWD_STEP_MIN && rayon::current_num_threads() >= 4
                     {
-                        let block = CrowdStep::motion_block(dense_len, rayon::current_num_threads());
+                        let plan = MotionPlan::new(dense_len, rayon::current_num_threads());
                         outcomes.truncate(dense_len);
                         self.crowd.decisions.resize(dense_len, 0);
                         let samples = &mut self.crowd.motion_times;
-                        samples.resize(dense_len.div_ceil(block), (0, 0));
+                        let requests = plan.chunks(&requests[..dense_len]);
+                        samples.resize(plan.count(dense_len), (0, 0));
                         let start = gwe_profiler::enabled().then(std::time::Instant::now);
                         let elapsed = || start.map_or(0, |t| t.elapsed().as_nanos() as u64);
-                        let blocks = computed[..dense_len].chunks_mut(block)
-                            .zip(requests[..dense_len].chunks(block))
-                            .zip(entries.chunks_mut(block))
-                            .zip(outcomes.chunks_mut(block))
-                            .zip(self.crowd.decisions.chunks_mut(block));
+                        let blocks = plan.chunks_mut(&mut computed[..dense_len])
+                            .zip(requests)
+                            .zip(plan.chunks_mut(entries))
+                            .zip(plan.chunks_mut(&mut outcomes))
+                            .zip(plan.chunks_mut(&mut self.crowd.decisions));
                         let resolve = &resolve;
                         let workers = rayon::current_num_threads().min(samples.len());
                         #[cfg(windows)]
@@ -4792,32 +4831,34 @@ impl RapierPhysicsWorld {
                             },
                         );
                         let pending = std::sync::Mutex::new(jobs);
-                        rayon::in_place_scope(|scope| {
-                            for _ in 0..workers {
-                                scope.spawn(|_| loop {
-                                    let next = pending.lock().unwrap().next();
-                                    let Some((slots, reqs, chars, out, flags, time, _probe)) = next else {
-                                        break;
-                                    };
-                                    let begin = elapsed();
-                                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense");
-                                    let len = slots.len();
-                                    let mut run = |range: std::ops::Range<usize>| {
-                                        for i in range {
-                                            (out[i], flags[i]) = resolve(&mut slots[i], &reqs[i], &mut chars[i]);
-                                        }
-                                    };
-                                    #[cfg(windows)]
-                                    if let Some(probe) = _probe {
-                                        probe.measure(len, run);
-                                    } else {
-                                        run(0..len);
-                                    }
-                                    #[cfg(not(windows))]
-                                    run(0..len);
-                                    *time = (begin, elapsed());
-                                });
+                        let drain = || loop {
+                            let next = pending.lock().unwrap().next();
+                            let Some((slots, reqs, chars, out, flags, time, _probe)) = next else {
+                                break;
+                            };
+                            let begin = elapsed();
+                            let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense");
+                            let len = slots.len();
+                            let mut run = |range: std::ops::Range<usize>| {
+                                for i in range {
+                                    (out[i], flags[i]) = resolve(&mut slots[i], &reqs[i], &mut chars[i]);
+                                }
+                            };
+                            #[cfg(windows)]
+                            if let Some(probe) = _probe {
+                                probe.measure(len, run);
+                            } else {
+                                run(0..len);
                             }
+                            #[cfg(not(windows))]
+                            run(0..len);
+                            *time = (begin, elapsed());
+                        };
+                        rayon::in_place_scope(|scope| {
+                            for _ in 1..workers {
+                                scope.spawn(|_| drain());
+                            }
+                            drain();
                         });
                         drop(pending);
                         if start.is_some() {
