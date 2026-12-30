@@ -7961,6 +7961,76 @@ impl WorldSim {
         chosen
     }
 
+    fn scheme_input(
+        tick: u64,
+        hz: f32,
+        combat: bool,
+        world: &World,
+        brains: &BrainSet,
+        positions: &[CVec3],
+        valid: &[u8],
+        i: usize,
+        agent: &AgentSim,
+        rt: &mut SchemeRuntime,
+    ) -> (CVec3, SelectorInput) {
+        let pos = if valid[i] != 0 {
+            positions[i]
+        } else {
+            CVEC_ZERO
+        };
+        let (hp, max_hp) = match world.get::<Agent>(agent.entity) {
+            Some(agent) => (agent.hp, agent.max_hp),
+            None => (100.0, 100.0),
+        };
+        let hp_pct = if max_hp > 0.0 {
+            (hp / max_hp * 100.0).clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        // Damage detection: synthetic wounds drop the ECS health; real combat
+        // records the hit tick directly.
+        if hp_pct + 0.5 < rt.last_hp_pct {
+            rt.last_damage_tick = tick;
+        }
+        rt.last_hp_pct = hp_pct;
+        if combat {
+            let hit_tick = agent.combat.last_damaged_tick;
+            if agent.combat.alive
+                && hit_tick != 0
+                && hit_tick <= tick
+                && tick - hit_tick < SCHEME_EVAL_STRIDE as u64
+            {
+                rt.last_damage_tick = hit_tick;
+            }
+        }
+        let enemy_seen = brains
+            .brain(i)
+            .map(|brain| {
+                brain.ws.get_fact(npc::F_ALERT) || brain.ws.get_fact(npc::F_IN_COMBAT)
+            })
+            .unwrap_or(false)
+            || agent.combat.target.is_some();
+        let point = agent.point;
+        let dist = if agent.moving {
+            let dx = point.x - pos.x;
+            let dz = point.z - pos.z;
+            (dx * dx + dz * dz).sqrt()
+        } else {
+            f32::INFINITY
+        };
+        let input = SelectorInput {
+            tick,
+            hz,
+            hp_pct,
+            dist_to_goal: dist,
+            section_tick: rt.section_tick,
+            last_damage_tick: rt.last_damage_tick,
+            last_heard_tick: rt.last_heard_tick,
+            enemy_seen,
+        };
+        (pos, input)
+    }
+
     /// Scheme/selector logic phase (X-Ray logic layer, wave 18A): evaluates a
     /// staggered slice (`SCHEME_EVAL_STRIDE`) of the agents' switch rules on the
     /// selector input and switches the active section when a rule matches. The
@@ -7976,6 +8046,44 @@ impl WorldSim {
         self.sync_lua_logic();
         let hz = self.hz as f32;
         let offset = (tick as usize) % SCHEME_EVAL_STRIDE;
+        // Native rules read the same committed snapshot for every slot.
+        // Keep the ordered cache, callback budget and event stream on the
+        // serial path whenever the Lua bridge or its selectors are present.
+        if self.lua.is_none() && self.lua_rules.is_empty() && self.lua_selector_names.is_empty()
+            && crowd_parallel(n)
+        {
+            const BLOCK: usize = 2 * CROWD_CHUNK;
+            const { assert!(BLOCK % SCHEME_EVAL_STRIDE == 0) };
+            let (evaluated, switched) = self.scheme_rt.par_chunks_mut(BLOCK)
+                .enumerate()
+                .map(|(chunk, rows)| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/schemes");
+                    let mut counts = (0u64, 0u64);
+                    for local in (offset..rows.len()).step_by(SCHEME_EVAL_STRIDE) {
+                        let i = chunk * BLOCK + local;
+                        let agent = &self.agents[i];
+                        if agent.removed || !agent.combat.alive {
+                            continue;
+                        }
+                        counts.0 += 1;
+                        let rt = &mut rows[local];
+                        let (pos, input) = Self::scheme_input(
+                            tick, hz, self.combat.enabled, &self.world, &self.brains,
+                            &self.pos_buf, &self.pos_valid, i, agent, rt,
+                        );
+                        if let Some(next) = self.logic.next_section(rt.section, &input) {
+                            if let Some(def) = self.logic.section(next) {
+                                counts.1 += u64::from(rt.switch_to(def.scheme, next, tick, [pos.x, pos.y, pos.z]));
+                            }
+                        }
+                    }
+                    counts
+                })
+                .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            counters.scheme_eval += evaluated;
+            counters.scheme_switches += switched;
+            return;
+        }
         let mut lua_budget = if self.lua_selector_names.is_empty() {
             0
         } else {
@@ -7988,63 +8096,11 @@ impl WorldSim {
                 continue;
             }
             counters.scheme_eval += 1;
-            let pos = if self.pos_valid[i] != 0 {
-                self.pos_buf[i]
-            } else {
-                CVEC_ZERO
-            };
-            let (hp, max_hp) = match self.world.get::<Agent>(self.agents[i].entity) {
-                Some(agent) => (agent.hp, agent.max_hp),
-                None => (100.0, 100.0),
-            };
-            let hp_pct = if max_hp > 0.0 {
-                (hp / max_hp * 100.0).clamp(0.0, 100.0)
-            } else {
-                100.0
-            };
-            // Damage detection: synthetic wounds drop the ECS health; real combat
-            // records the hit tick directly.
-            if hp_pct + 0.5 < self.scheme_rt[i].last_hp_pct {
-                self.scheme_rt[i].last_damage_tick = tick;
-            }
-            self.scheme_rt[i].last_hp_pct = hp_pct;
-            if self.combat.enabled {
-                let hit_tick = self.agents[i].combat.last_damaged_tick;
-                if self.agents[i].combat.alive
-                    && hit_tick != 0
-                    && hit_tick <= tick
-                    && tick - hit_tick < SCHEME_EVAL_STRIDE as u64
-                {
-                    self.scheme_rt[i].last_damage_tick = hit_tick;
-                }
-            }
-            let enemy_seen = self
-                .brains
-                .brain(i)
-                .map(|brain| {
-                    brain.ws.get_fact(npc::F_ALERT) || brain.ws.get_fact(npc::F_IN_COMBAT)
-                })
-                .unwrap_or(false)
-                || self.agents[i].combat.target.is_some();
-            let point = self.agents[i].point;
-            let dist = if self.agents[i].moving {
-                let dx = point.x - pos.x;
-                let dz = point.z - pos.z;
-                (dx * dx + dz * dz).sqrt()
-            } else {
-                f32::INFINITY
-            };
-            let rt = self.scheme_rt[i];
-            let input = SelectorInput {
-                tick,
-                hz,
-                hp_pct,
-                dist_to_goal: dist,
-                section_tick: rt.section_tick,
-                last_damage_tick: rt.last_damage_tick,
-                last_heard_tick: rt.last_heard_tick,
-                enemy_seen,
-            };
+            let rt = &mut self.scheme_rt[i];
+            let (pos, input) = Self::scheme_input(
+                tick, hz, self.combat.enabled, &self.world, &self.brains,
+                &self.pos_buf, &self.pos_valid, i, &self.agents[i], rt,
+            );
             let mut target = self.logic.next_section(rt.section, &input);
             if target.is_none() && !self.lua_rules.is_empty() {
                 target = self.lua_rule_target(i, tick, &input, &mut lua_budget);
@@ -10126,6 +10182,38 @@ return mod
         );
         assert_eq!(c.move_errors, 0);
         assert!(sim.ecs_physics_max_error() < 1e-3);
+    }
+
+    #[test]
+    fn native_scheme_chunks_match_serial_across_stride_and_tail() {
+        if !level_available() {
+            return;
+        }
+        let n = CROWD_MIN + 5;
+        let mut sim = WorldSim::new(&small_config(n, 16)).unwrap();
+        assert_eq!(sim.agents.len(), n);
+        assert!(sim.lua.is_none());
+        sim.tick();
+        sim.agents[5].removed = true;
+        sim.agents[11].combat.alive = false;
+        sim.agents[n - 1].combat.last_damaged_tick = 20;
+        sim.combat.enabled = true;
+        let start = sim.scheme_rt.clone();
+        let mut evaluate = |width| {
+            sim.scheme_rt.clone_from(&start);
+            let mut counters = TickCounters::default();
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(width).build().unwrap();
+            pool.install(|| {
+                for tick in 20..20 + SCHEME_EVAL_STRIDE as u64 {
+                    sim.schemes_phase(tick, &mut counters);
+                }
+            });
+            (counters.scheme_eval, counters.scheme_switches, sim.scheme_rt.clone())
+        };
+        let serial = evaluate(1);
+        assert_eq!(serial.0 as usize, n - 2);
+        assert_eq!(serial.2[n - 1].last_damage_tick, 20);
+        assert_eq!(serial, evaluate(4));
     }
 
     #[test]

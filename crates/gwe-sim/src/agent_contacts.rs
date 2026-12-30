@@ -1545,9 +1545,9 @@ fn evaluate_pair(
     let jj = j as usize;
     report.candidates += 1;
     let distances = pair_distances(idx, jj, agents, positions, disp);
-    if let PairDistances::Swept(d0, min_dist) = distances {
-        if d0 < MIN_SEPARATION {
-            let need = MIN_SEPARATION - d0;
+    if let PairDistances::SweptSquared(start_sq, min_sq) = distances {
+        if start_sq < SEPARATION_SQ {
+            let need = MIN_SEPARATION - start_sq.sqrt();
             if need > allowance[idx] {
                 allowance[idx] = need;
             }
@@ -1555,16 +1555,16 @@ fn evaluate_pair(
                 allowance[jj] = need;
             }
         }
-        if min_dist < MIN_SEPARATION {
+        if min_sq < SEPARATION_SQ {
             report.colliding += 1;
-            let pen = MIN_SEPARATION - min_dist;
+            let pen = MIN_SEPARATION - min_sq.sqrt();
             if pen > report.max_pen_before {
                 report.max_pen_before = pen;
             }
         }
-        if min_dist < MIN_SEPARATION + MAX_CORRECTION_M {
+        if min_sq < WATCH_SQ {
             watch.push((i, j));
-            return if d0 < MIN_SEPARATION {
+            return if start_sq < SEPARATION_SQ {
                 PairResult::Overlap
             } else {
                 PairResult::Watch
@@ -1573,7 +1573,7 @@ fn evaluate_pair(
     } else if matches!(distances, PairDistances::Clear) {
         return PairResult::Clear;
     }
-    if capsule_distance(positions[idx], positions[jj]) < MIN_SEPARATION + 2.0 * MAX_CORRECTION_M {
+    if capsule_distance_sq(positions[idx], positions[jj]) < EXTRA_SQ {
         // D3: two independent corrections can bring a clear pair into contact.
         // Recheck after merging the actual per-agent allowances of both sides.
         watch_extra.push((i, j));
@@ -1596,11 +1596,19 @@ fn can_close((i, j): (u32, u32), positions: &[Vec3], budget: &[f32]) -> bool {
     capsule_distance(positions[a], positions[b]) < reach
 }
 
+// These three f32 squares are exactly the first inputs whose rounded
+// square root reaches the corresponding threshold (checked below). Keep
+// variable budgets and time-of-impact ties in distance space.
+const SEPARATION_SQ: f32 = MIN_SEPARATION * MIN_SEPARATION;
+const WATCH_SQ: f32 = (MIN_SEPARATION + MAX_CORRECTION_M) * (MIN_SEPARATION + MAX_CORRECTION_M);
+const EXTRA_REACH: f32 = MIN_SEPARATION + 2.0 * MAX_CORRECTION_M;
+const EXTRA_SQ: f32 = EXTRA_REACH * EXTRA_REACH;
+
 enum PairDistances {
     Clear,
     // Outside the swept watch radius. The D3 endpoint test still applies.
     EndOnly,
-    Swept(f32, f32),
+    SweptSquared(f32, f32),
 }
 
 /// Pure geometry query. Different floors still count as broad-phase pairs.
@@ -1651,28 +1659,33 @@ fn pair_distances(
     if horizontal >= OUTER * OUTER && step <= 0.0625 {
         return PairDistances::EndOnly;
     }
-    let d0 = capsule_distance(a_old, b.old);
+    let start_sq = capsule_distance_sq(a_old, b.old);
     // The start distance is already known. Avoid testing it twice and
     // evaluating clamped endpoints a second time during candidate search.
     if da == Vec3::ZERO && db == Vec3::ZERO {
-        return PairDistances::Swept(d0, d0);
+        return PairDistances::SweptSquared(start_sq, start_sq);
     }
-    let end = capsule_distance(a_old + da, b.old + db);
-    let mut min_dist = d0.min(end);
+    let end_sq = capsule_distance_sq(a_old + da, b.old + db);
+    let mut min_sq = start_sq.min(end_sq);
     if let Some(t) = interior_time(a_old, da, b.old, db) {
-        min_dist = min_dist.min(capsule_distance(a_old + da * t, b.old + db * t));
+        min_sq = min_sq.min(capsule_distance_sq(a_old + da * t, b.old + db * t));
     }
-    PairDistances::Swept(d0, min_dist)
+    PairDistances::SweptSquared(start_sq, min_sq)
 }
 
 /// Distance between the volumes of two upright capsules at `a` and `b`.
 #[inline]
 pub fn capsule_distance(a: Vec3, b: Vec3) -> f32 {
+    capsule_distance_sq(a, b).sqrt()
+}
+
+#[inline]
+fn capsule_distance_sq(a: Vec3, b: Vec3) -> f32 {
     let dx = a.x - b.x;
     let dz = a.z - b.z;
     let dh2 = dx * dx + dz * dz;
     let dy = ((a.y - b.y).abs() - 2.0 * AGENT_HALF_HEIGHT).max(0.0);
-    (dh2 + dy * dy).sqrt()
+    dh2 + dy * dy
 }
 
 /// Horizontal dot product of the relative positions of `a` and `b` before and after.
@@ -1913,6 +1926,19 @@ mod tests {
     }
 
     #[test]
+    fn squared_pair_thresholds_preserve_strict_rounded_distance_tests() {
+        for (limit, square) in [
+            (MIN_SEPARATION, SEPARATION_SQ),
+            (MIN_SEPARATION + MAX_CORRECTION_M, WATCH_SQ),
+            (MIN_SEPARATION + 2.0 * MAX_CORRECTION_M, EXTRA_SQ),
+        ] {
+            // Monotonicity then covers every finite nonnegative distance.
+            assert!(f32::from_bits(square.to_bits() - 1).sqrt() < limit);
+            assert!(square.sqrt() >= limit);
+        }
+    }
+
+    #[test]
     fn short_sweep_cull_preserves_the_watch_shell_and_long_crossings() {
         let reach = MIN_SEPARATION + 2.0 * MAX_CORRECTION_M;
         let mut culled = 0;
@@ -1945,7 +1971,8 @@ mod tests {
                             assert!(capsule_distance(end[0], end[1]) >= reach);
                             culled += 1;
                         }
-                        PairDistances::Swept(start, swept) => {
+                        PairDistances::SweptSquared(start, swept) => {
+                            let (start, swept) = (start.sqrt(), swept.sqrt());
                             assert_eq!(start, capsule_distance(old[0], old[1]));
                             assert_eq!(swept, minimum);
                         }
