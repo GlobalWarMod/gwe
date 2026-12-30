@@ -717,6 +717,21 @@ impl SoundDirector {
         let _ = self.engine.send_command(gwe_audio::AudioCommand::BlastMuffle(exposure));
     }
 
+    /// Starts a local swimming sound with the same priority as player footsteps.
+    pub fn play_swim(&mut self, role: &str, volume: f32) -> bool {
+        if !volume.is_finite() || volume <= 0. {
+            return false;
+        }
+        let Some(sound) = self.bank.sound(role) else {
+            self.stats.missing_sounds += 1;
+            return false;
+        };
+        let desc = VoiceDesc::new(VoiceId(0), sound)
+            .with_volume(volume.clamp(0., 1.))
+            .with_priority(PRIORITY_STEP);
+        self.start_voice(desc, VoiceKind::Other).is_some()
+    }
+
     /// Starts a non-spatial UI one-shot.
     pub fn play_ui(&mut self, name: &str) -> bool {
         let Some(sound) = self.bank.sound(name) else {

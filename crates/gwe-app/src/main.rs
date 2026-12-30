@@ -4487,6 +4487,7 @@ fn run_headless(
             let shots = trace_shots.as_mut().and_then(|shots| shots.take(world_epoch));
             audio.apply_combat_settings(&cvars);
             audio.frame(false, player.as_ref().map(audio_app::player_state), gait, surfaces, shots, published);
+            audio.update_swim(&cvars, false, player.as_ref(), audio_epoch);
             audio.play_flybys(&flybys);
         }
 
@@ -8238,6 +8239,7 @@ fn run_windowed(
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
                         aud.apply_combat_settings(&cvars_for_handler);
                         aud.frame(paused, pl_state, gait, surfaces, sim_shots, frame_world.as_deref());
+                        aud.update_swim(&cvars_for_handler, paused, st.player.as_ref(), st.world_views.epoch());
                         let alive = st.items.as_ref().is_none_or(|app| app.actor().snapshot().hp > 0.);
                         aud.update_blast_listener(alive);
                         if let Some(props) = st.prop.as_mut() {
