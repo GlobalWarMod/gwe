@@ -169,3 +169,55 @@ fn campaign_world() {
         previous = Some(sim);
     }
 }
+
+#[test]
+#[ignore = "requires installed campaign and samples/campaign overlay under GWE_ROOT"]
+fn campaign_dialog_delivery() {
+    let mut sim = WorldSim::new(&SimConfig {
+        root: std::env::var("GWE_ROOT").unwrap(),
+        level: "factory".into(),
+        agents: 16,
+        lua_module: Some("gwe_campaign".into()),
+        lua_tick_interval: 1,
+        hz: 60,
+        ..Default::default()
+    }).unwrap();
+    sim.tick();
+    let api = &sim.lua().unwrap().api;
+    let initial = api.inventory().money();
+    api.eval(r#"
+        local d = gwe.dialogs
+        assert(d.open("gwe_supply"))
+        assert(d.select(0))
+        d.close()
+        assert(d.open("gwe_supply"))
+        assert(not d.select(1))
+        d.close()
+    "#).unwrap();
+    for phase in 0..3 {
+        let start = std::time::Instant::now();
+        let snapshot = sim.save_snapshot().unwrap();
+        sim.load_snapshot(&snapshot).unwrap();
+        sim.tick();
+        println!("delivery phase={phase} roundtrip+tick {:?}", start.elapsed());
+        let bridge = sim.lua().unwrap();
+        assert_eq!(bridge.events_failed, 0);
+        let api = &bridge.api;
+        let entry = api.dialogs().quest_journal(None).into_iter().find(|q| q.id == "gwe_supply").unwrap();
+        assert_eq!(entry.ready, phase == 1);
+        assert_eq!(entry.stage, if phase == 2 { "completed" } else { "active" });
+        assert_eq!(api.inventory().money(), initial + if phase == 2 { 500 } else { 0 });
+        assert_eq!(api.inventory().count("bandage"), u32::from(phase == 1));
+        match phase {
+            0 => { api.inventory().add("bandage", 1); }
+            1 => { api.eval("assert(gwe.dialogs.open('gwe_supply')) assert(gwe.dialogs.select(1))").unwrap(); }
+            _ => {
+                api.inventory().add("bandage", 1);
+                api.eval("assert(gwe.dialogs.open('gwe_supply')) assert(not gwe.dialogs.select(0)) assert(not gwe.dialogs.select(1)) assert(not gwe.quests.turn_in('gwe_supply'))").unwrap();
+                assert_eq!(api.inventory().money(), initial + 500);
+                assert_eq!(api.inventory().count("bandage"), 1);
+            }
+        }
+        assert!(api.script_errors().unwrap().is_empty());
+    }
+}

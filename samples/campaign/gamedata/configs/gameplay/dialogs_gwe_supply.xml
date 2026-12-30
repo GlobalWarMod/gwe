@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<game_dialogs>
+    <dialog id="gwe_supply">
+        <phrase_list>
+            <phrase id="0">
+                <text>gwe_supply_intro</text>
+                <next>1</next><next>2</next><next>3</next>
+            </phrase>
+            <phrase id="1">
+                <precondition>{=gwe_offer.available(gwe_supply)}</precondition>
+                <text>gwe_supply_accept</text>
+                <action>{=gwe_offer.accept_item(gwe_supply,factory,quartermaster,bandage,500)}</action>
+                <next>4</next>
+            </phrase>
+            <phrase id="2">
+                <precondition>{=gwe_offer.ready(gwe_supply)}</precondition>
+                <text>gwe_supply_return</text>
+                <action>{=gwe_offer.deliver(gwe_supply)}</action>
+                <next>5</next>
+            </phrase>
+            <phrase id="3"><text>gwe_supply_exit</text></phrase>
+            <phrase id="4"><text>gwe_supply_taken</text></phrase>
+            <phrase id="5"><text>gwe_supply_paid</text></phrase>
+        </phrase_list>
+    </dialog>
+</game_dialogs>

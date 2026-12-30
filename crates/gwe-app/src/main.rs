@@ -707,7 +707,7 @@ fn print_help() {
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
     println!("  --ui-hud            attach the Rust HUD + inventory overlay (with --ui-lua)");
     println!("  --hud-inventory     start with the HUD inventory panel open");
-    println!("  --dialog <id>        open the X-Ray dialogue <id> in the dialogue panel (gwe-dialogs)");
+    println!("  --dialog <id>        open the X-Ray dialogue <id> (J to reopen during play)");
     println!("  --dialog-profile N   also check that dialog <id> is offered to NPC profile N");
     println!("  --no-cull            disable spatial culling, keep pickup and exclusion masks");
     println!("  --cull-stats         per-view visible visuals/batches/ranges + frustum/far cull split");
@@ -6611,6 +6611,24 @@ fn run_windowed(
                                     st.input.set_context(Context::Gameplay);
                                     st.input.feed(&event);
                                     route_input!(st.apply_host_command(wref));
+                                }
+                                return Flow::Continue;
+                            }
+                        }
+                    }
+                    // Only the explicit --dialog harness owns J. Re-evaluate the
+                    // graph after gameplay changed inventory or restored a save.
+                    if key == gwe_platform::Key::KeyJ && cfg.play {
+                        if let (Some(id), Some(st)) = (cfg.dialog.as_deref(), state.as_deref_mut()) {
+                            if st.playing() && st.input.captured && !st.input_layer_open() {
+                                if pressed && !repeat {
+                                    if let Some(ui) = st.ui_lua.as_mut() {
+                                        if let Err(error) = ui.open_dialog(id) {
+                                            log::warn!("dialog: cannot reopen {id}: {error}");
+                                        }
+                                        route_input!(st.reconcile_input(wref, true));
+                                        wref.request_redraw();
+                                    }
                                 }
                                 return Flow::Continue;
                             }

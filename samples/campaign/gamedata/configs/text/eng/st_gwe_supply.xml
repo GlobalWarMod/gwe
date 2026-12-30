@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<string_table>
+    <string id="gwe_supply_intro"><text>How are the supplies looking?</text></string>
+    <string id="gwe_supply_accept"><text>I can bring one bandage for 500 rubles.</text></string>
+    <string id="gwe_supply_return"><text>Here is the bandage. Time to pay up.</text></string>
+    <string id="gwe_supply_exit"><text>See you.</text></string>
+    <string id="gwe_supply_taken"><text>Deal. Come back with the bandage.</text></string>
+    <string id="gwe_supply_paid"><text>Thanks. Here are your 500 rubles.</text></string>
+</string_table>

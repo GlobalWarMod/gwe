@@ -317,6 +317,9 @@ impl DialogHost for HostState<'_> {
     }
 
     fn predicate(&mut self, name: &str, args: &[&str]) -> Option<bool> {
+        if let Some(result) = quests::offer::predicate(self, name, args) {
+            return Some(result);
+        }
         let key = predicate_key(name, args);
         self.resolved
             .get(&key)
@@ -325,6 +328,9 @@ impl DialogHost for HostState<'_> {
     }
 
     fn action(&mut self, name: &str, args: &[&str]) -> bool {
+        if quests::offer::handles(name) {
+            return quests::offer::apply(self, name, args);
+        }
         // The Lua-side registry mirrors the Rust one: a registered name has a
         // Lua action that the prelude invokes right after the native returns.
         let ok = self.actions.contains_key(name);
@@ -1032,6 +1038,11 @@ fn set_info_locked(infos: &mut BTreeSet<String>, id: &str, on: bool) -> Result<(
 
 fn require_exchange(events: &[DialogEvent]) -> Result<(), String> {
     for event in events {
+        if let DialogEvent::ScriptAction { name, ok: false, .. } = event {
+            if quests::offer::handles(name) {
+                return Err(format!("dialog quest refused: {name}"));
+            }
+        }
         if let DialogEvent::BuiltinAction { ok: false, action, .. } = event {
             return Err(format!("dialog transaction refused: {action}"));
         }

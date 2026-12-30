@@ -1,4 +1,5 @@
 //! One-shot quests persisted alongside dialogue information flags.
+pub(super) mod offer;
 use super::legacy_quests::{Definition, Outcome};
 use super::*;
 use gwe_assets::{ltx::LtxDocument, AssetRoot};
@@ -199,6 +200,19 @@ fn fields(record: &str) -> Option<([&str; 7], Option<u128>)> {
     parts.next().is_none().then_some((values, deadline))
 }
 
+fn settle(host: &mut HostState<'_>, kind: &str, condition: &str, reward: &str) -> Result<(), String> {
+    let ready = match kind {
+        "info" => host.infos.contains(condition),
+        "item" => host.take_item(condition, 1),
+        _ => false,
+    };
+    let amount = reward.parse::<u32>().map_err(|_| "invalid quest reward")?;
+    if !ready || amount > i32::MAX as u32 || !host.add_money(amount.into()) {
+        return Err("quest condition or reward refused".into());
+    }
+    Ok(())
+}
+
 pub(super) fn quest_finish(
     shared: &SharedDialogs,
     args: &[ScriptValue],
@@ -259,15 +273,7 @@ pub(super) fn quest_finish(
             }
             stage
         } else if pay {
-            let ready = match kind {
-                "info" => host.infos.contains(condition),
-                "item" => host.take_item(condition, 1),
-                _ => false,
-            };
-            let amount = reward.parse::<u32>().map_err(|_| "invalid quest reward")?;
-            if !ready || amount > i32::MAX as u32 || !host.add_money(amount.into()) {
-                return Err("quest condition or reward refused".into());
-            }
+            settle(host, kind, condition, reward)?;
             stage
         } else {
             stage
