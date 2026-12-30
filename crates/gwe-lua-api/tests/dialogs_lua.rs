@@ -1208,3 +1208,36 @@ fn campaign_respawn_requires_matching_identity_and_survives_reload() {
     fresh.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
     assert_eq!(fresh.story_actor("guide"), Some(("labx8".into(), 7, 1)));
 }
+
+#[test]
+fn supply_dialog_rechecks_delivery_and_rolls_back_overflow() {
+    let root = temp_root("supply");
+    write_dialogs(
+        &root,
+        include_str!("../../../samples/campaign/gamedata/configs/gameplay/dialogs_gwe_supply.xml"),
+    );
+    let api = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+    let d = api.dialogs();
+    let inv = api.inventory();
+    let offer = d.open("gwe_supply").unwrap();
+    assert!(offer.replies[0].available && !offer.replies[1].available);
+    d.select_presented(0, offer.revision).unwrap();
+    d.close();
+    inv.add("bandage", 1);
+    let ready = d.open("gwe_supply").unwrap();
+    assert!(!ready.replies[0].available && ready.replies[1].available);
+    inv.remove("bandage", 1);
+    assert!(d.select_presented(1, ready.revision).is_err());
+    inv.add("bandage", 1);
+    inv.set_money(i64::MAX);
+    assert!(d.select_presented(1, ready.revision).is_err());
+    assert_eq!(inv.count("bandage"), 1);
+    assert_eq!(d.quest_journal(None)[0].stage, "active");
+    inv.set_money(7);
+    d.select_presented(1, ready.revision).unwrap();
+    assert!(d.select_presented(1, ready.revision).is_err());
+    assert_eq!(inv.money(), 507);
+    assert_eq!(inv.count("bandage"), 0);
+    assert_eq!(d.quest_journal(None)[0].stage, "completed");
+    std::fs::remove_dir_all(root).unwrap();
+}

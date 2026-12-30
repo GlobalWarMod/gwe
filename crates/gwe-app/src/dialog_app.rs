@@ -869,6 +869,32 @@ mod tests {
     }
 
     #[test]
+    fn supply_dialog_panel_delivers_once() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/campaign");
+        let strings = Arc::new(gwe_ui_xray::StringTable::load(&root, "rus"));
+        let inv = SharedInventory::empty();
+        let dialogs = SharedDialogs::from_root(&root, inv.clone());
+        let mut app = DialogApp::from_theme(test_theme(), dialogs.clone(), strings);
+        app.open_dialog("gwe_supply").unwrap();
+        assert_ne!(app.model().phrase, "gwe_supply_intro");
+        app.selected = 0;
+        app.choose_selected();
+        app.close_dialog();
+        app.open_dialog("gwe_supply").unwrap();
+        app.selected = 3;
+        app.choose_selected();
+        app.close_dialog();
+        assert_eq!(inv.count("bandage"), 1);
+        app.open_dialog("gwe_supply").unwrap();
+        app.selected = 1;
+        app.choose_selected();
+        app.close_dialog();
+        assert_eq!(inv.money(), 500);
+        assert_eq!(inv.count("bandage"), 0);
+        assert_eq!(dialogs.quest_journal(None)[0].stage, "completed");
+    }
+
+    #[test]
     fn real_gw_dialog_shows_russian_texts() {
         let root = Path::new(ROOT);
         if !root.join("gamedata/configs/gameplay").is_dir() {
