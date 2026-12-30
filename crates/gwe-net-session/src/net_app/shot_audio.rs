@@ -141,6 +141,9 @@ fn decode(data: &[u8]) -> Option<(u64, u64, Vec<ShotFlyby>)> {
 
 impl NetSession {
     pub(super) fn send_shot_audio(&mut self, sim: &gwe_sim::sim::WorldSim) {
+        if self.shot_audio.pending.is_empty() && sim.flight_segments().is_empty() {
+            return;
+        }
         let pending = std::mem::take(&mut self.shot_audio.pending);
         if self.travel_target().is_some() || !self.is_connected() {
             return;
