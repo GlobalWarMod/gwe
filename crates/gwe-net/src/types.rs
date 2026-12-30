@@ -28,7 +28,7 @@ use std::fmt;
 /// * `7` - resumed SessionToken includes the authoritative gameplay intent boundary.
 /// * `8` â€” `PlayerStates` carries the authoritative grounded gait cycle counter.
 /// * `9` - prop interaction carries the requested spawn id and snapshots identify grab owners.
-/// * `10` — interactive prop snapshots include grenades and blast events.
+/// * `10` - interactive prop snapshots include grenades and blast events.
 pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Highest addressable client peer id.
