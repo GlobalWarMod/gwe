@@ -4,7 +4,12 @@ python tools/mt_scheduler.py samples.csv path/to/gwe.exe [arguments...]
 python tools/mt_scheduler.py --summary samples.csv run.log
 python tools/mt_scheduler.py --dispatch run.log
 python tools/mt_scheduler.py --joins run.log
-The last two commands read built-in counters without an external sampler.
+python tools/mt_scheduler.py --capsules run.log
+The last three commands read built-in counters without an external sampler.
+For --capsules set GWE_MT_WORKER_DISPATCH=1 with --profile metrics on Windows.
+A flagged interval covers up to eight capsules including the profiling reads.
+It includes computation and any scheduler delay. Step is the Rapier step
+before the batch. Zero last_tid means the last job had no measurement.
 Set GWE_MT_PHASE_TICKS=60 and use --profile metrics to correlate the slow
 tick log. Ready means runnable at the sampling instant. A sample is not a
 context switch event or a measurement of how long a thread was preempted.
@@ -162,6 +167,34 @@ def dispatch(log, output):
         raise ValueError("no dispatch data: use Windows, --profile metrics and GWE_MT_PHASE_TICKS=60")
 
 
+def capsules(log, output):
+    """Keep actual switches separate from intervals with each observed reason."""
+    columns = ("step", "blocks", "covered", "switches", "flagged", "affected",
+               "max_ns", "tid", "worker", "clean_ns", "last_ns", "last_tid",
+               "last_flagged", "last_max_ns", "reasons", "preempted", "quantum",
+               "interrupted", "last_reasons")
+    writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\n")
+    writer.writeheader()
+    found = False
+    for line in log:
+        if not line.startswith("capsule dispatch: "):
+            continue
+        fields = dict(item.split("=", 1) for item in line.split() if "=" in item)
+        if not fields.keys() >= set(columns):
+            raise ValueError("incomplete capsule dispatch data")
+        worker = fields["worker"]
+        row = {k: int(fields[k]) for k in columns if k != "worker"}
+        if worker != "None":
+            row["worker"] = int(worker.removeprefix("Some(").removesuffix(")"))
+        if not (0 <= row["affected"] <= row["covered"] <= row["blocks"]
+                and row["affected"] <= row["flagged"] <= row["switches"]):
+            raise ValueError("inconsistent capsule dispatch counts")
+        writer.writerow(row)
+        found = True
+    if not found:
+        raise ValueError("no capsule dispatch data: use Windows, --profile metrics and GWE_MT_WORKER_DISPATCH=1")
+
+
 def joins(log, output):
     """Emit measured post-job gaps only. Empty columns denote absent batches."""
     columns = ("tick", "sim_ns", "enter_ns", "return_ns", "fire_ns", "steer_ns",
@@ -180,9 +213,10 @@ def joins(log, output):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] in ("--dispatch", "--joins"):
+    parsers = {"--dispatch": dispatch, "--joins": joins, "--capsules": capsules}
+    if len(sys.argv) == 3 and sys.argv[1] in parsers:
         with open(sys.argv[2], encoding="utf-8", errors="replace") as log:
-            (joins if sys.argv[1] == "--joins" else dispatch)(log, sys.stdout)
+            parsers[sys.argv[1]](log, sys.stdout)
         sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "--summary":
         with open(sys.argv[2], encoding="utf-8", newline="") as samples:

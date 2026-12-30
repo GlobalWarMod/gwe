@@ -26,6 +26,8 @@
 //! rayon for [`PhysicsWorld::move_characters_batch`] — a batch resolves the same way with
 //! any number of threads (each character only reads the world and mutates its own state).
 
+#[cfg(all(windows, feature = "parallel"))]
+mod worker_dispatch;
 mod character_scene;
 mod liquid_props;
 pub use character_scene::CharacterScene;
@@ -899,7 +901,7 @@ impl MoveCtx<'_> {
             // step may not raise the support above `max_step_height`.
             if step_h > 0.0 && desc.slide && state.grounded {
                 let need = dist - fan.travel;
-                if let Some(stepped) = self.try_step_up(
+                let step = || self.try_step_up(
                     step_queries,
                     pos,
                     up,
@@ -912,7 +914,23 @@ impl MoveCtx<'_> {
                     desc.min_step_width,
                     cos_climb,
                     base_support,
-                ) {
+                );
+                // A blocked fan can recur across ticks, including a rejected
+                // step. Both filters see the same fixed terrain, including
+                // an indexed liquid sheet. Passthrough disables the probes.
+                let stepped = if let Some(probes) = self.probes {
+                    terrain_query(
+                        &probes.steps,
+                        [
+                            pos.x, pos.y, pos.z, up.x, up.y, up.z, dir.x, dir.y, dir.z,
+                            need, hh, r, o, step_h, desc.min_step_width, cos_climb, base_support,
+                        ],
+                        step,
+                    )
+                } else {
+                    step()
+                };
+                if let Some(stepped) = stepped {
                     translation += stepped - pos;
                     pos = stepped;
                     break;
@@ -1687,6 +1705,8 @@ struct CrowdStep {
     decisions: Vec<u8>,
     #[cfg(feature = "parallel")]
     motion_times: Vec<(u64, u64)>,
+    #[cfg(all(windows, feature = "parallel"))]
+    worker_dispatch: worker_dispatch::History,
     // Valid for reuse only if the previous batch reached step_crowd.
     #[cfg(feature = "parallel")]
     dense_range: Option<(CharacterId, usize)>,
@@ -2730,6 +2750,7 @@ struct TerrainProbes {
     // probes. Movement and contact checks evict only their own rows.
     walk: ProbeSlots<bool, 5, 2>,
     fans: ProbeSlots<FanHit, 15, 2>,
+    steps: ProbeSlots<Option<Vector>, 17>,
     rays: ProbeSlots<RaycastResult, 7, 2>,
     ground: ProbeSlots<Option<(f32, Vector, ColliderHandle, bool)>, 7, 2>,
 }
@@ -2787,6 +2808,7 @@ impl TerrainProbes {
     fn prepare_walk(&self) {
         prepare_probes(&self.ground);
         prepare_probes(&self.fans);
+        prepare_probes(&self.steps);
         prepare_probes(&self.walk);
     }
 }
@@ -4756,20 +4778,52 @@ impl RapierPhysicsWorld {
                             .zip(outcomes.chunks_mut(block))
                             .zip(self.crowd.decisions.chunks_mut(block));
                         let resolve = &resolve;
+                        let workers = rayon::current_num_threads().min(samples.len());
+                        #[cfg(windows)]
+                        let dispatch = self.crowd.worker_dispatch.prepare(samples.len());
+                        #[cfg(not(windows))]
+                        let dispatch = std::iter::repeat(());
+                        // A worker claims one disjoint block at a time. Only
+                        // advance the slice iterators under the lock. A slow
+                        // cast cannot hold up the remaining unclaimed work.
+                        let jobs = blocks.zip(samples.iter_mut()).zip(dispatch).map(
+                            |((((((slots, reqs), chars), out), flags), time), probe)| {
+                                (slots, reqs, chars, out, flags, time, probe)
+                            },
+                        );
+                        let pending = std::sync::Mutex::new(jobs);
                         rayon::in_place_scope(|scope| {
-                            for (((((slots, reqs), chars), out), flags), time) in blocks.zip(samples.iter_mut()) {
-                                scope.spawn(move |_| {
+                            for _ in 0..workers {
+                                scope.spawn(|_| loop {
+                                    let next = pending.lock().unwrap().next();
+                                    let Some((slots, reqs, chars, out, flags, time, _probe)) = next else {
+                                        break;
+                                    };
                                     let begin = elapsed();
                                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense");
-                                    for i in 0..slots.len() {
-                                        (out[i], flags[i]) = resolve(&mut slots[i], &reqs[i], &mut chars[i]);
+                                    let len = slots.len();
+                                    let mut run = |range: std::ops::Range<usize>| {
+                                        for i in range {
+                                            (out[i], flags[i]) = resolve(&mut slots[i], &reqs[i], &mut chars[i]);
+                                        }
+                                    };
+                                    #[cfg(windows)]
+                                    if let Some(probe) = _probe {
+                                        probe.measure(len, run);
+                                    } else {
+                                        run(0..len);
                                     }
+                                    #[cfg(not(windows))]
+                                    run(0..len);
                                     *time = (begin, elapsed());
                                 });
                             }
                         });
+                        drop(pending);
                         if start.is_some() {
                             let tail = CrowdStep::motion_tail(samples, elapsed());
+                            #[cfg(windows)]
+                            self.crowd.worker_dispatch.record(self.steps, samples);
                             let names = [
                                 "mt/capsules/longest_ms",
                                 "mt/capsules/join_tail_ms",
@@ -5069,12 +5123,74 @@ mod stage4_contacts {
         }
         assert!(world.terrain_probes.walk.get().is_some());
         assert!(world.terrain_probes.fans.get().is_some());
+        assert!(world.terrain_probes.steps.get().is_some());
         assert!(world.terrain_probes.ground.get().is_some());
         world.add_body(&BodyDesc::dynamic(ColliderShape::sphere(0.2))).unwrap();
         assert!(world.move_ctx().probes.is_none());
         assert!(world.terrain_probes.walk.get().is_none());
         assert!(world.terrain_probes.fans.get().is_none());
+        assert!(world.terrain_probes.steps.get().is_none());
         assert!(world.terrain_probes.ground.get().is_none());
+    }
+
+    #[test]
+    fn step_probes_follow_the_indexed_liquid_filter() {
+        let mut world = RapierPhysicsWorld::new();
+        split_liquid_fixture(&mut world);
+        world.step(1. / 60.);
+        world.optimize_split_liquid(true);
+        world.characters.resize_with(TERRAIN_PROBE_THRESHOLD, || None);
+        let key = [0.; 17];
+        let probes = world.move_ctx().probes.unwrap();
+        assert_eq!(terrain_query(&probes.steps, key, || Some(Vector::Y)), Some(Vector::Y));
+        world.with_liquid_passthrough(|world| {
+            assert!(world.move_ctx().probes.is_none());
+        });
+        let probes = world.move_ctx().probes.unwrap();
+        assert_eq!(terrain_query(&probes.steps, key, || panic!("lost step")), Some(Vector::Y));
+        world.optimize_split_liquid(false);
+        assert!(world.terrain_probes.steps.get().is_none());
+    }
+
+    #[test]
+    fn cached_step_distinguishes_support_heights_at_the_same_position() {
+        let mut world = RapierPhysicsWorld::new();
+        // One fixed collider. Its front face stops the horizontal fan,
+        // but the top can be reached from the higher of two supports.
+        let curb = ColliderShape::cuboid(1., 0.21, 2.);
+        world.add_body(&BodyDesc::static_body(curb).at(Vec3::new(1., 0.21, 0.))).unwrap();
+        let desc = CharacterControllerDesc::human(Vec3::new(-0.4, 0.92, 0.))
+            .with_mode(ControllerMode::Fast)
+            .with_step(0.45, 0.35);
+        let id = world.create_character(&desc).unwrap();
+        world.step(1. / 60.);
+        world.characters.resize_with(TERRAIN_PROBE_THRESHOLD, || None);
+        let entry = world.character(id).unwrap();
+        let cached = world.move_ctx();
+        let mut reference = world.move_ctx();
+        reference.probes = None;
+        for height in [0., -0.1, 0., -0.1] {
+            let state = CharMoveState {
+                position: to_vec(desc.position),
+                vertical_velocity: 0.,
+                grounded: true,
+                support_y: Some(height),
+            };
+            let run = |ctx: &MoveCtx<'_>| {
+                ctx.compute_move(&entry.setup(), state, Vector::X * 6., 1. / 60., false)
+            };
+            let expected = run(&reference);
+            let actual = run(&cached);
+            assert_eq!(expected.position.x > 0., height == 0.);
+            assert_eq!(actual.position, expected.position);
+            assert_eq!(actual.support_y, expected.support_y);
+        }
+        let slots = world.terrain_probes.steps.get().unwrap();
+        for success in [true, false] {
+            assert!(slots.iter().any(|slot| {
+                slot.lock().unwrap()[0].is_some_and(|(_, p)| p.is_some() == success)
+            }));
+        }
     }
 
     #[test]
