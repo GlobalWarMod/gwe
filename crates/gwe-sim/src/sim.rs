@@ -12194,10 +12194,9 @@ return mod
         assert_eq!(pair.curr.position.x, last.x, "snapshot is the committed position");
     }
 
-    fn npc_water_fixture(y: f32) -> WorldSim {
+    fn npc_water_fixture(assets: &TempVfs, y: f32) -> WorldSim {
         use gwe_assets_xray::level::CformFace;
 
-        let assets = TempVfs::new("npc-ice");
         let mut config = small_config(2, 0);
         config.root = assets.root.to_string_lossy().into_owned();
         config.no_nav = true;
@@ -12242,7 +12241,8 @@ return mod
     #[test]
     fn npc_swim_avoids_bridges_and_resets_stale_slots() {
         let y = 1.65;
-        let mut sim = npc_water_fixture(y);
+        let assets = TempVfs::new("npc-swim-bridge");
+        let mut sim = npc_water_fixture(&assets, y);
         let cfg = [1.2, 0.6, 1.4];
         for _ in 0..100 {
             let from = sim.character_position(0).unwrap();
@@ -12273,7 +12273,8 @@ return mod
     #[test]
     fn npc_swim_requires_sufficient_depth_and_releases_when_disabled() {
         let y = 0.95;
-        let mut sim = npc_water_fixture(y);
+        let assets = TempVfs::new("npc-swim-depth");
+        let mut sim = npc_water_fixture(&assets, y);
         for _ in 0..60 {
             sim.tick_with_npc_water(2, [1.2, 1.6, 1.4], &mut |_, _, _| false, &|_, _| Some((y, false)));
             assert!(!sim.npc_swimming(0));
@@ -12291,7 +12292,8 @@ return mod
     #[test]
     fn npc_ice_uses_physical_support_and_commits_the_fall() {
         let (x, y) = (0.0, 0.7);
-        let mut sim = npc_water_fixture(y);
+        let assets = TempVfs::new("npc-ice");
+        let mut sim = npc_water_fixture(&assets, y);
         let mut contacts = Vec::new();
         sim.tick_with_npc_ice(0, &mut |_, _, _| panic!("zero budget called ice"));
         assert!(sim.character_supported(0));
