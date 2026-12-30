@@ -136,7 +136,22 @@ impl IceSupport {
         state.cover.as_ref()?.water_surface(x, z).map(|(y, _)| y)
     }
 
-    pub(crate) fn contact(&self, [x, y, z]: [f32; 3], down_speed: f32, dt: f32) -> Option<f32> {
+    /// Read the actual closed area without applying any load (e.g. a swimmer below ice).
+    pub(crate) fn closed(&self, x: f32, z: f32) -> bool {
+        if !self.active() || !valid_xz([x, z]) {
+            return false;
+        }
+        let state = self.lock();
+        let Some((_, shore)) = state.cover.as_ref().and_then(|c| c.water_surface(x, z)) else {
+            return false;
+        };
+        self.active() && ice_layer([x, z], shore, state.cm).1 >= 0.95
+            && !state.marks.iter().any(|m| m.level == state.level && m.damage == 1. && m.contains([x, z]))
+    }
+
+    pub(crate) fn contact(
+        &self, [x, y, z]: [f32; 3], down_speed: f32, dt: f32, mass: Option<f32>,
+    ) -> Option<f32> {
         if !self.active()
             || !valid_xz([x, z])
             || !y.is_finite()
@@ -159,7 +174,11 @@ impl IceSupport {
         if fraction < 0.95 {
             return None;
         }
-        let capacity = (cm / state.min_cm).powi(2) * (80. / state.load_kg);
+        let kg = mass.unwrap_or(state.load_kg);
+        if !kg.is_finite() || kg <= 0. {
+            return None;
+        }
+        let capacity = (cm / state.min_cm).powi(2) * (80. / kg);
         state
             .bear([x, z], capacity, down_speed, dt.min(0.25))
             .then_some(surface)
@@ -440,6 +459,27 @@ mod tests {
         configure(&tracks, 12., 5., 80.);
         assert!(!tracks.ice_enabled());
         assert!(!tracks.ice_active());
+    }
+
+    #[test]
+    fn loaded_contacts_share_a_hole_without_changing_the_player_mass() {
+        let t = field(8.);
+        let dt = 1. / 60.;
+        assert!(t.ice_closed(0., 0.));
+        assert!(!t.ice_closed(16., 0.));
+        for mass in [f32::NAN, f32::INFINITY, -1., 0.] {
+            assert_eq!(t.ice_contact_mass(FEET, 0., dt, mass), None);
+        }
+        assert!(t.ice_damage().is_empty());
+        assert_eq!(t.ice_contact_mass(FEET, 0., dt, 60.), Some(2.));
+        assert_eq!(t.ice_contact_mass([0., 3., 0.], 0., dt, 500.), None);
+        assert!(t.ice_closed(0., 0.));
+        assert_eq!(t.ice_contact_mass(FEET, 0., dt, 500.), None);
+        assert!(!t.ice_closed(0., 0.));
+        assert!(t.ice_closed(2., 0.));
+        assert_eq!(t.ice_contact(FEET, 0., dt), None);
+        assert_eq!(t.ice_contact([2., 2., 0.], 0., dt), Some(2.));
+        assert_eq!(t.ice_damage().len(), 1);
     }
 
     #[test]

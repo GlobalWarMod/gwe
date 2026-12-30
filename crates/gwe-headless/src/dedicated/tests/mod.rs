@@ -43,6 +43,10 @@ struct TempProfile {
 
 impl TempProfile {
     fn new(tag: &str) -> Self {
+        Self::from_assets(tag, Path::new(REAL_ROOT))
+    }
+
+    fn from_assets(tag: &str, assets: &Path) -> Self {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -56,7 +60,7 @@ impl TempProfile {
         std::fs::create_dir_all(root.join("appdata")).unwrap_or_else(|error| {
             panic!("cannot create test profile {}: {error}", root.display())
         });
-        let gamedata = Path::new(REAL_ROOT).join("gamedata");
+        let gamedata = assets.join("gamedata");
         let link = root.join("gamedata");
         let linked = {
             #[cfg(windows)]

@@ -80,6 +80,7 @@ mod frame_pace;
 mod mt_timeline;
 mod stress;
 mod stress_platform;
+mod stress_water;
 mod frame_telemetry;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -160,6 +161,7 @@ struct Config {
     stress_tape: Option<String>,
     stress_trace: Option<String>,
     stress_platform: bool,
+    stress_water: Option<stress_water::Route>,
     /// Free inspection camera (`--free-cam`): WASD + mouse look, no player
     /// physics and no orbit animation; mutually exclusive with `--play`.
     free_cam: bool,
@@ -369,6 +371,7 @@ struct Config {
     /// Separate passable water only for offline worlds. Build it on slot
     /// load too, since the slot's gameplay settings arrive after world setup.
     prepare_local_ice: bool,
+    optimize_water: bool,
     /// `--exec <cmd; cmd>` / `--exec <file>`: console lines run at start-up
     /// after init (windowed and headless; results logged).
     exec: Vec<String>,
@@ -489,6 +492,7 @@ impl Default for Config {
             stress_tape: None,
             stress_trace: None,
             stress_platform: false,
+            stress_water: None,
             free_cam: false,
             sim: false,
             sim_agents: 200,
@@ -581,6 +585,7 @@ impl Default for Config {
             amb_lumscale: 1.0,
             cvars: Vec::new(),
             prepare_local_ice: false,
+            optimize_water: true,
             exec: Vec::new(),
             net_host: false,
             net_connect: None,
@@ -667,6 +672,7 @@ fn print_help() {
     println!("  --3d-scopes / --no-3d-scopes   switch supported sights between PiP and 2D (default PiP, live g_3d_scopes)");
     println!("  --demo-views         show the diagnostic ScopeLens and RearView insets during play");
     println!("  --stress-cameras 1|3 select total views for --play (one primary or all demo views)");
+    println!("  --stress-water player|npc|prop,X,Z,FRAME  offline water contact route");
     println!("  --stress-platform     moving foot support in offline --headless --play --body-rig --npcs 0");
     println!("  --stress-tape <csv>  deterministic movement commands, one per local headless tick");
     println!("  --stress-trace <csv> write headless tick, pose, selection and submit timings (metrics)");
@@ -1245,6 +1251,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 });
             }
             "--stress-platform" => cfg.stress_platform = true,
+            "--stress-water" => cfg.stress_water = Some(stress_water::Route::parse(&next("--stress-water")?)?),
             "--stress-tape" => cfg.stress_tape = Some(next("--stress-tape")?),
             "--stress-trace" => cfg.stress_trace = Some(next("--stress-trace")?),
             "--viewmodel" => {
@@ -2231,6 +2238,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     stress::validate_config(&cfg)?;
     stress_platform::validate(&cfg)?;
+    if let Some(route) = &cfg.stress_water { route.validate(&cfg)?; }
     if let Some(mode) = cfg.moving_prop.as_deref() {
         if (!cfg.play && !cfg.sim) || cfg.stress_platform || cfg.no_statics || cfg.test_scene {
             return Err("--moving-prop requires --play or --sim with level statics and no stress platform".into());
@@ -4051,6 +4059,7 @@ fn run_headless(
     // CPU copies are no longer needed once uploaded.
     drop(assets);
 
+    let mut water_route = cfg.stress_water;
     let platform = if cfg.stress_platform {
         stress_platform::validate(cfg)?;
         if body.is_none() {
@@ -4215,6 +4224,9 @@ fn run_headless(
         if cfg.prepare_local_ice {
             weather_rt.prepare_local_ice(&cvars, renderer.is_underground());
         }
+        if let Some(route) = &mut water_route {
+            route.place(frames_done + 1, &weather_rt.climate.tracks, player.as_mut(), sim.as_mut(), prop.as_mut())?;
+        }
         if let Some(pl) = player.as_mut().filter(|_| sim.is_none() || predicted) {
             pl.automate(automatic);
             let _z = gwe_profiler::zone!("frame/player");
@@ -4332,6 +4344,9 @@ fn run_headless(
         renderer.set_water_contact(player.as_ref().and_then(player::PlayerSystem::water_contact));
         if let Some(p) = &mut prop {
             player_frame::render_props(p, &mut renderer, player.as_mut(), sim.as_mut(), prop_steps, predicted).map_err(|e| format!("moving prop: {e}"))?;
+        }
+        if let Some(route) = &water_route {
+            route.trace(frames_done + 1, &weather_rt.climate.tracks, player.as_mut(), sim.as_mut());
         }
         {
             // Deterministic headless stepping: fixed 1/60 s per frame (the
@@ -4481,6 +4496,9 @@ fn run_headless(
         );
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
+            if let Some(props) = &prop {
+                c.follow_props(props);
+            }
             c.update(&mut renderer);
         }
         // 3c) detail objects (grass / clutter): instances within the detail
@@ -7981,6 +7999,9 @@ fn run_windowed(
                     drop(camera_zone);
                     // 2b) per-view world culling (frustum + far distance).
                     if let Some(c) = st.cull.as_mut() {
+                        if let Some(props) = &st.prop {
+                            c.follow_props(props);
+                        }
                         c.update(&mut st.renderer);
                     }
                     // 2c) detail objects (grass / clutter) for every view, with
@@ -9320,8 +9341,12 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             },
         }
     }
+    cfg.optimize_water = cvars_app::lock(&cvars).get_bool("g_water_fast").unwrap_or(true);
     cfg.prepare_local_ice = cfg.play && !cfg.net_host && cfg.net_connect.is_none()
-        && (cfg.load.is_some() || cvars_app::lock(&cvars).get_bool("g_ice_support").unwrap_or(false));
+        && (cfg.load.is_some() || {
+            let reg = cvars_app::lock(&cvars);
+            reg.get_bool("g_ice_support").unwrap_or(false) || reg.get_bool("g_swim").unwrap_or(false)
+        });
     let actual_level: Option<String> = assets.as_ref().map(|a| a.level_name.clone());
     let mut save_store = save_app::SaveStore::new(&cfg.root, actual_level.as_deref());
     save_store.require_components(cfg.sim, cfg.play);
@@ -9358,6 +9383,9 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                             )
                         });
                         if let Ok(rt) = &mut result {
+                            if prepare_ice {
+                                rt.sim.physics.optimize_split_liquid(load.optimize_water);
+                            }
                             if load.level_transitions {
                                 rt.sim.warm_travel_graph();
                             } else if load.load.is_none() {

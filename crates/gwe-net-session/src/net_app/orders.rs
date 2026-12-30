@@ -131,6 +131,19 @@ impl NetSession {
                 .map(|s| s.position);
             let alive = peer == PeerId::SERVER || self.authority().peer_can_act(peer);
             let mut ok = self.sync_order_bag(peer, &inv);
+            // Lua permits more stacks than the dedicated save format. Keep a
+            // rollback point only for exchanges which can grow the bag.
+            let previous = if ok && fresh && matches!(action, 1 | 11) {
+                match book.encode_order_view() {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => {
+                        ok = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             if action != 12 && ok {
                 ok = false;
                 if let Some(pos) = position.filter(|p| alive && p.iter().all(|n| n.is_finite())) {
@@ -169,9 +182,23 @@ impl NetSession {
                 }
             }
             if ok && matches!(action, 1 | 11) {
-                self.authority_mut()
-                    .items_mut()
-                    .install_inventory(peer, inv.list());
+                let stacks = inv.list();
+                if stacks.len() > server_save::MAX_SAVED_INVENTORY_ENTRIES
+                    || stacks
+                        .iter()
+                        .any(|(s, _)| s.len() > server_save::MAX_SAVED_STRING_BYTES)
+                {
+                    ok = false;
+                    if let Some(saved) = previous {
+                        if let Err(e) = book.apply_order_view(&saved) {
+                            log::error!("order rollback failed: {e}");
+                        }
+                    }
+                } else {
+                    self.authority_mut()
+                        .items_mut()
+                        .install_inventory(peer, stacks);
+                }
             }
             let open = ok && matches!(action, 10 | 3);
             if !open {

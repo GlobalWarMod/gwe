@@ -158,6 +158,11 @@ impl WorldInput<'_> {
             }
             prop.sync_passages(world);
             prop.apply_blasts(world, self.host.as_deref_mut());
+            if self.host.is_none() {
+                if let Some(tracks) = self.player.as_deref().and_then(|pl| pl.climate_tracks()) {
+                    prop.load_ice(&mut world.physics, tracks, 1. / world.hz.max(1) as f32);
+                }
+            }
         }
         if let Some(host) = self.host.as_mut() {
             let picked = host.begin_world_tick(self.player.as_deref(), world);
