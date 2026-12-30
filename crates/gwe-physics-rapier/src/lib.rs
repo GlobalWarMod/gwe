@@ -916,8 +916,8 @@ impl MoveCtx<'_> {
                     base_support,
                 );
                 // A blocked fan can recur across ticks, including a rejected
-                // step. With one fixed terrain collider both query filters
-                // see the same geometry. Cache the entire clearance test.
+                // step. Both filters see the same fixed terrain, including
+                // an indexed liquid sheet. Passthrough disables the probes.
                 let stepped = if let Some(probes) = self.probes {
                     terrain_query(
                         &probes.steps,
@@ -5131,6 +5131,25 @@ mod stage4_contacts {
         assert!(world.terrain_probes.fans.get().is_none());
         assert!(world.terrain_probes.steps.get().is_none());
         assert!(world.terrain_probes.ground.get().is_none());
+    }
+
+    #[test]
+    fn step_probes_follow_the_indexed_liquid_filter() {
+        let mut world = RapierPhysicsWorld::new();
+        split_liquid_fixture(&mut world);
+        world.step(1. / 60.);
+        world.optimize_split_liquid(true);
+        world.characters.resize_with(TERRAIN_PROBE_THRESHOLD, || None);
+        let key = [0.; 17];
+        let probes = world.move_ctx().probes.unwrap();
+        assert_eq!(terrain_query(&probes.steps, key, || Some(Vector::Y)), Some(Vector::Y));
+        world.with_liquid_passthrough(|world| {
+            assert!(world.move_ctx().probes.is_none());
+        });
+        let probes = world.move_ctx().probes.unwrap();
+        assert_eq!(terrain_query(&probes.steps, key, || panic!("lost step")), Some(Vector::Y));
+        world.optimize_split_liquid(false);
+        assert!(world.terrain_probes.steps.get().is_none());
     }
 
     #[test]
