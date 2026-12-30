@@ -4942,6 +4942,47 @@ mod stage4_contacts {
     }
 
     #[test]
+    fn cached_step_distinguishes_support_heights_at_the_same_position() {
+        let mut world = RapierPhysicsWorld::new();
+        // One fixed collider. Its front face stops the horizontal fan,
+        // but the top can be reached from the higher of two supports.
+        let curb = ColliderShape::cuboid(1., 0.21, 2.);
+        world.add_body(&BodyDesc::static_body(curb).at(Vec3::new(1., 0.21, 0.))).unwrap();
+        let desc = CharacterControllerDesc::human(Vec3::new(-0.4, 0.92, 0.))
+            .with_mode(ControllerMode::Fast)
+            .with_step(0.45, 0.35);
+        let id = world.create_character(&desc).unwrap();
+        world.step(1. / 60.);
+        world.characters.resize_with(TERRAIN_PROBE_THRESHOLD, || None);
+        let entry = world.character(id).unwrap();
+        let cached = world.move_ctx();
+        let mut reference = world.move_ctx();
+        reference.probes = None;
+        for height in [0., -0.1, 0., -0.1] {
+            let state = CharMoveState {
+                position: to_vec(desc.position),
+                vertical_velocity: 0.,
+                grounded: true,
+                support_y: Some(height),
+            };
+            let run = |ctx: &MoveCtx<'_>| {
+                ctx.compute_move(&entry.setup(), state, Vector::X * 6., 1. / 60., false)
+            };
+            let expected = run(&reference);
+            let actual = run(&cached);
+            assert_eq!(expected.position.x > 0., height == 0.);
+            assert_eq!(actual.position, expected.position);
+            assert_eq!(actual.support_y, expected.support_y);
+        }
+        let slots = world.terrain_probes.steps.get().unwrap();
+        for success in [true, false] {
+            assert!(slots.iter().any(|slot| {
+                slot.lock().unwrap()[0].is_some_and(|(_, p)| p.is_some() == success)
+            }));
+        }
+    }
+
+    #[test]
     fn terrain_probes_are_exact_and_expire_with_the_level() {
         let mut world = RapierPhysicsWorld::new();
         // Empty slots left by removals suffice to exercise the crowd path.
