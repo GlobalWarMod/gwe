@@ -762,12 +762,13 @@ mod tests {
     fn submerged_support_is_dry_for_tracks_and_does_not_stack_movement_penalties() {
         let t = field(24., false);
         t.configure(24., cfg(128), false);
-        t.set_water_test(|p| p[1] < 0.2);
+        // The same plane emerges from the water at x = -3.
+        t.set_water_test(|p| p[0] < -3. && p[1] < 0.2);
         assert!(t.npc_footstep(FOOT, 0., true).is_none());
         assert_eq!(t.footstep(FOOT, 0., true), SnowFooting::default());
         assert_eq!(t.speed_scale(FOOT), 1.);
         assert!(t.snapshot().is_empty());
-        assert!(t.npc_footstep([-4., 1., -3.], 0., true).is_some());
+        assert!(t.npc_footstep([-2., 0., -3.], 0., true).is_some());
         assert_eq!(t.stats().1, 1);
     }
 
