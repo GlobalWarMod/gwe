@@ -1912,48 +1912,50 @@ impl CrowdStep {
         // escapes there while the staged rows are still hot, so the
         // publisher only has to walk the update list once.
         staged.resize_with(edits.len() + targets.len(), || None);
-        edits
-            .par_iter()
-            .chain(targets.par_iter())
-            .enumerate()
-            .with_min_len(256)
-            .map_init(
-                || gwe_profiler::tracy_zone!(rayon, "worker/phys/stage_colliders"),
-                |_, (i, id)| {
-                    let ch = chars[id.0 as usize].as_ref().unwrap();
-                    if i >= edits.len() && ch.edited_step == steps {
-                        return None;
-                    }
-                    let co = &colliders[ch.collider];
-                    if co.translation() == ch.position {
-                        return None;
-                    }
-                    debug_assert_eq!(co.parent(), Some(ch.body));
-                    debug_assert_eq!(co.position_wrt_parent(), Some(&Pose::IDENTITY));
-                    debug_assert_eq!(co.position().rotation, Rotation::IDENTITY);
-                    let bounds = Self::capsule_bounds(
-                        &ch.shape, ch.position, co.contact_skin() + prediction,
-                    );
-                    let escaped = (bounds.mins.is_finite() && bounds.maxs.is_finite()).then(|| {
-                        !tree.leaf_node(ch.collider.into_raw_parts().0)
-                            .is_some_and(|node| node.contains_aabb(&bounds))
-                    });
-                    Some(ColliderUpdate { handle: ch.collider, position: ch.position, escaped })
-                },
-            )
-            .zip(staged.par_iter_mut())
-            .fold(
-                || ColliderCounts::EMPTY,
-                |mut counts, (change, slot)| {
-                    if let Some(update) = &change {
+        let change = |id: CharacterId, target: bool| {
+            let ch = chars[id.0 as usize].as_ref().unwrap();
+            if target && ch.edited_step == steps {
+                return None;
+            }
+            let co = &colliders[ch.collider];
+            if co.translation() == ch.position {
+                return None;
+            }
+            debug_assert_eq!(co.parent(), Some(ch.body));
+            debug_assert_eq!(co.position_wrt_parent(), Some(&Pose::IDENTITY));
+            debug_assert_eq!(co.position().rotation, Rotation::IDENTITY);
+            let bounds = Self::capsule_bounds(
+                &ch.shape, ch.position, co.contact_skin() + prediction,
+            );
+            let escaped = (bounds.mins.is_finite() && bounds.maxs.is_finite()).then(|| {
+                !tree.leaf_node(ch.collider.into_raw_parts().0)
+                    .is_some_and(|node| node.contains_aabb(&bounds))
+            });
+            Some(ColliderUpdate { handle: ch.collider, position: ch.position, escaped })
+        };
+        // Keep the edit/target boundary outside the hot loop. Each job
+        // owns disjoint output slots, including the final partial block.
+        // Bound its size so another worker can steal the remaining blocks.
+        const BLOCK: usize = 256;
+        let (direct, pending) = staged.split_at_mut(edits.len());
+        edits.par_chunks(BLOCK).zip(direct.par_chunks_mut(BLOCK))
+            .map(|pair| (false, pair))
+            .chain(targets.par_chunks(BLOCK).zip(pending.par_chunks_mut(BLOCK))
+                .map(|pair| (true, pair)))
+            .with_max_len(1)
+            .map(|(target, (ids, rows))| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/stage_colliders");
+                let mut counts = ColliderCounts::EMPTY;
+                for (&id, slot) in ids.iter().zip(rows) {
+                    *slot = change(id, target);
+                    if let Some(update) = slot {
                         counts.moved += 1;
                         counts.escapes += usize::from(update.escaped == Some(true));
                         counts.valid &= update.escaped.is_some();
                     }
-                    *slot = change;
-                    counts
-                },
-            )
+                }
+                counts
+            })
             .reduce(
                 || ColliderCounts::EMPTY,
                 |a, b| ColliderCounts {

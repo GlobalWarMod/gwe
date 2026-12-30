@@ -600,6 +600,8 @@ fn check_filter_order(n: usize) {
                 )
             });
             assert_eq!(counts, ColliderCounts { moved: n, escapes, valid: true });
+            assert!(crowd.staged[3..6].iter().all(Option::is_none));
+            assert!(crowd.staged.iter().flatten().map(|u| u.handle).eq(handles.iter().copied()));
             crowd.modified.clear();
             let moved = CrowdStep::publish_staged(
                 &crowd.staged, &mut colliders, &mut crowd.modified, 0, Some(n), counts,
