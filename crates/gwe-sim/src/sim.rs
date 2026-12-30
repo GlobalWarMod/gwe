@@ -4705,69 +4705,64 @@ impl WorldSim {
                 requested: self.requests.len() as u64,
                 ..PhysicsTick::default()
             };
-            if !overlap {
-                let _z = gwe_profiler::zone!("sim/movement_ecs");
-                for out in outcomes {
-                    pt.record_grounded(out);
-                }
-                self.phys_tick = pt;
-                return;
-            }
-
-            // Only independent slots and integer sums here. Follow and plan
-            // execution still read the position mirror in slot order after join.
-            let completed_tick = self.tick + 1;
-            let combat = self.combat.enabled;
-            let requests = &self.requests;
-            let brains = &self.brains;
-            let history = |chunk: usize, agents: &mut [AgentSim], rows: &mut [MotionWrite]| {
-                let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/movement_history");
-                let mut moved = 0;
-                let mut local = TickCounters::default();
-                for (j, (agent, row)) in agents.iter_mut().zip(rows).enumerate() {
-                    let MotionWrite::Written(old) = *row else {
-                        continue;
-                    };
-                    let i = chunk * CROWD_CHUNK + j;
-                    let out = &outcomes[i];
-                    commit_motion(
-                        agent, requests.get(i), old, out, completed_tick, dt,
-                        &mut moved, &mut local,
-                    );
-                    if finish_stationary(agent, brains.brain(i), combat, out, &mut local) {
-                        *row = MotionWrite::Finished(out.position);
-                    }
-                }
-                debug_assert_eq!(local.grounded, local.samples);
-                [moved, local.ecs_writes, local.samples, local.collisions]
-            };
-            self.motion_writes.resize(outcomes.len(), MotionWrite::Deferred);
-            let dense = if outcomes.len() >= 32_768 {
-                let _z = gwe_profiler::zone!("sim/movement_ecs_history");
-                movement_ecs::store_dense(
+            let ecs = gwe_profiler::zone!("sim/movement_ecs");
+            if overlap {
+                self.motion_writes.resize(outcomes.len(), MotionWrite::Deferred);
+                // Small tables finish before physics without competing for the BVH workers.
+                if outcomes.len() < 32_768 || !movement_ecs::store_dense(
                     &mut self.world, &self.request_entities, outcomes, &mut self.motion_writes, &mut pt,
-                    &mut self.pending_resnap, &mut self.motion_blocks, &mut self.agents, history,
-                )
-            } else {
-                None
-            };
-            let [moved, writes, samples, collisions] = dense.unwrap_or_else(|| {
-                {
-                    let _z = gwe_profiler::zone!("sim/movement_ecs");
+                    &mut self.pending_resnap, &mut self.motion_blocks,
+                ) {
                     store_grounded(
                         &mut self.world, &self.request_entities, outcomes, &mut self.motion_writes, &mut pt,
                         &mut self.pending_resnap,
                     );
                 }
-                let _z = gwe_profiler::zone!("sim/movement_history");
-                self.agents
-                    .par_chunks_mut(CROWD_CHUNK)
-                    .zip(self.motion_writes.par_chunks_mut(CROWD_CHUNK))
-                    .enumerate()
-                    .map(|(chunk, (agents, rows))| history(chunk, agents, rows))
-                    .reduce(|| [0; 4], |a, b| std::array::from_fn(|i| a[i] + b[i]))
-            });
+            } else {
+                for out in outcomes {
+                    pt.record_grounded(out);
+                }
+            }
             self.phys_tick = pt;
+            drop(ecs);
+            if !overlap {
+                return;
+            }
+
+            // Only independent slots and integer sums here. Follow and plan
+            // execution still read the position mirror in slot order after join.
+            let _z = gwe_profiler::zone!("sim/movement_history");
+            let completed_tick = self.tick + 1;
+            let combat = self.combat.enabled;
+            let requests = &self.requests;
+            let brains = &self.brains;
+            let [moved, writes, samples, collisions] = self
+                .agents
+                .par_chunks_mut(CROWD_CHUNK)
+                .zip(self.motion_writes.par_chunks_mut(CROWD_CHUNK))
+                .enumerate()
+                .map(|(chunk, (agents, rows))| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/movement_history");
+                    let mut moved = 0;
+                    let mut local = TickCounters::default();
+                    for (j, (agent, row)) in agents.iter_mut().zip(rows).enumerate() {
+                        let MotionWrite::Written(old) = *row else {
+                            continue;
+                        };
+                        let i = chunk * CROWD_CHUNK + j;
+                        let out = &outcomes[i];
+                        commit_motion(
+                            agent, requests.get(i), old, out, completed_tick, dt,
+                            &mut moved, &mut local,
+                        );
+                        if finish_stationary(agent, brains.brain(i), combat, out, &mut local) {
+                            *row = MotionWrite::Finished(out.position);
+                        }
+                    }
+                    debug_assert_eq!(local.grounded, local.samples);
+                    [moved, local.ecs_writes, local.samples, local.collisions]
+                })
+                .reduce(|| [0; 4], |a, b| std::array::from_fn(|i| a[i] + b[i]));
             self.moved_this_tick += moved;
             counters.ecs_writes += writes;
             counters.samples += samples;
