@@ -4445,6 +4445,11 @@ mod tests {
                 tick_time.push(started.elapsed().as_micros() as u64);
                 peak_routes = peak_routes.max(sim.workload().nav_waiting);
             }
+            let detail = sim.avg_phase_detail();
+            let phases = sim.avg_phase_times();
+            println!("Factory {agents} mean ms: tick={:.3} sensors={:.3} fire={:.3} contacts={:.3} planning={:.3} nav={:.3} movement={:.3}",
+                detail.tick_ms, detail.combat_sensors_ms, detail.combat_fire_ms, detail.contacts_ms,
+                phases.planning_ms, phases.nav_paths_ms, phases.move_batch_ms);
             let mut m = sim.combat.tactics_metrics.take().unwrap();
             assert!(p95(&mut m.acquire_wait) <= 10, "acquisition delayed for {agents}");
             assert!(p95(&mut m.fire_wait) <= 12, "fire delayed for {agents}");
