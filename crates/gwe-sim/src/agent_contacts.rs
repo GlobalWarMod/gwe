@@ -1544,33 +1544,36 @@ fn evaluate_pair(
     let idx = i as usize;
     let jj = j as usize;
     report.candidates += 1;
-    let Some((d0, min_dist)) = pair_distances(idx, jj, agents, positions, disp) else {
-        return PairResult::Clear;
-    };
-    if d0 < MIN_SEPARATION {
-        let need = MIN_SEPARATION - d0;
-        if need > allowance[idx] {
-            allowance[idx] = need;
-        }
-        if need > allowance[jj] {
-            allowance[jj] = need;
-        }
-    }
-    if min_dist < MIN_SEPARATION {
-        report.colliding += 1;
-        let pen = MIN_SEPARATION - min_dist;
-        if pen > report.max_pen_before {
-            report.max_pen_before = pen;
-        }
-    }
-    if min_dist < MIN_SEPARATION + MAX_CORRECTION_M {
-        watch.push((i, j));
+    let distances = pair_distances(idx, jj, agents, positions, disp);
+    if let PairDistances::Swept(d0, min_dist) = distances {
         if d0 < MIN_SEPARATION {
-            PairResult::Overlap
-        } else {
-            PairResult::Watch
+            let need = MIN_SEPARATION - d0;
+            if need > allowance[idx] {
+                allowance[idx] = need;
+            }
+            if need > allowance[jj] {
+                allowance[jj] = need;
+            }
         }
-    } else if capsule_distance(positions[idx], positions[jj]) < MIN_SEPARATION + 2.0 * MAX_CORRECTION_M {
+        if min_dist < MIN_SEPARATION {
+            report.colliding += 1;
+            let pen = MIN_SEPARATION - min_dist;
+            if pen > report.max_pen_before {
+                report.max_pen_before = pen;
+            }
+        }
+        if min_dist < MIN_SEPARATION + MAX_CORRECTION_M {
+            watch.push((i, j));
+            return if d0 < MIN_SEPARATION {
+                PairResult::Overlap
+            } else {
+                PairResult::Watch
+            };
+        }
+    } else if matches!(distances, PairDistances::Clear) {
+        return PairResult::Clear;
+    }
+    if capsule_distance(positions[idx], positions[jj]) < MIN_SEPARATION + 2.0 * MAX_CORRECTION_M {
         // D3: two independent corrections can bring a clear pair into contact.
         // Recheck after merging the actual per-agent allowances of both sides.
         watch_extra.push((i, j));
@@ -1593,6 +1596,13 @@ fn can_close((i, j): (u32, u32), positions: &[Vec3], budget: &[f32]) -> bool {
     capsule_distance(positions[a], positions[b]) < reach
 }
 
+enum PairDistances {
+    Clear,
+    // Outside the swept watch radius. The D3 endpoint test still applies.
+    EndOnly,
+    Swept(f32, f32),
+}
+
 /// Pure geometry query. Different floors still count as broad-phase pairs.
 #[inline]
 fn pair_distances(
@@ -1601,7 +1611,7 @@ fn pair_distances(
     agents: &[ContactAgent],
     positions: &[Vec3],
     disp: &[Vec3],
-) -> Option<(f32, f32)> {
+) -> PairDistances {
     let a = &agents[idx];
     let b = &agents[jj];
     // Two short horizontal moves cannot close the gap between the D3
@@ -1618,10 +1628,10 @@ fn pair_distances(
     let db = disp[jj];
     let dx = a_new.x - b_new.x;
     let dz = a_new.z - b_new.z;
-    if dx * dx + dz * dz >= FAR * FAR
-        && da.x.abs().max(da.z.abs()).max(db.x.abs()).max(db.z.abs()) <= 0.125
-    {
-        return None;
+    let horizontal = dx * dx + dz * dz;
+    let step = da.x.abs().max(da.z.abs()).max(db.x.abs()).max(db.z.abs());
+    if horizontal >= FAR * FAR && step <= 0.125 {
+        return PairDistances::Clear;
     }
     let a_old = a.old;
     // Vertical bounds of the capsule volume (`old ∪ proposed`), grown by the
@@ -1631,20 +1641,28 @@ fn pair_distances(
     let b_lo = b.old.y.min(b_new.y) - (AGENT_HALF_HEIGHT + AGENT_RADIUS);
     let b_hi = b.old.y.max(b_new.y) + (AGENT_HALF_HEIGHT + AGENT_RADIUS);
     if a_hi < b_lo || b_hi < a_lo {
-        return None;
+        return PairDistances::Clear;
+    }
+    // For the common shorter walk each endpoint moves at most
+    // 0.0625 + 1/32 per axis, including rounding at the coordinate limit.
+    // 2 * sqrt(2) * 0.09375 < 0.27. Keep the vertical test above and
+    // the exact D3 test below, including its original strict threshold.
+    const OUTER: f32 = MIN_SEPARATION + MAX_CORRECTION_M + 0.27;
+    if horizontal >= OUTER * OUTER && step <= 0.0625 {
+        return PairDistances::EndOnly;
     }
     let d0 = capsule_distance(a_old, b.old);
     // The start distance is already known. Avoid testing it twice and
     // evaluating clamped endpoints a second time during candidate search.
     if da == Vec3::ZERO && db == Vec3::ZERO {
-        return Some((d0, d0));
+        return PairDistances::Swept(d0, d0);
     }
     let end = capsule_distance(a_old + da, b.old + db);
     let mut min_dist = d0.min(end);
     if let Some(t) = interior_time(a_old, da, b.old, db) {
         min_dist = min_dist.min(capsule_distance(a_old + da * t, b.old + db * t));
     }
-    Some((d0, min_dist))
+    PairDistances::Swept(d0, min_dist)
 }
 
 /// Distance between the volumes of two upright capsules at `a` and `b`.
@@ -1898,9 +1916,10 @@ mod tests {
     fn short_sweep_cull_preserves_the_watch_shell_and_long_crossings() {
         let reach = MIN_SEPARATION + 2.0 * MAX_CORRECTION_M;
         let mut culled = 0;
+        let mut end_only = 0;
         for x in [0., -1024., MAX_COORD_M - 10.] {
-            for gap in [0., 0.72, 1.47, reach - 0.0001, reach, reach + 0.002, 2.5, 5.] {
-                for step in [0., 0.125, -0.125, 0.126, 3.] {
+            for gap in [0., 0.72, 1.47, 1.7399, 1.74, 1.78, 2., reach - 0.0001, reach, reach + 0.002, 2.5, 5.] {
+                for step in [0., 0.0625, -0.0625, 0.06251, 0.125, -0.125, 0.126, 3.] {
                     let end = [Vec3::new(x, 0., 1.), Vec3::new(x + gap, 0., 1.)];
                     let delta = Vec3::new(step, 0., step.min(0.125));
                     let old = [end[0] + delta, end[1] - delta];
@@ -1908,12 +1927,25 @@ mod tests {
                     let disp = [end[0] - old[0], end[1] - old[1]];
                     let (minimum, _) = swept_min_distance(old[0], disp[0], old[1], disp[1]);
                     match pair_distances(0, 1, &agents, &end, &disp) {
-                        None => {
+                        PairDistances::EndOnly => {
+                            assert!(minimum >= MIN_SEPARATION + MAX_CORRECTION_M);
+                            let mut extra = Vec::new();
+                            let mut watch = Vec::new();
+                            let mut report = ContactReport::default();
+                            evaluate_pair(0, 1, &agents, &end, &disp, &mut [0.; 2],
+                                &mut watch, &mut extra, &mut report);
+                            assert_eq!(report.candidates, 1);
+                            assert_eq!(report.colliding, 0);
+                            assert!(watch.is_empty());
+                            assert_eq!(extra.len(), usize::from(capsule_distance(end[0], end[1]) < reach));
+                            end_only += 1;
+                        }
+                        PairDistances::Clear => {
                             assert!(minimum >= MIN_SEPARATION + MAX_CORRECTION_M);
                             assert!(capsule_distance(end[0], end[1]) >= reach);
                             culled += 1;
                         }
-                        Some((start, swept)) => {
+                        PairDistances::Swept(start, swept) => {
                             assert_eq!(start, capsule_distance(old[0], old[1]));
                             assert_eq!(swept, minimum);
                         }
@@ -1921,7 +1953,7 @@ mod tests {
                 }
             }
         }
-        assert!(culled > 0);
+        assert!(culled > 0 && end_only > 0);
     }
 
     #[test]

@@ -706,7 +706,14 @@ impl WeatherRuntime {
         hour_changed: bool,
         force: bool,
     ) {
-        if !self.renderer_cycle_on {
+        let calendar = self.climate.hour().is_some();
+        if calendar && self.renderer_cycle_on {
+            // The calendar owns the hour even when the animation clock is frozen.
+            renderer.set_weather_cycle(None, 0.0, renderer.weather_base_env(),
+                renderer.sky().enabled, Self::clouds_enabled(renderer), renderer.rain().enabled);
+            self.renderer_cycle_on = false;
+        }
+        if !calendar && !self.renderer_cycle_on {
             if let Some(day) = self.base_day.clone() {
                 let base = renderer.weather_base_env();
                 let sky = renderer.sky().enabled;
@@ -719,13 +726,22 @@ impl WeatherRuntime {
                 self.force_apply = true;
             }
         }
-        if hour_changed || force || !self.sample_valid || self.profile_class.is_empty() {
+        let refresh = hour_changed || force || !self.sample_valid || self.profile_class.is_empty();
+        if refresh || (calendar && self.calendar_sample_hour != Some(hour)) {
             let built = match self.base_day.as_ref() {
                 Some(day) => day_at_into(&mut self.sample, day, hour),
                 None => false,
             };
             self.sample_valid = built;
             if built {
+                if calendar {
+                    self.calendar_sample_hour = Some(hour);
+                    let sampled = std::mem::replace(&mut self.sample, empty_weather());
+                    self.apply_owned(renderer, &sampled);
+                    self.apply_fx(renderer, &sampled);
+                    self.sample = sampled;
+                    if !refresh { return; }
+                }
                 copy_weather_into(&mut self.cur_buf, &self.sample);
                 assign_str(&mut self.want_sky, &self.sample.sky_texture);
                 self.want_clouds.clear();

@@ -180,7 +180,9 @@ impl WeatherRuntime {
             self.effect.requested.clone_from(name);
             self.effect.keys.clear();
             if !name.is_empty() && !name.eq_ignore_ascii_case("off") {
-                let hour = if self.cycle_secs > 0.0 {
+                let hour = if let Some(hour) = self.climate.hour() {
+                    hour
+                } else if self.cycle_secs > 0.0 {
                     (t / self.cycle_secs * 24.0).rem_euclid(24.0)
                 } else {
                     opts.weather_hour as f32

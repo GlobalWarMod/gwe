@@ -3504,6 +3504,10 @@ impl WorldSim {
     /// plans, eligible denominator and live-only `planned_ever`). Normal slots
     /// use a single reduction, with a stamp fallback for remapped IDs.
     fn workload_sample(&mut self, tick: u64, plan: PlanTick, nav_processed: u64) -> Workload {
+        self.workload_and_moving(tick, plan, nav_processed).0
+    }
+
+    fn workload_and_moving(&mut self, tick: u64, plan: PlanTick, nav_processed: u64) -> (Workload, u64) {
         let _z = gwe_profiler::zone!("sim/workload/sample");
         let mut w = Workload {
             tick,
@@ -3532,7 +3536,10 @@ impl WorldSim {
         let sample = |base: usize, agents: &mut [AgentSim]| {
             let mut dense = true;
             let mut w = Workload::default();
+            let mut moving = 0u64;
             for (offset, agent) in agents.iter_mut().enumerate() {
+                // Match moving_count, which observes every slot before roster filtering.
+                moving += u64::from(agent.moving);
                 if agent.removed {
                     continue;
                 }
@@ -3591,9 +3598,10 @@ impl WorldSim {
                     agent.nav_queued_tick = u64::MAX;
                 }
             }
-            (w, dense)
+            (w, dense, moving)
         };
-        fn combine((mut a, x): (Workload, bool), (b, y): (Workload, bool)) -> (Workload, bool) {
+        type Totals = (Workload, bool, u64);
+        fn combine((mut a, x, m): Totals, (b, y, n): Totals) -> Totals {
             a.agents_total += b.agents_total;
             a.agents_alive += b.agents_alive;
             a.agents_online += b.agents_online;
@@ -3605,7 +3613,7 @@ impl WorldSim {
             a.in_combat += b.in_combat;
             a.nav_waiting += b.nav_waiting;
             a.nav_pending_age_max = a.nav_pending_age_max.max(b.nav_pending_age_max);
-            (a, x && y)
+            (a, x && y, m + n)
         }
         let totals = if crowd_parallel(self.agents.len()) {
             self.agents.par_chunks_mut(CROWD_CHUNK).enumerate()
@@ -3613,12 +3621,13 @@ impl WorldSim {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/workload");
                     sample(chunk * CROWD_CHUNK, agents)
                 })
-                .reduce(|| (Workload::default(), true), combine)
+                .reduce(|| (Workload::default(), true, 0), combine)
         } else {
             sample(0, &mut self.agents)
         };
         let dense = totals.1;
-        w = combine((w, true), totals).0;
+        let moving = totals.2;
+        w = combine((w, true, 0), totals).0;
         if dense {
             w.unique_agents = w.agents_total;
         } else {
@@ -3650,7 +3659,7 @@ impl WorldSim {
                 }
             }
         }
-        w
+        (w, moving)
     }
 
 
@@ -3912,13 +3921,13 @@ impl WorldSim {
             schemes_ms: schemes_ns as f64 / 1e6,
         };
         self.times.add(&times);
-        counters.moving_last = self.moving_count() as u64;
         // Workload snapshot of this tick (plan 53, M3; plan 62 M2): roster,
         // GOAP coverage/participants/eligible set, planning/navigation queue
         // state and real movement after the commit phase.
         let nav_processed = counters.nav_queries;
         let t = Instant::now();
-        let w = self.workload_sample(tick, plan_phase, nav_processed);
+        let (w, moving) = self.workload_and_moving(tick, plan_phase, nav_processed);
+        counters.moving_last = moving;
         workload_ns += t.elapsed().as_nanos() as u64;
         self.workload = w;
         self.counters.add(&counters);
@@ -10873,6 +10882,7 @@ return mod
             sim.tick();
         }
         assert!(sim.moving_count() > 0, "agents must be walking");
+        assert_eq!(sim.counters.moving_last, sim.moving_count() as u64);
 
         // Freeze a grounded walker: the `moving` flag stays set (the plan step
         // is still `go_to_point`), but the speed is zero, so the committed

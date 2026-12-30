@@ -619,6 +619,45 @@ mod d1_load_state {
     }
 
     #[test]
+    fn climate_live_changes_keep_mass_and_release_the_weather_clock() {
+        let Some(root) = real_root() else { return };
+        let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut renderer) = test_renderer() else { return };
+        let mut h = Harness::new(&root, 30., 2., 7);
+        {
+            let mut reg = cvars_app::lock(&h.cvars);
+            for (key, value) in [
+                ("r_weather_dynamic", "0"), ("r_weather_visual", "1"),
+                ("r_weather", "weather_default_rain"), ("r_weather_hour", "12"),
+                ("g_seasons", "1"), ("g_temperature_override", "-5"),
+                ("g_snow_initial", "3"), ("g_calendar_day_seconds", "120"),
+            ] {
+                reg.set(key, value).unwrap();
+            }
+        }
+        h.rt.climate.stamp = Some((1, 0));
+        h.step(&mut renderer, true);
+        let first = h.rt.climate.summary().unwrap();
+        assert!(first.contains("rain 0.0000 snow 0.8500 depth_cm 3.00000"), "{first}");
+        assert_eq!(renderer.weather_visual().wetness, 0.);
+        h.rt.climate.stamp = Some((1, 360000));
+        h.step(&mut renderer, true);
+        let second = h.rt.climate.summary().unwrap();
+        assert!(second.contains("hour 12.1000") && second.contains("depth_cm 3.34"), "{second}");
+        cvars_app::lock(&h.cvars).set("g_temperature_override", "1.25").unwrap();
+        h.step(&mut renderer, true);
+        let mix = h.rt.climate.summary().unwrap();
+        assert!(mix.contains("rain 0.4250 snow 0.4250 depth_cm 3.34"), "{mix}");
+        h.rt.climate.stamp = Some((2, 0));
+        h.step(&mut renderer, true);
+        assert!(h.rt.climate.summary().unwrap().contains("depth_cm 3.00000"));
+        cvars_app::lock(&h.cvars).set("g_seasons", "0").unwrap();
+        h.step(&mut renderer, true);
+        assert!(h.rt.climate.summary().is_none());
+        assert!(renderer.weather_visual().wetness > 0.8);
+    }
+
+    #[test]
     fn d1_load_once_matches_continuous_runs() {
         let Some(root) = real_root() else {
             eprintln!("no game root with weather configs; skipping D1 load scenario");
