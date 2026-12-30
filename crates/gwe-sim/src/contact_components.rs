@@ -431,25 +431,6 @@ fn proposals_clear(watch: &[(u32, u32)], positions: &[Vec3]) -> bool {
     })
 }
 
-// Split the remaining lanes on the worker that claims them. All jobs
-// share one completion point. A worker finishing its own lane can help
-// with any outstanding group instead of joining each intermediate split.
-fn launch<'scope>(
-    scope: &rayon::Scope<'scope>,
-    mut groups: &'scope mut [Group],
-    first: usize,
-    process: &'scope (impl Fn((usize, &mut Group)) + Sync),
-) {
-    debug_assert!(!groups.is_empty());
-    while groups.len() > 1 {
-        let mid = groups.len() / 2;
-        let (left, right) = groups.split_at_mut(mid);
-        scope.spawn(move |s| launch(s, right, first + mid, process));
-        groups = left;
-    }
-    process((first, &mut groups[0]));
-}
-
 pub(super) fn solve<P: PhysicsWorld + Sync>(
     solver: &mut AgentContacts,
     physics: &P,
@@ -549,7 +530,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
     // Small batches rarely amortize the cost of a scoped job per group.
     // The global lane index must survive every split for fixed-pair ranges.
     if count > 48 {
-        rayon::scope(|scope| launch(scope, groups, 0, &process));
+        dispatch::scoped_lanes(groups.par_iter_mut().enumerate(), 1, process);
     } else {
         groups.par_iter_mut().enumerate().for_each(process);
     }
@@ -657,7 +638,7 @@ mod tests {
         for count in [1, 49, 63, 94, MAX_GROUPS] {
             let mut groups: Vec<_> = (0..count).map(|_| Group::default()).collect();
             let process = |(index, group): (usize, &mut Group)| group.slots.push(index);
-            pool.scope(|scope| launch(scope, &mut groups, 0, &process));
+            pool.install(|| dispatch::scoped_lanes(groups.par_iter_mut().enumerate(), 1, process));
             for (i, group) in groups.iter().enumerate() {
                 assert_eq!(group.slots, [i]);
             }

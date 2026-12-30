@@ -23,14 +23,45 @@ where
     I: rayon::iter::IndexedParallelIterator,
     F: Fn(I::Item) + Sync + Send,
 {
-    use rayon::iter::plumbing::{Producer, ProducerCallback};
-
     let len = lanes.len();
     let width = rayon::current_num_threads();
     if len < 64 || width < 8 {
         return lanes.for_each(process);
     }
 
+    scoped_lanes(lanes, len.div_ceil(width * 3), process);
+}
+
+/// Keep the serial retry on any failed range. The scope publishes all
+/// writes before the final load, so the cancellation hint can be relaxed.
+pub(super) fn all_ranges<I, F>(ranges: I, large: bool, search: F) -> bool
+where
+    I: rayon::iter::IndexedParallelIterator,
+    F: Fn(I::Item) -> bool + Sync + Send,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if !large {
+        return ranges.all(search);
+    }
+    let complete = AtomicBool::new(true);
+    scoped_lanes(ranges, 1, |job| {
+        if complete.load(Ordering::Relaxed) && !search(job) {
+            complete.store(false, Ordering::Relaxed);
+        }
+    });
+    complete.into_inner()
+}
+
+/// Large contact lanes are already balanced. Give them a grain of one
+/// so every heavy lane stays stealable until a worker starts it.
+pub(super) fn scoped_lanes<I, F>(lanes: I, grain: usize, process: F)
+where
+    I: rayon::iter::IndexedParallelIterator,
+    F: Fn(I::Item) + Sync + Send,
+{
+    use rayon::iter::plumbing::{Producer, ProducerCallback};
+    assert!(grain > 0);
+    let len = lanes.len();
     struct Batch<F> {
         len: usize,
         grain: usize,
@@ -61,11 +92,7 @@ where
         }
     }
 
-    lanes.with_producer(Batch {
-        len,
-        grain: len.div_ceil(width * 3),
-        process,
-    });
+    lanes.with_producer(Batch { len, grain, process });
 }
 
 /// One synchronous handoff per crowd, with nested joins local to the pool.
@@ -226,6 +253,19 @@ mod tests {
                 assert!(b.iter().enumerate().all(|(i, &v)| v == i / 3 + 1));
             }
         });
+    }
+
+    #[test]
+    fn failed_range_requires_retry_in_both_paths() {
+        use rayon::prelude::*;
+        for large in [true, false] {
+            for fail in [0, 15, 31, 32] {
+                assert_eq!(
+                    all_ranges((0..32).into_par_iter(), large, |i| i != fail),
+                    fail == 32
+                );
+            }
+        }
     }
 
     #[test]

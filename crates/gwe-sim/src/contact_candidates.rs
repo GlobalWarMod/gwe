@@ -527,18 +527,17 @@ pub(super) fn parallel_grid(
     let blocks = &mut workers.blocks[..ranges];
     let timer = dispatch::Dispatch::begin();
     // Keep individual heavy ranges stealable until a worker starts them.
-    let ok = blocks
-        .par_iter_mut()
-        .zip(slices)
-        .enumerate()
-        .with_max_len(if n > SMALL_MAX { 1 } else { usize::MAX })
-        .all(|(r, (b, (rows, tails)))| {
+    let ok = dispatch::all_ranges(
+        blocks.par_iter_mut().zip(slices).enumerate(),
+        n > SMALL_MAX,
+        |(r, (b, (rows, tails)))| {
             let start = timer.now();
             let slice = start_of(r)..ends[r];
             let result = b.search(&grid, &order[slice], rows, tails, limit);
             b.timing = timer.end(start);
             result
-        });
+        },
+    );
     drop(search);
     workers.measured_ranges = if ok && cached { ranges } else { 0 };
     workers.ends = ends;
