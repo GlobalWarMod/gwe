@@ -440,12 +440,11 @@ impl WorldSim {
                         let [a, b, c] = graph.node_position(other);
                         (b-y).abs() <= policy.floor && (x-a).powi(2) + (z-c).powi(2) < policy.spacing.powi(2)
                     }) { continue; }
-                }
-                if let Some(policy) = policy {
-                    // A reservation does not cover agents outside the tactical planner.
-                    let [x, y, z] = graph.node_position(node);
+                    // The tactical spacing applies to reserved positions. A passing
+                    // agent only blocks the space needed by the two capsules.
+                    let clearance = crate::spawn_layout::SPAWN_MIN_SEPARATION;
                     let center = Vec3::new(x, y + self.nav_y_offset, z);
-                    let extent = Vec3::new(policy.spacing, policy.floor, policy.spacing);
+                    let extent = Vec3::new(clearance, policy.floor, clearance);
                     let positions = &self.combat.pos;
                     let mut occupied = false;
                     self.combat.search.visit_box(positions, &self.combat.scan_alive,
@@ -453,7 +452,7 @@ impl WorldSim {
                             if other != i && !self.agents[other].removed && self.agents[other].combat.alive {
                                 let d = positions[other] - center;
                                 occupied |= d.y.abs() <= policy.floor
-                                    && d.x * d.x + d.z * d.z < policy.spacing * policy.spacing;
+                                    && d.x * d.x + d.z * d.z < clearance * clearance;
                             }
                         });
                     if occupied { continue; }
