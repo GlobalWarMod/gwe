@@ -440,7 +440,7 @@ struct HookReload {
 struct DialogInner {
     stashes: quests::stash::Catalog,
     live: quests::live::Offers,
-    supplies: Option<quests::dynamic::Catalog>,
+    supplies: Option<Arc<quests::dynamic::Catalog>>,
     world: Weak<RwLock<Arc<WorldView>>>,
     root: Option<PathBuf>,
     db: Option<Arc<DialogDb>>,
@@ -452,7 +452,7 @@ struct DialogInner {
     facts: BTreeSet<String>,
     campaign_journal: Weak<Mutex<DialogInner>>,
     quest_timers: quests::QuestTimers,
-    quest_catalog: Option<gwe_assets::ltx::LtxDocument>,
+    quest_catalog: Option<Arc<gwe_assets::ltx::LtxDocument>>,
     quest_definitions: BTreeMap<String, legacy_quests::Definition>,
     relation: i32,
     faction: Option<String>,
@@ -606,6 +606,18 @@ impl SharedDialogs {
         Self {
             inner: Arc::new(Mutex::new(DialogInner::new(Some(root.into()), inventory))),
         }
+    }
+
+    /// Create a private book sharing only already loaded definitions and spawn data.
+    pub fn fork_order_book(&self, inventory: SharedInventory) -> Self {
+        let template = self.lock();
+        let mut book = DialogInner::new(template.root.clone(), inventory);
+        book.db = template.db.clone();
+        book.supplies = template.supplies.clone();
+        book.quest_catalog = template.quest_catalog.clone();
+        book.quest_definitions = template.quest_definitions.clone();
+        book.stashes = template.stashes.clone();
+        Self { inner: Arc::new(Mutex::new(book)) }
     }
 
     /// `true` when nothing is configured yet (no root, no database, no hooks):

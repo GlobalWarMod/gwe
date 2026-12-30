@@ -6,11 +6,11 @@ const LEGACY_PREFIX: &str = "@gwe/stash/1/";
 const PREFIX: &str = "@gwe/stash/2/";
 const REACH_SQUARED: f32 = 2.0 * 2.0;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(in crate::dialogs) struct Catalog {
     level: String,
     boxes: BTreeMap<u32, [f32; 3]>,
-    data: Option<Data>,
+    data: Option<Arc<Data>>,
 }
 
 impl Catalog {
@@ -18,7 +18,7 @@ impl Catalog {
     pub(super) fn prepare_data(&mut self, root: &AssetRoot, system: &LtxDocument) {
         if self.data.is_none() {
             match Data::load(root, system) {
-                Ok(data) => self.data = Some(data),
+                Ok(data) => self.data = Some(Arc::new(data)),
                 Err(e) => log::warn!("quest stash data unavailable: {e}"),
             }
         }
@@ -232,7 +232,7 @@ pub(in crate::dialogs) fn prepare(inner: &mut DialogInner, level: &str) {
         let root = AssetRoot::open(root).map_err(|e| e.to_string())?;
         if inner.stashes.data.is_none() {
             let ini = LtxDocument::load(&root, "configs/system.ltx").map_err(|e| e.to_string())?;
-            inner.stashes.data = Some(Data::load(&root, &ini)?);
+            inner.stashes.data = Some(Arc::new(Data::load(&root, &ini)?));
         }
         let bytes = root
             .read(&format!("levels/{level}/level.spawn"))

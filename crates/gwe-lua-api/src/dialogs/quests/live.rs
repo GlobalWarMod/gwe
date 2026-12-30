@@ -89,6 +89,26 @@ impl Offer {
 }
 
 impl SharedDialogs {
+    /// Warm shared immutable resources before accepting multiplayer orders.
+    pub fn warm_order_catalog(&self, level: &str) {
+        self.load_db();
+        let mut inner = self.lock();
+        Self::prepare_orders(&mut inner, level);
+        catalog(&mut inner);
+    }
+
+    fn prepare_orders(inner: &mut DialogInner, level: &str) {
+        if inner.supplies.is_none() {
+            if let Some(root) = inner.root.clone() {
+                match dynamic::Catalog::load(&root, &mut inner.stashes) {
+                    Ok(data) => inner.supplies = Some(Arc::new(data)),
+                    Err(e) => log::warn!("supplies catalog unavailable: {e}"),
+                }
+            }
+        }
+        stash::prepare(inner, level);
+    }
+
     /// Bind the latest live speaker selected by the gameplay owner. Changing
     /// identity invalidates the displayed choices before any further exchange.
     pub fn set_live_speaker(&self, speaker: Option<(&str, u64, u64)>) {
@@ -119,15 +139,7 @@ impl SharedDialogs {
             return;
         }
         let target = format!("npc:{slot}:{generation}");
-        if inner.supplies.is_none() {
-            if let Some(root) = inner.root.clone() {
-                match dynamic::Catalog::load(&root, &mut inner.stashes) {
-                    Ok(data) => inner.supplies = Some(data),
-                    Err(e) => log::warn!("supplies catalog unavailable: {e}"),
-                }
-            }
-        }
-        stash::prepare(&mut inner, level);
+        Self::prepare_orders(&mut inner, level);
         // Keep the first offer stable through reopen. A completed cycle changes
         // the seed only when the player is allowed to accept another job.
         let cycle = records(&inner.facts)
@@ -307,6 +319,15 @@ impl SharedDialogs {
         self.update_quest_actors(level, |id, _| lookup(id));
     }
 
+    /// Return whether a server must publish a new personal journal.
+    pub fn reconcile_order_actors(
+        &self,
+        level: &str,
+        mut lookup: impl FnMut(u32) -> Option<(u32, bool)>,
+    ) -> bool {
+        self.update_quest_actors(level, |id, _| lookup(id))
+    }
+
     /// Apply confirmed deaths even if the slot has since been reused.
     pub fn observe_quest_actor_deaths(&self, level: &str, deaths: &[(u32, u32)]) {
         if !deaths.is_empty() {
@@ -321,7 +342,7 @@ impl SharedDialogs {
         &self,
         level: &str,
         mut lookup: impl FnMut(u32, u32) -> Option<(u32, bool)>,
-    ) {
+    ) -> bool {
         let mut inner = self.lock();
         let mut changes = Vec::new();
         for r in records(&inner.facts) {
@@ -363,7 +384,7 @@ impl SharedDialogs {
             }
         }
         if changes.is_empty() {
-            return;
+            return false;
         }
         let now = inner.quest_timers.now;
         for (old, new, secs) in changes {
@@ -378,6 +399,7 @@ impl SharedDialogs {
         if inner.active.as_ref().is_some_and(|a| a.id == "gwe_dynamic") {
             inner.active = None;
         }
+        true
     }
 
     /// Localization key from the original item section.
@@ -510,3 +532,5 @@ pub(in crate::dialogs) fn apply(host: &mut HostState<'_>, name: &str, args: &[&s
         _ => false,
     }
 }
+
+include!("order_view.rs");
