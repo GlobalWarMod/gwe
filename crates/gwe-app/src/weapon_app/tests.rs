@@ -107,16 +107,36 @@ fn step_frames(
 fn muzzle_flash_preserves_placement_and_tint_in_aim_and_suppressed_modes() {
     let origin = [1., 2., 3.];
     let direction = [0., 0., -1.];
-    let hip = shot_flash(origin, direction, false, false);
+    let hip = shot_flash(origin, direction, ShotClass::Unknown, false, false);
     assert_eq!(hip, MuzzleFlash::new(origin, direction));
-    let ads = shot_flash(origin, direction, true, false);
-    let suppressed = shot_flash(origin, direction, true, true);
+    let ads = shot_flash(origin, direction, ShotClass::Unknown, true, false);
+    let suppressed = shot_flash(origin, direction, ShotClass::Unknown, true, true);
     assert!(suppressed.size < ads.size && ads.size < hip.size);
     assert!(suppressed.life < ads.life && ads.life < hip.life);
     for flash in [ads, suppressed] {
         assert_eq!(flash.pos, hip.pos);
         assert_eq!(flash.direction, hip.direction);
         assert_eq!(flash.color, hip.color);
+    }
+}
+
+#[test]
+fn muzzle_flash_distinguishes_ammunition_classes_in_all_fire_modes() {
+    let aim = aim_down_range();
+    let flash = |sections: &[&str], aiming, suppressed| {
+        let ammo: Vec<_> = sections.iter().map(|section| (*section).to_owned()).collect();
+        shot_flash(aim.origin, aim.direction, ShotClass::from_ammo(&ammo), aiming, suppressed)
+    };
+    for (aiming, suppressed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let pistol = flash(&["ammo_9x18_fmj", "ammo_9x18_pmm"], aiming, suppressed);
+        let rifle = flash(&["ammo_5.45x39_fmj"], aiming, suppressed);
+        let heavy = flash(&["ammo_12.7x108"], aiming, suppressed);
+        let baseline = flash(&[], aiming, suppressed);
+        assert!(pistol.size < rifle.size && rifle.size < heavy.size);
+        assert!(pistol.life < rifle.life && rifle.life < heavy.life);
+        assert_eq!(heavy, baseline);
+        assert_eq!(flash(&["ammo_9x18_fmj", "ammo_5.45x39_fmj"], aiming, suppressed), baseline);
+        assert_eq!(flash(&["ammo_unknown"], aiming, suppressed), baseline);
     }
 }
 
