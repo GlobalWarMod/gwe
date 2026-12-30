@@ -7871,6 +7871,12 @@ fn run_windowed(
                         let materials = st.player.as_ref().map(player::PlayerSystem::step_materials)
                             .or_else(|| st.owner.as_ref().map(|o| o.frame.step_materials))
                             .unwrap_or_default();
+                        let flybys = if let Some(o) = st.owner.as_mut() {
+                            std::mem::take(&mut o.flybys)
+                        } else {
+                            st.sim_shots.as_mut().map(|shots| shots.take_flybys(st.world_views.epoch()))
+                                .unwrap_or_default()
+                        };
                         let sim_shots = if let Some(o) = st.owner.as_mut() {
                             o.sounds()
                         } else {
@@ -7878,6 +7884,18 @@ fn run_windowed(
                         };
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
                         aud.frame(paused, pl_state, gait, materials, sim_shots, frame_world.as_deref());
+                        let alive = st.items.as_ref().is_none_or(|app| app.actor().snapshot().hp > 0.);
+                        aud.update_blast_listener(alive);
+                        if let Some(props) = st.prop.as_mut() {
+                            let listener = st.player.as_ref().and_then(|player| {
+                                let world = player.physics_world(st.sim.as_ref().map(|rt| &rt.sim.physics))?;
+                                Some((world as &dyn gwe_physics::PhysicsWorld, audio_app::listener_position(player)))
+                            });
+                            props.play_blast_audio(aud, listener, alive, paused);
+                        }
+                        if !paused && alive {
+                            aud.play_flybys(&flybys);
+                        }
                     }
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {

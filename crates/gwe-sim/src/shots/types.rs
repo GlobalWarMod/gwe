@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// A collision-checked part of a bullet path on the current tick.
+#[derive(Clone, Copy, Debug)]
+pub struct FlightSegment {
+    pub bullet: u64,
+    pub tick: u64,
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub source: Option<gwe_physics::CharacterId>,
+    pub contact: Option<gwe_physics::CharacterId>,
+    pub continues: bool,
+}
+
 /// Repair policy of a weapon (`repair_type` in GW item configs, e.g.
 /// `repair_type = scope`; xray `CUIActorMenu::TryRepairItem` /
 /// `RepairEffect_CurItem` / `allow_repair`).

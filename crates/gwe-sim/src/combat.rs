@@ -2617,9 +2617,19 @@ impl WorldSim {
             let hp_before = if hit { self.combat_hp(t) } else { 0.0 };
             let hp_after = (hp_before - wpn.damage).max(0.0);
             // Record actual HP loss, including overkill, as for world hitscan.
-            self.shots.push_combat_shot(
+            if self.shots.push_combat_shot(
                 tick, i as u32, origin, dir, seed, ammo, kind, end, target, hp_before - hp_after,
-            );
+            ) {
+                self.shots.push_flight_segment(super::shots::FlightSegment {
+                    bullet: self.shots.last_issued_bullet_id(),
+                    tick,
+                    from: origin,
+                    to: (to + Vec3::Y * COMBAT_EYE_HEIGHT).to_array(),
+                    source: Some(self.agents[i].character),
+                    contact: hit.then_some(self.agents[t].character),
+                    continues: false,
+                });
+            }
             if hit {
                 counters.hits += 1;
                 counters.damage_total += wpn.damage as f64;

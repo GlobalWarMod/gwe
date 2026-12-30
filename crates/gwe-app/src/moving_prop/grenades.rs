@@ -19,6 +19,8 @@ pub(super) struct Grenades {
     active: Vec<Grenade>,
     blasts: Vec<Blast>,
     effects: Vec<Vec3>,
+    audio_effects: Vec<([f32; 3], Option<(f32, bool)>)>,
+    received_snapshot: bool,
     recent_blasts: VecDeque<(u16, u64, Vec3)>,
     serial: u64,
     last_blast: u64,
@@ -158,6 +160,10 @@ impl Grenades {
                     actor.change_hp(-blast.strength(world, eye, None) * 120.);
                 }
                 self.blasts.push(blast);
+                if self.audio_effects.len() < MAX_ACTIVE {
+                    let exposure = aim.map(|aim| blast_exposure(world, blast.center, Vec3::from_array(aim.origin)));
+                    self.audio_effects.push((blast.center.to_array(), exposure));
+                }
                 self.serial += 1;
                 if self.recent_blasts.len() == MAX_ACTIVE {
                     self.recent_blasts.pop_front();
@@ -286,14 +292,22 @@ impl Grenades {
 
     pub fn apply_network(&mut self, snapshot: GrenadeSnapshot) {
         self.replicas = snapshot.positions;
+        let had_snapshot = std::mem::replace(&mut self.received_snapshot, true);
         for (id, center) in snapshot.blasts {
             if id > self.last_blast {
                 self.last_blast = id;
+                if had_snapshot && self.audio_effects.len() < MAX_ACTIVE {
+                    self.audio_effects.push((center.to_array(), None));
+                }
                 if self.effects.len() < MAX_ACTIVE {
                     self.effects.push(center);
                 }
             }
         }
+    }
+
+    pub fn drain_audio(&mut self) -> impl Iterator<Item = ([f32; 3], Option<(f32, bool)>)> + '_ {
+        self.audio_effects.drain(..)
     }
 
     pub fn render(&mut self, renderer: &mut Renderer) {
@@ -393,6 +407,13 @@ impl Blast {
             }
         }
     }
+}
+
+pub(super) fn blast_exposure(world: &dyn PhysicsWorld, center: Vec3, eye: Vec3) -> (f32, bool) {
+    let distance = center.distance(eye);
+    let blocked = distance < 70. && crate::sim_app::acoustic_blocked(world, center, eye);
+    let exposure = if blocked { 0. } else { (1. - distance / 5.).clamp(0., 1.) };
+    (exposure, blocked)
 }
 
 fn v(p: Vec3) -> V {

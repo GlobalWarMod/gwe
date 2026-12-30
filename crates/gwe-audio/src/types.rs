@@ -129,6 +129,8 @@ pub struct VoiceDesc {
     /// Priority: when voices exceed the engine limit, the voice with the lowest
     /// priority is stolen. On equal priority the oldest voice is the victim.
     pub priority: i32,
+    /// Keep this voice clear during blast muffling (UI, communication, detonation).
+    pub bypass_muffle: bool,
 }
 
 impl VoiceDesc {
@@ -145,6 +147,7 @@ impl VoiceDesc {
             spatial: false,
             attenuation: Attenuation::default(),
             priority: 0,
+            bypass_muffle: false,
         }
     }
 
@@ -231,6 +234,8 @@ pub enum AudioCommand {
     StopAll,
     /// Moves the listener (used by spatial voices).
     SetListener(ListenerPose),
+    /// Trigger (positive exposure) or release (zero) blast muffling.
+    BlastMuffle(f32),
     /// Sets the master volume multiplier applied at the mixer output.
     SetMasterVolume(f32),
 }

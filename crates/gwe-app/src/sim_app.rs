@@ -27,7 +27,7 @@ mod phase_windows;
 #[cfg(test)]
 mod tick_tape;
 mod shot_frame;
-pub(crate) use shot_frame::ShotFrame;
+pub(crate) use shot_frame::{acoustic_blocked, Flyby, ShotFrame};
 use phase_windows::PhaseWindows;
 
 /// Maximum fixed steps run inside one windowed frame (spike guard against
@@ -220,16 +220,26 @@ impl SimRuntime {
     /// Runs exactly one fixed tick and records its wall time (ms).
     #[allow(dead_code)] // one-step diagnostics and tests
     pub fn tick_once(&mut self) -> f64 {
-        self.tick_collect(None, &mut None)
+        self.tick_collect(None, &mut None, None)
     }
 
     fn tick_collect(
         &mut self,
-        sounds: Option<&mut ShotFrame>,
+        mut sounds: Option<&mut ShotFrame>,
         fx: &mut Option<&mut dyn crate::weapon_app::WeaponFxSink>,
+        player: Option<&crate::player::PlayerSystem>,
     ) -> f64 {
         let t = Instant::now();
         self.sim.tick();
+        if let Some(frame) = sounds.as_deref_mut() {
+            let listener = player.map(|player| (
+                glam::Vec3::from_array(crate::audio_app::listener_position(player)),
+                player.character,
+            )).or(frame.owner_listener);
+            if let Some((eye, character)) = listener {
+                frame.collect_flybys(self.sim.flight_segments(), &self.sim.physics, eye, character);
+            }
+        }
         // Drain once per committed tick even with no sound device. Otherwise
         // the bounded queue overflows and its saved drop counter depends on
         // whether playback was enabled or how many ticks ran per presentation.
@@ -291,8 +301,8 @@ impl SimRuntime {
             if let Some(frame) = sounds {
                 frame.collect(events);
             }
-            self.sim.clear_shot_events();
         }
+        self.sim.clear_shot_events();
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         self.samples.push(ms);
         self.ticks += 1;
@@ -382,7 +392,8 @@ impl SimRuntime {
             if let Some(input) = &mut input {
                 input.before(&mut self.sim, tick)?;
             }
-            self.tick_collect(sounds.as_deref_mut(), &mut fx);
+            let listener = input.as_ref().and_then(|input| input.player.as_deref());
+            self.tick_collect(sounds.as_deref_mut(), &mut fx, listener);
             if let Some(input) = &mut input {
                 input.after(&mut self.sim);
             }
