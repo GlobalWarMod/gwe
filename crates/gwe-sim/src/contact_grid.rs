@@ -147,10 +147,13 @@ impl super::AgentContacts {
         self.previous_agents.resize(n, 0);
         self.next_rectangles.resize(n, [0; 4]);
         let key = |a: &super::ContactAgent| (a.id, a.generation, a.agent);
-        const CHUNK: usize = 1024;
+        // Each range owns whole 64-bit masks. Keep a single result per
+        // range so a late worker cannot block a chain of parent reductions.
+        const CHUNK: usize = 512;
+        let mut counts = [0u64; MAX_CACHED.div_ceil(CHUNK)];
         self.changed_rectangles.resize(n.div_ceil(64), 0);
         let previous = &self.rectangles;
-        let count = self
+        let lanes = self
             .next_rectangles
             .par_chunks_mut(CHUNK)
             .zip(self.changed_rectangles.par_chunks_mut(CHUNK / 64))
@@ -159,7 +162,11 @@ impl super::AgentContacts {
             .zip(self.moved.par_chunks_mut(CHUNK))
             .zip(fixed.par_chunks_mut(CHUNK).zip(unchanged.par_chunks_mut(CHUNK)))
             .enumerate()
-            .map(|(chunk, (((((rects, changes), ids), disp), moved), (poses, flags)))| {
+            .zip(counts.par_iter_mut());
+        let complete = super::dispatch::all_ranges(
+            lanes,
+            rayon::current_num_threads() >= 8,
+            |((chunk, (((((rects, changes), ids), disp), moved), (poses, flags))), result)| {
                 changes.fill(0);
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/prepare_motion");
                 let mut count = 0u64;
@@ -172,7 +179,7 @@ impl super::AgentContacts {
                         || !super::coord_ok(pos)
                         || (i != 0 && key(&agents[i - 1]) >= key(a))
                     {
-                        return None;
+                        return false;
                     }
                     // Feed the pair cache while the motion inputs are hot.
                     // Sub-epsilon motion still invalidates a cached result.
@@ -189,20 +196,21 @@ impl super::AgentContacts {
                         changes[offset / 64] |= 1 << (offset % 64);
                     }
                 }
-                Some(count)
-            })
-            .try_reduce(|| 0u64, |a, b| Some(a + b));
-        let Some(count) = count else {
+                *result = count;
+                true
+            },
+        );
+        if !complete {
             // A cancelled pass may have overwritten only some previous
             // poses. Rebuild the affected cache before reusing any pairs.
             self.workers.clear_rows();
             self.next_rectangles.clear();
             return None;
-        };
+        }
         self.in_pair.fill(false);
         self.allowance.fill(0.);
         self.budget.fill(0.);
-        Some(count)
+        Some(counts[..n.div_ceil(CHUNK)].iter().sum())
     }
 
     // A compacted roster is a monotone subsequence. Apply the same deletion

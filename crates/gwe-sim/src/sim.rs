@@ -298,19 +298,19 @@ fn apply_contact_results(
             const _: () = assert!(CROWD_CHUNK % 64 == 0);
             rayon::in_place_scope(|scope| {
                 scope.spawn(|_| {
-                    outcomes
+                    let lanes = outcomes
                         .par_chunks_mut(CROWD_CHUNK)
                         .zip(corrected.par_chunks(WORDS))
-                        .enumerate()
-                        .for_each(|(chunk, (rows, masks))| {
-                            let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/apply");
-                            for (i, &mask) in masks.iter().enumerate() {
-                                for offset in slots(i, mask) {
-                                    let k = chunk * CROWD_CHUNK + offset;
-                                    rewrite(&mut rows[offset], &agents[k], positions[k]);
-                                }
+                        .enumerate();
+                    dispatch::for_each_lane(lanes, |(chunk, (rows, masks))| {
+                        let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/apply");
+                        for (i, &mask) in masks.iter().enumerate() {
+                            for offset in slots(i, mask) {
+                                let k = chunk * CROWD_CHUNK + offset;
+                                rewrite(&mut rows[offset], &agents[k], positions[k]);
                             }
-                        });
+                        }
+                    });
                 });
                 let _z = gwe_profiler::tracy_zone!("sim/contacts/translate");
                 for k in changed() {
@@ -331,26 +331,24 @@ fn apply_contact_results(
         // world. Only the owner touches Rapier, in the original order.
         rayon::in_place_scope(|scope| {
             scope.spawn(|_| {
-                outcomes
-                    .par_chunks_mut(CROWD_CHUNK)
-                    .enumerate()
-                    .for_each(|(chunk, rows)| {
-                        let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/apply");
-                        let base = chunk * CROWD_CHUNK;
-                        let first = if agents.len() == n {
-                            base
-                        } else {
-                            agents.partition_point(|a| a.agent < base)
-                        };
-                        for (ca, &pos) in agents[first..].iter().zip(&positions[first..]) {
-                            if ca.agent >= base + rows.len() {
-                                break;
-                            }
-                            if pos != ca.proposed {
-                                rewrite(&mut rows[ca.agent - base], ca, pos);
-                            }
+                let lanes = outcomes.par_chunks_mut(CROWD_CHUNK).enumerate();
+                dispatch::for_each_lane(lanes, |(chunk, rows)| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/apply");
+                    let base = chunk * CROWD_CHUNK;
+                    let first = if agents.len() == n {
+                        base
+                    } else {
+                        agents.partition_point(|a| a.agent < base)
+                    };
+                    for (ca, &pos) in agents[first..].iter().zip(&positions[first..]) {
+                        if ca.agent >= base + rows.len() {
+                            break;
                         }
-                    });
+                        if pos != ca.proposed {
+                            rewrite(&mut rows[ca.agent - base], ca, pos);
+                        }
+                    }
+                });
             });
             let _z = gwe_profiler::tracy_zone!("sim/contacts/translate");
             for (ca, &pos) in agents.iter().zip(positions) {
