@@ -3706,6 +3706,7 @@ impl WorldSim {
     /// Runs one fixed tick and returns its counters (also accumulated in
     /// [`WorldSim::counters`]).
     pub fn tick(&mut self) -> TickCounters {
+        self.shots.flight_segments.clear();
         let _z = gwe_profiler::zone!("sim/tick");
         let start = Instant::now();
         // Keep native phases on one worker across joins, including when
@@ -8434,7 +8435,7 @@ pub use combat::CombatSummary;
 mod shots;
 /// Public Shot/Bullet Manager types (see [`WorldSim::shots`] and [`WorldSim::queue_shot`]).
 pub use shots::{
-    BulletKind, BulletRecord, ShotCommand, ShotCommandKind, ShotEvent, ShotManager,
+    BulletKind, BulletRecord, FlightSegment, ShotCommand, ShotCommandKind, ShotEvent, ShotManager,
     ShotReloadStage, ShotRepairError, ShotRepairType, ShotReject, ShotStats, ShotSummary,
     ShotWeaponConfig, Shooter, NO_ACTOR, NO_TICK, SECTION_SHOTS, SHOT_BULLET_POOL,
     SHOT_COMMAND_CAP, SHOT_DAMAGE, SHOT_EVENT_CAP, SHOT_MAGAZINE, SHOT_MAX_SHOOTERS,

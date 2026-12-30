@@ -163,6 +163,7 @@ pub struct ShotManager {
     commands: Vec<ShotCommand>,
     /// Pending events for the caller/network (capacity reused).
     events: Vec<ShotEvent>,
+    pub(crate) flight_segments: Vec<FlightSegment>,
     /// Preallocated bullet-record ring pool.
     bullets: Vec<BulletRecord>,
     /// Index of the oldest record when the pool is full.
@@ -192,6 +193,7 @@ impl ShotManager {
             shooters: Vec::new(),
             commands: Vec::new(),
             events: Vec::with_capacity(256),
+            flight_segments: Vec::new(),
             bullets: vec![BulletRecord::default(); SHOT_BULLET_POOL],
             bullet_head: 0,
             bullet_len: 0,
@@ -422,6 +424,13 @@ impl ShotManager {
     /// Clears the undrained events (keeps the allocation).
     pub fn clear_events(&mut self) {
         self.events.clear();
+        self.flight_segments.clear();
+    }
+
+    pub(crate) fn push_flight_segment(&mut self, segment: FlightSegment) {
+        if self.flight_segments.len() < SHOT_EVENT_CAP {
+            self.flight_segments.push(segment);
+        }
     }
 
     /// Number of live bullet records in the pool.
@@ -540,6 +549,10 @@ impl ShotManager {
             target,
         });
         fired && impact
+    }
+
+    pub(crate) fn last_issued_bullet_id(&self) -> u64 {
+        self.next_bullet_id - 1
     }
 
     /// Rejects one command: counts it and queues a `Rejected` event.

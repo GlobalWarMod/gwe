@@ -62,6 +62,42 @@ pub fn gunshot(sample_rate: u32, variant: u32) -> DecodedAudio {
     }
 }
 
+/// A short moving, band-limited air whistle.
+pub fn flyby(variant: u32) -> DecodedAudio {
+    let source = gunshot(SYNTH_SAMPLE_RATE, variant);
+    let mut low = 0.;
+    let mut phase = 0.;
+    let samples = source.samples[..5292].iter().enumerate().map(|(i, &noise)| {
+        let t = i as f32 / 5292.;
+        low += (noise - low) * 0.15;
+        let frequency = 3100. + 270. * variant as f32 - 2000. * t;
+        phase += frequency * std::f32::consts::TAU / SYNTH_SAMPLE_RATE as f32;
+        let envelope = (std::f32::consts::PI * t).sin().powi(2);
+        (0.36 * phase.sin() + 0.65 * (noise - low)) * envelope
+    }).collect();
+    DecodedAudio { samples, ..source }
+}
+
+/// A bass-heavy transient with an expanding noise tail.
+pub fn blast() -> DecodedAudio {
+    let mut audio = gunshot(SYNTH_SAMPLE_RATE, 8);
+    let crack = audio.samples.clone();
+    let mut rumble = 0.;
+    let mut state = 0x80AF_5317u32;
+    audio.samples = (0..35_280).map(|i| {
+        let t = i as f32 / SYNTH_SAMPLE_RATE as f32;
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let noise = (state as f32 / u32::MAX as f32) * 2. - 1.;
+        rumble += (noise - rumble) * 0.035;
+        let body = 2.2 * rumble + 0.42 * (std::f32::consts::TAU * (78. - 22. * t) * t).sin();
+        (0.65 * crack.get(i).copied().unwrap_or(0.) + body * (-t / 0.19).exp())
+            .clamp(-0.75, 0.75) * (t / 0.002).min(1.) * ((0.8 - t) / 0.04).clamp(0., 1.)
+    }).collect();
+    audio
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
