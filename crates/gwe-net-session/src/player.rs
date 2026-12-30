@@ -6994,6 +6994,26 @@ jump_speed = 1\n";
     }
 
     #[test]
+    fn swimming_current_does_not_accumulate_as_player_input() {
+        let mut world = test_world();
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, character) = test_player(
+            &mut world, Vec3::Y * (cfg.capsule_center_offset() + 0.15),
+        );
+        let water = swim_test_water(2.4);
+        for _ in 0..60 {
+            swim::step(
+                &mut ctrl, &mut RapierPlayerPhysics { world: &mut world, character },
+                &water, |_, _| false, &PlayerInput::default(), FIXED_DT,
+                [1.2, 2.1, 1.4], [1., -0.5],
+            ).unwrap().unwrap();
+            world.step(FIXED_DT);
+        }
+        let pos = ctrl.player.position;
+        assert!(approx(pos.x, 1., 0.1) && approx(pos.z, -0.5, 0.1), "{pos:?}");
+    }
+
+    #[test]
     fn swimming_floats_dives_and_ascends_without_steps_or_jump() {
         let mut world = test_world();
         let cfg = PlayerConfig::default();
