@@ -55,6 +55,30 @@ fn dense_motion_tail_distinguishes_queue_gaps_ties_and_block_time() {
 }
 
 #[test]
+fn velocity_updates_do_not_cancel_previous_movers_or_pre_batch_edits() {
+    let mut pending = Vec::new();
+    for (count, corrected) in [(4097, 512), (8321, 512), (1089, 511), (1025, 512), (4097, 1024)] {
+        let targets: Vec<_> = (0..count).rev().step_by(2).map(CharacterId).collect();
+        let edits: Vec<_> = [0, 1, count - 1].into_iter()
+            .chain(2..2 + corrected).map(CharacterId).collect();
+        let mut active = vec![0u64; (count as usize).div_ceil(64)];
+        // Slots 63/64 straddle a mask boundary and both received a correction.
+        active[0] = 1 << 63;
+        active[1] = 1;
+        let mut expected = active.clone();
+        let filtered = corrected >= 512 && corrected as usize >= targets.len() / 8;
+        for id in edits[..3].iter().chain(targets.iter().filter(|id| {
+            !filtered || !edits.contains(id)
+        })) {
+            let i = id.0 as usize;
+            expected[i / 64] |= 1 << (i % 64);
+        }
+        CrowdStep::mark_velocity_updates(&mut active, &mut pending, &targets, &edits, 3);
+        assert_eq!(active, expected, "size {count}, corrections {corrected}");
+    }
+}
+
+#[test]
 fn capsule_velocity_matches_rapier_bits_across_rounding_boundaries() {
     use rapier3d::dynamics::RigidBodyPosition;
 

@@ -1680,6 +1680,9 @@ struct CrowdStep {
     // Nonzero linvel at the last player step, indexed by CharacterId.
     // Empty after a full step, which can change any body's velocity.
     velocity_masks: Vec<u64>,
+    // Reused for dense post-batch corrections. Separate from previous
+    // movers, whose velocities still need clearing after a correction.
+    pending_masks: Vec<u64>,
     // Motion after a batch, an invalid pose or a topology edit forces
     // normal kinematic interpolation for this step.
     blocked: bool,
@@ -1835,16 +1838,51 @@ impl CrowdStep {
         }
     }
 
+    fn mark_velocity_updates(
+        active: &mut [u64],
+        pending: &mut Vec<u64>,
+        targets: &[CharacterId],
+        edits: &[CharacterId],
+        before_batch: usize,
+    ) {
+        let mark = |words: &mut [u64], ids: &[CharacterId]| {
+            for id in ids {
+                let i = id.0 as usize;
+                words[i / 64] |= 1 << (i % 64);
+            }
+        };
+        let (prefix, corrections) = edits.split_at(before_batch);
+        if corrections.len() >= 512 && corrections.len() >= targets.len() / 8 {
+            // A correction has already synchronized both poses. Subtract
+            // those IDs from this batch only, without looking up the
+            // scattered CharacterEntry of every target. Prefix edits remain
+            // eligible even when a batch move overwrote the edited pose.
+            pending.clear();
+            pending.resize(active.len(), 0);
+            mark(pending, targets);
+            for id in corrections {
+                let i = id.0 as usize;
+                pending[i / 64] &= !(1 << (i % 64));
+            }
+            for (dst, &src) in active.iter_mut().zip(pending.iter()) {
+                *dst |= src;
+            }
+        } else {
+            mark(active, targets);
+        }
+        mark(active, prefix);
+    }
+
     // The Full controller samples velocity_at_point on nearby capsules.
     // Visit the union of pending moves and previous movers, in slot order.
     // Post-batch corrections set both poses, so only a previous mover can
     // need a write there. Steps without a player leave velocities intact.
-    fn interpolate<'a>(
+    fn interpolate(
         masks: &mut Vec<u64>,
         chars: &[Option<CharacterEntry>],
         bodies: &mut RigidBodySet,
-        pending: impl Iterator<Item = &'a CharacterId>,
         inv_dt: f32,
+        mark_pending: impl FnOnce(&mut [u64]),
     ) {
         let _z = gwe_profiler::zone!("phys/rapier/query_velocity");
         if masks.is_empty() {
@@ -1852,10 +1890,7 @@ impl CrowdStep {
             // any character now stationary or outside the current batch.
             masks.resize(chars.len().div_ceil(64), u64::MAX);
         } else {
-            for id in pending {
-                let i = id.0 as usize;
-                masks[i / 64] |= 1 << (i % 64);
-            }
+            mark_pending(masks);
         }
         for word in 0..masks.len() {
             #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
@@ -2514,23 +2549,15 @@ impl RapierPhysicsWorld {
                 {
                     return;
                 }
-                // A correction after the batch wrote both poses. Do not
-                // activate a stationary body again solely for the cancelled
-                // target. Previous movers are already in masks and the prefix
-                // still covers edits superseded by a later batch move.
-                // Sparse corrections don't justify an extra character scan.
-                let corrections = crowd.edits.len() - prefix.len();
-                let filter = corrections >= 512 && corrections >= crowd.targets.len() / 8;
-                let pending = crowd.targets.iter().filter(|id| {
-                    !filter || entry(id).edited_step != steps
+                CrowdStep::interpolate(masks, chars, bodies, inv_dt, |active| {
+                    CrowdStep::mark_velocity_updates(
+                        active,
+                        &mut crowd.pending_masks,
+                        &crowd.targets,
+                        &crowd.edits,
+                        crowd.edits_before_batch,
+                    );
                 });
-                CrowdStep::interpolate(
-                    masks,
-                    chars,
-                    bodies,
-                    prefix.iter().chain(pending),
-                    inv_dt,
-                );
             } else {
                 // sync_character_pose already wrote the post-batch edits.
                 for ch in prefix.iter().map(entry).chain(targets.clone()) {
