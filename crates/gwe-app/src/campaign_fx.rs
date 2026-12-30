@@ -99,7 +99,7 @@ fn campaign_fx_lua_window_sink_is_bounded() {
     use gwe_lua_api::{LuaApiConfig, XrayCompat};
     let api = LuaApi::open(
         std::env::temp_dir(),
-        LuaApiConfig::new().with_xray_compat(XrayCompat::enabled()),
+        LuaApiConfig::new().with_xray_compat(XrayCompat::enabled().with_global_script(None)),
     )
     .unwrap();
     let fx = CampaignFx::new();

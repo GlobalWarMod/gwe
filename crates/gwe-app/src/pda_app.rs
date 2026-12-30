@@ -667,7 +667,7 @@ impl PdaApp {
                     self.catalog_loading = None;
                     catalog_changed = true;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.catalog_loading = None,
+                Err(mpsc::TryRecvError::Disconnected) => { self.catalog_loading = None; self.dirty = true; },
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -840,7 +840,8 @@ impl PdaApp {
         {
             let y = 52.0 + row as f32 * row_height;
             let selected = index == self.selected;
-            let name = self.localized(entry.title.as_deref().unwrap_or(&entry.id), &entry.id);
+            let title = entry.title.as_deref().unwrap_or(&entry.id);
+            let name = self.localized(title, title);
             let area = [journal_x, y, journal_width, row_height - 3.0];
             tree.view(
                 panel,
@@ -968,6 +969,8 @@ impl PdaApp {
             place(area).background(CARD).border(LINE, 1.0).radius(4.0),
         );
         let Some(map) = self.catalog.layers.get(&self.layer) else {
+            let key = if self.catalog_loading.is_some() { "st_pda_map_loading" } else { "st_pda_map_unavailable" };
+            tree.text(panel, self.localized(key, ""), place([x + 12.0, y + 12.0, width - 24.0, 30.0]).font_size(18.0));
             return;
         };
         let [left, top, right, bottom] = map.bounds;
