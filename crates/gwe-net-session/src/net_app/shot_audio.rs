@@ -43,6 +43,11 @@ impl ShotAudio {
         *self = Self::default();
     }
 
+    pub(super) fn suspend(&mut self) {
+        self.pending.clear();
+        self.received.clear();
+    }
+
     pub(super) fn queue(&mut self, shot: ConfirmedShot) {
         if self.pending.len() < MAX_SHOTS {
             self.pending.push(shot);
@@ -83,16 +88,15 @@ fn clear(world: &dyn PhysicsWorld, from: Vec3, eye: Vec3) -> bool {
     }
     let direction = displacement / distance;
     let p = |v: Vec3| gwe_physics::Vec3::new(v.x, v.y, v.z);
-    !world.cast_ray_world(
-        p(from + GAP * direction),
-        p(direction),
-        distance - 2. * GAP,
-    ).hit
+    !world
+        .cast_ray_world(p(from + GAP * direction), p(direction), distance - 2. * GAP)
+        .hit
 }
 
-fn encode(tick: u64, flybys: &[ShotFlyby]) -> Vec<u8> {
+fn encode(tick: u64, player_tick: u64, flybys: &[ShotFlyby]) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.extend(tick.to_le_bytes());
+    out.extend(player_tick.to_le_bytes());
     for flyby in flybys {
         out.extend(flyby.bullet.to_le_bytes());
         for value in flyby.position.into_iter().chain([flyby.distance_sq]) {
@@ -102,10 +106,12 @@ fn encode(tick: u64, flybys: &[ShotFlyby]) -> Vec<u8> {
     out
 }
 
-fn decode(data: &[u8]) -> Option<(u64, Vec<ShotFlyby>)> {
+fn decode(data: &[u8]) -> Option<(u64, u64, Vec<ShotFlyby>)> {
     let data = data.strip_prefix(MAGIC)?;
-    let (tick, shots) = data.split_first_chunk::<8>()?;
+    let (tick, data) = data.split_first_chunk::<8>()?;
+    let (player_tick, shots) = data.split_first_chunk::<8>()?;
     let tick = u64::from_le_bytes(*tick);
+    let player_tick = u64::from_le_bytes(*player_tick);
     const ENTRY: usize = 24;
     if shots.is_empty() || shots.len() > MAX_PER_PACKET * ENTRY || shots.len() % ENTRY != 0 {
         return None;
@@ -118,32 +124,48 @@ fn decode(data: &[u8]) -> Option<(u64, Vec<ShotFlyby>)> {
             *value = f32::from_le_bytes(bytes.try_into().ok()?);
         }
         let [x, y, z, distance_sq] = values;
-        if !values.iter().all(|value| value.is_finite()) || !(0. ..RADIUS * RADIUS).contains(&distance_sq) {
+        if !values.iter().all(|value| value.is_finite())
+            || !(0. ..RADIUS * RADIUS).contains(&distance_sq)
+        {
             return None;
         }
-        flybys.push(ShotFlyby { bullet, position: [x, y, z], tick, distance_sq });
+        flybys.push(ShotFlyby {
+            bullet,
+            position: [x, y, z],
+            tick,
+            distance_sq,
+        });
     }
-    Some((tick, flybys))
+    Some((tick, player_tick, flybys))
 }
 
 impl NetSession {
     pub(super) fn send_shot_audio(&mut self, sim: &gwe_sim::sim::WorldSim) {
+        if self.shot_audio.pending.is_empty() && sim.flight_segments().is_empty() {
+            return;
+        }
         let pending = std::mem::take(&mut self.shot_audio.pending);
         if self.travel_target().is_some() || !self.is_connected() {
             return;
         }
-        let Some(players) = self.server_players.as_ref() else { return };
-        let shots: Vec<_> = pending.into_iter().map(|shot| {
-            self.shot_audio.serial = self.shot_audio.serial.wrapping_add(1);
-            (self.shot_audio.serial | (1 << 63), shot)
-        }).collect();
+        let Some(players) = self.server_players.as_ref() else {
+            return;
+        };
+        let shots: Vec<_> = pending
+            .into_iter()
+            .map(|shot| {
+                self.shot_audio.serial = self.shot_audio.serial.wrapping_add(1);
+                (self.shot_audio.serial | (1 << 63), shot)
+            })
+            .collect();
         let now = Instant::now();
         for listener in players.player_states() {
             let peer = listener.peer;
             let host = peer == PeerId::SERVER;
             if listener.flags & super::players::PLAYER_FLAG_ALIVE == 0
-                || (!host && (!self.clients.iter().any(|client| client.peer == peer)
-                    || self.wave22c.authority.peer_hp(peer) == Some(0.)))
+                || (!host
+                    && (!self.clients.iter().any(|client| client.peer == peer)
+                        || self.wave22c.authority.peer_hp(peer) == Some(0.)))
             {
                 continue;
             }
@@ -153,7 +175,9 @@ impl NetSession {
             let mut candidates = Vec::new();
             for &(bullet, shot) in &shots {
                 if shot.source != peer && shot.contact != Some(peer) {
-                    if let Some((point, distance_sq)) = closest_pass(shot.from.into(), shot.to.into(), eye, false) {
+                    if let Some((point, distance_sq)) =
+                        closest_pass(shot.from.into(), shot.to.into(), eye, false)
+                    {
                         candidates.push((distance_sq, bullet, point));
                     }
                 }
@@ -161,21 +185,33 @@ impl NetSession {
             // The local host already presents NPC flight segments via ShotFrame.
             if !host {
                 for segment in sim.flight_segments().iter().take(MAX_SHOTS) {
-                    if let Some((point, distance_sq)) = closest_pass(segment.from.into(), segment.to.into(), eye, segment.continues) {
+                    if let Some((point, distance_sq)) = closest_pass(
+                        segment.from.into(),
+                        segment.to.into(),
+                        eye,
+                        segment.continues,
+                    ) {
                         candidates.push((distance_sq, segment.bullet, point));
                     }
                 }
             }
             candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             let mut passes = Vec::new();
-            for (distance_sq, bullet, point) in candidates.into_iter()
+            for (distance_sq, bullet, point) in candidates
+                .into_iter()
                 .filter(|&(_, bullet, _)| !recent.iter().any(|&(id, _)| id == bullet))
                 .take(MAX_RAYS)
             {
-                if clear(players.world(), point, eye) && clear(&sim.physics, point, eye)
+                if clear(players.world(), point, eye)
+                    && clear(&sim.physics, point, eye)
                     && !passes.iter().any(|pass: &ShotFlyby| pass.bullet == bullet)
                 {
-                    passes.push(ShotFlyby { bullet, position: point.to_array(), tick: sim.tick, distance_sq });
+                    passes.push(ShotFlyby {
+                        bullet,
+                        position: point.to_array(),
+                        tick: sim.tick,
+                        distance_sq,
+                    });
                     if passes.len() == MAX_PER_PACKET {
                         break;
                     }
@@ -191,28 +227,47 @@ impl NetSession {
                 recent.pop_front();
             }
             if host {
-                self.shot_audio.received.extend(passes.into_iter().map(|pass| (now, pass)));
+                self.shot_audio
+                    .received
+                    .extend(passes.into_iter().map(|pass| (now, pass)));
                 Self::trim_shot_audio(&mut self.shot_audio.received, now);
             } else {
-                let payload = self.travel_bytes(peer, encode(sim.tick, &passes));
-                if self.transport.send(peer, Channel::Unreliable, &payload).is_ok() {
+                let payload = self.travel_bytes(peer, encode(sim.tick, players.tick(), &passes));
+                if self
+                    .transport
+                    .send(peer, Channel::Unreliable, &payload)
+                    .is_ok()
+                {
                     gwe_profiler::plot("net/flyby_bytes", payload.len() as f64);
                 }
             }
         }
     }
 
-    pub(super) fn handle_shot_audio(&mut self, channel: Channel, bytes: &[u8], now: Instant) -> bool {
+    pub(super) fn handle_shot_audio(
+        &mut self,
+        channel: Channel,
+        bytes: &[u8],
+        now: Instant,
+    ) -> bool {
         if !bytes.starts_with(MAGIC) {
             return false;
         }
-        if channel == Channel::Unreliable && self.role == NetRole::Client
-            && self.is_connected() && self.travel_target().is_none()
+        if channel == Channel::Unreliable
+            && self.role == NetRole::Client
+            && self.is_connected()
+            && self.travel_target().is_none()
         {
-            if let Some((tick, flybys)) = decode(bytes) {
-                if self.shot_audio.last_tick.is_none_or(|last| tick > last) {
+            if let Some((tick, player_tick, flybys)) = decode(bytes) {
+                let latest = self.remote_players.last_tick().raw();
+                let max_age = u64::from(super::PLAYER_TICK_HZ) * MAX_AGE.as_millis() as u64 / 1000;
+                if latest.saturating_sub(player_tick) <= max_age
+                    && self.shot_audio.last_tick.is_none_or(|last| tick > last)
+                {
                     self.shot_audio.last_tick = Some(tick);
-                    self.shot_audio.received.extend(flybys.into_iter().map(|pass| (now, pass)));
+                    self.shot_audio
+                        .received
+                        .extend(flybys.into_iter().map(|pass| (now, pass)));
                     Self::trim_shot_audio(&mut self.shot_audio.received, now);
                 }
             }
@@ -222,8 +277,12 @@ impl NetSession {
 
     fn trim_shot_audio(queue: &mut Vec<(Instant, ShotFlyby)>, now: Instant) {
         queue.retain(|(received, _)| now.saturating_duration_since(*received) <= MAX_AGE);
-        queue.sort_unstable_by(|(_, a), (_, b)| a.distance_sq.total_cmp(&b.distance_sq)
-            .then_with(|| b.tick.cmp(&a.tick)).then_with(|| a.bullet.cmp(&b.bullet)));
+        queue.sort_unstable_by(|(_, a), (_, b)| {
+            a.distance_sq
+                .total_cmp(&b.distance_sq)
+                .then_with(|| b.tick.cmp(&a.tick))
+                .then_with(|| a.bullet.cmp(&b.bullet))
+        });
         queue.truncate(MAX_QUEUE);
     }
 
@@ -233,7 +292,11 @@ impl NetSession {
             return Vec::new();
         }
         Self::trim_shot_audio(&mut self.shot_audio.received, Instant::now());
-        self.shot_audio.received.drain(..).map(|(_, pass)| pass).collect()
+        self.shot_audio
+            .received
+            .drain(..)
+            .map(|(_, pass)| pass)
+            .collect()
     }
 }
 
@@ -246,17 +309,112 @@ mod tests {
         let eye = Vec3::ZERO;
         assert!(closest_pass(Vec3::new(-2., 1., 0.), Vec3::new(-1., 1., 0.), eye, false).is_none());
         assert!(closest_pass(Vec3::new(-2., 1., 0.), Vec3::Y, eye, true).is_none());
-        assert_eq!(closest_pass(Vec3::new(-2., 1., 0.), Vec3::new(1., 1., 0.), eye, false),
-            Some((Vec3::Y, 1.)));
+        assert_eq!(
+            closest_pass(Vec3::new(-2., 1., 0.), Vec3::new(1., 1., 0.), eye, false),
+            Some((Vec3::Y, 1.))
+        );
+    }
+
+    #[test]
+    fn loopback_routes_flyby_only_to_the_listener_and_drops_duplicates() {
+        use super::super::{
+            session_map,
+            tests::{loopback_addr, map_root, pump},
+            WorldMap,
+        };
+
+        let root = map_root("shot-flyby");
+        let map = session_map(&root.to_string_lossy(), &WorldMap::ready("map1")).unwrap();
+        let mut host = NetSession::host_map(0, 4, "Host", map.clone()).unwrap();
+        let address = loopback_addr(&host);
+        let mut listener = NetSession::client_map(&address, "Listener", map.clone()).unwrap();
+        let mut other = NetSession::client_map(&address, "Other", map).unwrap();
+        assert!(pump(&mut host, &mut listener, |_, c| c.is_connected()));
+        assert!(pump(&mut host, &mut other, |_, c| c.is_connected()));
+        let peer = listener.assigned_peer().unwrap();
+        let pass = ShotFlyby {
+            bullet: 10,
+            tick: 20,
+            position: [1., 2., 3.],
+            distance_sq: 1.,
+        };
+        let payload = host.travel_bytes(peer, encode(20, 1, &[pass]));
+        host.transport
+            .send(peer, Channel::Unreliable, &payload)
+            .unwrap();
+        assert!(pump(&mut host, &mut listener, |_, c| !c
+            .shot_audio
+            .received
+            .is_empty()));
+        assert_eq!(listener.take_shot_flybys(), vec![pass]);
+        assert!(listener.handle_shot_audio(Channel::Unreliable, &payload, Instant::now()));
+        let earlier = encode(19, 1, &[pass]);
+        assert!(listener.handle_shot_audio(Channel::Unreliable, &earlier, Instant::now()));
+        assert!(listener.take_shot_flybys().is_empty());
+        other.poll();
+        assert!(other.take_shot_flybys().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn aimed_ray_requires_server_orientation_and_stops_at_first_player_or_wall() {
+        use super::super::tests::flat_session_players;
+        use gwe_physics::{BodyDesc, ColliderShape, Vec3 as PhysicsVec};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+
+        let mut players = flat_session_players();
+        let shooter_id = PeerId::FIRST_CLIENT;
+        let target_id = PeerId::new(shooter_id.raw() + 1);
+        players.add_peer(shooter_id).unwrap();
+        players.add_peer(target_id).unwrap();
+        players.world_mut().step(1. / 60.);
+        let mut shooter = players.state_of(shooter_id).unwrap();
+        let target = players.state_of(target_id).unwrap();
+        let height = players.config().eye_height;
+        let from = Vec3::from_array(shooter.position) + Vec3::Y * height;
+        let to = Vec3::from_array(target.position) + Vec3::Y * height;
+        let direction = (to - from).normalize();
+        shooter.yaw = (-direction.x).atan2(-direction.z);
+        shooter.pitch = direction.y.asin();
+        let world = RapierPhysicsWorld::with_gravity(PhysicsVec::ZERO);
+        assert!(players
+            .trace_aimed_shot(shooter, shooter.yaw + 1., shooter.pitch, &world, 120.)
+            .is_none());
+        let (hit, victim) = players
+            .trace_aimed_shot(shooter, shooter.yaw, shooter.pitch, &world, 120.)
+            .unwrap();
+        assert_eq!(victim, Some(target_id));
+        assert_eq!(hit.contact, victim);
+        let hit_distance = from.distance(hit.to.into());
+
+        let midpoint = from.lerp(to, 0.4);
+        let mut world = world;
+        world
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(0.06, 0.06, 0.06))
+                    .at(PhysicsVec::new(midpoint.x, midpoint.y, midpoint.z)),
+            )
+            .unwrap();
+        world.step(1. / 60.);
+        let (blocked, victim) = players
+            .trace_aimed_shot(shooter, shooter.yaw, shooter.pitch, &world, 120.)
+            .unwrap();
+        assert_eq!(victim, None);
+        assert!(from.distance(blocked.to.into()) < hit_distance);
     }
 
     #[test]
     fn packet_checks_version_size_and_finite_coordinates() {
-        let pass = ShotFlyby { bullet: 12, position: [0., 1., 2.], tick: 20, distance_sq: 1. };
-        let mut packet = encode(20, &[pass]);
-        assert_eq!(decode(&packet), Some((20, vec![pass])));
+        let pass = ShotFlyby {
+            bullet: 12,
+            position: [0., 1., 2.],
+            tick: 20,
+            distance_sq: 1.,
+        };
+        let mut packet = encode(20, 42, &[pass]);
+        assert_eq!(decode(&packet), Some((20, 42, vec![pass])));
         assert!(decode(&packet[..packet.len() - 1]).is_none());
-        packet[20..24].copy_from_slice(&f32::NAN.to_le_bytes());
+        packet[28..32].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(decode(&packet).is_none());
         packet[3] = b'2';
         assert!(decode(&packet).is_none());

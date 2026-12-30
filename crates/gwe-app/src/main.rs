@@ -7735,7 +7735,14 @@ fn run_windowed(
                     let local_steps = st.weapon.as_mut().zip(st.player.as_ref()).and_then(|(weapon, player)| {
                         let physics = player.physics_world(st.sim.as_ref().map(|rt| &rt.sim.physics))?;
                         let plan = world_plan.unwrap_or_else(|| weapon.standalone_schedule(dt_raw, paused));
+                        let previous_shot = weapon.visual_frame().shot_tick;
                         weapon.step_schedule(&plan, weapon_input, weapon_app::aim_from_player(player), physics, Some(player.character));
+                        let shot = weapon.visual_frame().shot_tick;
+                        if let Some(net) = st.net.as_mut() {
+                            let pose = &player.controller.player;
+                            net.send_weapon_actions(shot.is_some() && shot != previous_shot, weapon_input.reload,
+                                pose.yaw, pose.pitch);
+                        }
                         Some(plan.steps)
                     });
                     let weapon_visual = st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)

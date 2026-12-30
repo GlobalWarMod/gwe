@@ -181,6 +181,7 @@ impl NetSession {
             .ok_or("travel counter overflow")?;
         let peers = self.joined_peers();
         self.props.clear_pending();
+        self.shot_audio.suspend();
         self.travel.pending = Some(Pending {
             start: Instant::now(),
             level: level.into(),
@@ -506,6 +507,7 @@ impl NetSession {
                 self.travel.ticket = ticket;
                 self.travel.serial = seq;
                 self.props.clear_pending();
+                self.shot_audio.suspend();
                 self.travel.pending = Some(Pending {
                     start: Instant::now(),
                     level: level.into(),
