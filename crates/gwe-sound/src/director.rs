@@ -4,10 +4,9 @@
 //! * The listener follows the player camera: eye position (`feet + eye_height`)
 //!   and the look direction of `(yaw, pitch)` (`yaw = 0` looks down `-Z`, the
 //!   GlobalWar/X-Ray convention).
-//! * Voices carry priorities: UI and footsteps outrank shots and the looping
-//!   ambient bed. When the director's own voice budget is full, the lowest
-//!   priority (oldest on ties) voice is stolen; a new voice whose priority is
-//!   not strictly higher than the victim's is rejected instead.
+//! * The ambient bed keeps a slot. NPC shots and footsteps have separate
+//!   concurrency limits. A full table may give a slot to a higher-priority
+//!   voice, with oldest-first eviction among equal-priority victims.
 //! * Anti-spam: footsteps follow a speed-dependent cooldown (standing = silent,
 //!   walk ~2/s, run ~3/s) and NPC shots are rate-limited per update. Every
 //!   NPC shot is positional at the shooter and attenuated from
@@ -25,8 +24,13 @@ use gwe_audio::{
 
 use crate::bank::{SoundBank, SoundBankStats};
 
-/// Priority of the looping ambient bed (lowest: stolen first).
+/// Mixer priority of the looping ambient bed (protected by the director).
 pub const PRIORITY_AMBIENT: i32 = 1;
+const PRIORITY_STEP_LAYER: i32 = 2;
+const PRIORITY_NPC_STEP: i32 = 3;
+const SECONDARY_VOICE_HEADROOM: usize = 4;
+pub const DEFAULT_NPC_SHOT_VOICES: usize = 12;
+pub const DEFAULT_NPC_STEP_VOICES: usize = 6;
 /// Priority of NPC/gunfire shots.
 pub const PRIORITY_SHOT: i32 = 6;
 /// Priority of the local player's own weapon: strictly above NPC shots so a
@@ -151,13 +155,15 @@ impl Default for DirectorConfig {
 pub struct SoundStats {
     /// Voices currently alive (started and not yet finished/stolen).
     pub voices_active: usize,
+    /// Highest number of tracked voices at any point in the run.
+    pub voices_peak: usize,
     /// Total voices started.
     pub voices_started: u64,
     /// Footsteps played.
     pub footsteps: u64,
     /// Shot voices played.
     pub shots: u64,
-    /// NPC shots skipped by the per-update budget.
+    /// NPC shots skipped before submission (including inaudible shots).
     pub shots_dropped: u64,
     /// Ambient loops started.
     pub ambient_started: u64,
@@ -171,9 +177,51 @@ pub struct SoundStats {
     pub rejected: u64,
     /// Events that asked for a sound missing from the bank.
     pub missing_sounds: u64,
+    /// Rejections returned by the audio backend after submission.
+    pub backend_rejected: u64,
+    /// Requests discarded by the concurrent NPC or secondary layer budgets.
+    pub budget_skipped: u64,
+    /// Audio command failures.
+    pub command_errors: u64,
+    /// Whether the desired background loop occupies its reserved slot.
+    pub ambient_active: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoiceStats {
+    pub active: usize,
+    /// Play commands accepted by the audio engine queue.
+    pub started: u64,
+    /// Requests discarded before submission or refused by the command queue.
+    pub skipped: u64,
+    /// Submitted voices refused by the backend while still tracked.
+    pub backend_rejected: u64,
+    pub stolen: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum VoiceKind {
+    NpcShot,
+    NpcStep,
+    PlayerShot,
+    PlayerStep,
+    NpcStepLayer,
+    PlayerStepLayer,
+    Ambient,
+    Other,
+}
+
+impl VoiceKind {
+    const COUNT: usize = Self::Other as usize + 1;
+
+    fn is_step_layer(self) -> bool {
+        matches!(self, Self::NpcStepLayer | Self::PlayerStepLayer)
+    }
 }
 
 struct ActiveVoice {
+    kind: VoiceKind,
     flyby: bool,
     priority: i32,
     seq: u64,
@@ -192,12 +240,14 @@ pub struct SoundDirector {
     step_variant: usize,
     default_steps: Vec<SoundId>,
     ambient_voice: Option<VoiceId>,
-    /// Ambient bed the caller wants playing (`play_ambient`); re-armed after a
-    /// steal/finish so the level background never disappears for good (73 A3).
+    /// Ambient bed the caller wants playing, re-armed on loss or world change.
     ambient_desired: Option<String>,
     last_shots: u64,
     shot_order: Vec<(usize, f32)>,
     stats: SoundStats,
+    voice_stats: [VoiceStats; VoiceKind::COUNT],
+    npc_shot_limit: usize,
+    npc_step_limit: usize,
 }
 
 impl SoundDirector {
@@ -221,12 +271,26 @@ impl SoundDirector {
             last_shots: 0,
             shot_order: Vec::new(),
             stats: SoundStats::default(),
+            voice_stats: [VoiceStats::default(); VoiceKind::COUNT],
+            npc_shot_limit: DEFAULT_NPC_SHOT_VOICES,
+            npc_step_limit: DEFAULT_NPC_STEP_VOICES,
         }
     }
 
     /// Director tuning.
     pub fn config(&self) -> &DirectorConfig {
         &self.cfg
+    }
+
+    /// Concurrent NPC shots and step voices (including secondary step layers).
+    /// Lowering a limit takes effect on new requests; active voices can finish.
+    pub fn set_npc_voice_limits(&mut self, shots: usize, steps: usize) {
+        self.npc_shot_limit = shots;
+        self.npc_step_limit = steps;
+    }
+
+    pub fn npc_voice_limits(&self) -> (usize, usize) {
+        (self.npc_shot_limit, self.npc_step_limit)
     }
 
     /// Loaded sound bank.
@@ -343,6 +407,7 @@ impl SoundDirector {
         // Plan 73 A2: free voices the engine already reported as finished
         // before the new frame's footsteps/shots compete for the slots.
         self.poll_events();
+        self.rearm_ambient();
         footstep(self);
         if let Some(snap) = sim {
             // The counter tracks the simulation, not playback: a higher value
@@ -351,9 +416,6 @@ impl SoundDirector {
         }
         self.play_positional_shots(shots);
         self.poll_events();
-        // Plan 73 A3: bring the wanted ambient bed back as soon as a slot is
-        // free (it is stolen first by any shot, being the lowest priority).
-        self.rearm_ambient();
     }
 
     /// Plays the positional shots of one frame, nearest-first within the
@@ -377,6 +439,7 @@ impl SoundDirector {
             let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
             if !dist_sq.is_finite() || dist_sq > max_dist_sq {
                 self.stats.shots_dropped += 1;
+                self.voice_stats[VoiceKind::NpcShot as usize].skipped += 1;
                 continue;
             }
             order.push((index, dist_sq));
@@ -386,13 +449,12 @@ impl SoundDirector {
         for (rank, &(index, _)) in order.iter().enumerate() {
             if rank >= budget {
                 self.stats.shots_dropped += 1;
+                self.voice_stats[VoiceKind::NpcShot as usize].skipped += 1;
                 continue;
             }
             let shot = shots[index];
             let volume = self.cfg.shot_volume * shot.volume.max(0.0);
-            if !self.play_shot(shot.position, volume) {
-                self.stats.shots_dropped += 1;
-            }
+            self.play_shot(shot.position, volume);
         }
         self.shot_order = order;
     }
@@ -457,6 +519,11 @@ impl SoundDirector {
         mix: StepMix,
         spatial: Option<([f32; 3], f32)>,
     ) -> bool {
+        let (kind, layer_kind, priority) = if spatial.is_some() {
+            (VoiceKind::NpcStep, VoiceKind::NpcStepLayer, PRIORITY_NPC_STEP)
+        } else {
+            (VoiceKind::PlayerStep, VoiceKind::PlayerStepLayer, PRIORITY_STEP)
+        };
         let ground = mix.ground.filter(|&id| self.bank.audio(id).is_some()).or_else(|| {
             if self.default_steps.is_empty() {
                 return None;
@@ -477,6 +544,7 @@ impl SoundDirector {
             (_, Some((id, _))) | (Some(id), None) => (id, 1., None),
             (None, None) => {
                 self.stats.missing_sounds += 1;
+                self.voice_stats[kind as usize].skipped += 1;
                 return false;
             }
         };
@@ -497,12 +565,12 @@ impl SoundDirector {
             }
             desc
         };
-        if self.start_voice(voice(first, gain, PRIORITY_STEP)).is_none() {
+        if self.start_voice(voice(first, gain, priority), kind).is_none() {
             return false;
         }
         self.stats.footsteps += 1;
         if let Some((sound, weight)) = second.filter(|&(_, w)| w > 0.05) {
-            self.start_voice(voice(sound, weight, PRIORITY_STEP - 1));
+            self.start_voice(voice(sound, weight, PRIORITY_STEP_LAYER), layer_kind);
         }
         true
     }
@@ -511,31 +579,35 @@ impl SoundDirector {
     /// from [`DirectorConfig::max_shot_distance`]. There is no non-spatial
     /// variant: a shot without a known shooter position is never played.
     pub fn play_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
-        self.play_shot_with_priority(position, volume, PRIORITY_SHOT, None)
+        let played = self.play_shot_with_priority(position, volume, VoiceKind::NpcShot, PRIORITY_SHOT, None);
+        self.stats.shots_dropped += u64::from(!played);
+        played
     }
 
     /// Starts the local player's own weapon shot: same positional shot, but
     /// with [`PRIORITY_PLAYER_SHOT`] so a full table of NPC shots (priority 6)
     /// cannot reject it (plan 73 A3: the oldest NPC shot is stolen instead).
     pub fn play_player_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
-        self.play_shot_with_priority(position, volume, PRIORITY_PLAYER_SHOT, None)
+        self.play_shot_with_priority(position, volume, VoiceKind::PlayerShot, PRIORITY_PLAYER_SHOT, None)
     }
 
     /// Starts a local weapon-specific sample, falling back to the shared shot.
     pub fn play_player_shot_role(&mut self, position: [f32; 3], volume: f32, role: &str) -> bool {
-        self.play_shot_with_priority(position, volume, PRIORITY_PLAYER_SHOT, Some(role))
+        self.play_shot_with_priority(position, volume, VoiceKind::PlayerShot, PRIORITY_PLAYER_SHOT, Some(role))
     }
 
     fn play_shot_with_priority(
         &mut self,
         position: [f32; 3],
         volume: f32,
+        kind: VoiceKind,
         priority: i32,
         role: Option<&str>,
     ) -> bool {
         let sound = role.and_then(|role| self.bank.sound(role))
             .or_else(|| self.bank.sound(&self.cfg.shot_name));
         let Some(sound) = sound else {
+            self.voice_stats[kind as usize].skipped += 1;
             self.stats.missing_sounds += 1;
             return false;
         };
@@ -550,7 +622,7 @@ impl SoundDirector {
                     rolloff: 1.5,
                 },
             );
-        if self.start_voice(desc).is_some() {
+        if self.start_voice(desc, kind).is_some() {
             self.stats.shots += 1;
             true
         } else {
@@ -558,71 +630,62 @@ impl SoundDirector {
         }
     }
 
-    /// Starts the looping ambient bed under `name` (replacing a previous
-    /// ambient voice) and remembers it as the wanted bed: if the voice is
-    /// later stolen or finishes, [`Self::update`] re-arms it as soon as a
-    /// slot is free (plan 73 A3). Returns `false` when the sound is missing or
-    /// the voice budget is full of higher-priority voices (the bed is still
-    /// remembered and retried).
+    /// Replaces the looping ambient bed and remembers the requested sample.
+    /// The director retries a lost voice on the next update.
     pub fn play_ambient(&mut self, name: &str) -> bool {
         let Some(sound) = self.bank.sound(name) else {
             self.stats.missing_sounds += 1;
             return false;
         };
-        self.ambient_desired = Some(name.to_owned());
-        self.start_ambient_voice(sound, true)
-    }
-
-    /// Stops the ambient bed and forgets the wanted one (level switch, mute).
-    pub fn stop_ambient(&mut self) {
-        self.ambient_desired = None;
-        if let Some(old) = self.ambient_voice.take() {
-            let _ = self.engine.stop_voice(old);
-            self.active.remove(&old);
-        }
-    }
-
-    /// (Re)starts the ambient voice for `sound`; `steal` allows displacing a
-    /// voice when the budget is full (explicit `play_ambient`), while the
-    /// per-frame re-arm waits for a free slot without touching other voices.
-    fn start_ambient_voice(&mut self, sound: gwe_audio::SoundId, steal: bool) -> bool {
-        if let Some(old) = self.ambient_voice.take() {
-            let _ = self.engine.stop_voice(old);
-            self.active.remove(&old);
-        }
-        if !steal && self.active.len() >= self.cfg.max_voices {
+        if !self.release_ambient() {
             return false;
         }
+        self.ambient_desired = Some(name.to_owned());
+        self.start_ambient_voice(sound)
+    }
+
+    /// Stops the ambient bed and releases its reserved slot.
+    pub fn stop_ambient(&mut self) {
+        self.ambient_desired = None;
+        self.release_ambient();
+    }
+
+    fn release_ambient(&mut self) -> bool {
+        if let Some(old) = self.ambient_voice {
+            if self.engine.stop_voice(old).is_err() {
+                self.stats.command_errors += 1;
+                return false;
+            }
+            self.ambient_voice = None;
+            self.active.remove(&old);
+        }
+        true
+    }
+
+    fn start_ambient_voice(&mut self, sound: SoundId) -> bool {
         let desc = VoiceDesc::new(VoiceId(0), sound)
             .with_volume(self.cfg.ambient_volume)
             .with_looping(true)
             .with_priority(PRIORITY_AMBIENT);
-        match self.start_voice(desc) {
-            Some(voice) => {
-                self.ambient_voice = Some(voice);
-                self.stats.ambient_started += 1;
-                true
-            }
-            None => false,
-        }
+        self.ambient_voice = self.start_voice(desc, VoiceKind::Ambient);
+        self.stats.ambient_started += u64::from(self.ambient_voice.is_some());
+        self.ambient_voice.is_some()
     }
 
-    /// Re-arms the remembered ambient bed after a steal/finish when a slot is
-    /// free; costs nothing when the bed is playing or none was requested.
     fn rearm_ambient(&mut self) {
-        if self.ambient_voice.is_some() || self.active.len() >= self.cfg.max_voices {
+        if self.ambient_voice.is_some() {
+            if self.ambient_desired.is_none() {
+                self.release_ambient();
+            }
             return;
         }
-        let Some(name) = self.ambient_desired.clone() else {
-            return;
-        };
-        if let Some(sound) = self.bank.sound(&name) {
-            self.start_ambient_voice(sound, false);
+        if let Some(sound) = self.ambient_desired.as_deref().and_then(|name| self.bank.sound(name)) {
+            self.start_ambient_voice(sound);
         }
     }
 
     pub fn play_flyby(&mut self, position: [f32; 3], variant: u64, volume: f32) -> bool {
-        const PRIORITY_FLYBY: i32 = 7;
+        const PRIORITY_FLYBY: i32 = 5;
         self.poll_events();
         if self.active.values().filter(|voice| voice.flyby).count() >= 2 {
             return false;
@@ -633,7 +696,7 @@ impl SoundDirector {
             .with_volume(0.65 * volume.clamp(0., 1.))
             .with_spatial(position, Attenuation { min_distance: 0.65, max_distance: 3., rolloff: 1. })
             .with_priority(PRIORITY_FLYBY);
-        if let Some(voice) = self.start_voice(desc) {
+        if let Some(voice) = self.start_voice(desc, VoiceKind::Other) {
             self.active.get_mut(&voice).expect("started voice").flyby = true;
             return true;
         }
@@ -645,9 +708,9 @@ impl SoundDirector {
         let mut desc = VoiceDesc::new(VoiceId(0), sound)
             .with_volume(if blocked { 0.25 } else { 0.85 })
             .with_spatial(position, Attenuation { min_distance: 3., max_distance: 70., rolloff: 1. })
-            .with_priority(8);
+            .with_priority(PRIORITY_SHOT);
         desc.bypass_muffle = true;
-        self.start_voice(desc).is_some()
+        self.start_voice(desc, VoiceKind::Other).is_some()
     }
 
     pub fn blast_muffle(&self, exposure: f32) {
@@ -664,7 +727,7 @@ impl SoundDirector {
             .with_volume(self.cfg.ui_volume)
             .with_priority(PRIORITY_UI);
         desc.bypass_muffle = true;
-        if self.start_voice(desc).is_some() {
+        if self.start_voice(desc, VoiceKind::Other).is_some() {
             self.stats.ui_started += 1;
             true
         } else {
@@ -672,45 +735,77 @@ impl SoundDirector {
         }
     }
 
-    /// Starts `desc` under the voice budget: when full, the lowest-priority
-    /// (oldest on ties) voice is stolen if its priority is strictly lower than
-    /// the new voice's; otherwise the new voice is rejected.
-    fn start_voice(&mut self, mut desc: VoiceDesc) -> Option<VoiceId> {
-        if self.cfg.max_voices == 0 {
-            self.stats.rejected += 1;
-            return None;
+    fn npc_budget(&self, kind: VoiceKind) -> (usize, usize) {
+        match kind {
+            VoiceKind::NpcShot => (
+                self.active.values().filter(|v| v.kind == VoiceKind::NpcShot).count(),
+                self.npc_shot_limit,
+            ),
+            VoiceKind::NpcStep | VoiceKind::NpcStepLayer => (
+                self.active.values().filter(|v| matches!(v.kind, VoiceKind::NpcStep | VoiceKind::NpcStepLayer)).count(),
+                self.npc_step_limit,
+            ),
+            _ => (0, usize::MAX),
         }
-        if self.active.len() >= self.cfg.max_voices {
-            // Plan 73 A2: a voice that already finished in the engine must not
-            // block a new request (direct weapon/UI calls arrive between
-            // updates), so drain the finished/rejected events before stealing
-            // or rejecting.
+    }
+
+    fn skip_budget_voice(&mut self, kind: VoiceKind) -> Option<VoiceId> {
+        self.stats.budget_skipped += 1;
+        self.voice_stats[kind as usize].skipped += 1;
+        None
+    }
+
+    fn reject_voice(&mut self, kind: VoiceKind) -> Option<VoiceId> {
+        self.stats.rejected += 1;
+        self.voice_stats[kind as usize].skipped += 1;
+        None
+    }
+
+    fn start_voice(&mut self, mut desc: VoiceDesc, kind: VoiceKind) -> Option<VoiceId> {
+        let (mut npc_voices, mut npc_limit) = self.npc_budget(kind);
+        if self.active.len() >= self.cfg.max_voices || npc_voices >= npc_limit || kind.is_step_layer() {
             self.poll_events();
+            (npc_voices, npc_limit) = self.npc_budget(kind);
         }
-        while self.active.len() >= self.cfg.max_voices {
-            let victim = self
-                .active
-                .iter()
-                .min_by(|a, b| {
-                    a.1.priority
-                        .cmp(&b.1.priority)
-                        .then(a.1.seq.cmp(&b.1.seq))
-                })
-                .map(|(id, v)| (*id, v.priority));
-            match victim {
-                Some((voice, priority)) if priority < desc.priority => {
-                    let _ = self.engine.stop_voice(voice);
-                    self.active.remove(&voice);
-                    if self.ambient_voice == Some(voice) {
-                        self.ambient_voice = None;
-                    }
-                    self.stats.stolen += 1;
+        let needs_ambient_slot = kind != VoiceKind::Ambient
+            && self.ambient_voice.is_none() && self.ambient_desired.is_some();
+        let limit = self.cfg.max_voices.saturating_sub(usize::from(needs_ambient_slot));
+        if limit == 0 {
+            return self.reject_voice(kind);
+        }
+
+        // Optional layers never evict a voice. Keep headroom for sounds
+        // arriving later in the frame (typically combat and UI).
+        let npc_limited = npc_voices >= npc_limit;
+        let can_replace_step_layer = kind == VoiceKind::NpcStep && npc_voices == npc_limit;
+        if (npc_limited && !can_replace_step_layer)
+            || (kind.is_step_layer() && self.active.len() >= limit.saturating_sub(SECONDARY_VOICE_HEADROOM))
+        {
+            return self.skip_budget_voice(kind);
+        }
+
+        if npc_limited || self.active.len() >= limit {
+            let victim = self.active.iter()
+                .filter(|(_, v)| v.kind != VoiceKind::Ambient)
+                .filter(|(_, v)| !npc_limited || v.kind == VoiceKind::NpcStepLayer)
+                .min_by_key(|(_, v)| (v.priority, v.seq))
+                .map(|(id, v)| (*id, v.priority, v.kind));
+            let Some((id, priority, victim_kind)) = victim else {
+                if npc_limited {
+                    return self.skip_budget_voice(kind);
                 }
-                _ => {
-                    self.stats.rejected += 1;
-                    return None;
-                }
+                return self.reject_voice(kind);
+            };
+            if kind != VoiceKind::Ambient && priority >= desc.priority {
+                return self.reject_voice(kind);
             }
+            if self.engine.stop_voice(id).is_err() {
+                self.stats.command_errors += 1;
+                return self.reject_voice(kind);
+            }
+            self.active.remove(&id);
+            self.stats.stolen += 1;
+            self.voice_stats[victim_kind as usize].stolen += 1;
         }
         let voice = self.voices.next();
         desc.voice = voice;
@@ -720,18 +815,21 @@ impl SoundDirector {
                 self.active.insert(
                     voice,
                     ActiveVoice {
+                        kind,
                         flyby: false,
                         priority: desc.priority,
                         seq: self.seq,
                     },
                 );
                 self.stats.voices_started += 1;
+                self.stats.voices_peak = self.stats.voices_peak.max(self.active.len());
+                self.voice_stats[kind as usize].started += 1;
                 Some(voice)
             }
             Err(err) => {
                 log::debug!("sound: play_voice failed: {err}");
-                self.stats.rejected += 1;
-                None
+                self.stats.command_errors += 1;
+                self.reject_voice(kind)
             }
         }
     }
@@ -746,11 +844,14 @@ impl SoundDirector {
                 AudioEvent::VoiceFinished { voice } => (voice, true),
                 AudioEvent::VoiceRejected { voice } => (voice, false),
             };
-            if self.active.remove(&voice).is_some() {
-                if finished {
-                    self.stats.finished += 1;
-                } else {
-                    self.stats.rejected += 1;
+            let active = self.active.remove(&voice);
+            if finished {
+                self.stats.finished += u64::from(active.is_some());
+            } else {
+                self.stats.backend_rejected += 1;
+                self.stats.rejected += 1;
+                if let Some(active) = active {
+                    self.voice_stats[active.kind as usize].backend_rejected += 1;
                 }
             }
             if self.ambient_voice == Some(voice) {
@@ -769,6 +870,14 @@ impl SoundDirector {
     pub fn stats(&self) -> SoundStats {
         let mut stats = self.stats;
         stats.voices_active = self.active.len();
+        stats.ambient_active = self.ambient_voice.is_some();
+        stats
+    }
+
+    /// Voice counts for one source and sound type.
+    pub fn voice_stats(&self, kind: VoiceKind) -> VoiceStats {
+        let mut stats = self.voice_stats[kind as usize];
+        stats.active = self.active.values().filter(|v| v.kind == kind).count();
         stats
     }
 
