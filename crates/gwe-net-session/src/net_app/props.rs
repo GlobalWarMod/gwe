@@ -41,6 +41,7 @@ pub(super) struct PropStream {
     grenade_stock: Option<[u32; 2]>,
     sent_health: BTreeMap<PeerId, u32>,
     health: Option<f32>,
+    health_changed: bool,
     reset_grabs: bool,
     client_may_hold: bool,
 }
@@ -73,6 +74,7 @@ impl PropStream {
         self.grenade_stock = None;
         self.sent_health.clear();
         self.health = None;
+        self.health_changed = false;
         self.reset_grabs = true;
         self.client_may_hold = false;
     }
@@ -232,7 +234,11 @@ impl NetSession {
     }
 
     pub fn take_player_health(&mut self) -> Option<f32> {
-        self.props.health.take()
+        std::mem::take(&mut self.props.health_changed).then_some(self.props.health).flatten()
+    }
+
+    pub(super) fn prop_player_dead(&self) -> bool {
+        self.props.health == Some(0.)
     }
 
     pub fn damage_prop_players(&mut self, mut damage_at: impl FnMut([f32; 3]) -> f32) {
@@ -504,6 +510,7 @@ impl NetSession {
                 if let Ok(bytes) = payload.try_into() {
                     let hp = f32::from_le_bytes(bytes);
                     if (0. ..=100.).contains(&hp) {
+                        self.props.health_changed |= self.props.health != Some(hp);
                         self.props.health = Some(hp);
                     }
                 }

@@ -2049,15 +2049,19 @@ impl NetSession {
                     players::sync_collision_poses(world, &config, &poses)?;
                 }
                 if connected {
+                    let dead = self.prop_player_dead();
                     if let Some(pred) = self.predictor.as_mut() {
                         if pred.try_sync(player, shared.as_deref_mut())? {
                             let steps = pred.step_frame(
                                 input,
                                 frame_dt,
-                                paused,
+                                paused || dead,
                                 player,
                                 shared.as_deref_mut(),
                             )?;
+                            if dead {
+                                return Ok(steps);
+                            }
                             let now_ms = self.started.elapsed().as_millis() as u64;
                             let packet = pred.input_packet(now_ms);
                             if let Some(packet) = packet {
