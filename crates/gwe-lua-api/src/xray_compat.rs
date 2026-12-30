@@ -316,6 +316,13 @@ end
 
 -- `db.actor` and the `db` facade live in `db_compat::DB_PRELUDE`.
 
+if rawget(_G, "GetARGB") == nil then
+  local function byte(x) return math.floor(x) % 256 end
+  function GetARGB(a, r, g, b)
+    return ((byte(a) * 256 + byte(r)) * 256 + byte(g)) * 256 + byte(b)
+  end
+end
+
 -- Callback registry (`axr_main` stub used by `_g.script`) ------------------
 local callbacks = {}
 local bind_callback = gwe._bind
@@ -495,6 +502,51 @@ function axr_main.make_callback(name, ...)
   return delivered
 end
 _G.axr_main = axr_main
+
+-- The original axr_main replaces the global table when explicitly loaded.
+-- Capture the existing dispatch functions to avoid recursion and keep listeners
+-- registered before that transition in the same VM-local registry.
+if rawget(_G, "event_bus") == nil then
+  local schemas, adapters = {}, {}
+  local bus = {
+    subscribe = axr_main.callback_set,
+    unsubscribe = axr_main.callback_unset,
+    has_subscribers = axr_main.callback_exists,
+    emit = axr_main.make_callback,
+  }
+  function bus.declare(name, schema)
+    if type(name) ~= "string" or name == "" or type(schema) ~= "string" then return false end
+    if schemas[name] ~= nil then return schemas[name] == schema end
+    schemas[name], declared[name] = schema, true
+    return true
+  end
+  function bus.schema(name) return schemas[name] end
+  function bus.list()
+    local rows = {}
+    for name, schema in pairs(schemas) do
+      rows[#rows + 1] = { name = name, schema = schema, builtin = false }
+    end
+    table.sort(rows, function(a, b) return a.name < b.name end)
+    return rows
+  end
+  local internal = rawget(_G, "_gw_internal") or {}
+  -- Declaring a Lua event does not imply a native producer in GWE.
+  function internal.event_bus_is_engine_source(_) return false end
+  function internal.event_bus_set_lua_adapter(name, fn)
+    if type(name) ~= "string" or type(fn) ~= "function" then return false end
+    adapters[name] = fn
+    return true
+  end
+  -- Only native-origin calls use the adapters. Lua emit already carries
+  -- binder objects and must preserve argument count, including trailing nils.
+  function internal.event_bus_dispatch_native(name, ...)
+    local adapt = adapters[name]
+    if adapt then return bus.emit(name, adapt(...)) end
+    return bus.emit(name, ...)
+  end
+  rawset(_G, "_gw_internal", internal)
+  rawset(_G, "event_bus", bus)
+end
 
 -- `clsid` engine enum table: GW scripts compare `obj:clsid() == clsid.script_stalker`.
 -- The engine does not provide one in GWE yet, so unknown names stay `nil`

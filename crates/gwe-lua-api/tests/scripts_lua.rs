@@ -43,13 +43,15 @@ fn eval_str(api: &LuaApi, source: &str) -> String {
 fn require_and_module_layouts_on_the_lua_api() {
     let root = temp_root("require");
     write_script(&root, "scripts/gw_ui/kit.script", "return { name = 'kit' }");
-    write_script(&root, "scripts/group/nested/main.lua", "return { name = 'nested' }");
+    write_script(&root, "scripts/group/nested/main.lua", "return { name = 'nested', ping = function() return 'pong' end }");
     write_script(&root, "scripts/gwe_mod/main.lua", "return { name = 'module' }");
     write_script(&root, "scripts/legacy.lua", "return { name = 'legacy' }");
     let api = LuaApi::open(&root, LuaApiConfig::new()).expect("open LuaApi");
 
     assert_eq!(eval_str(&api, "return require('scripts.gw_ui.kit').name"), "kit");
     assert_eq!(eval_str(&api, "return require('gw_ui.kit').name"), "kit");
+    api.require_script("group.nested").unwrap();
+    assert_eq!(eval_str(&api, "return require('group.nested').ping()"), "pong");
     assert_eq!(eval_str(&api, "return require('group.nested').name"), "nested");
     assert_eq!(eval_str(&api, "return require('gwe_mod').name"), "module");
     assert_eq!(eval_str(&api, "return require('legacy').name"), "legacy");
