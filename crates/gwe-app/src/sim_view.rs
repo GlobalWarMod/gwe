@@ -748,25 +748,45 @@ impl SimActor {
         self.sm.reset_signals(lib, sig);
     }
 
-    // A long cull resets locomotion, but a corpse must not stand up and
-    // die again. Recover the visual phase without replaying skipped events.
+    // A skipped publication can span the death. The simulation owns its
+    // start tick, so seek to that age without emitting skipped clip events.
     fn advance_published(&mut self, lib: &AnimLibrary, pair: &AgentSnapshotPair,
                          sig: &AnimSignals, dt: f32, death_tick: u64) {
         let resume_death = sig.dead && (!self.primed || self.motion_epoch != pair.epoch
-            || pair.curr.tick.saturating_sub(self.anim_tick) > MAX_CATCHUP_TICKS);
-        self.advance_sim_pair(lib, pair, sig, dt);
-        if resume_death {
-            let age = if death_tick == u64::MAX {
-                f32::MAX
+            || pair.curr.tick < self.anim_tick || pair.curr.tick.saturating_sub(self.anim_tick) > 1);
+        if !resume_death {
+            self.advance_sim_pair(lib, pair, sig, dt);
+            return;
+        }
+
+        self.reset_history(lib, sig);
+        let tick_dt = if dt.is_finite() && dt > 0. { dt } else { 1. / 60. };
+        let last = (lib.clip(AnimState::Death).duration - 1. / gwe_anim::SAMPLE_FPS).max(0.);
+        let age = |tick: u64| {
+            if death_tick == u64::MAX {
+                last
             } else {
-                pair.curr.tick.saturating_sub(death_tick) as f32 * finite_nonneg(dt)
-            };
-            // seek wraps at duration, so use the last representable sample.
-            let last = lib.clip(AnimState::Death).duration.next_down().max(0.);
-            self.sm.seek(lib, age.min(last));
-            self.curr_frame.pose = capture_pose(&self.sm, lib);
+                (tick.saturating_sub(death_tick) as f32 * tick_dt).min(last)
+            }
+        };
+        let consecutive = pair.prev.tick.checked_add(1) == Some(pair.curr.tick);
+        if consecutive && pair.prev.tick >= death_tick {
+            self.sm.seek(lib, age(pair.prev.tick));
+            self.prev_frame = frame_from_snapshot(&pair.prev, capture_pose(&self.sm, lib));
+        }
+        self.sm.seek(lib, age(pair.curr.tick));
+        self.curr_frame = frame_from_snapshot(&pair.curr, capture_pose(&self.sm, lib));
+        if !consecutive || pair.prev.tick < death_tick {
             self.prev_frame = self.curr_frame;
         }
+        self.primed = true;
+        self.anim_tick = pair.curr.tick;
+        self.last_path = finite_nonneg(pair.curr.path);
+        self.motion_epoch = pair.epoch;
+        self.actual_speed = finite_nonneg(pair.actual_speed);
+        self.intent_speed = finite_nonneg(pair.intent_speed);
+        self.last_position = capsule_center(&pair.curr);
+        self.yaw = self.curr_frame.yaw;
     }
 
     /// Advances the actor's animation from the simulation's completed-tick
@@ -2851,9 +2871,27 @@ mod tests {
         actor.advance_published(&lib, &t1_route_pair(603, 0.), &sig, T1_DT, 600);
         assert!((actor.curr_frame.pose.base.time - 3. * T1_DT).abs() < 0.001);
         actor.advance_published(&lib, &t1_route_pair(1200, 0.), &sig, T1_DT, 600);
-        let end = lib.clip(AnimState::Death).duration;
-        assert!(end > 0. && actor.curr_frame.pose.base.time > end - 0.001);
+        let end = lib.clip(AnimState::Death).duration - 1. / gwe_anim::SAMPLE_FPS;
+        assert!(end > 0. && (actor.curr_frame.pose.base.time - end).abs() < 0.001);
         assert_eq!(actor.curr_frame.pose.base.time, actor.prev_frame.pose.base.time);
+        assert!(actor.sm.events().is_empty());
+        actor.advance_published(&lib, &t1_route_pair(1201, 0.), &sig, T1_DT, 600);
+        assert!(actor.sm.events().is_empty());
+    }
+
+    #[test]
+    fn t1_death_during_short_cull_uses_its_start_tick() {
+        let lib = t1_library();
+        let skeleton = t1_skeleton();
+        let mut actor = t1_actor(&lib, &skeleton);
+        let mut sig = t1_signals(0.);
+        actor.advance_published(&lib, &t1_route_pair(100, 0.), &sig, T1_DT, u64::MAX);
+        sig.dead = true;
+        actor.advance_published(&lib, &t1_route_pair(107, 0.), &sig, T1_DT, 105);
+        assert_eq!(actor.sm.state(), AnimState::Death);
+        assert!((actor.prev_frame.pose.base.time - T1_DT).abs() < 0.001);
+        assert!((actor.curr_frame.pose.base.time - 2. * T1_DT).abs() < 0.001);
+        assert!(actor.sm.events().is_empty());
     }
 
     #[test]

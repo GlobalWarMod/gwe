@@ -99,12 +99,15 @@ struct Lock {
     normal: Vec3,
     lod_weight: f32,
 }
+impl Lock {
+    fn continues(self, key: Key, frame: u64, point: Vec3) -> bool {
+        self.key == key
+            && self.frame.checked_add(1) == Some(frame)
+            && self.point.distance_squared(point) < 0.18 * 0.18
+    }
+}
 fn anchor(old: Option<Lock>, key: Key, frame: u64, point: Vec3) -> Lock {
-    let keep = old.filter(|x| {
-        x.key == key
-            && x.frame.checked_add(1) == Some(frame)
-            && x.point.distance_squared(point) < 0.18 * 0.18
-    });
+    let keep = old.filter(|x| x.continues(key, frame, point));
     Lock {
         key,
         frame,
@@ -199,15 +202,29 @@ impl Batch {
                 .map(|tag| skeleton.bones().iter().position(|b| b.name.contains(tag)))
         });
         let mut nearest = Nearest::default();
+        let mut previous_rows = [None; LIMIT];
+        let mut previous_len = 0;
         for (i, &id) in ids.iter().enumerate() {
             let feet_position = models[i].w_axis.truncate();
             let distance_squared = eye.distance_squared(feet_position);
-            if !(distance_squared < MAX_DISTANCE * MAX_DISTANCE) || !is_visible(feet_position) {
-                continue;
-            }
+            let eligible =
+                distance_squared < MAX_DISTANCE * MAX_DISTANCE && is_visible(feet_position);
             let Some(actor) = world.agent(id) else {
                 continue;
             };
+            let previous_weight = previous
+                .iter()
+                .flatten()
+                .filter(|lock| {
+                    lock.key.identity == actor.identity
+                        && lock.key.epoch == actor.pair.epoch
+                        && lock.frame.checked_add(1) == Some(frame)
+                })
+                .map(|lock| lock.lod_weight)
+                .fold(0., f32::max);
+            if !eligible && previous_weight == 0. {
+                continue;
+            }
             let view = &poses[i];
             if !actor.grounded
                 || !actor.alive
@@ -251,34 +268,64 @@ impl Batch {
             if intervals.iter().all(Option::is_none) {
                 continue;
             }
-            let previous_weight = previous
-                .iter()
-                .flatten()
-                .find(|lock| {
-                    lock.key.identity == actor.identity
-                        && lock.key.epoch == actor.pair.epoch
-                        && lock.frame.checked_add(1) == Some(frame)
-                })
-                .map_or(0., |lock| lock.lod_weight);
-            nearest.insert(Candidate {
+            let row = Candidate {
                 slot: i,
                 id,
                 distance: distance_squared.sqrt(),
                 previous_weight,
                 intervals,
-            });
+            };
+            if previous_weight > 0. {
+                previous_rows[previous_len] = Some(row);
+                previous_len += 1;
+            }
+            if eligible {
+                nearest.insert(row);
+            }
         }
 
-        let mut used = 0;
-        let mut corrected = 0;
-        let blend = 1. - (-35. * dt.clamp(0., 0.1)).exp();
-        for candidate in nearest.rows[..nearest.len]
+        let mut ranked = [None; LIMIT];
+        let mut reserved = 0;
+        let mut ranked_len = 0;
+        for row in nearest.rows[..nearest.len]
             .iter()
             .copied()
             .chain(nearest.spare_single)
         {
+            let count = row.intervals.iter().flatten().count();
+            if reserved + count <= LIMIT {
+                ranked[ranked_len] = Some(row);
+                ranked_len += 1;
+                reserved += count;
+            }
+        }
+
+        // Retiring feet keep their correction slots until their last contact
+        // has faded out. They use no rays. Retained actors keep priority over
+        // newcomers while the shared correction slots are being released.
+        let retiring = previous_rows
+            .into_iter()
+            .flatten()
+            .filter(|row| !ranked.iter().flatten().any(|entry| entry.id == row.id));
+        let continuing = ranked
+            .into_iter()
+            .flatten()
+            .filter(|row| row.previous_weight > 0.);
+        let entering = ranked
+            .into_iter()
+            .flatten()
+            .filter(|row| row.previous_weight == 0.);
+        let mut used = 0;
+        let mut probes = 0;
+        let mut corrected = 0;
+        let blend = 1. - (-35. * dt.clamp(0., 0.1)).exp();
+        let fade_step = dt.max(0.) / SLOT_FADE_SECONDS;
+        for (candidate, active) in retiring
+            .map(|row| (row, false))
+            .chain(continuing.chain(entering).map(|row| (row, true)))
+        {
             // Reserve both probes together when both feet are in stance.
-            if used + candidate.intervals.iter().flatten().count() > LIMIT {
+            if active && used + candidate.intervals.iter().flatten().count() > LIMIT {
                 continue;
             }
             let i = candidate.slot;
@@ -287,7 +334,14 @@ impl Batch {
             let view = &poses[i];
             let clip = layer_clip(lib, &view.base);
             let time = view.base.time;
-            let lod_weight = (candidate.previous_weight + dt.max(0.) / SLOT_FADE_SECONDS).min(1.);
+            let lod_weight = if active {
+                (candidate.previous_weight + fade_step).min(1.)
+            } else {
+                (candidate.previous_weight - fade_step).max(0.)
+            };
+            if lod_weight == 0. {
+                continue;
+            }
             let mut legs = [None; 2];
             let mut pelvis_y = 0.;
             let mut total = 0.;
@@ -312,32 +366,35 @@ impl Batch {
                     .w_axis
                     .truncate();
                 let point = model.transform_point3(local);
-                let mut lock = anchor(
-                    previous.iter().flatten().find(|x| x.key == key).copied(),
-                    key,
-                    frame,
-                    point,
-                );
-
-                let floor = model.w_axis.y;
-                let probe = Probe {
-                    key,
-                    origin: Vec3::new(lock.point.x, floor, lock.point.z),
+                let old = previous.iter().flatten().find(|x| x.key == key).copied();
+                let mut lock = if active {
+                    let mut lock = anchor(old, key, frame, point);
+                    let probe = Probe {
+                        key,
+                        origin: Vec3::new(lock.point.x, model.w_axis.y, lock.point.z),
+                    };
+                    self.pending.0[probes] = Some(probe);
+                    probes += 1;
+                    let contact = match ground {
+                        Some(scene) => probe.cast(scene),
+                        None => self.contacts.lookup(probe),
+                    };
+                    let (rise, normal) = contact.unwrap_or((0., Vec3::Y));
+                    lock.height += (rise - lock.height) * blend;
+                    lock.normal = lock.normal.lerp(normal, blend).normalize();
+                    lock
+                } else {
+                    let Some(old) = old.filter(|x| x.continues(key, frame, point)) else {
+                        continue;
+                    };
+                    Lock { frame, ..old }
                 };
-                self.pending.0[used] = Some(probe);
-                let contact = match ground {
-                    Some(scene) => probe.cast(scene),
-                    None => self.contacts.lookup(probe),
-                };
-                let (rise, normal) = contact.unwrap_or((0., Vec3::Y));
-                lock.height += (rise - lock.height) * blend;
-                lock.normal = lock.normal.lerp(normal, blend).normalize();
                 lock.lod_weight = lod_weight;
                 self.locks[used] = Some(lock);
                 used += 1;
                 let delta = Vec3::Y * lock.height + (lock.point - point) * Vec3::new(1., 0., 1.);
                 let weight = ((end - time).min(time - start) * 20.).clamp(0., 1.)
-                    * ((MAX_DISTANCE - candidate.distance) / 4.).min(1.)
+                    * ((MAX_DISTANCE - candidate.distance) / 4.).clamp(0., 1.)
                     * lod_weight;
                 pelvis_y += lock.height * weight;
                 total += weight;
@@ -710,4 +767,49 @@ fn real_stance_reduces_horizontal_slip() {
             reverse[i] < LIMIT / 2
         );
     }
+
+    // A genuinely closer NPC displaces the fourth pair at full ray budget.
+    // The displaced actor remains rendered while its correction fades.
+    let retiring = 3;
+    let entering = LIMIT - 1;
+    let mut models = [Mat4::IDENTITY; LIMIT];
+    models[entering] = Mat4::from_translation(Vec3::X);
+    let mut last_lift =
+        ankle(group.skin(reverse[retiring], &idle[retiring])).y - ankle(&idle[retiring]).y;
+    assert!(last_lift > 0.1);
+    for frame in 1001..=1014 {
+        group.apply(
+            Some(crowd),
+            Some(&scene),
+            frame,
+            1. / 60.,
+            Vec3::X * 4.,
+            |_| true,
+            &forward,
+            &models,
+            &[view; LIMIT],
+            &idle,
+            sk,
+            lib,
+            mask,
+        );
+        let lift = ankle(group.skin(retiring, &idle[retiring])).y - ankle(&idle[retiring]).y;
+        assert!(lift <= last_lift + 0.001);
+        assert!(last_lift - lift < 0.06, "stance snapped at frame {frame}");
+        last_lift = lift;
+        let probes = group.pending.0.iter().flatten();
+        assert!(probes.clone().count() <= LIMIT);
+        assert!(probes
+            .clone()
+            .all(|probe| probe.key.identity.0 != retiring as u32));
+        if frame <= 1004 {
+            assert!(lift > 0.);
+            assert!(probes
+                .clone()
+                .all(|probe| probe.key.identity.0 != entering as u32));
+        }
+    }
+    assert!(last_lift.abs() < 0.001);
+    assert_eq!(group.pending.0.iter().flatten().count(), LIMIT);
+    assert!(ankle(group.skin(entering, &idle[entering])).y - ankle(&idle[entering]).y > 0.08);
 }
