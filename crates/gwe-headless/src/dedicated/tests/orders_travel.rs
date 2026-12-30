@@ -105,12 +105,20 @@ fn order_rotation(interrupt: bool) {
         if interrupt {
             // One client voted yes, the owner disappears before voting.
             bob.travel_ready(destination_map.clone()).unwrap();
-            alice.shutdown();
-            assert!(pump_until(&mut server, &mut [&mut bob], |h, c| h
-                .joined_count()
-                == 1
-                && h.travel_target().is_none()
-                && c[0].travel_target().is_none()));
+            // Leave Alice's UDP socket open without polling or sending Goodbye.
+            // A graceful shutdown would bypass the lost-peer timeout path.
+            let started = std::time::Instant::now();
+            while server.session().joined_count() != 1
+                || server.session().travel_target().is_some()
+                || bob.travel_target().is_some()
+            {
+                assert!(started.elapsed() < Duration::from_secs(60), "lost peer blocked travel");
+                server.tick_once();
+                pump_client(&mut bob);
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            eprintln!("lost peer rollback {:?}", started.elapsed());
+            drop(alice);
             assert_eq!(server.level(), source);
             assert!(bob.is_connected());
             assert!(bob.request_order(12));
