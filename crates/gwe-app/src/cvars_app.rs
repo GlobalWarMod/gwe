@@ -452,6 +452,12 @@ pub fn register_weather_cvars(registry: &mut CVars) {
         "Wind gust period in seconds",
     );
     def(
+        "r_cloud_weather_blend",
+        "1",
+        CVarKind::Bool,
+        "Fade automatic cloud decks and their shadows with dynamic weather",
+    );
+    def(
         "r_weather_dynamic",
         "0",
         CVarKind::Bool,
