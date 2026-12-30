@@ -3817,7 +3817,7 @@ impl WorldSim {
         budget: usize,
         contact: &mut (dyn FnMut(Vec3, f32, f32) -> bool + Send),
     ) -> TickCounters {
-        self.tick_with_ice(Some((budget, contact)))
+        self.tick_with_ice(Some((budget, contact, None)))
     }
 
     fn tick_with_ice(&mut self, ice: Option<npc_ice::IceTick<'_>>) -> TickCounters {
@@ -3969,7 +3969,7 @@ impl WorldSim {
         }
         // A single owner-to-pool round trip for dense navigation crowds.
         // Outer handoffs remain in tick residual, outside the three phase clocks.
-        self.prepare_npc_ice(ice.as_ref().map_or(0, |(budget, _)| *budget));
+        self.prepare_npc_ice(ice.as_ref().map_or(0, |(budget, _, _)| *budget));
         let (mut outcomes, moves_ns, move_batch_ns) =
             if fuse {
                 let _batch = gwe_profiler::zone!("sim/motion_batch");
@@ -3981,8 +3981,9 @@ impl WorldSim {
             } else {
                 self.move_and_resolve(fuse, &mut counters, dt)
             };
-        if let Some((_, contact)) = ice {
+        if let Some((_, contact, swim)) = ice {
             self.resolve_npc_ice(&mut outcomes, contact);
+            self.resolve_swimmers(&mut outcomes, swim);
         }
         let (world_step_ns, overlap) = self.step_physics(&outcomes, &mut counters);
 

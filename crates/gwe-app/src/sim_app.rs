@@ -248,13 +248,25 @@ impl SimRuntime {
         let t = Instant::now();
         let lake = player
             .and_then(|pl| pl.climate_tracks())
-            .filter(|t| self.sim.physics.local_ice_ready() && t.ice_active())
+            .filter(|_| self.sim.physics.local_ice_ready())
             .map(|t| (t, t.water_motion()))
-            .filter(|(_, motion)| motion.npc_kg > 0. && motion.npc_budget > 0);
+            .filter(|(t, motion)| motion.npc_budget > 0
+                && (motion.npc_swim.is_some() || motion.npc_kg > 0. && t.ice_active()));
         if let Some((tracks, motion)) = lake {
-            self.sim.tick_with_npc_ice(motion.npc_budget, &mut |feet, speed, dt| {
-                tracks.ice_contact_mass(feet.to_array(), speed, dt, motion.npc_kg).is_some()
-            });
+            let mut contact = |feet: gwe_physics::Vec3, speed, dt| {
+                if motion.npc_kg > 0. && tracks.ice_active() {
+                    tracks.ice_contact_mass(feet.to_array(), speed, dt, motion.npc_kg).is_some()
+                } else {
+                    tracks.ice_closed(feet.x, feet.z)
+                }
+            };
+            if let Some(settings) = motion.npc_swim {
+                self.sim.tick_with_npc_water(motion.npc_budget, settings, &mut contact, &|x, z| {
+                    tracks.water_height_at(x, z).map(|height| (height, tracks.ice_closed(x, z)))
+                });
+            } else {
+                self.sim.tick_with_npc_ice(motion.npc_budget, &mut contact);
+            }
         } else {
             self.sim.tick();
         }
