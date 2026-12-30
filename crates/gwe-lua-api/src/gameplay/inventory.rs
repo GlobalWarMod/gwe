@@ -153,6 +153,11 @@ impl SharedInventory {
         self.lock().count(section)
     }
 
+    /// Reads the current inventory without changing its revision.
+    pub fn with_read<R>(&self, f: impl FnOnce(&Inventory) -> R) -> R {
+        f(&self.lock())
+    }
+
     /// Runs `f` with exclusive access to the live inventory (used by the
     /// transactional `gwe.trade.*` / `gwe.actor.*` wrappers that need
     /// `&mut Inventory` under one lock). The change counter is bumped after
