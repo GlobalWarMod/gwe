@@ -1343,7 +1343,7 @@ impl ServerAuthority {
         let item = self.items.item(key).cloned().ok_or_else(|| {
             IntentRejection::new(
                 IntentRejectCode::UnknownTarget,
-                format!("unknown item object {}", intent.target),
+                format!("unknown item object {key}"),
             )
         })?;
         if item.taken {
