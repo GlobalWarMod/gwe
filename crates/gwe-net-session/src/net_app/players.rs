@@ -755,7 +755,7 @@ impl ServerPlayers {
         shooter: PlayerState,
         yaw: f32,
         pitch: f32,
-        sim: &gwe_sim::sim::WorldSim,
+        sim_world: &dyn PhysicsWorld,
         range: f32,
     ) -> Option<(super::shot_audio::ConfirmedShot, Option<PeerId>)> {
         let own = self.peers.get(&shooter.peer)?.system.character;
@@ -768,7 +768,7 @@ impl ServerPlayers {
         }
         let p = |v: Vec3| gwe_physics::Vec3::new(v.x, v.y, v.z);
         let player_hit = self.world.cast_ray_excluding(p(origin), p(direction), range, None, Some(own));
-        let sim_hit = sim.physics.cast_ray(p(origin), p(direction), range);
+        let sim_hit = sim_world.cast_ray(p(origin), p(direction), range);
         let player_first = player_hit.hit && (!sim_hit.hit || player_hit.distance < sim_hit.distance);
         let distance = if player_first {
             player_hit.distance

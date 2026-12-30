@@ -3397,6 +3397,27 @@ impl NetSession {
         Ok(())
     }
 
+    pub fn send_weapon_actions(&mut self, fire: bool, reload: bool, yaw: f32, pitch: f32) {
+        if self.role != NetRole::Client || !self.is_connected()
+            || self.awaiting_intent_boundary() || self.travel_target().is_some()
+        {
+            return;
+        }
+        let tick = self.replicated_tick();
+        if fire {
+            let seq = players::seq_next(self.wave22c.sent_intent_seq.unwrap_or(0));
+            if let Err(error) = self.send_intent(Intent::fire(seq, tick, 0, yaw, pitch)) {
+                log::debug!("net: fire intent: {error}");
+            }
+        }
+        if reload {
+            let seq = players::seq_next(self.wave22c.sent_intent_seq.unwrap_or(0));
+            if let Err(error) = self.send_intent(Intent::reload(seq, tick)) {
+                log::debug!("net: reload intent: {error}");
+            }
+        }
+    }
+
     /// Host: applies every queued client intent against the authoritative world at
     /// `session_ms()`, broadcasts the resulting gameplay events and returns the static visual
     /// ids of items picked up (for the host culler). No-op on a client / closed session.

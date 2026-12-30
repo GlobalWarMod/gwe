@@ -1205,7 +1205,7 @@ impl ServerAuthority {
             }
         } else if let Some((confirmed, victim)) =
             players.zip(sim.as_deref()).and_then(|(players, sim)| {
-                players.trace_aimed_shot(shooter, intent.yaw, intent.pitch, sim, MAX_FIRE_RANGE)
+                players.trace_aimed_shot(shooter, intent.yaw, intent.pitch, &sim.physics, MAX_FIRE_RANGE)
             })
         {
             shot = Some(confirmed);
