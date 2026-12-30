@@ -462,6 +462,8 @@ pub(crate) struct CombatCtx {
     listener_blocks: Vec<ListenerBlock>,
     // Empty outside the ordered fire pass and for dense listener sets.
     listener_slots: Vec<u64>,
+    // Per-block tactical candidates, refreshed after each volley.
+    tactical_slots: Vec<Vec<usize>>,
     // Hearing also requires a free LOS candidate. Keep this subset
     // through the volley so only the first eligible shot wins.
     hearing_slots: Vec<u64>,
@@ -706,6 +708,7 @@ impl CombatCtx {
             pos: vec![Vec3::ZERO; n],
             listener_blocks: Vec::new(),
             listener_slots: Vec::new(),
+            tactical_slots: Vec::new(),
             hearing_slots: Vec::new(),
             dense_hearing: false,
             scan_alive: vec![0u8; n],
@@ -4058,6 +4061,37 @@ mod tests {
             place_agent(&mut sim, 2, 0.0, y, 0.0);
         }
         sim
+    }
+
+    #[test]
+    fn tactical_index_preserves_support_priority_and_drops_expired_slots() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(CROWD_MIN + 3, false);
+        let y = sim.nav_y_offset;
+        let mut counts = TickCounters::default();
+        for slot in [0, CROWD_CHUNK, CROWD_MIN + 2] {
+            place_agent(&mut sim, slot, 0., y, 0.);
+            sim.agents[slot].squad = Some(0);
+            sim.agents[slot].combat.target = Some(1);
+            if slot != 0 {
+                sim.combat_apply_position_fire(slot, 1, 9);
+            }
+        }
+        sim.tick = 10;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        pool.install(|| sim.combat_tactics(10, &mut counts));
+        assert_eq!(sim.agents[0].combat.maneuver.unwrap().support, Some(CROWD_CHUNK as u32));
+        assert_eq!(sim.combat.tactical_slots.iter().flatten().copied().collect::<Vec<_>>(),
+            [CROWD_CHUNK, CROWD_MIN + 2]);
+
+        sim.agents[CROWD_CHUNK].combat.supporting_until = 11;
+        sim.agents[CROWD_MIN + 2].combat.supporting_until = 11;
+        sim.tick = 11;
+        pool.install(|| sim.combat_tactics(11, &mut counts));
+        assert!(sim.agents[0].combat.maneuver.is_none());
+        assert_eq!(sim.combat.tactical_slots.iter().flatten().copied().collect::<Vec<_>>(), [0]);
     }
 
     #[test]
