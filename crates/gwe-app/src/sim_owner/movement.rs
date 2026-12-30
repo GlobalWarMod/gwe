@@ -278,11 +278,19 @@ fn run(
         pending = pending.or(input.jump_mark);
         let before = p.controller.player.position;
         p.character = *local;
-        let count = p.apply_frame_observed(&input.movement, raw, false, Some(physics), |player| {
-            if let Some(environment) = &environment {
-                environment.step(player);
-            }
-        })?;
+        let count = p.apply_frame_filtered(
+            &input.movement, raw, false, Some(physics),
+            |player, input| {
+                if let Some(environment) = &environment {
+                    environment.filter_input(player, input);
+                }
+            },
+            |player| {
+                if let Some(environment) = &environment {
+                    environment.step(player);
+                }
+            },
+        )?;
         p.character = initial.id;
         if count == 0 {
             continue;

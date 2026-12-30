@@ -2768,10 +2768,21 @@ impl PlayerSystem {
     /// The world alone advances shared physics.
     pub fn step_world_input(
         &mut self,
-        mut input: PlayerInput,
+        input: PlayerInput,
         physics: &mut RapierPhysicsWorld,
     ) -> Result<(), String> {
+        self.step_world_input_filtered(input, physics, |_, _| {})
+    }
+
+    /// Filters local intent after consuming the latched jump edge.
+    pub fn step_world_input_filtered(
+        &mut self,
+        mut input: PlayerInput,
+        physics: &mut RapierPhysicsWorld,
+        filter: impl FnOnce(&mut Self, &mut PlayerInput),
+    ) -> Result<(), String> {
         input.jump |= std::mem::take(&mut self.pending_jump);
+        filter(self, &mut input);
         self.apply_once(&input, crate::player_clock::FIXED_DT, Some(physics), true)?;
         Ok(())
     }
@@ -2806,7 +2817,20 @@ impl PlayerSystem {
         input: &PlayerInput,
         frame_dt: f32,
         paused: bool,
+        shared: Option<&mut RapierPhysicsWorld>,
+        committed: impl FnMut(&Self),
+    ) -> Result<usize, String> {
+        self.apply_frame_filtered(input, frame_dt, paused, shared, |_, _| {}, committed)
+    }
+
+    /// Filters each sampled input immediately before its fixed movement step.
+    pub fn apply_frame_filtered(
+        &mut self,
+        input: &PlayerInput,
+        frame_dt: f32,
+        paused: bool,
         mut shared: Option<&mut RapierPhysicsWorld>,
+        mut filter: impl FnMut(&mut Self, &mut PlayerInput),
         mut committed: impl FnMut(&Self),
     ) -> Result<usize, String> {
         if paused {
@@ -2829,7 +2853,8 @@ impl PlayerSystem {
             if i == 0 {
                 self.pending_jump = false;
             }
-            let step_input = self.sampled_input(self.standalone_tick, step_input);
+            let mut step_input = self.sampled_input(self.standalone_tick, step_input);
+            filter(self, &mut step_input);
             self.apply_once(
                 &step_input,
                 crate::player_clock::FIXED_DT,
