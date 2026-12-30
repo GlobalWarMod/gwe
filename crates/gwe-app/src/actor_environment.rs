@@ -221,10 +221,10 @@ pub(crate) struct ActorEnvironment {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct LoadCache(Arc<std::sync::Mutex<Option<(u64, f64)>>>);
+pub(super) struct LoadCache(Arc<std::sync::Mutex<Option<(u64, [f64; 6])>>>);
 
 impl LoadCache {
-    fn get(&self, revision: u64, read: impl FnOnce() -> f64) -> f64 {
+    fn get(&self, revision: u64, read: impl FnOnce() -> [f64; 6]) -> [f64; 6] {
         // Do not hold the cache lock while accessing the inventory.
         if let Some((key, value)) = *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
             if key == revision {
@@ -235,6 +235,24 @@ impl LoadCache {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((revision, value));
         value
     }
+}
+
+fn carried_effects(inventory: &gwe_items::Inventory, registry: &gwe_items::ItemRegistry) -> [f64; 6] {
+    let mut values = [0.0; 6];
+    values[0] = f64::from(inventory.total_weight(registry) / gwe_items::BASE_MAX_WEIGHT);
+    if let Some(configs) = registry.configs() {
+        let keys = [
+            "health_restore_speed", "power_restore_speed", "radiation_restore_speed",
+            "bleeding_restore_speed", "satiety_restore_speed",
+        ];
+        for item in inventory.instances().filter(|item| item.slot.is_some_and(gwe_items::is_belt_slot)) {
+            let condition = f64::from(item.condition) / 10_000.0;
+            for (sum, key) in values[1..].iter_mut().zip(keys) {
+                *sum += f64::from(number(configs, &item.section, key).unwrap_or(0.0)) * condition;
+            }
+        }
+    }
+    values
 }
 
 impl ActorEnvironment {
@@ -260,21 +278,23 @@ impl ActorEnvironment {
         let position = player.controller.player.position;
         let eye = player.controller.eye();
         let effort = player.controller.last_effort();
-        let weight = if effort.jumped || matches!(
-            effort.ground, Some(GroundEffort::Walk | GroundEffort::Run | GroundEffort::Sprint)
-        ) {
-            let inventory = self.actor.inventory();
-            self.load_cache.get(inventory.revision(), || {
-                f64::from(inventory.weight(self.items.registry()) / gwe_items::BASE_MAX_WEIGHT)
-            })
-        } else {
-            0.0
-        };
+        let inventory = self.actor.inventory();
+        let registry = self.items.registry();
+        let [weight, health, power, radiation, bleeding, satiety] =
+            self.load_cache.get(inventory.revision(), || inventory.with_read(|inventory| {
+                carried_effects(inventory, registry)
+            }));
         let midpoint = Vec3::from_array(position.lerp(eye, 0.5).to_array());
         let exposure = self.fields.exposure_per_second(midpoint);
         let tick = f64::from(FIXED_HZ);
         self.actor.step_condition_with_exposure(
-            [-exposure.physical / tick, self.stamina.delta(effort, weight), exposure.radiation / tick, 0.0, 0.0],
+            [
+                (health - exposure.physical) / tick,
+                self.stamina.delta(effort, weight) + power / tick,
+                (exposure.radiation + radiation) / tick,
+                -bleeding / tick,
+                satiety / tick,
+            ],
             self.rates,
             -exposure.psychic / tick,
         );
@@ -366,11 +386,30 @@ mod tests {
     use gwe_physics_rapier::RapierPhysicsWorld;
 
     #[test]
+    fn real_belt_radiation_only_counts_worn_items() {
+        let root = std::path::Path::new(r"D:\Games\GlobalWarRust");
+        if !root.join("gamedata/configs").is_dir() { return; }
+        let registry = gwe_items::ItemRegistry::load(root);
+        let db = gwe_items::EquipmentDb::load(root);
+        let mut inv = gwe_items::Inventory::new();
+        let mut equipment = gwe_items::EquipmentState::new();
+        inv.add("af_night_star", 1);
+        inv.add("af_cristall", 1);
+        assert_eq!(carried_effects(&inv, &registry)[3], 0.);
+        equipment.restore_slot(&mut inv, &db, "af_night_star", 11).unwrap();
+        assert!((carried_effects(&inv, &registry)[3] - 0.002).abs() < 1e-8);
+        equipment.restore_slot(&mut inv, &db, "af_cristall", 15).unwrap();
+        assert!((carried_effects(&inv, &registry)[3] + 0.00025).abs() < 1e-8);
+        equipment.unequip_slot(&mut inv, 11).unwrap();
+        assert!((carried_effects(&inv, &registry)[3] + 0.00225).abs() < 1e-8);
+    }
+
+    #[test]
     fn movement_weight_is_shared_until_inventory_changes() {
         let c = LoadCache::default();
-        assert_eq!(c.get(0, || 0.25), 0.25);
-        assert_eq!(c.clone().get(0, || panic!("duplicate scan")), 0.25);
-        assert_eq!(c.get(1, || 0.75), 0.75);
+        assert_eq!(c.get(0, || [0.25; 6]), [0.25; 6]);
+        assert_eq!(c.clone().get(0, || panic!("duplicate scan")), [0.25; 6]);
+        assert_eq!(c.get(1, || [0.75; 6]), [0.75; 6]);
     }
 
     #[test]

@@ -251,6 +251,7 @@ pub fn state_from_player_opt(
 struct ServerPeer {
     system: PlayerSystem,
     collision_active: bool,
+    dead: bool,
     queue: VecDeque<InputCommand>,
     /// Server tick each queued command was accepted at (plan 66 I2 command age).
     queue_ticks: VecDeque<u64>,
@@ -453,6 +454,7 @@ impl ServerPlayers {
             ServerPeer {
                 system,
                 collision_active: true,
+                dead: false,
                 queue: VecDeque::new(),
                 queue_ticks: VecDeque::new(),
                 last_accepted_seq: None,
@@ -546,7 +548,7 @@ impl ServerPlayers {
         let Some(peer_state) = self.peers.get_mut(&peer) else {
             return 0;
         };
-        if peer_state.last_state.flags & PLAYER_FLAG_ALIVE == 0 {
+        if peer_state.dead {
             return 0;
         }
         let accepted_tick = self.tick;
@@ -598,7 +600,8 @@ impl ServerPlayers {
 
     pub(super) fn set_peer_dead(&mut self, peer: PeerId) {
         if let Some(entry) = self.peers.get_mut(&peer) {
-            if entry.last_state.flags & PLAYER_FLAG_ALIVE != 0 {
+            if !entry.dead {
+                entry.dead = true;
                 entry.last_state.flags &= !PLAYER_FLAG_ALIVE;
                 let _ = clear_control(entry);
                 self.world.publish_character_collision(entry.system.character, false);
@@ -609,7 +612,7 @@ impl ServerPlayers {
 
     pub(super) fn set_peer_collision(&mut self, peer: PeerId, active: bool) {
         if let Some(entry) = self.peers.get_mut(&peer) {
-            let active = active && entry.last_state.flags & PLAYER_FLAG_ALIVE != 0;
+            let active = active && !entry.dead;
             entry.collision_active = active;
             self.world.publish_character_collision(entry.system.character, active);
         }
@@ -645,7 +648,7 @@ impl ServerPlayers {
         let prepare = gwe_profiler::zone!("net/players/prepare");
         requests.clear();
         for (&peer, state) in peers.iter_mut() {
-            if state.last_state.flags & PLAYER_FLAG_ALIVE == 0 {
+            if state.dead {
                 continue;
             }
             let Some((input, seq)) = next_peer_input(state, self.tick, config, stats) else {
@@ -745,6 +748,48 @@ impl ServerPlayers {
             return self.host_state;
         }
         self.peers.get(&peer).map(|peer_state| peer_state.last_state)
+    }
+
+    pub(super) fn trace_aimed_shot(
+        &self,
+        shooter: PlayerState,
+        yaw: f32,
+        pitch: f32,
+        sim_world: &dyn PhysicsWorld,
+        range: f32,
+    ) -> Option<(super::shot_audio::ConfirmedShot, Option<PeerId>)> {
+        let own = self.peers.get(&shooter.peer)?.system.character;
+        let origin = Vec3::from_array(shooter.position) + Vec3::Y * self.config.eye_height;
+        let direction = crate::player::look_dir(shooter.yaw, shooter.pitch);
+        let requested = crate::player::look_dir(yaw, pitch);
+        const MIN_AIM_DOT: f32 = 0.985;
+        if direction.dot(requested) < MIN_AIM_DOT {
+            return None;
+        }
+        let p = |v: Vec3| gwe_physics::Vec3::new(v.x, v.y, v.z);
+        let player_hit = self.world.cast_ray_excluding(p(origin), p(direction), range, None, Some(own));
+        let sim_hit = sim_world.cast_ray(p(origin), p(direction), range);
+        let player_first = player_hit.hit && (!sim_hit.hit || player_hit.distance < sim_hit.distance);
+        let distance = if player_first {
+            player_hit.distance
+        } else if sim_hit.hit {
+            sim_hit.distance
+        } else {
+            range
+        };
+        let victim = if player_first {
+            player_hit.character.and_then(|id| self.peers.iter()
+                .find(|(_, peer)| peer.collision_active && !peer.dead && peer.system.character == id)
+                .map(|(&peer, _)| peer))
+        } else {
+            None
+        };
+        Some((super::shot_audio::ConfirmedShot {
+            source: shooter.peer,
+            contact: victim,
+            from: origin.to_array(),
+            to: (origin + direction * distance).to_array(),
+        }, victim))
     }
 
     pub(super) fn prop_aim(&self, peer: PeerId) -> Option<([f32; 3], [f32; 3])> {
@@ -880,6 +925,7 @@ impl ServerPlayers {
             let mut entry = ServerPeer {
                 system,
                 collision_active: false,
+                dead: false,
                 queue: VecDeque::new(),
                 queue_ticks: VecDeque::new(),
                 last_accepted_seq: saved_peer.last_accepted_seq,

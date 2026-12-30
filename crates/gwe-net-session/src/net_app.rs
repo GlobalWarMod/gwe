@@ -63,6 +63,8 @@ pub mod discovery;
 pub mod intents;
 pub mod players;
 mod props;
+mod shot_audio;
+pub use shot_audio::ShotFlyby;
 pub use props::MAX_PROP_SNAPSHOT_BYTES;
 mod travel;
 pub mod reconnect;
@@ -1083,6 +1085,7 @@ struct PendingClient {
 pub struct NetSession {
     travel: travel::Travel,
     props: props::PropStream,
+    shot_audio: shot_audio::ShotAudio,
     role: NetRole,
     name: String,
     identity: LevelIdentity,
@@ -1239,6 +1242,7 @@ impl NetSession {
                 let mut session = Self {
                     travel: travel::Travel::default(),
                     props: props::PropStream::default(),
+                    shot_audio: shot_audio::ShotAudio::default(),
                     role: NetRole::Host,
                     name: name.clone(),
                     identity: cfg.identity,
@@ -1309,6 +1313,7 @@ impl NetSession {
                 let mut session = Self {
                     travel: travel::Travel::default(),
                     props: props::PropStream::default(),
+                    shot_audio: shot_audio::ShotAudio::default(),
                     role: NetRole::Client,
                     name: name.clone(),
                     identity: cfg.identity,
@@ -2049,15 +2054,19 @@ impl NetSession {
                     players::sync_collision_poses(world, &config, &poses)?;
                 }
                 if connected {
+                    let dead = self.prop_player_dead();
                     if let Some(pred) = self.predictor.as_mut() {
                         if pred.try_sync(player, shared.as_deref_mut())? {
                             let steps = pred.step_frame(
                                 input,
                                 frame_dt,
-                                paused,
+                                paused || dead,
                                 player,
                                 shared.as_deref_mut(),
                             )?;
+                            if dead {
+                                return Ok(steps);
+                            }
                             let now_ms = self.started.elapsed().as_millis() as u64;
                             let packet = pred.input_packet(now_ms);
                             if let Some(packet) = packet {
@@ -2105,6 +2114,7 @@ impl NetSession {
     /// Client: resets the predictor / remote players when the host link drops.
     fn reset_client_players(&mut self) {
         self.props = props::PropStream::default();
+        self.shot_audio.reset();
         if self.predictor.is_some() {
             self.predictor = Some(players::ClientPredictor::new());
         }
@@ -2228,6 +2238,9 @@ impl NetSession {
             }
         }
         self.travel_poll();
+        if self.role == NetRole::Host && self.travel_target().is_none() {
+            self.sync_player_health();
+        }
         self.expire_pings(now);
         self.host_flush_game_events();
         self.run_intent_script();
@@ -2297,6 +2310,7 @@ impl NetSession {
             NetEvent::Disconnected { peer, reason } => {
                 self.travel.epochs.remove(&peer);
                 self.props.forget_peer(peer);
+                self.shot_audio.forget_peer(peer);
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
                     // Wave 23C: hold the player/authority state for a reconnect within grace.
@@ -2480,6 +2494,7 @@ impl NetSession {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
                     self.props.forget_peer(peer);
+                    self.shot_audio.forget_peer(peer);
                     if self.host_enter_grace(peer, &client.name, &disconnect.reason, now) {
                         self.host_rep.client_left(peer);
                         self.wave22c.pending_intents.retain(|(p, _)| *p != peer);
@@ -2663,6 +2678,7 @@ impl NetSession {
                     return;
                 }
                 self.props = props::PropStream::default();
+                self.shot_audio.reset();
                 if !matches!(self.phase, Some(ClientPhase::Rejected | ClientPhase::Failed) | None)
                     && self.schedule_return(now)
                 {
@@ -2706,7 +2722,8 @@ impl NetSession {
 
     fn handle_client_data(&mut self, channel: Channel, payload: Vec<u8>, now: Instant) {
         let Some(payload) = self.travel_input(PeerId::SERVER, channel, &payload) else {return};
-        if self.handle_prop_message(PeerId::SERVER, channel, payload) {
+        if self.handle_shot_audio(channel, payload, now)
+            || self.handle_prop_message(PeerId::SERVER, channel, payload) {
             return;
         }
         let wire_len = payload.len();
@@ -3380,11 +3397,36 @@ impl NetSession {
         Ok(())
     }
 
+    pub fn send_weapon_actions(&mut self, fire: bool, reload: bool, yaw: f32, pitch: f32) {
+        if self.role != NetRole::Client || !self.is_connected()
+            || self.awaiting_intent_boundary() || self.travel_target().is_some()
+        {
+            return;
+        }
+        let tick = self.replicated_tick();
+        if fire {
+            let seq = players::seq_next(self.wave22c.sent_intent_seq.unwrap_or(0));
+            if let Err(error) = self.send_intent(Intent::fire(seq, tick, 0, yaw, pitch)) {
+                log::debug!("net: fire intent: {error}");
+            }
+        }
+        if reload {
+            let seq = players::seq_next(self.wave22c.sent_intent_seq.unwrap_or(0));
+            if let Err(error) = self.send_intent(Intent::reload(seq, tick)) {
+                log::debug!("net: reload intent: {error}");
+            }
+        }
+    }
+
     /// Host: applies every queued client intent against the authoritative world at
     /// `session_ms()`, broadcasts the resulting gameplay events and returns the static visual
     /// ids of items picked up (for the host culler). No-op on a client / closed session.
     pub fn service_world(&mut self, sim: Option<&mut gwe_sim::sim::WorldSim>) -> Vec<u32> {
-        let picked = self.apply_intents(sim);
+        let mut sim = sim;
+        let picked = self.apply_intents(sim.as_deref_mut());
+        if let Some(sim) = sim {
+            self.send_shot_audio(sim);
+        }
         self.host_flush_game_events();
         picked
     }
@@ -3451,6 +3493,7 @@ impl NetSession {
             return;
         }
         self.sync_world_clock(sim.tick, sim.hz);
+        self.send_shot_audio(sim);
         self.host_flush_game_events();
         if self.player_ticks_since_broadcast >= (PLAYER_TICK_HZ / PLAYER_STATE_HZ.max(1)).max(1) {
             self.host_broadcast_players();
@@ -3489,6 +3532,14 @@ impl NetSession {
             );
             match result {
                 Ok(accepted) => {
+                    if let Some(shot) = accepted.shot {
+                        self.shot_audio.queue(shot);
+                    }
+                    if let Some(victim) = accepted.killed_peer {
+                        if let Some(players) = self.server_players.as_mut() {
+                            players.set_peer_dead(victim);
+                        }
+                    }
                     picked_visuals.extend(accepted.picked_visual_ids.iter().copied());
                     log::info!(
                         "net: accepted '{}' intent seq {} from peer {} ({} event(s))",

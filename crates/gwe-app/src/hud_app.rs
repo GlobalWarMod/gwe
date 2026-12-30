@@ -610,6 +610,10 @@ impl HudApp {
         dirty
     }
 
+    pub(crate) fn detector_signal(&mut self, distance: f32) {
+        self.popup(format!("{distance:.1} m"));
+    }
+
     fn popup(&mut self, text: String) {
         self.popups.push((text, POPUP_TTL));
         // Keep a short history; only the last MAX_POPUPS are drawn.
@@ -927,6 +931,15 @@ impl HudApp {
             .map(|d| d.kind.as_str().to_owned())
             .unwrap_or_else(|| "other".to_owned());
         self.stats.uses += 1;
+        // Avoid opening an inventory write transaction when no belt slot is available.
+        if def.as_ref().is_some_and(|item| gwe_items::is_artefact_class(&item.class)) {
+            let capacity = self.equipment.stats(&self.items).artefact_count as usize;
+            if self.equipment.equipped().iter().filter(|item| gwe_items::is_belt_slot(item.slot)).count() >= capacity {
+                self.status = format!("Выбрано {name} x{count} ({kind_text})");
+                self.mark_dirty();
+                return;
+            }
+        }
         if let Some((id, _)) = copy {
             self.status = match self.equipment.equip_instance(&self.inventory, id) {
                 Ok(_) => format!("(E) #{id} {name}"),
@@ -935,7 +948,16 @@ impl HudApp {
             self.mark_dirty();
             return;
         }
-        if effects.is_some_and(|effects| self.actor.consume(&section, effects)) {
+        let equipment_kind = def.as_ref().is_some_and(|def| {
+            gwe_items::is_artefact_class(&def.class)
+                || matches!(def.class.as_str(), "DET_SIMP" | "DET_ADVA" | "DET_ELIT" | "DET_SCIE")
+        });
+        if equipment_kind {
+            self.status = match self.equipment.equip(&self.inventory, &section) {
+                Ok(_) => format!("(E) {name}"),
+                Err(_) => name,
+            };
+        } else if effects.is_some_and(|effects| self.actor.consume(&section, effects)) {
             self.status = format!("Использован {name}");
             self.popup(format!("+ {name}"));
             log::info!("hud: use {section} x1");

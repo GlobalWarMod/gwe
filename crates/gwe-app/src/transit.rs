@@ -125,6 +125,13 @@ impl Traffic {
         slot
     }
 
+    /// Last confirmed destination only. Never infer a live position from a
+    /// spawn record, an old generation or a ticket that is still in flight.
+    pub(crate) fn quest_destination(&self, home: &str, identity: (u32, u32)) -> Option<&str> {
+        self.locations.get(&Actor(home.to_owned(), identity.0, identity.1))
+            .map(|arrival| arrival.0.as_str())
+    }
+
     pub(crate) fn local_quest_actor(
         &self,
         home: &str,
@@ -540,7 +547,10 @@ mod tests {
         assert_eq!(traffic.local_quest_actor("factory", (1, 3), "factory"), None);
         assert_eq!(traffic.local_quest_actor("factory", (1, 3), "bunker"), Some((7, 2)));
         assert_eq!(traffic.local_quest_actor("bunker", (7, 2), "bunker"), None);
+        assert_eq!(traffic.quest_destination("factory", (1, 3)), Some("bunker"));
+        assert_eq!(traffic.quest_destination("factory", (1, 4)), None);
         assert_eq!(traffic.unbind(arrival), actor);
+        assert_eq!(traffic.quest_destination("factory", (1, 3)), None);
         assert_eq!(traffic.local_quest_actor("factory", (1, 3), "bunker"), None);
     }
 

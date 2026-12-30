@@ -47,7 +47,7 @@ pub use entry_registry::{item_value, weapon_value, ItemRegistries};
 pub use equipment::{
     slot_from_config, slot_name, EquipError, EquipOutcome, EquippedItem, EquipmentDb,
     EquipmentDbStats, EquipmentState, EquipmentStats, OutfitInfo, Protection, UpgradeReceipt,
-    BACKPACK_SLOT, BASE_MAX_WEIGHT, OUTFIT_SLOT, SLOT_COUNT,
+    is_belt_slot, BACKPACK_SLOT, BASE_MAX_WEIGHT, OUTFIT_SLOT, SLOT_COUNT,
 };
 pub use inventory::{Inventory, InvEntry, ItemInstance};
 pub use registry::{
@@ -64,3 +64,8 @@ pub use trade::{
     MAX_TRADER_LIST_ENTRIES, validate_trade_key, validate_trader_def,
 };
 pub use upgrades::{UpgradeCatalog, UpgradeCatalogStats, UpgradeSpec};
+
+/// X-Ray class codes for native and scripted artefacts.
+pub fn is_artefact_class(class: &str) -> bool {
+    matches!(class.trim().to_ascii_uppercase().as_str(), "ARTEFACT" | "SCRPTART")
+}
