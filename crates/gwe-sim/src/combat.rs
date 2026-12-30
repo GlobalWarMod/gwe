@@ -320,6 +320,8 @@ pub(crate) struct AgentCombat {
     pub panic_until_tick: u64,
     /// Legacy cover side preserved for decoding Combat section version 3.
     pub cover_side: i8,
+    // Tick-local steering hint. Never read past this tick, never serialized.
+    lane_step: Option<(u64, i8)>,
     /// Tick until which an agent holds its verified cover.
     pub cover_until_tick: u64,
     /// Tick when the pending LOS candidate was first seen (plan 58, C2: age
@@ -356,6 +358,7 @@ impl AgentCombat {
             panic: false,
             panic_until_tick: 0,
             cover_side: 0,
+            lane_step: None,
             cover_until_tick: 0,
             candidate_since_tick: 0,
             contact_checked_tick: 0,
@@ -1366,6 +1369,13 @@ impl WorldSim {
         if let Some(t32) = c.target {
             let t = t32 as usize;
             if t < n {
+                if let Some((stamp, side)) = c.lane_step {
+                    if stamp == tick && alive(t) && tick >= c.suppressed_until {
+                        let delta = position(t) - position(i);
+                        return Vec3::new(-delta.z, 0., delta.x).normalize_or_zero()
+                            * (side as f32 * WALK_SPEED);
+                    }
+                }
                 if let Some(brain) = brain {
                     if !brain.dirty && brain.current_action() == Some(npc::ACT_CLOSE_DISTANCE) {
                         let own = position(i);
@@ -2581,6 +2591,7 @@ impl WorldSim {
             if let Some(metrics) = &mut self.combat.tactics_metrics {
                 metrics.held_fire += 1;
             }
+            self.try_lane_step(i, t, tick, counters);
             // The LOS ray consumed quota, but the queued action can retry.
             return true;
         }
@@ -3384,6 +3395,7 @@ impl WorldSim {
                 panic,
                 panic_until_tick,
                 cover_side: side,
+                lane_step: None,
                 cover_until_tick,
                 candidate_since_tick,
                 contact_checked_tick,
@@ -4546,6 +4558,23 @@ mod tests {
                 Mode::Combat => {assert!(counts[1]>0); assert_eq!(counts[1],counts[2]+counts[3]);}
             }
         }
+    }
+
+    #[test]
+    fn lane_step_is_local_to_the_held_tick() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() { return; }
+        let mut sim = tactical_test_world(3, false);
+        let mut p = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap();
+        p.mode = Mode::Combat;
+        sim.combat.zone_policy = Some(p);
+        sim.agents[0].squad = Some(7);
+        sim.agents[0].combat.target = Some(1);
+        begin_combat_tick(&mut sim, 3);
+        sim.try_lane_step(0, 1, 3, &mut TickCounters::default());
+        assert!(sim.combat_velocity(0, Vec3::ZERO).z > 0.);
+        sim.tick = 4;
+        assert_eq!(sim.combat_velocity(0, Vec3::ZERO).z, 0.);
     }
 
     #[test]
