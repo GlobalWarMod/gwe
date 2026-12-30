@@ -5,7 +5,7 @@ use super::*;
 const PART: &str = "gwe_order_part_v1";
 const NEXT: &str = "gwe_order_next_v1";
 const CHUNK: usize = 16 * 1024;
-const MAX_VIEW: usize = 2 * 1024 * 1024;
+const MAX_VIEW: usize = gwe_lua_api::SharedDialogs::MAX_ORDER_VIEW_BYTES;
 
 pub(super) struct Transfer {
     bytes: Vec<u8>,
@@ -172,7 +172,9 @@ impl NetSession {
                 return;
             }
             self.order_partial.clear();
-        } else if self.order_partial.len() != offset
+            self.order_total = total;
+        } else if self.order_total != total
+            || self.order_partial.len() != offset
             || self.order_partial.get(..4) != Some(&args[..4])
         {
             return;
@@ -302,19 +304,20 @@ impl NetSession {
         Ok(())
     }
 
-    /// Drop all old conversations after the travel barrier. The facts travel
+    /// Reconcile offline deaths after the travel barrier. The facts travel
     /// with the session, while a live speaker belongs only to its level.
     pub fn travel_orders(&mut self, level: &str, deaths: &[(u32, u32)], now: Option<u128>) {
         self.order_requests.clear();
         let peers: Vec<_> = self.order_books.keys().copied().collect();
         for peer in peers {
             let book = &self.order_books[&peer];
-            book.set_live_speaker(None);
             book.advance_quest_clock(now);
             book.observe_quest_actor_deaths(level, deaths);
-            let rev = self.order_revisions.entry(peer).or_default();
-            *rev = rev.wrapping_add(1);
-            self.send_order_view(peer, false, true);
+            // Remote clients request an up-to-date view after installing
+            // their epoch. A listen host has no remote endpoint.
+            if peer == PeerId::SERVER {
+                self.send_order_view(peer, false, true);
+            }
         }
     }
 }

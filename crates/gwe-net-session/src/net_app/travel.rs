@@ -429,6 +429,24 @@ impl NetSession {
         self.props = super::props::PropStream::default();
         self.shot_audio.reset();
         self.wave22c.authority.configure_items(&[], |_| Vec::new());
+        // A reliable packet from the new map may arrive in the same poll as
+        // COMMIT, before the client has installed its new world epoch.
+        self.order_partial.clear();
+        self.order_parts.clear();
+        self.order_requests.clear();
+        if self.role == NetRole::Client {
+            let refresh = self.order_revision != 0 || self.order_inbox.is_some();
+            self.order_inbox = None;
+            if refresh {
+                self.request_order(12);
+            }
+        } else {
+            for (&peer, book) in &self.order_books {
+                book.set_live_speaker(None);
+                let revision = self.order_revisions.entry(peer).or_default();
+                *revision = revision.wrapping_add(1);
+            }
+        }
         Ok(())
     }
     pub(super) fn travel_bytes(&self, peer: PeerId, b: Vec<u8>) -> Vec<u8> {

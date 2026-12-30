@@ -202,3 +202,84 @@ fn order_loopback_private_delivery_stash_and_resume() {
     assert_eq!(host.authority().items().peer_inventory(a), claimed_stacks);
     assert!(other.quest_journal(None).is_empty());
 }
+
+#[test]
+#[ignore = "requires GW Factory, campaign XML and scripts"]
+fn order_loopback_orders_round_trip() {
+    let root = std::env::var("GWE_ROOT").unwrap();
+    let sim = WorldSim::new(&SimConfig {
+        root: root.clone(),
+        level: "factory".into(),
+        agents: 128,
+        hz: 60,
+        no_nav: true,
+        combat: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let identity = test_identity("factory");
+    let mut host = NetSession::host(0, 2, "Host", identity.clone()).unwrap();
+    host.prepare_order_books(&root, "factory");
+    host.install_server_players(flat_session_players()).unwrap();
+    host.set_reconnect_grace(Duration::from_secs(60));
+    let addr = loopback_addr(&host);
+    let mut alice = NetSession::client(&addr, "Same", identity.clone()).unwrap();
+    assert!(pump(&mut host, &mut alice, |h, c| h.joined_count() == 1
+        && c.is_connected()));
+    let peer = alice.assigned_peer().unwrap();
+    let inv = SharedInventory::empty();
+    let ui = SharedDialogs::from_root(&root, inv.clone());
+    let (_, _, feet) = choose_session_shot(&sim).unwrap();
+    host.server_players_mut()
+        .unwrap()
+        .set_peer_state(peer, floor_state(peer, feet));
+    assert!(exchange(&mut host, &mut alice, &sim, &ui, 10).0);
+    let (_, section, count, reward, _) = ui.live_delivery().unwrap();
+    assert!(exchange(&mut host, &mut alice, &sim, &ui, 0).1);
+    let jobs = ui.quest_journal(None);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].stage, "active");
+    assert!(exchange(&mut host, &mut alice, &sim, &ui, 10).0);
+    let away = WorldSim::new(&SimConfig {
+        root: root.clone(),
+        level: "labx8".into(),
+        agents: 16,
+        no_nav: true,
+        combat: false,
+        ..Default::default()
+    })
+    .unwrap();
+    for (gate, level, world) in [(1, "labx8", &away), (2, "factory", &sim)] {
+        let map = session_map(&root, &WorldMap::ready(level)).unwrap();
+        host.travel_begin(level, gate).unwrap();
+        host.travel_ready(map.clone()).unwrap();
+        assert!(pump(&mut host, &mut alice, |_, c| c
+            .travel_target()
+            .is_some()));
+        alice.travel_ready(map).unwrap();
+        assert!(pump(&mut host, &mut alice, |h, _| h.travel_committed()));
+        host.travel_finish(Some(flat_session_players())).unwrap();
+        host.travel_orders(level, &[], None);
+        assert!(pump(&mut host, &mut alice, |_, c| c.travel_committed()));
+        alice.travel_finish(None).unwrap();
+        assert!(pump(&mut host, &mut alice, |h, _| !h
+            .order_requests
+            .is_empty()));
+        host.tick_orders(world);
+        assert!(pump(&mut host, &mut alice, |_, c| c.order_inbox.is_some()));
+        assert_eq!(alice.receive_order(&ui), Some((false, true)));
+        assert_eq!(ui.quest_journal(None), jobs);
+        assert!(ui.live_delivery().is_none());
+        assert!(!exchange(&mut host, &mut alice, world, &ui, 1).1);
+    }
+    host.server_players_mut()
+        .unwrap()
+        .set_peer_state(peer, floor_state(peer, feet));
+    host.authority_mut()
+        .items_mut()
+        .install_inventory(peer, vec![(section, count)]);
+    assert!(exchange(&mut host, &mut alice, &sim, &ui, 10).0);
+    assert!(exchange(&mut host, &mut alice, &sim, &ui, 1).1);
+    assert_eq!(ui.quest_journal(None)[0].stage, "completed");
+    assert_eq!(inv.money(), i64::from(reward));
+}
