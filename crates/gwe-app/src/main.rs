@@ -4050,6 +4050,7 @@ fn run_headless(
         None
     };
     let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root, cfg.no_audio, weapon.as_ref().map(weapon_app::WeaponApp::shot_samples));
+    let mut trace_shots = trace_audio.is_some().then(sim_app::ShotFrame::default);
     let start = Instant::now();
     let mut frames_done = 0u64;
     let mut motion = camera_motion::Motion::default();
@@ -4232,7 +4233,7 @@ fn run_headless(
                 input: pl_input,
                 auto: automatic,
             };
-            let ran = rt.run_ticks(&plan, Some(input), None, Some(&mut fx))?;
+            let ran = rt.run_ticks(&plan, Some(input), trace_shots.as_mut(), Some(&mut fx))?;
             sim_ticks += ran as u64;
             if let Some(replay) = stress.as_mut() {
                 replay.after_tick(rt.ticks(), ran as u64)?;
@@ -4447,7 +4448,11 @@ fn run_headless(
                 snow: player.as_ref().map(player::PlayerSystem::step_snow).unwrap_or_default(),
                 climate: &weather_rt.climate,
             };
-            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, surfaces, None, published);
+            let flybys = trace_shots.as_mut().map(|shots| shots.take_flybys(world_epoch)).unwrap_or_default();
+            let shots = trace_shots.as_mut().and_then(|shots| shots.take(world_epoch));
+            audio.apply_combat_settings(&cvars);
+            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, surfaces, shots, published);
+            audio.play_flybys(&flybys);
         }
 
         // Audio samples the uncompressed surface of this contact first.
@@ -4771,7 +4776,9 @@ fn run_headless(
     if let Some(replay) = stress {
         replay.finish()?;
     }
-    if let Some(audio) = trace_audio {
+    if let Some(mut audio) = trace_audio {
+        let clock_ticks = if sim.is_some() { sim_ticks } else { frames_done };
+        audio.report_trace_clock(wall_ms * 0.001, clock_ticks as f64 * f64::from(fixed_dt));
         for line in audio.report_lines() {
             println!("{line}");
         }
@@ -8021,9 +8028,9 @@ fn run_windowed(
                             st.sim_shots.as_mut().and_then(|shots| shots.take(st.world_views.epoch()))
                         };
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
+                        aud.apply_combat_settings(&cvars_for_handler);
                         aud.frame(paused, pl_state, gait, surfaces, sim_shots, frame_world.as_deref());
                         let alive = st.items.as_ref().is_none_or(|app| app.actor().snapshot().hp > 0.);
-                        aud.apply_combat_settings(&cvars_for_handler);
                         aud.update_blast_listener(alive);
                         if let Some(props) = st.prop.as_mut() {
                             let listener = st.player.as_ref().and_then(|player| {

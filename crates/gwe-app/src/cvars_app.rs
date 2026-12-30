@@ -370,6 +370,14 @@ pub fn new_registry() -> SharedCVars {
         "audio_blast_muffle", "1", CVarKind::Bool,
         "Temporarily lower environmental audio after nearby blasts",
     ).flags(CVarFlags::new().archive()));
+    registry.register(CVarDef::new(
+        "audio_npc_shot_voices", "12", CVarKind::Int { min: 0, max: 24 },
+        "Maximum concurrent NPC shot voices",
+    ).flags(CVarFlags::new().archive()));
+    registry.register(CVarDef::new(
+        "audio_npc_step_voices", "6", CVarKind::Int { min: 0, max: 16 },
+        "Maximum concurrent NPC footstep voices including secondary layers",
+    ).flags(CVarFlags::new().archive()));
     register_weather_cvars(&mut registry);
     std::sync::Arc::new(std::sync::Mutex::new(registry))
 }
