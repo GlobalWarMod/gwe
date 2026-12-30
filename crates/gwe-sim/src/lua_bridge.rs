@@ -634,7 +634,7 @@ impl LuaBridge {
         let section = restore()?;
         if campaign {
             let trace = std::env::var_os("GWE_CAMPAIGN_TRACE").is_some();
-            for name in ["axr_main", "modules", "bind_stalker", "task_manager", "gw_tasks", "task_objects", "task_functor", "xr_logic", "xr_effects"] {
+            for name in ["axr_main", "modules", "bind_stalker", "task_manager", "gw_tasks", "task_objects", "task_functor", "xr_logic", "xr_effects", "dialog_manager"] {
                 if trace { eprintln!("campaign: request {name} on {level}"); }
                 api.load_script_namespace(name).map_err(|e| format!("{name}: {e}"))?;
                 if trace { eprintln!("campaign: loaded {name} on {level}"); }

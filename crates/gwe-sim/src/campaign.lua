@@ -65,7 +65,52 @@ function campaign.apply_loaded()
     campaign.restores = campaign.restores + 1
 end
 
+-- Build the native GW phrase trees once per VM. Only known script actions
+-- cross the boundary. Their economic effects belong to the Rust transaction.
+local function build_task_dialogs()
+    local dm = dialog_manager
+    local saved_utils = rawget(dm, "alun_utils")
+    local graph, current = {}, nil
+    local dialog = {}
+    function dialog:AddPhrase(text, id, parent)
+        local phrase = { text = text, id = id, parent = parent }
+        current[id] = phrase
+        function phrase:GetPhraseScript() return self end
+        function phrase:AddAction(name) self.action = name end
+        function phrase:AddPrecondition(name) self.condition = name end
+        function phrase:SetScriptText(name) self.script = name end
+        return phrase
+    end
+    -- Resolve references without executing the legacy callbacks or registering
+    -- fake global handlers. Validate the supported subset after construction.
+    rawset(dm, "alun_utils", {findfunction=function(name)
+        return type(name) == "string" and name:match("^dialogs%.[%w_]+$") ~= nil
+    end})
+    for _, suffix in ipairs({"", "_completed", "_cancel"}) do
+        current = {}
+        graph[suffix] = current
+        dm["dm_init_sim_dynamic_task" .. suffix .. "_dialog"](dialog)
+    end
+    dm.set_saved_dialog(nil)
+    rawset(dm, "alun_utils", saved_utils)
+    local function label(tree, id, action, condition)
+        local phrase = assert(graph[tree][id], "missing GW task phrase")
+        assert(phrase.action == action and phrase.condition == condition, "unexpected GW task action " .. id)
+        return phrase.text
+    end
+    assert(graph[""]["0"].action == "dialogs.sim_generate_available_tasks")
+    assert(graph["_completed"]["1"].action == "dialogs.npc_set_finished_task_complete")
+    assert(graph["_cancel"]["2"].action == "dialogs.npc_cancel_task")
+    campaign.task_labels = table.concat({
+        label("", "2", "dialogs.npc_give_task", "dialogs.npc_has_task"),
+        label("", "10", "dialogs.npc_skip_task", "dialogs.npc_has_task"),
+        label("_completed", "0", nil, "dialogs.sim_actor_has_finished_task"),
+        label("_cancel", "0", nil, "dialogs.sim_actor_has_ongoing_task")
+    }, "|")
+end
+
 function campaign.on_load()
+    build_task_dialogs()
     task_manager.get_task_manager()
     -- The first read expands the system.ltx include tree. Do it on the level worker.
     system_ini():section_exist("actor")

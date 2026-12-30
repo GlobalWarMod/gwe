@@ -210,7 +210,8 @@ pub struct DialogStepInfo {
 /// [`DialogHost`] over the shared actor state + the pre-resolved script
 /// predicates of one call.
 struct HostState<'a> {
-    live: Option<&'a quests::live::Offer>,
+    live: &'a mut quests::live::Offers,
+    now: Option<u128>,
     infos: &'a mut BTreeSet<String>,
     facts: &'a mut BTreeSet<String>,
     relation: &'a mut i32,
@@ -305,7 +306,7 @@ impl DialogHost for HostState<'_> {
     }
 
     fn set_fact(&mut self, name: &str, value: bool) {
-        if name.starts_with(quests::PREFIX) || name.starts_with(quests::STORY_PREFIX) { return; }
+        if name.starts_with("@gwe/stash/") || name.starts_with(quests::PREFIX) || name.starts_with(quests::STORY_PREFIX) { return; }
         if value {
             self.facts.insert(name.to_owned());
         } else {
@@ -318,6 +319,9 @@ impl DialogHost for HostState<'_> {
     }
 
     fn predicate(&mut self, name: &str, args: &[&str]) -> Option<bool> {
+        if let Some(result) = quests::stash::predicate(self, name, args) {
+            return Some(result);
+        }
         if let Some(result) = quests::live::predicate(self, name, args) {
             return Some(result);
         }
@@ -332,6 +336,9 @@ impl DialogHost for HostState<'_> {
     }
 
     fn action(&mut self, name: &str, args: &[&str]) -> bool {
+        if quests::stash::handles(name) {
+            return quests::stash::apply(self, name, args);
+        }
         if quests::live::handles(name) {
             return quests::live::apply(self, name, args);
         }
@@ -430,7 +437,7 @@ struct HookReload {
 }
 
 struct DialogInner {
-    live: Option<quests::live::Offer>,
+    live: quests::live::Offers,
     supplies: Option<quests::dynamic::Catalog>,
     world: Weak<RwLock<Arc<WorldView>>>,
     root: Option<PathBuf>,
@@ -456,7 +463,7 @@ struct DialogInner {
 impl DialogInner {
     fn new(root: Option<PathBuf>, inventory: SharedInventory) -> Self {
         Self {
-            live: None,
+            live: Default::default(),
             supplies: None,
             world: Weak::new(),
             root,
@@ -492,9 +499,11 @@ impl DialogInner {
         let mut infos = self.infos.clone();
         let mut facts = self.facts.clone();
         let mut relation = self.relation;
+        let mut live = self.live.clone();
         self.inventory.exchange(|inventory| {
             let result = run(&mut HostState {
-                live: self.live.as_ref(),
+                live: &mut live,
+                now: self.quest_timers.now,
                 infos: &mut infos,
                 facts: &mut facts,
                 relation: &mut relation,
@@ -506,6 +515,7 @@ impl DialogInner {
             })?;
             check_flags(&infos)?;
             check_flags(&facts)?;
+            self.live = live;
             self.infos = infos;
             self.facts = facts;
             self.relation = relation;
@@ -516,7 +526,8 @@ impl DialogInner {
     /// Splits the mutable state into a [`HostState`] for one engine call.
     fn host<'a>(&'a mut self, resolved: &'a BTreeMap<String, bool>) -> HostState<'a> {
         HostState {
-            live: self.live.as_ref(),
+            live: &mut self.live,
+            now: self.quest_timers.now,
             infos: &mut self.infos,
             facts: &mut self.facts,
             relation: &mut self.relation,
@@ -1052,7 +1063,7 @@ fn set_info_locked(infos: &mut BTreeSet<String>, id: &str, on: bool) -> Result<(
 fn require_exchange(events: &[DialogEvent]) -> Result<(), String> {
     for event in events {
         if let DialogEvent::ScriptAction { name, ok: false, .. } = event {
-            if quests::offer::handles(name) || quests::live::handles(name) {
+            if quests::offer::handles(name) || quests::live::handles(name) || quests::stash::handles(name) {
                 return Err(format!("dialog quest refused: {name}"));
             }
         }
@@ -2099,7 +2110,7 @@ impl SharedDialogs {
         let mut guard = self.lock();
         let db = load_locked(&mut guard);
         let db_ref: &DialogDb = &db;
-        if id == "gwe_dynamic" && guard.live.is_none() {
+        if id == "gwe_dynamic" && guard.live.is_empty() {
             return Err("no live quest giver".into());
         }
         let (snapshot, events, active, calls) = guard.transact(speaker, resolved, |host| {
@@ -2186,7 +2197,7 @@ impl SharedDialogs {
     /// one. The dialogue database and the script hook registries are kept.
     pub fn reset_state(&self) {
         let mut inner = self.lock();
-        inner.live = None;
+        inner.live.clear();
         inner.active = None;
         inner.events.clear();
         inner.infos.clear();
@@ -2224,7 +2235,7 @@ impl SharedDialogs {
             None
         };
         let mut inner = self.lock();
-        inner.live = None;
+        inner.live.clear();
         inner.active = active.filter(|a| {
             if a.id == "gwe_dynamic" { return false; }
             let Some(key) = key else { return false };

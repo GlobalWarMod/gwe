@@ -61,6 +61,7 @@ pub struct DialogAppStats {
 
 /// Dialogue panel state and retained UI of the application.
 pub struct DialogApp {
+    task_labels: Option<[String; 4]>,
     dialogs: SharedDialogs,
     strings: Arc<gwe_ui_xray::StringTable>,
     theme: Theme,
@@ -97,6 +98,7 @@ impl DialogApp {
         strings: Arc<gwe_ui_xray::StringTable>,
     ) -> Self {
         Self {
+            task_labels: None,
             dialogs,
             strings,
             theme,
@@ -205,22 +207,86 @@ impl DialogApp {
 
     // ---- localization ----------------------------------------------------
 
+    /// Imported phrase IDs from the campaign Lua VM.
+    pub(crate) fn set_task_labels(&mut self, keys: &str) {
+        self.task_labels = keys
+            .split('|')
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+            .try_into()
+            .ok();
+    }
+
     /// Localized text of a dialogue `<text>` value: the string table entry
     /// when present, otherwise the raw value (literal texts), whitespace
     /// collapsed to one line.
     pub fn localize(&self, text: &str) -> String {
+        if let Some(labels) = &self.task_labels {
+            let keys = [
+                "gwe_dynamic_accept",
+                "gwe_dynamic_more",
+                "gwe_dynamic_deliver",
+                "gwe_dynamic_cancel",
+            ];
+            if let Some(value) = keys
+                .iter()
+                .position(|k| *k == text)
+                .and_then(|i| self.strings.resolve(&labels[i]))
+            {
+                return collapse_ws(value);
+            }
+        }
         if text.is_empty() {
             return String::new();
         }
         if text == "gwe_dynamic_intro" {
             if let Some((task, item, count, reward, _)) = self.dialogs.live_delivery() {
-                let item = self.dialogs.supply_label(&item)
-                    .and_then(|id| self.strings.resolve(&id).map(str::to_owned)).unwrap_or(item);
-                let key = format!("{task}_fetch_about");
-                let intro = self.strings.resolve(&key).or_else(|| self.strings.resolve(text)).unwrap_or(text);
-                let terms = self.strings.resolve("gwe_dynamic_terms").unwrap_or("{item} × {count} / {reward}")
-                    .replace("{item}", &item).replace("{count}", &count.to_string()).replace("{reward}", &reward.to_string());
-                return collapse_ws(&format!("{} {}", intro.replace("%s", &item), terms));
+                let item = self
+                    .dialogs
+                    .supply_label(&item)
+                    .and_then(|id| self.strings.resolve(&id).map(str::to_owned))
+                    .unwrap_or(item);
+                let bounty = item.starts_with("npc:");
+                let item = item.trim_end_matches(":done");
+                let key = if bounty {
+                    format!("{task}_about")
+                } else {
+                    format!("{task}_fetch_about")
+                };
+                let intro = self
+                    .strings
+                    .resolve(&key)
+                    .or_else(|| self.strings.resolve(text))
+                    .unwrap_or(text);
+                let terms = self
+                    .strings
+                    .resolve(if bounty {
+                        "gwe_dynamic_bounty"
+                    } else {
+                        "gwe_dynamic_terms"
+                    })
+                    .unwrap_or("{item} × {count} / {reward}")
+                    .replace("{item}", &item)
+                    .replace("{count}", &count.to_string())
+                    .replace("{reward}", &reward.to_string());
+                let prizes = self
+                    .dialogs
+                    .live_prizes()
+                    .into_iter()
+                    .map(|section| {
+                        self.dialogs
+                            .supply_label(&section)
+                            .and_then(|id| self.strings.resolve(&id).map(str::to_owned))
+                            .unwrap_or(section)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return collapse_ws(&format!(
+                    "{} {} {}",
+                    intro.replace("%s", item),
+                    terms,
+                    prizes
+                ));
             }
         }
         match self.strings.resolve(text) {
@@ -399,7 +465,11 @@ impl DialogApp {
                 .map(|c| self.localize(c))
                 .unwrap_or_default(),
             phrase_id: snapshot.phrase.clone(),
-            phrase: self.localize(&snapshot.text),
+            phrase: self.localize(if snapshot.id == "gwe_dynamic" && snapshot.phrase == "6" {
+                "gwe_dynamic_intro"
+            } else {
+                &snapshot.text
+            }),
             selected: if replies.is_empty() {
                 0
             } else {
