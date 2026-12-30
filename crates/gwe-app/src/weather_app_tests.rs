@@ -619,6 +619,39 @@ mod d1_load_state {
     }
 
     #[test]
+    fn climate_load_twice_restores_mass_and_autonomous_clock_once_per_load() {
+        let Some(root) = real_root() else { return };
+        let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut renderer) = test_renderer() else { return };
+        let mut h = Harness::new(&root, 30., 2., 7);
+        {
+            let mut reg = cvars_app::lock(&h.cvars);
+            for (key, value) in [
+                ("r_weather_dynamic", "0"), ("r_weather_visual", "1"),
+                ("r_weather", "weather_default_rain"), ("r_weather_hour", "12"),
+                ("g_seasons", "1"), ("g_temperature_override", "-5"),
+                ("g_snow_initial", "3"), ("g_calendar_day_seconds", "120"),
+            ] {
+                reg.set(key, value).unwrap();
+            }
+        }
+        h.step_dt(&mut renderer, 0., true);
+        h.step_dt(&mut renderer, 1., true);
+        let expected = h.rt.climate.summary().unwrap();
+        let state = h.save_state();
+        let saved = cvars_app::lock(&h.cvars).get(crate::climate::SNOW_STATE).unwrap().to_owned();
+        assert!(saved.starts_with("v1;3."));
+        for _ in 0..2 {
+            h.step_dt(&mut renderer, 1., true);
+            assert_ne!(h.rt.climate.summary().unwrap(), expected);
+            cvars_app::lock(&h.cvars).set(crate::climate::SNOW_STATE, &saved).unwrap();
+            h.load_in_place(&state);
+            h.step_dt(&mut renderer, 0., true);
+            assert_eq!(h.rt.climate.summary().unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn climate_live_changes_keep_mass_and_release_the_weather_clock() {
         let Some(root) = real_root() else { return };
         let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());

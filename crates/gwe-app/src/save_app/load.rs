@@ -1363,6 +1363,10 @@ fn apply_slot(
     {
         let mut reg = cvars_app::lock(targets.cvars);
         let mut loaded_state: Option<String> = None;
+        // A pre-climate slot cannot inherit tracks from the previous world.
+        if !weather_pairs.iter().any(|(k,_)| k == crate::climate::SNOW_STATE) {
+            let _ = reg.set(crate::climate::SNOW_STATE, "");
+        }
         for (name, value) in &weather_pairs {
             if let Err(e) = reg.set(name, value) {
                 // Values were validated against a copy of this registry above.
@@ -1380,9 +1384,7 @@ fn apply_slot(
         // restore command with its own load generation — the weather world
         // owner applies it once before its next tick, never from the cvar
         // string publication (a repeated load of the same slot works too).
-        if let Some(state) = loaded_state {
-            crate::weather_app::note_load_state(targets.cvars, &state);
-        }
+        crate::weather_app::note_load_state(targets.cvars, loaded_state.as_deref().unwrap_or(""));
     }
 
     // ---- publish slot + module diagnostics --------------------------------

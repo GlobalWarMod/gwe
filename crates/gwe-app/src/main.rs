@@ -4002,6 +4002,10 @@ fn run_headless(
     let mut optic_runtime = cfg.optic_targets.then(|| cvars_runtime::RuntimeCvars::new(&cvars));
     let mut weather_cursor = CampaignWeather::default();
     let mut weather_rt = weather_app::WeatherRuntime::new(cfg);
+    weather_rt.climate.tracks = renderer.snow_tracks();
+    if let Some(pl) = player.as_mut().filter(|_| net.is_none()) {
+        pl.set_snow_tracks(renderer.snow_tracks());
+    }
     let weather_opts = cvars_app::weather_from_cvars(&cvars_app::lock(&cvars));
     let weather_opts_rev = 1u64;
     let weather_generation = 0u64;
@@ -4435,7 +4439,12 @@ fn run_headless(
         if let Some(audio) = trace_audio.as_mut() {
             let gait = player.as_ref().map(|p| (audio_epoch, p.controller.gait_cycles_at(p.alpha())));
             let materials = player.as_ref().map_or([None; 2], player::PlayerSystem::step_materials);
-            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, materials, None, published);
+            let surfaces = audio_app::StepSurfaces {
+                materials,
+                snow: player.as_ref().map(player::PlayerSystem::step_snow).unwrap_or_default(),
+                climate: &weather_rt.climate,
+            };
+            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, surfaces, None, published);
         }
 
         // 3b) per-view world culling (frustum + far distance).
@@ -6253,7 +6262,7 @@ fn run_windowed(
                         let items = items_for_handler.borrow_mut().take();
                         let weapon = weapon_for_handler.borrow_mut().take();
                         let sim = sim_for_handler.borrow_mut().take();
-                        let player = player_for_handler.borrow_mut().take();
+                        let mut player = player_for_handler.borrow_mut().take();
                         let cull = cull::CullContext::from_scene(
                             level_assets.as_deref(), renderer.views(), items.as_ref(), &cfg,
                         );
@@ -6294,6 +6303,11 @@ fn run_windowed(
                             world_views.publish_world(&rt.sim, rt.alpha());
                         }
                         let net = net_for_handler.borrow_mut().take();
+                        let mut weather = weather_app::WeatherRuntime::new(&cfg);
+                        weather.climate.tracks = renderer.snow_tracks();
+                        if let Some(pl) = player.as_mut().filter(|_| net.is_none()) {
+                            pl.set_snow_tracks(renderer.snow_tracks());
+                        }
                         if let Some(session) = net.as_ref() {
                             let role = match session.role() {
                                 net_app::NetRole::Host => world_barrier::WorldRole::Host,
@@ -6367,7 +6381,7 @@ fn run_windowed(
                             save_menu_was_open: false,
                             pending_load: None,
                             weather_cursor: CampaignWeather::default(),
-                            weather: weather_app::WeatherRuntime::new(&cfg),
+                            weather,
                         })
                     });
                     match result {
@@ -7956,6 +7970,13 @@ fn run_windowed(
                             st.sim_shots.as_mut().map(|shots| shots.take_flybys(st.world_views.epoch()))
                                 .unwrap_or_default()
                         };
+                        let surfaces = audio_app::StepSurfaces {
+                            materials,
+                            snow: st.player.as_ref().map(player::PlayerSystem::step_snow)
+                                .or_else(|| st.owner.as_ref().map(|o| o.frame.step_snow))
+                                .unwrap_or_default(),
+                            climate: &st.weather.climate,
+                        };
                         if let Some(net) = st.net.as_mut() {
                             flybys.extend(net.take_shot_flybys().into_iter().map(|pass| sim_app::Flyby {
                                 bullet: pass.bullet,
@@ -7971,7 +7992,7 @@ fn run_windowed(
                             st.sim_shots.as_mut().and_then(|shots| shots.take(st.world_views.epoch()))
                         };
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
-                        aud.frame(paused, pl_state, gait, materials, sim_shots, frame_world.as_deref());
+                        aud.frame(paused, pl_state, gait, surfaces, sim_shots, frame_world.as_deref());
                         let alive = st.items.as_ref().is_none_or(|app| app.actor().snapshot().hp > 0.);
                         aud.apply_combat_settings(&cvars_for_handler);
                         aud.update_blast_listener(alive);

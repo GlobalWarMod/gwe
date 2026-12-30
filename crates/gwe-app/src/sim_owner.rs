@@ -215,6 +215,7 @@ pub(super) struct Frame {
     pub listener: Option<gwe_sound::PlayerState>,
     pub motion_sample: crate::camera_motion::MotionSample,
     pub step_materials: [Option<u16>; 2],
+    pub step_snow: [gwe_render::snow_tracks::SnowFooting; 2],
     pub water_contact: Option<[f32; 3]>,
     pub eye: Option<Vec3>,
     pub laser: Option<(laser::Request, laser::LaserSolve)>,
@@ -423,6 +424,7 @@ impl World {
             listener: pl.map(audio_app::player_state),
             motion_sample: pl.map(crate::camera_motion::motion_sample).unwrap_or_default(),
             water_contact: pl.and_then(player::PlayerSystem::water_contact),
+            step_snow: pl.map(player::PlayerSystem::step_snow).unwrap_or_default(),
             step_materials: pl.map_or([None; 2], player::PlayerSystem::step_materials),
             weapon_visual: self.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
             body: pl.map(|p| body_app::BodyInput {

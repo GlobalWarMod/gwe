@@ -716,3 +716,26 @@ fn ambient_bed_returns_after_being_stolen_until_stopped() {
     assert_eq!(director.stats().ambient_started, 2, "no restart after stop");
     assert_eq!(director.active_voices(), 1);
 }
+
+#[test]
+fn snow_step_preserves_power_and_counts_one_spatial_contact() {
+    use gwe_sound::StepMix;
+    let engine = MockEngine::new();
+    let bank = bank_with(&["footstep_a", "snow"]);
+    let ground = bank.sound("footstep_a");
+    let snow = bank.sound("snow").unwrap();
+    let mut director = SoundDirector::new(engine.clone(), bank, DirectorConfig::default());
+    let place = Some(([2., 1., 3.], 16.));
+    for share in [0., 0.25, 1.] {
+        let mix = StepMix { ground, snow: Some((snow, share)) };
+        assert!(director.play_layered_step(3., mix, place));
+    }
+    let voices = engine.voices();
+    assert_eq!(voices.len(), 4);
+    assert_eq!(director.stats().footsteps, 3);
+    assert!(voices.iter().all(|v| v.spatial));
+    assert_eq!(voices[0].sound, ground.unwrap());
+    assert_eq!(voices[3].sound, snow);
+    assert!(voices[1].priority > voices[2].priority);
+    assert!((voices[1].volume.powi(2) + voices[2].volume.powi(2) - voices[0].volume.powi(2)).abs() < 1e-6);
+}
