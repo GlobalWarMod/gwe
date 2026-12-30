@@ -62,6 +62,7 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
     ("r_encode_primary_inline", false, "Record Primary on the caller while workers record other views"),
     ("r_floor_probe_cache", true, "Reuse exact static floor lighting at unchanged NPC positions"),
     ("r_rain_share_views", true, "Build and upload rain streaks once per camera position in a frame"),
+    ("r_shadow_share_views", true, "Reuse current primary cascades for a contained, aligned multi-view lens"),
 ];
 
 pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
@@ -467,6 +468,12 @@ pub fn register_weather_cvars(registry: &mut CVars) {
         "4.0",
         CVarKind::Float { min: 0.5, max: 60.0 },
         "Wind gust period in seconds",
+    );
+    def(
+        "r_cloud_weather_blend",
+        "1",
+        CVarKind::Bool,
+        "Fade automatic cloud decks and their shadows with dynamic weather",
     );
     def(
         "r_weather_dynamic",

@@ -193,26 +193,26 @@ impl WeatherRuntime {
         self.samples_applied += 1;
     }
 
-    /// Cloud profile (class/hour/settings changes only) and sky cube map /
-    /// clouds texture reload (string compare per call; GPU upload and DDS
-    /// decode only when the texture names change; decoded textures cached).
-    pub(super) fn sync_clouds_and_textures(&mut self, renderer: &mut Renderer, profile_dirty: bool) {
+    /// Resample automatic decks during a weather ramp. The sky and cloud
+    /// textures still use their own key and reload only on a name change.
+    fn sync_clouds_and_textures(&mut self, renderer: &mut Renderer, profile_dirty: bool, blend: f32) {
         renderer.set_authored_sky(super::authored_sky(&self.cur_buf));
-        if profile_dirty || self.profile_class.is_empty() {
-            let settings = renderer.clouds();
-            let auto = CloudProfiles::for_weather(&self.cur_buf);
-            let profile = effective_profile(&auto, &settings);
-            if renderer.cloud_profile().name != profile.name
-                || renderer.cloud_profile().kind != profile.kind
-                || renderer.cloud_profile().tint != profile.tint
-            {
-                log::info!(
-                    "weather: cloud profile '{}' -> '{}' ({} layer(s))",
-                    renderer.cloud_profile().name,
-                    profile.name,
-                    profile.layers.len()
-                );
-                renderer.set_clouds(settings, profile);
+        let settings = renderer.clouds();
+        let fading = blend > 0.0 && settings.enabled && settings.mode == gwe_render::CloudMode::Auto;
+        if fading || profile_dirty || self.profile_class.is_empty() {
+            let profile = |w| effective_profile(&CloudProfiles::for_weather(w), &settings);
+            let mut next = profile(&self.cur_buf);
+            if fading {
+                next = super::clouds::blend(next, profile(&self.tgt_buf), blend, settings);
+            }
+            if renderer.cloud_profile() != &next {
+                if renderer.cloud_profile().name != next.name {
+                    log::info!(
+                        "weather: cloud profile '{}' -> '{}' ({} layer(s))",
+                        renderer.cloud_profile().name, next.name, next.layers.len()
+                    );
+                }
+                renderer.set_clouds(settings, next);
                 self.cloud_profile_updates += 1;
             }
             assign_str(&mut self.profile_class, &self.cur_buf.name);
@@ -455,10 +455,10 @@ impl WeatherRuntime {
     }
 
     /// Samples the dynamic machine's current/target class weather at `hour`
-    /// into the persistent buffers; returns `true` when a sample was built.
-    pub(super) fn sample_dynamic(&mut self, hour: f32) -> bool {
+    /// into the persistent buffers; return the ramp only for a valid target.
+    pub(super) fn sample_dynamic(&mut self, hour: f32) -> Option<f32> {
         let Some(machine) = self.dynamic.as_ref() else {
-            return false;
+            return None;
         };
         let lookup = |class: &str| -> Option<&WeatherDay> {
             self.class_days
@@ -469,29 +469,29 @@ impl WeatherRuntime {
         let base = self.base_day.as_ref();
         let cur_day = lookup(machine.current_name()).or(base);
         let Some(cur_day) = cur_day else {
-            return false;
+            return None;
         };
         if !day_at_into(&mut self.cur_buf, cur_day, hour) {
-            return false;
+            return None;
         }
         if !machine.is_transitioning() {
             copy_weather_into(&mut self.sample, &self.cur_buf);
-            return true;
+            return Some(0.0);
         }
         let tgt_day = lookup(machine.target_name()).or(base);
         let Some(tgt_day) = tgt_day else {
             copy_weather_into(&mut self.sample, &self.cur_buf);
-            return true;
+            return Some(0.0);
         };
         if !day_at_into(&mut self.tgt_buf, tgt_day, hour) {
             copy_weather_into(&mut self.sample, &self.cur_buf);
-            return true;
+            return Some(0.0);
         }
         // Bit-identical to `DynamicWeather::sample` (`Weather::lerp` at the
         // smoothstep blend factor).
         let factor = machine.blend_factor();
         blend_weather_into(&mut self.sample, &self.cur_buf, &self.tgt_buf, factor);
-        true
+        Some(factor)
     }
 
     pub(super) fn logs_transition(&mut self, hour: f32) {
@@ -590,9 +590,7 @@ impl WeatherRuntime {
             (transition_active, class_changed, resample)
         };
         if resample {
-            let base_name_changed = false;
-            let _ = base_name_changed;
-            if self.sample_dynamic(hour) {
+            if let Some(factor) = self.sample_dynamic(hour) {
                 self.sample_valid = true;
                 let sampled = std::mem::replace(&mut self.sample, empty_weather());
                 self.apply_owned(renderer, &sampled);
@@ -608,7 +606,11 @@ impl WeatherRuntime {
                 if Self::clouds_enabled(renderer) {
                     self.want_clouds.push_str(&self.sample.clouds_texture);
                 }
-                self.sync_clouds_and_textures(renderer, fx_due || class_changed);
+                let blend = if opts.cloud_weather_blend { factor } else { 0.0 };
+                // Restore an exact endpoint even if the target aliases the same class.
+                self.sync_clouds_and_textures(
+                    renderer, fx_due || (self.prev_transitioning && !transition_active), blend,
+                );
                 self.force_apply = false;
             }
         }
@@ -685,7 +687,7 @@ impl WeatherRuntime {
                 if clouds_enabled {
                     self.want_clouds.push_str(&self.sample.clouds_texture);
                 }
-                self.sync_clouds_and_textures(renderer, true);
+                self.sync_clouds_and_textures(renderer, true, 0.0);
             }
             log::info!("weather dynamic: off — baseline weather '{}' at hour {} restored", opts.weather_name, opts.weather_hour);
         } else {
@@ -731,7 +733,7 @@ impl WeatherRuntime {
                     self.want_clouds.push_str(&self.sample.clouds_texture);
                 }
                 let profile_dirty = force || hour_changed || self.profile_class.is_empty();
-                self.sync_clouds_and_textures(renderer, profile_dirty);
+                self.sync_clouds_and_textures(renderer, profile_dirty, 0.0);
                 self.force_apply = false;
             }
         }

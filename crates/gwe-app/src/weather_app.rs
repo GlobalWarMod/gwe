@@ -45,6 +45,8 @@ use gwe_render::{
     FlareSettings, Renderer, Weather, WeatherDay, WeatherVisualSettings, WorldTexture,
 };
 
+#[path = "weather_clouds.rs"]
+mod clouds;
 #[path = "weather_effect.rs"]
 mod effect;
 pub(crate) use effect::authored_sky;
@@ -172,6 +174,7 @@ impl Default for WeatherDynamicOpts {
 pub struct WeatherRuntimeCvars {
     pub visual: WeatherVisualOpts,
     pub dynamic: WeatherDynamicOpts,
+    pub cloud_weather_blend: bool,
     /// `r_weather` (empty = default procedural sky baseline).
     pub weather_name: String,
     pub effect: String,
@@ -207,6 +210,7 @@ impl WeatherRuntimeCvars {
                 gust: f("r_weather_gust", 0.0),
                 gust_period: f("r_weather_gust_period", 4.0),
             },
+            cloud_weather_blend: b("r_cloud_weather_blend", true),
             dynamic: WeatherDynamicOpts {
                 enabled: b("r_weather_dynamic", false),
                 seed: registry.get_i32("r_weather_dynamic_seed").unwrap_or(1).max(0) as u64,
