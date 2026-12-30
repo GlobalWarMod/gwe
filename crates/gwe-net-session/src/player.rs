@@ -41,6 +41,8 @@ use crate::player_clock::FixedClock;
 use crate::water_field::WaterField;
 use crate::player_step::{self, StepQuery};
 
+mod swim;
+
 /// Baseline walking speed of the actor (m/s). `actor.ltx` stores only the
 /// relative multipliers (`run_coef`, `sprint_koef`, ...) and the acceleration
 /// (`walk_accel`), not absolute speeds. GWE's walking speed is 4.4 m/s (the
@@ -1010,6 +1012,7 @@ pub struct PlayerController {
     /// and the one-shot jump decision of plan 96b §3; `None` before the first).
     last_jump_ticks: Option<u8>,
     charged: Option<ChargedJump>,
+    swim: swim::SwimState,
 }
 
 /// Physical effort confirmed by the last controller step.
@@ -1195,6 +1198,7 @@ impl PlayerController {
             jump_tick: crate::jump_input::JumpTick::default(),
             last_jump_ticks: None,
             charged: None,
+            swim: swim::SwimState::default(),
         }
     }
 
@@ -1218,7 +1222,7 @@ impl PlayerController {
 
     /// Eye position of the first-person camera (physics state).
     pub fn eye(&self) -> Vec3 {
-        self.player.position + Vec3::new(0.0, self.cfg.eye_height, 0.0)
+        self.player.position + Vec3::Y * (self.cfg.eye_height - self.swim.eye_drop[1])
     }
 
     /// Eye position of the render camera: the step start and end feet
@@ -1227,8 +1231,9 @@ impl PlayerController {
     /// renders smoothly at any frame rate instead of juddering at 400+ FPS.
     pub fn interpolated_eye(&self, alpha: f32) -> Vec3 {
         let a = alpha.clamp(0.0, 1.0);
+        let [before, after] = self.swim.eye_drop;
         self.prev_position.lerp(self.player.position, a)
-            + Vec3::new(0.0, self.cfg.eye_height, 0.0)
+            + Vec3::Y * (self.cfg.eye_height - (before + (after - before) * a))
     }
     /// Interpolated locomotion progress. Each full cycle has two foot contacts.
     pub fn gait_cycles_at(&self, alpha: f32) -> f64 {
@@ -1891,6 +1896,7 @@ impl PlayerController {
         self.jump_buffer = 0.0;
         self.edge_grace = 0.0;
         self.reset_jump_hold();
+        self.swim = swim::SwimState::default();
         if let Some(state) = self.charged.as_mut() {
             *state = ChargedJump::default();
         }
@@ -2642,6 +2648,15 @@ impl PlayerSystem {
         self.snow = Some(snow);
     }
 
+    /// Shared local climate state for the other actors in this fixed tick.
+    pub fn climate_tracks(&self) -> Option<&gwe_render::snow_tracks::SnowTracks> {
+        self.snow.as_ref()
+    }
+
+    pub fn swimming(&self) -> bool {
+        self.controller.swim.active
+    }
+
     pub fn step_snow(&self) -> [gwe_render::snow_tracks::SnowFooting; 2] {
         self.step_snow
     }
@@ -3343,17 +3358,41 @@ impl PlayerSystem {
         let scale = self.environment_scale();
         let world = shared.or(self.own_world.as_mut())
             .ok_or_else(|| "player has no physics world".to_string())?;
-        let liquid_passthrough = self.snow.as_ref()
-            .filter(|snow| local_ice && world.local_ice_ready() && snow.ice_enabled());
-        let outcome = if let Some(snow) = liquid_passthrough {
+        let local_climate = self.snow.as_ref()
+            .filter(|_| local_ice && world.local_ice_ready());
+        let swim_settings = local_climate.and_then(|snow| snow.swim_settings());
+        let liquid_passthrough = local_climate
+            .filter(|snow| swim_settings.is_some() || snow.ice_enabled());
+        let mut walking_input = *input;
+        if self.controller.swim.active {
+            walking_input.jump = false;
+            walking_input.jump_held = false;
+            walking_input.jump_release = false;
+        }
+        let (outcome, swam) = if let Some(snow) = liquid_passthrough {
             let ice = snow.ice_active().then_some(snow as &dyn IceSurface);
             world.with_liquid_passthrough(|world| {
-                self.controller.apply_ice(input, dt, scale, world, character, ice)
+                if let Some(settings) = swim_settings {
+                    let mut back = RapierPlayerPhysics { world: &mut *world, character };
+                    if let Some(outcome) = swim::step(
+                        &mut self.controller, &mut back, &self.water,
+                        |x, z| snow.ice_closed(x, z), input, dt, settings,
+                    )? {
+                        return Ok::<_, String>((outcome, true));
+                    }
+                }
+                self.controller.apply_ice(&walking_input, dt, scale, world, character, ice)
+                    .map(|outcome| (outcome, false))
             })?
         } else {
             let mut back = RapierPlayerPhysics { world, character };
-            self.controller.apply_scaled(input, dt, &mut back, scale)?
+            (self.controller.apply_scaled(&walking_input, dt, &mut back, scale)?, false)
         };
+        if swam {
+            return Ok(outcome);
+        }
+        self.controller.swim.active = false;
+        self.controller.swim.update_eye(0.0, dt);
         let [before, after] = self.controller.gait_cycles;
         let contact = (after * 2.0) as u64;
         if contact > (before * 2.0) as u64 {
