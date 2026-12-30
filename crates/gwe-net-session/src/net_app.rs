@@ -4596,13 +4596,38 @@ mod tests {
         let mut host = NetSession::host_map(0, 4, "Host", map.clone()).unwrap();
         let mut client = NetSession::client_map(&loopback_addr(&host), "Client", map.clone()).unwrap();
         assert!(pump(&mut host,&mut client,|h,c|h.joined_count()==1 && c.is_connected()));
+        use crate::player::{PlayerInput, PlayerSystem};
+        use gwe_physics::PhysicsWorld;
+        let mut scene = flat_session_players();
+        let config = *scene.config();
+        let mut local = PlayerSystem::new_shared(
+            scene.world_mut(),
+            config,
+            gwe_render::ViewFocus { center: glam::Vec3::new(0.0, 1.2, 0.0), radius: 3.0 },
+            gwe_assets_xray::FoliageField::empty(),
+            WaterField::default(),
+        ).unwrap();
+        let tick_collision = |client: &mut NetSession, local: &mut PlayerSystem, scene: &mut players::ServerPlayers| {
+            client.step_local_player(&PlayerInput::default(), 0.0, true, local, Some(scene.world_mut())).unwrap();
+            scene.world().stats().characters
+        };
+        let mut remote = floor_state(PeerId::SERVER, [0.0, 0.02, -2.0]);
+        remote.flags |= players::PLAYER_FLAG_ALIVE;
+        client.handle_client_player_states(
+            PlayerStatesPacket::new(Tick::new(1), vec![remote]),
+            Instant::now(),
+        );
+        assert_eq!(tick_collision(&mut client, &mut local, &mut scene), 2);
+
         host.travel_begin("map1",8).unwrap();
         assert!(pump(&mut host,&mut client,|_,c|c.travel_target()==Some(("map1",8))));
+        assert_eq!(tick_collision(&mut client, &mut local, &mut scene), 1);
         let mut wrong=map.clone();
         wrong.identity.configs_hash ^= 1;
         client.travel_ready(wrong).unwrap();
         host.travel_ready(map.clone()).unwrap();
         assert!(pump(&mut host,&mut client,|h,c|h.travel_target().is_none() && c.travel_target().is_none()));
+        assert_eq!(tick_collision(&mut client, &mut local, &mut scene), 2);
         host.travel_begin("map1",9).unwrap();
         host.travel_ready(map.clone()).unwrap();
         assert!(!host.travel_committed());
@@ -4621,6 +4646,7 @@ mod tests {
         host.travel_finish(None).unwrap();
         assert!(pump(&mut host,&mut client,|_,c|c.travel_committed()));
         client.travel_finish(None).unwrap();
+        assert_eq!(tick_collision(&mut client, &mut local, &mut scene), 1);
         let peer=host.joined_peers()[0];
         let wire=host.travel_bytes(peer,vec![1,2]);
         assert!(client.travel_input(PeerId::SERVER,Channel::Unreliable,&[1,2]).is_none());
