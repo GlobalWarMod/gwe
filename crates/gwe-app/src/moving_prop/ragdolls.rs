@@ -583,6 +583,8 @@ mod tests {
         let mut props = Props {
             bodies: vec![],
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             grenades: Some(Grenades::default()),
             ragdolls: Ragdolls::default(),
         };

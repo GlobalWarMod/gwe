@@ -91,13 +91,26 @@ impl WorldInput<'_> {
         if let Some(prop) = &mut self.prop {
             let aim = self.player.as_deref().map(crate::weapon_app::aim_from_player);
             if let Some(host) = self.host.as_mut() {
-                while let Some(peer) = host.take_prop_interact() {
-                    let Some(state) = host.prop_peer_state(peer) else { continue };
-                    let Some(player) = self.player.as_ref() else { continue };
-                    let mut origin = state.position;
-                    origin[1] += player.controller.cfg.eye_height;
-                    let direction = crate::player::look_dir(state.yaw, state.pitch).to_array();
-                    prop.interact_remote_door(&world.physics, crate::weapon_app::WeaponAim { origin, direction });
+                if host.take_prop_grab_reset() {
+                    prop.clear_remote_grabs();
+                }
+                while let Some(peer) = host.take_prop_release() {
+                    prop.release_remote(peer);
+                }
+                let peer_aim = |peer| {
+                    let (origin, direction) = host.prop_peer_aim(peer)?;
+                    Some(crate::weapon_app::WeaponAim { origin, direction })
+                };
+                prop.carry_remote(&mut world.physics, peer_aim)?;
+                while let Some((peer, spawn)) = host.take_prop_interact() {
+                    if let Some((origin, direction)) = host.prop_peer_aim(peer) {
+                        prop.interact_remote(
+                            &world.physics,
+                            peer,
+                            spawn,
+                            crate::weapon_app::WeaponAim { origin, direction },
+                        );
+                    }
                 }
             }
             prop.before_tick(&mut world.physics, aim)?;

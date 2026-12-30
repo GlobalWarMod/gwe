@@ -7315,9 +7315,14 @@ fn run_windowed(
                     }
                     let props_available = st.prop.is_some()
                         && st.items.as_ref().is_none_or(|app| app.actor().snapshot().hp > 0.);
-                    if !props_available {
+                    if !props_available || paused || !playing || controls_blocked {
                         if let Some(props) = st.prop.as_mut() {
                             props.release();
+                            if let Some(net) = st.net.as_mut().filter(|_| predicted) {
+                                if let Err(e) = net.send_prop_release() {
+                                    log::warn!("prop release: {e}");
+                                }
+                            }
                         }
                     }
                     if st.net.is_none() && !paused && playing && !controls_blocked && props_available
@@ -7339,11 +7344,16 @@ fn run_windowed(
                             (Some(pl), Some(props)) if props_available => pl.physics_world(shared).is_some_and(|world| {
                                 let aim = weapon_app::aim_from_player(pl);
                                 if predicted {
-                                    if !props.can_interact_door(world, aim) { return false; }
-                                    if let Some(net) = st.net.as_mut() {
-                                        if let Err(e) = net.send_prop_interact() {
-                                            log::warn!("door interaction: {e}");
-                                        }
+                                    let Some(net) = st.net.as_mut() else { return false };
+                                    let result = if net.assigned_peer().is_some_and(|peer| props.replica_is_holding(peer)) {
+                                        net.send_prop_release()
+                                    } else if let Some(spawn) = props.network_interaction_target(world, aim) {
+                                        net.send_prop_interact(spawn)
+                                    } else {
+                                        return false;
+                                    };
+                                    if let Err(e) = result {
+                                        log::warn!("prop interaction: {e}");
                                     }
                                     true
                                 } else {

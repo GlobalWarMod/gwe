@@ -266,6 +266,8 @@ impl Props {
             }
         };
         self.held = None;
+        self.remote_grabs.clear();
+        self.replica_holders.clear();
         self.ragdolls.clear(world);
         self.grenades
             .as_mut()

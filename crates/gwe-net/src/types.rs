@@ -27,7 +27,8 @@ use std::fmt;
 ///   rejected explicitly by the protocol version check.
 /// * `7` - resumed SessionToken includes the authoritative gameplay intent boundary.
 /// * `8` — `PlayerStates` carries the authoritative grounded gait cycle counter.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// * `9` - prop interaction carries the requested spawn id and snapshots identify grab owners.
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Highest addressable client peer id.
 pub const MAX_CLIENTS: u16 = 0xFFFE;

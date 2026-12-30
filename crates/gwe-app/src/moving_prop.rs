@@ -1,9 +1,10 @@
 use crate::{level::LevelAssets, weapon_app::WeaponAim, Renderer};
 use glam::{Quat, Vec3};
+use gwe_net::PeerId;
 use gwe_physics::{BodyDesc, BodyId, ColliderShape, PhysicsWorld, Transform, Vec3 as V};
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_render::WORLD_VERTEX_FLOATS as STRIDE;
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 mod grenades;
 mod network;
@@ -55,6 +56,8 @@ pub(crate) fn priority(section: &str, name: &str, class: Option<&str>) -> Option
 pub(crate) struct Props {
     bodies: Vec<Prop>,
     held: Option<Grab>,
+    remote_grabs: BTreeMap<PeerId, Grab>,
+    replica_holders: Vec<PeerId>,
     grenades: Option<Grenades>,
     pub(crate) ragdolls: ragdolls::Ragdolls,
 }
@@ -148,6 +151,8 @@ impl Props {
         Some(Self {
             bodies,
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             ragdolls: Default::default(),
             grenades: (selector == "interactive").then(Grenades::default),
         })
@@ -185,38 +190,52 @@ impl Props {
         if self.held.take().is_some() {
             return true;
         }
-        let origin = V::from_array(aim.origin);
-        let direction = V::from_array(aim.direction);
-        let hit = world.cast_ray_world(origin, direction, 2.);
-        let Some(id) = hit.body.filter(|_| hit.hit) else {
+        let Some((index, hit)) = self.interaction_target(world, aim) else {
             return false;
         };
-        let Some(prop) = self
-            .bodies
-            .iter_mut()
-            .find(|p| p.interactive && p.body == Some(id))
-        else {
-            return false;
-        };
-        if prop.door {
-            prop.opened = !prop.opened;
+        if self.bodies[index].door {
+            self.bodies[index].opened = !self.bodies[index].opened;
             return true;
         }
-        // Large geometry remains an obstacle instead of becoming a carryable crate.
-        if prop.half.max_element() > 0.65 {
-            return false;
+        self.held = self.try_grab(world, hit, index);
+        self.held.is_some()
+    }
+
+    fn interaction_target(
+        &self,
+        world: &dyn PhysicsWorld,
+        aim: WeaponAim,
+    ) -> Option<(usize, gwe_physics::RaycastResult)> {
+        let hit = world.cast_ray_world(V::from_array(aim.origin), V::from_array(aim.direction), 2.);
+        let id = hit.body.filter(|_| hit.hit)?;
+        let index = self.bodies.iter().position(|prop| {
+            prop.interactive
+                && prop.body == Some(id)
+                && (prop.door || prop.half.max_element() <= 0.65)
+        })?;
+        Some((index, hit))
+    }
+
+    fn try_grab(
+        &self,
+        world: &dyn PhysicsWorld,
+        hit: gwe_physics::RaycastResult,
+        index: usize,
+    ) -> Option<Grab> {
+        let id = self.bodies[index].body?;
+        if self.held.is_some_and(|grab| grab.id == id)
+            || self.remote_grabs.values().any(|grab| grab.id == id)
+        {
+            return None;
         }
-        let Some(pose) = world.body_transform(id) else {
-            return false;
-        };
+        let pose = world.body_transform(id)?;
         let local_contact = Quat::from_array(pose.rotation.to_array()).inverse()
             * Vec3::from_array((hit.point - pose.position).to_array());
-        self.held = Some(Grab {
+        Some(Grab {
             id,
             local_contact,
             distance: hit.distance.clamp(1.05, 1.6),
-        });
-        true
+        })
     }
 
     fn carry(
@@ -224,29 +243,37 @@ impl Props {
         world: &mut RapierPhysicsWorld,
         aim: Option<WeaponAim>,
     ) -> Result<(), String> {
-        let Some(grab) = self.held.take() else {
-            return Ok(());
-        };
-        let Some(aim) = aim else {
-            return Ok(());
-        };
+        if let Some((grab, aim)) = self.held.take().zip(aim) {
+            if Self::carry_grab(&self.bodies, world, grab, aim)? {
+                self.held = Some(grab);
+            }
+        }
+        Ok(())
+    }
+
+    fn carry_grab(
+        bodies: &[Prop],
+        world: &mut RapierPhysicsWorld,
+        grab: Grab,
+        aim: WeaponAim,
+    ) -> Result<bool, String> {
         let origin = Vec3::from_array(aim.origin);
         let dir = Vec3::from_array(aim.direction);
         let Some(pose) = world.body_transform(grab.id) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(velocity) = world.body_velocity(grab.id) else {
-            return Ok(());
+            return Ok(false);
         };
-        let Some(prop) = self.bodies.iter().find(|p| p.body == Some(grab.id)) else {
-            return Ok(());
+        let Some(prop) = bodies.iter().find(|p| p.body == Some(grab.id)) else {
+            return Ok(false);
         };
         let offset = Quat::from_array(pose.rotation.to_array()) * grab.local_contact;
         let center = Vec3::from_array(pose.position.to_array());
         let delta = center - origin;
         let distance = delta.length();
         if !(0.25..=2.75).contains(&distance) {
-            return Ok(());
+            return Ok(false);
         }
         let ray = world.cast_ray_world(
             V::from_array(origin.to_array()),
@@ -254,7 +281,7 @@ impl Props {
             distance,
         );
         if ray.hit && ray.body != Some(grab.id) {
-            return Ok(());
+            return Ok(false);
         }
         let target = origin + dir * grab.distance - offset;
         let current = Vec3::from_array(velocity.linear.to_array());
@@ -269,13 +296,12 @@ impl Props {
             V::from_array(half.to_array()),
             V::from_array(next.to_array()),
         ) {
-            return Ok(());
+            return Ok(false);
         }
         world
             .apply_impulse(grab.id, V::from_array(impulse.to_array()))
             .map_err(|e| e.to_string())?;
-        self.held = Some(grab);
-        Ok(())
+        Ok(true)
     }
 
     pub fn sync_passages(&mut self, world: &mut gwe_headless::sim::WorldSim) {
@@ -640,6 +666,8 @@ mod tests {
         let mut host = Props {
             bodies: vec![door],
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             ragdolls: Default::default(),
             grenades: Some(Grenades::default()),
         };
@@ -650,6 +678,8 @@ mod tests {
         let mut client = Props {
             bodies: vec![sample_door()],
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             ragdolls: Default::default(),
             grenades: Some(Grenades::default()),
         };
@@ -675,6 +705,8 @@ mod tests {
         let template = Props {
             bodies: vec![door, crate_prop],
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             ragdolls: Default::default(),
             grenades: None,
         };
@@ -720,9 +752,10 @@ mod tests {
         }
         assert_eq!(hit(&server_world, door_aim), server_ids[0]);
         assert_eq!(hit(&client_world, door_aim), client_ids[0]);
-        assert!(client.can_interact_door(&client_world, door_aim));
-        assert!(!host.interact_remote_door(&host_world, crate_aim));
-        assert!(host.interact_remote_door(&host_world, door_aim));
+        let door_spawn = client.network_interaction_target(&client_world, door_aim).unwrap();
+        let peer = PeerId::FIRST_CLIENT;
+        assert!(!host.interact_remote(&host_world, peer, door_spawn, crate_aim));
+        assert!(host.interact_remote(&host_world, peer, door_spawn, door_aim));
 
         host.advance_local(&mut host_world, 60, None).unwrap();
         let crate_id = host.bodies[1].body.unwrap();
@@ -732,7 +765,7 @@ mod tests {
         host_world.set_body_transform(crate_id, crate_pose).unwrap();
         host_world.step(1. / 60.);
         let snapshot = host.encode_network_state(&host_world).unwrap();
-        assert_eq!(snapshot.len(), 6 + 6 + 33);
+        assert_eq!(snapshot.len(), 6 + 6 + 33 + 2);
 
         // A bad spawn or truncated record cannot move the valid door earlier in the payload.
         let mut foreign = snapshot.clone();
@@ -783,6 +816,8 @@ mod tests {
         let mut props = Props {
             bodies: vec![door],
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             ragdolls: Default::default(),
             grenades: None,
         };
@@ -836,6 +871,8 @@ mod tests {
         let mut props = Props {
             bodies: vec![door, crate_prop],
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             ragdolls: Default::default(),
             grenades: Some(Grenades::default()),
         };
@@ -899,6 +936,8 @@ mod tests {
         let mut props = Props {
             bodies: vec![door],
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             ragdolls: Default::default(),
             grenades: None,
         };
@@ -930,6 +969,8 @@ mod tests {
         let mut props = Props {
             bodies: vec![body],
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             ragdolls: Default::default(),
             grenades: None,
         };
@@ -955,6 +996,69 @@ mod tests {
     }
 
     #[test]
+    fn remote_grabs_validate_target_and_exclude_other_players() {
+        let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        let mut body = sample_door();
+        body.door = false;
+        body.interactive = true;
+        let spawn = body.spawn as u32;
+        let mut props = Props {
+            bodies: vec![body],
+            held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
+            ragdolls: Default::default(),
+            grenades: None,
+        };
+        let mut replica = props.clone();
+        let mut replica_world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        props.advance_local(&mut world, 2, None).unwrap();
+        let id = props.bodies[0].body.unwrap();
+        let first = PeerId::FIRST_CLIENT;
+        let second = PeerId::new(2);
+        let aim = WeaponAim {
+            origin: [1.5, 0., -1.],
+            direction: [0., 0., 1.],
+        };
+        assert!(!props.interact_remote(&world, first, spawn + 1, aim));
+        assert!(!props.interact_remote(&world, first, spawn, WeaponAim {
+            origin: [1.5, 0., -3.],
+            ..aim
+        }));
+        let wall = world.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.5, 0.5, 0.05))
+                .at(V::new(1.5, 0., -0.5)),
+        ).unwrap();
+        world.step(1. / 60.);
+        assert!(!props.interact_remote(&world, first, spawn, aim));
+        world.remove_body(wall).unwrap();
+        world.step(1. / 60.);
+        assert!(props.interact_remote(&world, first, spawn, aim));
+        assert!(!props.interact_remote(&world, second, spawn, aim));
+        assert!(!props.interact(&world, aim));
+        props.release_remote(second);
+        let snapshot = props.encode_network_state(&world).unwrap();
+        replica.apply_network_state(&mut replica_world, &snapshot).unwrap();
+        assert!(replica.replica_is_holding(first));
+        assert!(!replica.replica_is_holding(second));
+
+        let moved = WeaponAim { origin: [1.8, 0., -1.], ..aim };
+        for _ in 0..15 {
+            props.carry_remote(&mut world, |peer| (peer == first).then_some(moved)).unwrap();
+            world.step(1. / 60.);
+        }
+        assert!(world.body_transform(id).unwrap().position.x > 1.6);
+        props.release_remote(first);
+        let snapshot = props.encode_network_state(&world).unwrap();
+        replica.apply_network_state(&mut replica_world, &snapshot).unwrap();
+        assert!(!replica.replica_is_holding(first));
+        assert!(props.interact_remote(&world, second, spawn, moved));
+        props.carry_remote(&mut world, |_| None).unwrap();
+        assert!(props.remote_grabs.is_empty());
+        assert_eq!(world.body_count(), 1);
+    }
+
+    #[test]
     fn occlusion_and_end_of_control_release_the_grab() {
         let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);
         let mut body = sample_door();
@@ -963,6 +1067,8 @@ mod tests {
         let mut props = Props {
             bodies: vec![body],
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             ragdolls: Default::default(),
             grenades: None,
         };
@@ -1001,6 +1107,8 @@ mod tests {
         let mut group = Props {
             bodies: vec![p.clone(), other],
             held: None,
+            remote_grabs: Default::default(),
+            replica_holders: Vec::new(),
             ragdolls: Default::default(),
             grenades: None,
         };

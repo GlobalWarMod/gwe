@@ -1,11 +1,11 @@
 //! Full authoritative prop snapshots and client interaction requests.
 use super::{Channel, ClientPhase, NetRole, NetSession, PeerId, Transport};
-use gwe_net::PlayerState;
 use gwe_physics_rapier::RapierPhysicsWorld;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 const SNAPSHOT: &[u8; 4] = b"GWP1";
-const INTERACT: &[u8; 4] = b"GWI1";
+const INTERACT: &[u8; 4] = b"GWI2";
+const RELEASE: &[u8; 4] = b"GWR1";
 const SNAPSHOT_HEADER: usize = SNAPSHOT.len() + size_of::<u64>();
 const SNAPSHOT_CHANNEL: Channel = Channel::ReliableUnordered;
 const INTERACT_CHANNEL: Channel = Channel::ReliableOrdered;
@@ -22,19 +22,26 @@ pub(super) struct PropStream {
     applied: u64,
     bytes: u64,
     latest: Option<Vec<u8>>,
-    interactions: VecDeque<PeerId>,
+    interactions: VecDeque<(PeerId, u32)>,
+    releases: BTreeSet<PeerId>,
+    reset_grabs: bool,
+    client_may_hold: bool,
 }
 
 impl PropStream {
     pub(super) fn forget_peer(&mut self, peer: PeerId) {
         self.last_sent.clear();
-        self.interactions.retain(|&pending| pending != peer);
+        self.interactions.retain(|&(pending, _)| pending != peer);
+        self.releases.insert(peer);
     }
 
     pub(super) fn clear_pending(&mut self) {
         self.last_sent.clear();
         self.latest = None;
         self.interactions.clear();
+        self.releases.clear();
+        self.reset_grabs = true;
+        self.client_may_hold = false;
     }
 }
 
@@ -115,23 +122,49 @@ impl NetSession {
         Some(bytes)
     }
 
-    /// Request a prop interaction from the host using its authoritative player state.
-    pub fn send_prop_interact(&mut self) -> Result<(), String> {
+    /// Request interaction with a specific level spawn, verified against the host's aim.
+    pub fn send_prop_interact(&mut self, spawn: u32) -> Result<(), String> {
+        let mut bytes = INTERACT.to_vec();
+        bytes.extend_from_slice(&spawn.to_le_bytes());
+        self.send_prop_request(bytes)?;
+        self.props.client_may_hold = true;
+        Ok(())
+    }
+
+    /// Relinquish a prop when the player drops it or loses local control.
+    pub fn send_prop_release(&mut self) -> Result<(), String> {
+        if self.props.client_may_hold && self.props_active() {
+            self.send_prop_request(RELEASE.to_vec())?;
+            self.props.client_may_hold = false;
+        }
+        Ok(())
+    }
+
+    fn send_prop_request(&mut self, request: Vec<u8>) -> Result<(), String> {
         if self.role != NetRole::Client || !self.props_active() {
             return Err("prop interaction requires an active opted-in client".into());
         }
-        let bytes = self.travel_bytes(PeerId::SERVER, INTERACT.to_vec());
+        let bytes = self.travel_bytes(PeerId::SERVER, request);
         self.transport
             .send(PeerId::SERVER, INTERACT_CHANNEL, &bytes)
             .map_err(|error| error.to_string())
     }
 
     /// Take one pending request from a joined client. Only one request per peer can be queued.
-    pub fn take_prop_interact(&mut self) -> Option<PeerId> {
+    pub fn take_prop_interact(&mut self) -> Option<(PeerId, u32)> {
         if !self.props_active() || self.role != NetRole::Host {
             return None;
         }
         self.props.interactions.pop_front()
+    }
+
+    /// Explicit releases and disconnects must clear any grip before new interactions.
+    pub fn take_prop_release(&mut self) -> Option<PeerId> {
+        self.props.releases.pop_first()
+    }
+
+    pub fn take_prop_grab_reset(&mut self) -> bool {
+        std::mem::take(&mut self.props.reset_grabs)
     }
 
     /// Access the server-side physics scene used by remote player controllers.
@@ -141,9 +174,12 @@ impl NetSession {
             .map(super::players::ServerPlayers::world_mut)
     }
 
-    /// Authoritative state of a joined player that requested a prop interaction.
-    pub fn prop_peer_state(&self, peer: PeerId) -> Option<PlayerState> {
-        self.server_players.as_ref()?.state_of(peer)
+    /// Authoritative eye and orientation of a joined player with active prop interaction.
+    pub fn prop_peer_aim(&self, peer: PeerId) -> Option<([f32; 3], [f32; 3])> {
+        if !self.props_active() || !self.clients.iter().any(|client| client.peer == peer) {
+            return None;
+        }
+        self.server_players.as_ref()?.prop_aim(peer)
     }
 
     pub(super) fn handle_prop_message(
@@ -177,15 +213,21 @@ impl NetSession {
             }
             return true;
         }
-        if bytes.starts_with(INTERACT) {
-            if bytes == INTERACT
-                && self.role == NetRole::Host
+        let interact = bytes.strip_prefix(INTERACT);
+        if interact.is_some() || bytes.starts_with(RELEASE) {
+            if self.role == NetRole::Host
                 && channel == INTERACT_CHANNEL
                 && self.props_active()
                 && self.clients.iter().any(|client| client.peer == peer)
-                && !self.props.interactions.contains(&peer)
             {
-                self.props.interactions.push_back(peer);
+                if bytes == RELEASE {
+                    self.props.interactions.retain(|&(pending, _)| pending != peer);
+                    self.props.releases.insert(peer);
+                } else if let Some(spawn) = interact.and_then(|payload| payload.try_into().ok()) {
+                    if !self.props.interactions.iter().any(|&(pending, _)| pending == peer) {
+                        self.props.interactions.push_back((peer, u32::from_le_bytes(spawn)));
+                    }
+                }
             }
             return true;
         }
@@ -224,7 +266,7 @@ mod tests {
             .send_props(&vec![0; MAX_PROP_SNAPSHOT_BYTES + 1])
             .is_err());
         assert!(client.send_props(b"forged").is_err());
-        assert!(host.send_prop_interact().is_err());
+        assert!(host.send_prop_interact(42).is_err());
 
         let full = vec![3; MAX_PROP_SNAPSHOT_BYTES];
         host.send_props(&full).unwrap();
@@ -248,22 +290,28 @@ mod tests {
         old.extend_from_slice(b"old");
         host.transport.send(peer, SNAPSHOT_CHANNEL, &old).unwrap();
 
-        client.send_prop_interact().unwrap();
-        client.send_prop_interact().unwrap();
+        client.send_prop_interact(42).unwrap();
+        client.send_prop_interact(42).unwrap();
         assert!(pump(&mut host, &mut client, |h, _| !h
             .props
             .interactions
             .is_empty()));
-        assert_eq!(host.take_prop_interact(), Some(peer));
+        assert_eq!(host.take_prop_interact(), Some((peer, 42)));
         assert_eq!(host.take_prop_interact(), None);
         assert_eq!(client.take_props(), None);
+
+        client.send_prop_interact(42).unwrap();
+        client.send_prop_release().unwrap();
+        assert!(pump(&mut host, &mut client, |h, _| h.props.releases.contains(&peer)));
+        assert_eq!(host.take_prop_release(), Some(peer));
+        assert_eq!(host.take_prop_interact(), None);
 
         host.send_props(b"pending").unwrap();
         assert!(pump(&mut host, &mut client, |_, c| c
             .props
             .latest
             .is_some()));
-        client.send_prop_interact().unwrap();
+        client.send_prop_interact(42).unwrap();
         assert!(pump(&mut host, &mut client, |h, _| !h
             .props
             .interactions
@@ -295,7 +343,12 @@ mod tests {
             .latest
             .is_some()));
         assert_eq!(client.take_props().as_deref(), Some(&b"destination"[..]));
+        client.send_prop_interact(43).unwrap();
+        assert!(pump(&mut host, &mut client, |h, _| !h.props.interactions.is_empty()));
         client.shutdown();
+        assert!(pump(&mut host, &mut client, |h, _| h.joined_count() == 0));
+        assert_eq!(host.take_prop_release(), Some(peer));
+        assert_eq!(host.take_prop_interact(), None);
         host.shutdown();
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -729,6 +729,12 @@ impl ServerPlayers {
         self.peers.get(&peer).map(|peer_state| peer_state.last_state)
     }
 
+    pub(super) fn prop_aim(&self, peer: PeerId) -> Option<([f32; 3], [f32; 3])> {
+        let controller = &self.peers.get(&peer)?.system.controller;
+        let direction = crate::player::look_dir(controller.player.yaw, controller.player.pitch);
+        Some((controller.eye().to_array(), direction.to_array()))
+    }
+
     /// Wave 22C: overrides the published authoritative state of `peer` (tests and synthetic
     /// servers driving a custom world; `position` is feet position).
     pub fn set_peer_state(&mut self, peer: PeerId, state: PlayerState) {
