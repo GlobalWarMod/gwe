@@ -4,7 +4,7 @@ use super::*;
 use crate::clouds::{CloudQuality, CloudType};
 
 const HISTORY_WEIGHT: f32 = 0.84;
-const STOP_HISTORY_WEIGHT: f32 = 0.18;
+const STOP_HISTORY_WEIGHT: f32 = 0.40;
 const RECOVERY_FRAMES: u8 = 8;
 
 struct Frame {
@@ -60,15 +60,22 @@ impl Frame {
 #[derive(Default)]
 struct CameraRecovery {
     remaining: u8,
+    // Preserve pixel centres even after the ramp, until the next cut.
+    moved: bool,
 }
 
 impl CameraRecovery {
     fn history_weight(&mut self, now: &Frame, prev: Option<&Frame>, rejection: f32) -> f32 {
         let Some(prev) = prev else {
-            self.remaining = 0;
+            *self = Self::default();
             return 0.;
         };
+        if rejection <= 0. {
+            *self = Self::default();
+            return HISTORY_WEIGHT;
+        }
         if now.camera_is_moving(prev) {
+            self.moved = true;
             self.remaining = RECOVERY_FRAMES;
             return HISTORY_WEIGHT;
         }
@@ -77,8 +84,10 @@ impl CameraRecovery {
         }
         let progress = (RECOVERY_FRAMES - self.remaining) as f32 / (RECOVERY_FRAMES - 1) as f32;
         self.remaining -= 1;
-        let blend = progress * progress * (3. - 2. * progress);
-        HISTORY_WEIGHT - (HISTORY_WEIGHT - STOP_HISTORY_WEIGHT) * (1. - blend) * rejection
+        // Retain more samples as soon as the first stationary phase has
+        // landed. A slow start here makes the eight jitter phases flicker.
+        let residual = (1. - progress).powi(2);
+        HISTORY_WEIGHT - (HISTORY_WEIGHT - STOP_HISTORY_WEIGHT) * residual * rejection
     }
 }
 
@@ -268,6 +277,8 @@ impl Renderer {
             // phases, even if inverse projection has a small round-off error.
             if now.has_motion(prev) {
                 data[21] = rejection;
+            } else if h.recovery.moved {
+                data[22] = rejection;
             }
         }
         data[18] = deck.altitude;
@@ -351,8 +362,10 @@ mod tests {
             assert!(stopped.follows(&old) && !stopped.has_motion(&old));
             let weight = recovery.history_weight(&stopped, Some(&old), 1.);
             assert!((last_weight..=HISTORY_WEIGHT).contains(&weight));
-            if offset < 2 {
-                assert!((0.15..=0.22).contains(&weight));
+            if offset == 0 {
+                assert!((weight - STOP_HISTORY_WEIGHT).abs() < 1e-6);
+            } else if offset == 1 {
+                assert!((0.50..=0.53).contains(&weight));
             }
             if offset >= u64::from(RECOVERY_FRAMES - 1) {
                 assert_eq!(weight, HISTORY_WEIGHT);
@@ -385,7 +398,9 @@ mod tests {
         recovery.history_weight(&moving, Some(&before), 1.);
         let cut = frame(4);
         let previous = Some(&moving).filter(|prev| cut.follows(prev));
+        assert!(recovery.moved);
         assert_eq!(recovery.history_weight(&cut, previous, 1.), 0.);
+        assert!(!recovery.moved);
         assert_eq!(
             recovery.history_weight(&frame(5), Some(&cut), 1.),
             HISTORY_WEIGHT
