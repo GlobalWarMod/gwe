@@ -221,6 +221,8 @@ impl VisualOptions {
 fn register_visual_cvars(reg: &mut CVars) {
     use gwe_core::{CVarDef, CVarFlags};
     let archive = CVarFlags::new().archive();
+    reg.register(CVarDef::new("g_step_length", "1.1", CVarKind::Float { min: 1., max: 2.2 },
+        "Metres per walking contact, synchronized with gait, footsteps and snow").flags(archive));
     for &(name, default, kind, help) in RAY_CONTROLS {
         reg.register(CVarDef::new(name, default, kind, help).flags(archive));
     }
@@ -911,7 +913,7 @@ pub fn sync_first_frame(cfg: &mut Config, startup: CVars, registry: &CVars) {
     for name in startup.names() {
         // Optical targets and the split HUD mesh are created only after
         // this sync, so a startup console command can still select PiP.
-        let already_used = (name.starts_with("g_") && name != "g_3d_scopes")
+        let already_used = (name.starts_with("g_") && !matches!(name, "g_3d_scopes" | "g_step_length"))
             || name.starts_with("ui_")
             || name.starts_with("net_")
             || matches!(

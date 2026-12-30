@@ -48,6 +48,9 @@ use crate::player_step::{self, StepQuery};
 /// [`DEFAULT_RUN_SPEED`] / [`DEFAULT_SPRINT_SPEED`] at the stock X-Ray `actor.ltx`
 /// coefficients.
 pub const ACTOR_BASE_WALK_SPEED: f32 = 4.4;
+
+/// Distance between successive (opposite foot) contacts at the base walking pace.
+pub const DEFAULT_STEP_LENGTH: f32 = 1.10;
 /// Stock X-Ray `actor.ltx` relative coefficients the run/sprint tiers are
 /// anchored to.
 pub const XRAY_RUN_COEF: f32 = 1.9;
@@ -903,8 +906,9 @@ pub struct PlayerController {
     /// interpolates between this and [`Player::position`].
     pub prev_position: Vec3,
     // Completed locomotion cycles at the start and end of the last physics tick.
-    // These are presentation state only and never enter a save or a packet.
+    // The local tuning never changes the capsule or resets the accumulated phase.
     pub(crate) gait_cycles: [f64; 2],
+    step_length: f32,
     last_effort: MovementEffort,
     /// Remaining jump buffer time (s): a jump pressed while airborne (or while
     /// the grounded flag flickered) fires on the first grounded tick.
@@ -1013,6 +1017,19 @@ impl MotionResume {
 }
 
 impl PlayerController {
+    pub fn set_step_length(&mut self, metres: f32) {
+        if metres.is_finite() && (1.0..=2.2).contains(&metres) {
+            self.step_length = metres;
+        }
+    }
+
+    fn cycle_distance(&self, speed: f32) -> f32 {
+        // Extend the reach at a run and cap cadence at 4.5 contacts/sec.
+        // Fixed-tick displacement, not desired speed, advances the phase.
+        let extra = (speed - self.cfg.walk_speed).max(0.0);
+        2.0 * (self.step_length + 0.18 * extra).max(speed / 4.5)
+    }
+
     pub(crate) fn jump_prediction(&self) -> JumpPrediction {
         JumpPrediction {
             input: self.jump_input,
@@ -1087,6 +1104,7 @@ impl PlayerController {
             cfg,
             prev_position: spawn_feet,
             gait_cycles: [0.0; 2],
+            step_length: DEFAULT_STEP_LENGTH,
             last_effort: MovementEffort::default(),
             jump_buffer: 0.0,
             edge_grace: 0.0,
@@ -1743,10 +1761,7 @@ impl PlayerController {
             // intended motion, capped at its requested distance. Air travel,
             // passive movement and position changes outside this tick add no steps.
             let speed = adv / dt;
-            // Two contacts per cycle: around 2/s at walk speed, with a
-            // gradual cadence increase through running and sprinting.
-            let walk = self.cfg.walk_speed.max(0.25);
-            let stride = (walk + 0.30 * (speed - walk).max(0.0)).max(speed / 1.75);
+            let stride = self.cycle_distance(speed);
             self.gait_cycles[1] = after + f64::from(travel / stride);
         }
         outcome
@@ -3952,6 +3967,27 @@ mod tests {
     }
 
     #[test]
+    fn step_length_changes_future_contacts_without_moving_the_player_or_rebasing_phase() {
+        let cfg = PlayerConfig::default();
+        let (mut pl, mut world) = settled_controller(cfg);
+        let input = PlayerInput { forward: 1.0, ..Default::default() };
+        for _ in 0..60 { pl.apply(&input, 1./60., &mut world).unwrap(); }
+        let first = pl.gait_cycles_at(1.);
+        let at = pl.player.position;
+        assert_eq!((first * 2.) as u32, 3);
+        pl.set_step_length(2.2);
+        for bad in [0., f32::NAN, 4.] { pl.set_step_length(bad); }
+        assert_eq!(pl.gait_cycles_at(1.), first);
+        for _ in 0..60 { pl.apply(&input, 1./60., &mut world).unwrap(); }
+        assert!(((pl.player.position - at).length() - cfg.walk_speed).abs() < 0.01);
+        assert!((pl.gait_cycles_at(1.) - first - 1.).abs() < 0.001);
+        pl.set_step_length(1.);
+        for speed in [cfg.walk_speed, cfg.run_speed, cfg.sprint_speed, 16.] {
+            assert!(speed * 2. / pl.cycle_distance(speed) <= 4.501);
+        }
+    }
+
+    #[test]
     fn gait_samples_only_ground_travel_and_interpolates_the_last_tick() {
         let cfg = PlayerConfig::default();
         let (mut ctrl, mut phys) = settled_controller(cfg);
@@ -3963,7 +3999,7 @@ mod tests {
         let start = ctrl.gait_cycles_at(0.0);
         let end = ctrl.gait_cycles_at(1.0);
         assert!(end > start);
-        assert!((end - f64::from(ctrl.distance_from_spawn() / cfg.walk_speed)).abs() < 1e-5);
+        assert!((end - f64::from(ctrl.distance_from_spawn() / (2. * DEFAULT_STEP_LENGTH))).abs() < 1e-5);
         assert_eq!(ctrl.gait_cycles_at(0.5), 0.5 * (start + end));
 
         input.jump = true;
@@ -5544,7 +5580,7 @@ jump_speed = 1\n";
                 assert_eq!(*cycles, first_cycles);
                 assert_eq!((cycles * 2.0) as u64, (first_cycles * 2.0) as u64);
             }
-            assert!((cycles - f64::from(*moved / cfg.walk_speed)).abs() < 1e-5);
+            assert!((cycles - f64::from(*moved / (2. * DEFAULT_STEP_LENGTH))).abs() < 1e-5);
             assert!(
                 (moved - first).abs() < 0.16,
                 "{name}: {moved:.3} m vs 60 FPS {first:.3} m ({steps} steps)"
