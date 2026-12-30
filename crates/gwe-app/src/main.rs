@@ -7919,12 +7919,21 @@ fn run_windowed(
                         let materials = st.player.as_ref().map(player::PlayerSystem::step_materials)
                             .or_else(|| st.owner.as_ref().map(|o| o.frame.step_materials))
                             .unwrap_or_default();
-                        let flybys = if let Some(o) = st.owner.as_mut() {
+                        let mut flybys = if let Some(o) = st.owner.as_mut() {
                             std::mem::take(&mut o.flybys)
                         } else {
                             st.sim_shots.as_mut().map(|shots| shots.take_flybys(st.world_views.epoch()))
                                 .unwrap_or_default()
                         };
+                        if let Some(net) = st.net.as_mut() {
+                            flybys.extend(net.take_shot_flybys().into_iter().map(|pass| sim_app::Flyby {
+                                bullet: pass.bullet,
+                                position: pass.position,
+                                tick: pass.tick,
+                                distance_sq: pass.distance_sq,
+                            }));
+                            flybys.sort_by(sim_app::Flyby::compare);
+                        }
                         let sim_shots = if let Some(o) = st.owner.as_mut() {
                             o.sounds()
                         } else {

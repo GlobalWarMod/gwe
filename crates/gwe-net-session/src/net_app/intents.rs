@@ -584,6 +584,8 @@ pub struct AcceptedIntent {
     pub events: Vec<GameEvent>,
     /// Static visual ids of a picked-up item to hide in the host culler.
     pub picked_visual_ids: Vec<u32>,
+    pub(super) shot: Option<super::shot_audio::ConfirmedShot>,
+    pub(super) killed_peer: Option<PeerId>,
 }
 
 /// Typed rejection of one intent.
@@ -1056,6 +1058,8 @@ impl ServerAuthority {
             kind: IntentKind::Reload,
             events: Vec::new(),
             picked_visual_ids: Vec::new(),
+            shot: None,
+            killed_peer: None,
         })
     }
 
@@ -1107,15 +1111,15 @@ impl ServerAuthority {
                 }
             }
         }
-        let shooter_pos = players
+        let shooter = players
             .and_then(|players| players.state_of(peer))
-            .map(|state| state.position)
             .ok_or_else(|| {
                 IntentRejection::new(
                     IntentRejectCode::Unavailable,
                     "no authoritative player state for peer",
                 )
             })?;
+        let shooter_pos = shooter.position;
         let from = [
             shooter_pos[0],
             shooter_pos[1] + CHEST_HEIGHT,
@@ -1124,6 +1128,8 @@ impl ServerAuthority {
         let mut events = Vec::new();
         let mut damage_done = 0.0f32;
         let mut killed = false;
+        let mut shot = None;
+        let mut killed_peer = None;
         if intent.target != 0 {
             let target = resolve_live_target(replication, intent.target, sim.as_deref()).ok_or_else(|| {
                 IntentRejection::new(
@@ -1182,6 +1188,7 @@ impl ServerAuthority {
                     format!("agent {agent} took no damage"),
                 ));
             };
+            shot = Some(super::shot_audio::ConfirmedShot { source: peer, contact: None, from: origin, to: goal });
             damage_done = (outcome.hp_before - outcome.hp_after).max(0.0);
             killed = outcome.killed;
             events.push(GameEvent::Damage {
@@ -1195,6 +1202,22 @@ impl ServerAuthority {
                     killer: peer,
                     killer_object: 0,
                 });
+            }
+        } else if let Some((confirmed, victim)) =
+            players.zip(sim.as_deref()).and_then(|(players, sim)| {
+                players.trace_aimed_shot(shooter, intent.yaw, intent.pitch, sim, MAX_FIRE_RANGE)
+            })
+        {
+            shot = Some(confirmed);
+            if let Some(victim) = victim {
+                let hp_before = self.peer_hp(victim).unwrap_or(0.);
+                if let Some(hp_after) = self.damage_peer(victim, NET_SHOT_DAMAGE) {
+                    damage_done = hp_before - hp_after;
+                    if hp_before > 0. && hp_after == 0. {
+                        killed_peer = Some(victim);
+                        killed = true;
+                    }
+                }
             }
         }
         // Sound event of the shot (emitted for aim-only shots too).
@@ -1215,6 +1238,8 @@ impl ServerAuthority {
             kind: IntentKind::Fire,
             events,
             picked_visual_ids: Vec::new(),
+            shot,
+            killed_peer,
         })
     }
 
@@ -1273,6 +1298,8 @@ impl ServerAuthority {
                 phase: 0.0,
             }],
             picked_visual_ids: Vec::new(),
+            shot: None,
+            killed_peer: None,
         })
     }
 
@@ -1318,6 +1345,8 @@ impl ServerAuthority {
                 phase: 0.0,
             }],
             picked_visual_ids: Vec::new(),
+            shot: None,
+            killed_peer: None,
         })
     }
 
@@ -1351,6 +1380,8 @@ impl ServerAuthority {
                 section: taken.section.clone(),
             }],
             picked_visual_ids: taken.visual_ids,
+            shot: None,
+            killed_peer: None,
         })
     }
 

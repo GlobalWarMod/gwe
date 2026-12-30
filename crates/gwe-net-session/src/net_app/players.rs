@@ -750,6 +750,48 @@ impl ServerPlayers {
         self.peers.get(&peer).map(|peer_state| peer_state.last_state)
     }
 
+    pub(super) fn trace_aimed_shot(
+        &self,
+        shooter: PlayerState,
+        yaw: f32,
+        pitch: f32,
+        sim: &gwe_sim::sim::WorldSim,
+        range: f32,
+    ) -> Option<(super::shot_audio::ConfirmedShot, Option<PeerId>)> {
+        let own = self.peers.get(&shooter.peer)?.system.character;
+        let origin = Vec3::from_array(shooter.position) + Vec3::Y * self.config.eye_height;
+        let direction = crate::player::look_dir(shooter.yaw, shooter.pitch);
+        let requested = crate::player::look_dir(yaw, pitch);
+        const MIN_AIM_DOT: f32 = 0.985;
+        if direction.dot(requested) < MIN_AIM_DOT {
+            return None;
+        }
+        let p = |v: Vec3| gwe_physics::Vec3::new(v.x, v.y, v.z);
+        let player_hit = self.world.cast_ray_excluding(p(origin), p(direction), range, None, Some(own));
+        let sim_hit = sim.physics.cast_ray(p(origin), p(direction), range);
+        let player_first = player_hit.hit && (!sim_hit.hit || player_hit.distance < sim_hit.distance);
+        let distance = if player_first {
+            player_hit.distance
+        } else if sim_hit.hit {
+            sim_hit.distance
+        } else {
+            range
+        };
+        let victim = if player_first {
+            player_hit.character.and_then(|id| self.peers.iter()
+                .find(|(_, peer)| peer.collision_active && !peer.dead && peer.system.character == id)
+                .map(|(&peer, _)| peer))
+        } else {
+            None
+        };
+        Some((super::shot_audio::ConfirmedShot {
+            source: shooter.peer,
+            contact: victim,
+            from: origin.to_array(),
+            to: (origin + direction * distance).to_array(),
+        }, victim))
+    }
+
     pub(super) fn prop_aim(&self, peer: PeerId) -> Option<([f32; 3], [f32; 3])> {
         let controller = &self.peers.get(&peer)?.system.controller;
         let direction = crate::player::look_dir(controller.player.yaw, controller.player.pitch);

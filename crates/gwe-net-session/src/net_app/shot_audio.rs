@@ -1,0 +1,264 @@
+//! Targeted presentation of collision-checked server bullet paths.
+use super::{Channel, NetRole, NetSession, PeerId, Transport};
+use glam::Vec3;
+use gwe_physics::PhysicsWorld;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+const MAGIC: &[u8; 4] = b"GWF1";
+const RADIUS: f32 = 2.5;
+const MAX_SHOTS: usize = 256;
+const MAX_RAYS: usize = 4;
+const MAX_PER_PACKET: usize = 2;
+const MAX_QUEUE: usize = 8;
+const MAX_AGE: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ConfirmedShot {
+    pub source: PeerId,
+    pub contact: Option<PeerId>,
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShotFlyby {
+    pub bullet: u64,
+    pub position: [f32; 3],
+    pub tick: u64,
+    pub distance_sq: f32,
+}
+
+#[derive(Default)]
+pub(super) struct ShotAudio {
+    pending: Vec<ConfirmedShot>,
+    serial: u64,
+    last_tick: Option<u64>,
+    received: Vec<(Instant, ShotFlyby)>,
+    recent: BTreeMap<PeerId, VecDeque<(u64, u64)>>,
+}
+
+impl ShotAudio {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn queue(&mut self, shot: ConfirmedShot) {
+        if self.pending.len() < MAX_SHOTS {
+            self.pending.push(shot);
+        }
+    }
+
+    pub(super) fn forget_peer(&mut self, peer: PeerId) {
+        self.recent.remove(&peer);
+    }
+}
+
+fn closest_pass(from: Vec3, to: Vec3, eye: Vec3, continues: bool) -> Option<(Vec3, f32)> {
+    if !eye.cmpge(from.min(to) - Vec3::splat(RADIUS)).all()
+        || !eye.cmple(from.max(to) + Vec3::splat(RADIUS)).all()
+    {
+        return None;
+    }
+    let delta = to - from;
+    let length_sq = delta.length_squared();
+    if !length_sq.is_finite() || length_sq < 1e-8 {
+        return None;
+    }
+    let t = (eye - from).dot(delta) / length_sq;
+    if !(0. ..=1.).contains(&t) || (continues && t == 1.) {
+        return None;
+    }
+    let point = from + t * delta;
+    let distance_sq = point.distance_squared(eye);
+    (distance_sq < RADIUS * RADIUS).then_some((point, distance_sq))
+}
+
+fn clear(world: &dyn PhysicsWorld, from: Vec3, eye: Vec3) -> bool {
+    let displacement = eye - from;
+    let distance = displacement.length();
+    const GAP: f32 = 0.045;
+    if distance <= 2. * GAP {
+        return true;
+    }
+    let direction = displacement / distance;
+    let p = |v: Vec3| gwe_physics::Vec3::new(v.x, v.y, v.z);
+    !world.cast_ray_world(
+        p(from + GAP * direction),
+        p(direction),
+        distance - 2. * GAP,
+    ).hit
+}
+
+fn encode(tick: u64, flybys: &[ShotFlyby]) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    out.extend(tick.to_le_bytes());
+    for flyby in flybys {
+        out.extend(flyby.bullet.to_le_bytes());
+        for value in flyby.position.into_iter().chain([flyby.distance_sq]) {
+            out.extend(value.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn decode(data: &[u8]) -> Option<(u64, Vec<ShotFlyby>)> {
+    let data = data.strip_prefix(MAGIC)?;
+    let (tick, shots) = data.split_first_chunk::<8>()?;
+    let tick = u64::from_le_bytes(*tick);
+    const ENTRY: usize = 24;
+    if shots.is_empty() || shots.len() > MAX_PER_PACKET * ENTRY || shots.len() % ENTRY != 0 {
+        return None;
+    }
+    let mut flybys = Vec::with_capacity(shots.len() / ENTRY);
+    for chunk in shots.chunks_exact(ENTRY) {
+        let bullet = u64::from_le_bytes(chunk[..8].try_into().ok()?);
+        let mut values = [0.; 4];
+        for (value, bytes) in values.iter_mut().zip(chunk[8..].chunks_exact(4)) {
+            *value = f32::from_le_bytes(bytes.try_into().ok()?);
+        }
+        let [x, y, z, distance_sq] = values;
+        if !values.iter().all(|value| value.is_finite()) || !(0. ..RADIUS * RADIUS).contains(&distance_sq) {
+            return None;
+        }
+        flybys.push(ShotFlyby { bullet, position: [x, y, z], tick, distance_sq });
+    }
+    Some((tick, flybys))
+}
+
+impl NetSession {
+    pub(super) fn send_shot_audio(&mut self, sim: &gwe_sim::sim::WorldSim) {
+        let pending = std::mem::take(&mut self.shot_audio.pending);
+        if self.travel_target().is_some() || !self.is_connected() {
+            return;
+        }
+        let Some(players) = self.server_players.as_ref() else { return };
+        let shots: Vec<_> = pending.into_iter().map(|shot| {
+            self.shot_audio.serial = self.shot_audio.serial.wrapping_add(1);
+            (self.shot_audio.serial | (1 << 63), shot)
+        }).collect();
+        let now = Instant::now();
+        for listener in players.player_states() {
+            let peer = listener.peer;
+            let host = peer == PeerId::SERVER;
+            if listener.flags & super::players::PLAYER_FLAG_ALIVE == 0
+                || (!host && (!self.clients.iter().any(|client| client.peer == peer)
+                    || self.wave22c.authority.peer_hp(peer) == Some(0.)))
+            {
+                continue;
+            }
+            let eye = Vec3::from_array(listener.position) + Vec3::Y * players.config().eye_height;
+            let recent = self.shot_audio.recent.entry(peer).or_default();
+            recent.retain(|&(_, tick)| sim.tick.saturating_sub(tick) <= u64::from(sim.hz));
+            let mut candidates = Vec::new();
+            for &(bullet, shot) in &shots {
+                if shot.source != peer && shot.contact != Some(peer) {
+                    if let Some((point, distance_sq)) = closest_pass(shot.from.into(), shot.to.into(), eye, false) {
+                        candidates.push((distance_sq, bullet, point));
+                    }
+                }
+            }
+            // The local host already presents NPC flight segments via ShotFrame.
+            if !host {
+                for segment in sim.flight_segments().iter().take(MAX_SHOTS) {
+                    if let Some((point, distance_sq)) = closest_pass(segment.from.into(), segment.to.into(), eye, segment.continues) {
+                        candidates.push((distance_sq, segment.bullet, point));
+                    }
+                }
+            }
+            candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut passes = Vec::new();
+            for (distance_sq, bullet, point) in candidates.into_iter()
+                .filter(|&(_, bullet, _)| !recent.iter().any(|&(id, _)| id == bullet))
+                .take(MAX_RAYS)
+            {
+                if clear(players.world(), point, eye) && clear(&sim.physics, point, eye)
+                    && !passes.iter().any(|pass: &ShotFlyby| pass.bullet == bullet)
+                {
+                    passes.push(ShotFlyby { bullet, position: point.to_array(), tick: sim.tick, distance_sq });
+                    if passes.len() == MAX_PER_PACKET {
+                        break;
+                    }
+                }
+            }
+            if passes.is_empty() {
+                continue;
+            }
+            for pass in &passes {
+                recent.push_back((pass.bullet, sim.tick));
+            }
+            while recent.len() > MAX_SHOTS {
+                recent.pop_front();
+            }
+            if host {
+                self.shot_audio.received.extend(passes.into_iter().map(|pass| (now, pass)));
+                Self::trim_shot_audio(&mut self.shot_audio.received, now);
+            } else {
+                let payload = self.travel_bytes(peer, encode(sim.tick, &passes));
+                if self.transport.send(peer, Channel::Unreliable, &payload).is_ok() {
+                    gwe_profiler::plot("net/flyby_bytes", payload.len() as f64);
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_shot_audio(&mut self, channel: Channel, bytes: &[u8], now: Instant) -> bool {
+        if !bytes.starts_with(MAGIC) {
+            return false;
+        }
+        if channel == Channel::Unreliable && self.role == NetRole::Client
+            && self.is_connected() && self.travel_target().is_none()
+        {
+            if let Some((tick, flybys)) = decode(bytes) {
+                if self.shot_audio.last_tick.is_none_or(|last| tick > last) {
+                    self.shot_audio.last_tick = Some(tick);
+                    self.shot_audio.received.extend(flybys.into_iter().map(|pass| (now, pass)));
+                    Self::trim_shot_audio(&mut self.shot_audio.received, now);
+                }
+            }
+        }
+        true
+    }
+
+    fn trim_shot_audio(queue: &mut Vec<(Instant, ShotFlyby)>, now: Instant) {
+        queue.retain(|(received, _)| now.saturating_duration_since(*received) <= MAX_AGE);
+        queue.sort_unstable_by(|(_, a), (_, b)| a.distance_sq.total_cmp(&b.distance_sq)
+            .then_with(|| b.tick.cmp(&a.tick)).then_with(|| a.bullet.cmp(&b.bullet)));
+        queue.truncate(MAX_QUEUE);
+    }
+
+    pub fn take_shot_flybys(&mut self) -> Vec<ShotFlyby> {
+        if self.travel_target().is_some() || !self.is_connected() {
+            self.shot_audio.received.clear();
+            return Vec::new();
+        }
+        Self::trim_shot_audio(&mut self.shot_audio.received, Instant::now());
+        self.shot_audio.received.drain(..).map(|(_, pass)| pass).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipped_and_continuing_paths_only_report_completed_passes() {
+        let eye = Vec3::ZERO;
+        assert!(closest_pass(Vec3::new(-2., 1., 0.), Vec3::new(-1., 1., 0.), eye, false).is_none());
+        assert!(closest_pass(Vec3::new(-2., 1., 0.), Vec3::Y, eye, true).is_none());
+        assert_eq!(closest_pass(Vec3::new(-2., 1., 0.), Vec3::new(1., 1., 0.), eye, false),
+            Some((Vec3::Y, 1.)));
+    }
+
+    #[test]
+    fn packet_checks_version_size_and_finite_coordinates() {
+        let pass = ShotFlyby { bullet: 12, position: [0., 1., 2.], tick: 20, distance_sq: 1. };
+        let mut packet = encode(20, &[pass]);
+        assert_eq!(decode(&packet), Some((20, vec![pass])));
+        assert!(decode(&packet[..packet.len() - 1]).is_none());
+        packet[20..24].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(decode(&packet).is_none());
+        packet[3] = b'2';
+        assert!(decode(&packet).is_none());
+    }
+}
