@@ -3,13 +3,14 @@ use super::*;
 
 pub(super) struct MotionBlock {
     stats: PhysicsTick,
+    history: [u64; 4],
     skipped: [u64; CROWD_CHUNK.div_ceil(64)],
 }
 
 // The dense table has the same order as the batch only until an ECS
 // move or a despawn swaps a row. Check the entire slice before writing.
 // The general path handles missing components and reordered slots.
-pub(super) fn store_dense(
+pub(super) fn store_dense<T: Send>(
     world: &mut World,
     entities: &[Entity],
     outcomes: &[CharacterMoveOutcome],
@@ -17,19 +18,21 @@ pub(super) fn store_dense(
     pt: &mut PhysicsTick,
     pending: &mut Vec<usize>,
     partial: &mut Vec<MotionBlock>,
-) -> bool {
+    agents: &mut [T],
+    history: impl Fn(usize, &mut [T], &mut [MotionWrite]) -> [u64; 4] + Send + Sync,
+) -> Option<[u64; 4]> {
     use bevy_ecs::change_detection::ContiguousMut;
 
     let n = outcomes.len();
     let mut query = world.query::<(Entity, &mut Position, &mut Velocity)>();
     let Ok(mut tables) = query.contiguous_iter_mut(world) else {
-        return false;
+        return None;
     };
     let Some((ids, positions, velocities)) = tables.find(|(ids, _, _)| !ids.is_empty()) else {
-        return false;
+        return None;
     };
-    if ids.get(..n) != Some(&entities[..n]) {
-        return false;
+    if agents.len() < n || ids.get(..n) != Some(&entities[..n]) {
+        return None;
     }
 
     // Mark only successful grounded writes below. DerefMut on a whole
@@ -41,7 +44,9 @@ pub(super) fn store_dense(
         .zip(velocities[..n].par_chunks_mut(CROWD_CHUNK))
         .zip(outcomes.par_chunks(CROWD_CHUNK))
         .zip(writes[..n].par_chunks_mut(CROWD_CHUNK))
-        .map(|(((positions, velocities), results), rows)| {
+        .zip(agents[..n].par_chunks_mut(CROWD_CHUNK))
+        .enumerate()
+        .map(|(chunk, ((((positions, velocities), results), rows), agents))| {
             let _z = gwe_profiler::tracy_zone!(rayon, "worker/sim/movement_ecs");
             let mut stats = PhysicsTick::default();
             let mut skipped = [0u64; CROWD_CHUNK.div_ceil(64)];
@@ -49,7 +54,7 @@ pub(super) fn store_dense(
                 .iter_mut()
                 .zip(velocities)
                 .zip(results)
-                .zip(rows)
+                .zip(&mut *rows)
                 .enumerate()
             {
                 if stats.record_grounded(out) {
@@ -61,7 +66,11 @@ pub(super) fn store_dense(
                     skipped[i / 64] |= 1 << (i % 64);
                 }
             }
-            MotionBlock { stats, skipped }
+            drop(_z);
+            // Commit history while the block's successful writes are hot.
+            // No other block can read these slots until the batch joins.
+            let history = history(chunk, agents, rows);
+            MotionBlock { stats, skipped, history }
         })
         .collect_into_vec(partial);
 
@@ -80,7 +89,11 @@ pub(super) fn store_dense(
         }
         start = end + 1;
     };
-    for (chunk, MotionBlock { stats, skipped }) in partial.drain(..).enumerate() {
+    let mut total = [0; 4];
+    for (chunk, MotionBlock { stats, skipped, history }) in partial.drain(..).enumerate() {
+        for (sum, count) in total.iter_mut().zip(history) {
+            *sum += count;
+        }
         pt.moved += stats.moved;
         pt.grounded += stats.grounded;
         pt.collisions += stats.collisions;
@@ -97,7 +110,7 @@ pub(super) fn store_dense(
         }
     }
     mark(n);
-    true
+    Some(total)
 }
 
 #[cfg(test)]
@@ -154,7 +167,8 @@ mod tests {
             let mut rows = vec![MotionWrite::Deferred; n];
             let mut stats = PhysicsTick::default();
             let mut pending = vec![usize::MAX];
-            assert!(store_dense(
+            let mut visits = vec![0usize; n];
+            let totals = store_dense(
                 &mut world,
                 &entities,
                 &outcomes,
@@ -162,7 +176,17 @@ mod tests {
                 &mut stats,
                 &mut pending,
                 &mut blocks,
-            ));
+                &mut visits,
+                |chunk, visits, rows| {
+                    for (i, v) in visits.iter_mut().enumerate() {
+                        *v = chunk * CROWD_CHUNK + i + 1;
+                    }
+                    let ok = rows.iter().filter(|w| matches!(w, MotionWrite::Written(_))).count();
+                    [ok as u64, visits.len() as u64, 1, 0]
+                },
+            );
+            assert_eq!(totals, Some([stats.grounded, n as u64, n.div_ceil(CROWD_CHUNK) as u64, 0]));
+            assert!(visits.into_iter().eq(1..=n));
             assert_eq!(waiting, pending);
             assert_eq!(stats.moved, expected.moved);
             assert_eq!(stats.grounded, expected.grounded);
@@ -197,7 +221,7 @@ mod tests {
         entities.swap(n - 1, n - 2);
         let mut rows = vec![MotionWrite::Deferred; n];
         let mut pending = vec![123];
-        assert!(!store_dense(
+        assert!(store_dense(
             &mut world,
             &entities,
             &outcomes,
@@ -205,7 +229,9 @@ mod tests {
             &mut PhysicsTick::default(),
             &mut pending,
             &mut Vec::new(),
-        ));
+            &mut vec![(); n],
+            |_, _, _| panic!("history must not run on a reordered table"),
+        ).is_none());
         assert_eq!(pending, [123]);
         assert!(rows.iter().all(|r| matches!(r, MotionWrite::Deferred)));
         assert_eq!(
