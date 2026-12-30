@@ -17,12 +17,13 @@ pub(crate) struct Route {
     x: f32,
     z: f32,
     frame: u64,
+    height: f32,
     body: Option<BodyId>,
 }
 
 impl Route {
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
-        let err = "expected --stress-water player|npc|prop,X,Z,FRAME";
+        let err = "expected --stress-water player|npc|prop,X,Z,FRAME[,HEIGHT]";
         let mut fields = text.split(',');
         let target = match fields.next() {
             Some("player") => Target::Player,
@@ -34,10 +35,15 @@ impl Route {
         let x = coord().ok_or(err)?;
         let z = coord().ok_or(err)?;
         let frame = fields.next().and_then(|s| s.parse().ok()).filter(|f| *f > 0).ok_or(err)?;
+        let height = match fields.next() {
+            None => 0.045,
+            Some(s) => s.parse::<f32>().ok()
+                .filter(|v| (0.02..=6.).contains(v)).ok_or(err)?,
+        };
         if fields.next().is_some() {
             return Err(err.into());
         }
-        Ok(Self { target, x, z, frame, body: None })
+        Ok(Self { target, x, z, frame, height, body: None })
     }
 
     pub(crate) fn validate(&self, cfg: &Config) -> Result<(), String> {
@@ -64,7 +70,7 @@ impl Route {
         }
         let y = tracks.water_height_at(self.x, self.z).ok_or("water route outside liquid CFORM")?;
         let pl = player.ok_or("water route requires a player")?;
-        let feet = Vec3::new(self.x, y + 0.045, self.z);
+        let feet = Vec3::new(self.x, y + self.height, self.z);
         match self.target {
             Target::Player => {
                 let delta = glam::Vec3::from_array(feet.to_array()) - pl.controller.player.position;
@@ -121,6 +127,11 @@ mod tests {
         let route = Route::parse("npc,-180,183,240").unwrap();
         let mut cfg = Config { headless: true, play: true, sim: true, ..Default::default() };
         assert!(route.validate(&cfg).is_ok());
+        assert_eq!(route.height, 0.045);
+        assert_eq!(Route::parse("player,-180,183,461,1.8").unwrap().height, 1.8);
+        for bad in ["0", "-1", "inf", "NaN", "6.01", "0.5,0.6"] {
+            assert!(Route::parse(&format!("player,0,0,1,{bad}")).is_err());
+        }
         cfg.net_host = true;
         assert!(route.validate(&cfg).is_err());
         for bad in ["player,NaN,0,1", "npc,0,0,0", "prop,0,0,1,1", "boat,0,0,1"] {

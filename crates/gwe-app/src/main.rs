@@ -672,7 +672,7 @@ fn print_help() {
     println!("  --3d-scopes / --no-3d-scopes   switch supported sights between PiP and 2D (default PiP, live g_3d_scopes)");
     println!("  --demo-views         show the diagnostic ScopeLens and RearView insets during play");
     println!("  --stress-cameras 1|3 select total views for --play (one primary or all demo views)");
-    println!("  --stress-water player|npc|prop,X,Z,FRAME  offline water contact route");
+    println!("  --stress-water player|npc|prop,X,Z,FRAME[,HEIGHT]  offline water contact route, height in metres");
     println!("  --stress-platform     moving foot support in offline --headless --play --body-rig --npcs 0");
     println!("  --stress-tape <csv>  deterministic movement commands, one per local headless tick");
     println!("  --stress-trace <csv> write headless tick, pose, selection and submit timings (metrics)");
