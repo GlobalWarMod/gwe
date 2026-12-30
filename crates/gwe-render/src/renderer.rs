@@ -6216,6 +6216,9 @@ impl Renderer {
         self.ray_history = None;
         // World bind groups reference the buffer allocated by their original renderer.
         std::mem::swap(&mut self.snow_track_buffer, &mut staged.snow_track_buffer);
+        std::mem::swap(&mut self.seasonal_leaves_uniform, &mut staged.seasonal_leaves_uniform);
+        std::mem::swap(&mut self.unseasonal_leaves_uniform, &mut staged.unseasonal_leaves_uniform);
+        std::mem::swap(&mut self.seasonal_leaves, &mut staged.seasonal_leaves);
         self.snow_tracks.exchange_cover(&staged.snow_tracks);
         self.snow_visible = false;
         staged.snow_visible = false;
