@@ -1,0 +1,295 @@
+//! Installed plan 115 resources. Isolate engine inputs, run the shipped functions.
+use gwe_lua_api::{LuaApi, LuaApiConfig, XrayCompat};
+
+fn check(module: &str, body: &str) {
+    let root = std::env::var("GWE_ROOT").unwrap();
+    let api = LuaApi::open(
+        std::path::Path::new(&root),
+        LuaApiConfig::new()
+            .with_level_name("factory")
+            .with_xray_compat(
+                XrayCompat::enabled()
+                    .with_preload(["utils", "db"])
+                    .with_actor_id(0),
+            ),
+    )
+    .unwrap();
+    api.load_global_script("_g").unwrap();
+    api.load_script_namespace(module).unwrap();
+    api.eval(body).unwrap();
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_live_factions() {
+    check(
+        "sim_factions",
+        r#"
+        sim_tables.active_factions = {"none","absent","dead","eco","duty"}
+        local info = sim_factions.faction_information
+        info.none, info.dead, info.eco, info.duty = {total_power=1},{active_npc=0},{passive_npc=1},{total_power=2}
+        assert(sim_factions.get_rand_live_faction("eco") == "duty")
+        assert(sim_factions.get_rand_live_faction(nil,"duty") == "eco")
+        assert(sim_factions.get_rand_live_faction("duty","eco") == nil)
+        sim_tables.active_factions = {}
+        assert(sim_factions.get_rand_live_faction() == nil)
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_garrison_changes_owner() {
+    check(
+        "sim_garrison_pack",
+        r#"
+        local smart = {id=31, owning_faction="duty"}
+        local squad = {id=5, faction="duty"}
+        function squad:get_squad_community() return self.faction end
+        function squad:set_squad_community(f) self.faction=f end
+        IsSmart = function(v) return v==smart end
+        IsSquad = function(v) return v==squad end
+        local entry = {section="duty_sim_squad_advanced",faction="stalker",npc_count=3}
+        SIMBOARD = {smarts={[31]={meta={entry}, squads={}}}}
+        sim_tables.registered_squads = {duty={[5]=squad}}
+        squad_community_by_behaviour = {stalker="stalker"}
+        sim_squad.create_squad = function() return squad end
+        utils.debug_obj_name = tostring
+        utils.squad_debug_desc = tostring
+        local count = sim_garrison_pack.spawn_for_order_from_meta(smart,nil,nil,nil,"stalker",true)
+        assert(count==1 and squad.faction=="stalker")
+        local reg = sim_tables.registered_squads
+        assert(reg.stalker[5]==squad and not reg.duty[5])
+        assert(#SIMBOARD.smarts[31].meta==0)
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_doors() {
+    check(
+        "ph_door",
+        r#"
+        assert(vector():set(1,2,3):distance_to(vector():set(4,6,3)) == 5)
+        local count, combat, now = 0,false,100
+        time_global = function() return now end
+        local pos = vector():set(0,0,0)
+        local npc = {position=function() return pos end,has_best_enemy=function() return combat end}
+        local action = {st={closed=true,locked=true,not_for_npc=false}}
+        function action:use_callback() count=count+1 self.st.closed=not self.st.closed end
+        db.storage[7]={ph_door={door_action=action}}
+        db.level_doors = {[7]=vector():set(3,0,0)}
+        local p = {1,0,0}
+        ph_door.door_xyz[7]=p
+        local doors={}
+        ph_door.try_to_open_door(npc,doors)
+        action.st.locked=false
+        p[2]=2
+        ph_door.try_to_open_door(npc,doors)
+        p[1],p[2]=3,0
+        ph_door.try_to_open_door(npc,doors)
+        assert(count==0)
+        combat=true
+        ph_door.try_to_open_door(npc,doors)
+        assert(count==1 and doors[7])
+        now=8099
+        ph_door.try_to_close_door(npc,doors)
+        assert(count==1)
+        now=8100
+        ph_door.try_to_close_door(npc,doors)
+        assert(count==2 and not doors[7])
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_escort() {
+    check(
+        "xr_conditions",
+        r#"
+        local alive, now = true, 6000
+        local target = {id=function() return 7 end,alive=function() return alive end}
+        local companion = {id=function() return 9 end,has_info=function(_,s) return s=="npcx_is_companion" end}
+        time_global=function() return now end
+        xr_combat_ignore.fighting_with_actor_npcs={}
+        db.storage[7]={__escort_actor_alert=1001}
+        axr_companions.non_task_companions={[9]=true}
+        local check=xr_conditions.is_enemy_fighting_actor
+        assert(check(target,companion) and not check(target,nil))
+        now=6001
+        assert(not check(target,companion))
+        now=1000
+        assert(not check(target,companion))
+        xr_combat_ignore.fighting_with_actor_npcs[7]=true
+        assert(check(target,companion))
+        alive=false
+        assert(not check(target,companion))
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_sector() {
+    check(
+        "sim_squad",
+        r#"
+        gw_last_stand.active = function() return false end
+        sim_factions.faction_information.monster = {base_count=29}
+        for _, name in ipairs({"default","prefix_vs_monster","vs_","vs_stalker"}) do
+            gw_game_state.set("sector", name)
+            assert(sim_squad.get_spawn_section_name("monster") == "monster_sim_squad_rybech")
+        end
+        gw_game_state.set("sector","vs_monster")
+        assert(sim_squad.get_spawn_section_name("monster") == "monster_sim_squad_legend")
+        sim_factions.faction_information.monster.base_count=30
+        assert(sim_squad.get_spawn_section_name("monster") == "monster_sim_squad_master")
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_leader_id_forms() {
+    check(
+        "gm_faction_leaders_events_after_dead",
+        r#"
+        local events = gm_faction_leaders_events_after_dead
+        utils.actor_base_faction = function() return "stalker" end
+        local victim = {id=17}
+        for _, who in ipairs({{}, {id=17}, {id=function() return 17 end}, {id=23}, {id=0}}) do
+            events.hegemony(victim,who,"stalker")
+        end
+        for _, who in ipairs({{id=23},{id=function() return 23 end}}) do
+            events.vendeta(victim,who,"stalker")
+            events.punishment(victim,who,"stalker")
+        end
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_offline_faction_removal() {
+    check(
+        "sim_combat_manager",
+        r#"
+        local squad={id=7,name=function() return "loser" end,npc_count=function() return 1 end,
+            remove_npc=function() error("removed squad used after callback") end}
+        local victim={id=12,group_id=7,section_name=function() return "test_leader" end,
+            community=function() return "duty" end,character_name=function() return "Captain" end}
+        local commander={id=13}
+        local winner={id=8,commander_id=function() return 13 end}
+        local objects={[7]=squad,[8]=winner,[12]=victim,[13]=commander}
+        alife_object=function(id) assert(id~=65535) return objects[id] end
+        IsSquad=function(o) return o==squad or o==winner end
+        ui_mm_faction_editor.GetLeaderName=function() return "Captain" end
+        local deaths,news=0,0
+        gm_faction_leaders.notify_leader_dead_offline_empty_squad=function() news=news+1 end
+        RegisterScriptCallback("npc_on_death_offline",function(dead,who)
+            assert(dead==victim and who==commander)
+            deaths=deaths+1
+            objects[7],objects[12]=nil,nil
+        end)
+        sim_combat_manager.on_game_start()
+        local loss={4,7,12,8,1,1,1,1}
+        SendScriptCallback("gw_eoc_offline_combat_result",{{4,65535,12,8},loss,loss})
+        assert(event_bus.callback_errors()==0)
+        assert(deaths==1 and news==1)
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_danger() {
+    check(
+        "xr_danger",
+        r#"
+        local kind = danger_object.entity_corpse
+        local obj = {death_time=function() return 7 end, name=function() return "body" end}
+        local d={type=function() return kind end, time=function() return 43 end,
+            object=function() return obj end, dependent_object=function() return {name=function() return "source" end} end}
+        assert(xr_danger.get_danger_time(d)==7)
+        kind=danger_object.grenade
+        assert(xr_danger.get_danger_name(d)=="body")
+        kind=danger_object.attack_sound
+        assert(xr_danger.get_danger_time(d)==43 and xr_danger.get_danger_name(d)=="source")
+        kind=danger_object.entity_corpse
+        obj=nil
+        assert(xr_danger.get_danger_time(d)==0)
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_cover() {
+    check(
+        "smart_terrain",
+        r#"
+        local job={missing_cover="late"}
+        local smart={is_on_actor_level=true, npc_by_job_section={guard=2},
+            npc_info={[0]={job={relieve_section="guard"}}, [2]={job=job}}}
+        local npc={id=function() return 0 end}
+        local covers={}
+        se_smart_cover.registered_smartcovers=covers
+        gulag_general.get_job_precondition=function() return nil end
+        local switch=smart_terrain.se_smart_terrain.switch_to_desired_job
+        switch(smart,npc)
+        assert(not smart.npc_info[0].need_job and job.missing_cover=="late")
+        covers.late={m_game_vertex_id=18,m_level_vertex_id=23}
+        CALifeSmartTerrainTask=function(g,l)
+            assert(g==18 and l==23)
+            return {game_vertex_id=function() return g end,position=function() return vector():set(1,2,3) end}
+        end
+        game_graph=function() return {vertex=function() return {level_id=function() return 5 end} end} end
+        switch(smart,npc)
+        assert(smart.npc_info[0].need_job=="guard" and not job.missing_cover)
+        assert(job.game_vertex_id==18 and job.level_id==5 and job.position.z==3)
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_regroup() {
+    check(
+        "sim_squad_scripted",
+        r#"
+        local now, moved=1,{}
+        time_global=function() return now end
+        sim_brain.initialized=true
+        utils.debug_enabled=function() return false end
+        utils.squad_debug_desc=tostring
+        local squad={id=50,first_update=true,npc_count=function() return 4 end,
+            commander_id=function() return 2 end, refresh=function() end,
+            distance_to=function() return 10 end}
+        function squad:squad_members()
+            local i=0
+            return function()
+                i=i+1
+                if i<=4 then return {id=i} end
+            end
+        end
+        for id,x in ipairs({0,2,8,4}) do
+            local p=vector():set(x,0,0)
+            db.storage[id]={object={
+                position=function() return p end, id=function() return id end,
+                is_builded_path_failed=function() return id<=2 end,
+                alive=function() return true end, accessible=function() return true end,
+                set_npc_position=function(_,v) moved[id]=v.x end}}
+        end
+        alife_object=function() return squad end
+        IsSquad=function(o) return o==squad end
+        local tick=sim_squad_scripted.native_hook_begin
+        assert(tick(50,false,nil))
+        assert(not moved[1])
+        now=10001
+        assert(tick(50,false,nil))
+        assert(moved[1]==4 and moved[2]==4)
+    "#,
+    );
+}

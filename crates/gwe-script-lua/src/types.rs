@@ -180,6 +180,8 @@ impl UserData for Vector {
         methods.add_method("dot", |_, v, o: Vector| Ok(v.dot(o)));
         methods.add_method("cross", |_, v, o: Vector| Ok(v.cross(o)));
         methods.add_method("distance", |_, v, o: Vector| Ok(v.distance(o)));
+        methods.add_method("distance_to", |_, v, o: Vector| Ok(v.distance(o)));
+        methods.add_method("distance_to_sqr", |_, v, o: Vector| Ok((*v - o).squared_length()));
 
         methods.add_meta_method(MetaMethod::Add, |_, v: &Vector, o: Vector| Ok(*v + o));
         methods.add_meta_method(MetaMethod::Sub, |_, v: &Vector, o: Vector| Ok(*v - o));
@@ -223,7 +225,8 @@ impl ScriptObject for VectorObject {
             "cross" => Ok(ScriptValue::Object(Arc::new(VectorObject(
                 self.0.cross(vector_arg(args.first())?),
             )))),
-            "distance" => Ok(self.0.distance(vector_arg(args.first())?).into()),
+            "distance" | "distance_to" => Ok(self.0.distance(vector_arg(args.first())?).into()),
+            "distance_to_sqr" => Ok((self.0 - vector_arg(args.first())?).squared_length().into()),
             _ => Err(ScriptError::native(format!("Vector has no method `{name}`"))),
         }
     }

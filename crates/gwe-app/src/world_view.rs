@@ -49,6 +49,7 @@ pub struct AgentView {
     pub community: u8,
     pub hostile_to_player: bool,
     pub grounded: bool,
+    pub swimming: bool,
     /// Ticks since lethal damage, saturated for restored corpses.
     pub death_age: u32,
     /// Active combat reload interval in completed ticks, with an exclusive end.
@@ -720,6 +721,7 @@ impl WorldViewStore {
                         .map(|s|s.faction.as_str())),
                     hostile_to_player: combat && sim.is_hostile_to_player(index),
                     grounded: sim.character_supported(index),
+                    swimming: sim.npc_swimming(index),
                     death_age: sim.agent_death_age(index),
                     reload_window: if combat { sim.agent_reload_window(index) } else { None },
                     hp: sim.agent_hp(index),

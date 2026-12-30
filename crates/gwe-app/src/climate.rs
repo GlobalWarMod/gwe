@@ -137,6 +137,72 @@ pub(crate) fn register(registry: &mut CVars) {
             "Vertical swimming speed in metres per second",
         ),
         (
+            "g_swim_npc",
+            "0",
+            Bool,
+            "Swim NPCs in open water and through ice holes in offline play",
+        ),
+        (
+            "g_swim_npc_depth",
+            "1.2",
+            Float { min: 0.6, max: 2.0 },
+            "Minimum water depth for swimming NPCs, metres",
+        ),
+        (
+            "g_swim_npc_speed",
+            "1.6",
+            Float { min: 0.3, max: 5.0 },
+            "Maximum NPC swimming speed in metres per second",
+        ),
+        (
+            "g_swim_npc_vertical",
+            "1.4",
+            Float { min: 0.3, max: 4.0 },
+            "Vertical NPC swimming speed in metres per second",
+        ),
+        (
+            "g_ice_exit",
+            "1",
+            Bool,
+            "Climb from the water onto intact ice with the jump action",
+        ),
+        (
+            "g_ice_exit_time",
+            "0.65",
+            Float { min: 0.3, max: 2.0 },
+            "Climb duration in seconds",
+        ),
+        (
+            "g_ice_exit_reach",
+            "1.15",
+            Float { min: 0.65, max: 1.8 },
+            "Maximum ice edge reach in metres",
+        ),
+        (
+            "g_buoyancy",
+            "0",
+            Bool,
+            "Use partial submersion for free dynamic props in offline play",
+        ),
+        (
+            "g_buoyancy_density",
+            "1",
+            Float { min: 0.01, max: 1000.0 },
+            "Scale effective prop density for buoyancy only",
+        ),
+        (
+            "g_buoyancy_drag",
+            "3",
+            Float { min: 0.0, max: 20.0 },
+            "Water drag on linear velocity per second",
+        ),
+        (
+            "g_buoyancy_angular_drag",
+            "2",
+            Float { min: 0.0, max: 20.0 },
+            "Water drag on angular velocity per second",
+        ),
+        (
             "g_ice_npc",
             "1",
             Bool,
@@ -395,6 +461,16 @@ impl ClimateSettings {
                 swim: reg.get_bool("g_swim").unwrap_or(false).then(|| [
                     f("g_swim_depth", 1.2), f("g_swim_speed", 2.1), f("g_swim_vertical", 1.4),
                 ]),
+                npc_swim: reg.get_bool("g_swim_npc").unwrap_or(false).then(|| [
+                    f("g_swim_npc_depth", 1.2), f("g_swim_npc_speed", 1.6), f("g_swim_npc_vertical", 1.4),
+                ]),
+                ice_exit: (reg.get_bool("g_swim").unwrap_or(false)
+                    && reg.get_bool("g_ice_exit").unwrap_or(true)).then(|| [
+                    f("g_ice_exit_time", 0.65), f("g_ice_exit_reach", 1.15),
+                ]),
+                buoyancy: reg.get_bool("g_buoyancy").unwrap_or(false).then(|| [
+                    f("g_buoyancy_density", 1.), f("g_buoyancy_drag", 3.), f("g_buoyancy_angular_drag", 2.),
+                ]),
                 npc_kg: if reg.get_bool("g_ice_npc").unwrap_or(true) { f("g_ice_npc_kg", 80.) } else { 0. },
                 npc_budget: reg.get_i32("g_ice_npc_budget").unwrap_or(64) as usize,
                 prop_scale: if reg.get_bool("g_ice_props").unwrap_or(true) { f("g_ice_prop_scale", 1.) } else { 0. },
@@ -604,7 +680,13 @@ impl ClimateRuntime {
         if underground {
             motion = Default::default();
         } else if !(cfg.enabled && cfg.freeze && cfg.ice_support) {
-            motion = gwe_render::snow_tracks::WaterMotion { swim: motion.swim, ..Default::default() };
+            // Open-water motion is independent of the seasonal model.
+            motion.npc_kg = 0.;
+            motion.prop_scale = 0.;
+            motion.ice_exit = None;
+            if motion.npc_swim.is_none() {
+                motion.npc_budget = 0;
+            }
         }
         self.tracks.configure_water_motion(motion);
     }
@@ -1005,6 +1087,17 @@ mod tests {
         for (name, value) in [
             ("g_water_freeze", "2"),
             ("g_ice_support", "2"),
+            ("g_swim_npc", "2"),
+            ("g_swim_npc_depth", "0.59"),
+            ("g_swim_npc_speed", "5.1"),
+            ("g_swim_npc_vertical", "0.2"),
+            ("g_ice_exit", "-1"),
+            ("g_ice_exit_time", "0.29"),
+            ("g_ice_exit_reach", "1.9"),
+            ("g_buoyancy", "2"),
+            ("g_buoyancy_density", "0.009"),
+            ("g_buoyancy_drag", "-1"),
+            ("g_buoyancy_angular_drag", "21"),
             ("g_ice_npc", "3"),
             ("g_ice_npc_kg", "0"),
             ("g_ice_npc_budget", "513"),
@@ -1075,6 +1168,45 @@ mod tests {
         assert_eq!(live, ClimateSettings::read(&restored));
         restored.set("r_snow_mesh_budget_kib", "0").unwrap();
         assert_eq!(ClimateSettings::read(&restored).mesh_budget_kib, 0);
+    }
+
+    #[test]
+    fn water_controls_are_independent_and_pause_underground() {
+        let reg = new_registry();
+        let rt = ClimateRuntime::default();
+        let mut reg = crate::cvars_app::lock(&reg);
+        let configure = |reg: &CVars, underground| {
+            rt.configure_motion(ClimateSettings::read(reg), underground);
+            rt.tracks.water_motion()
+        };
+        assert_eq!(configure(&reg, false), Default::default());
+        reg.set("g_swim_npc", "1").unwrap();
+        reg.set("g_ice_npc_budget", "13").unwrap();
+        let npc = configure(&reg, false);
+        assert!(npc.swim.is_none() && npc.buoyancy.is_none() && npc.ice_exit.is_none());
+        assert_eq!(npc.npc_swim, Some([1.2, 1.6, 1.4]));
+        assert_eq!((npc.npc_budget, npc.npc_kg), (13, 0.));
+        reg.set("g_buoyancy", "1").unwrap();
+        reg.set("g_swim", "1").unwrap();
+        let warm = configure(&reg, false);
+        assert_eq!(warm.buoyancy, Some([1., 3., 2.]));
+        assert!(warm.ice_exit.is_none());
+        for key in ["g_seasons", "g_water_freeze", "g_ice_support"] {
+            reg.set(key, "1").unwrap();
+        }
+        let cold = configure(&reg, false);
+        assert_eq!(cold.ice_exit, Some([0.65, 1.15]));
+        assert_eq!(cold.npc_kg, 80.);
+        assert_eq!(configure(&reg, true), Default::default());
+        assert_eq!(configure(&reg, false), cold);
+        reg.set("g_ice_exit", "0").unwrap();
+        reg.set("g_ice_npc", "0").unwrap();
+        reg.set("g_ice_props", "0").unwrap();
+        let no_load = configure(&reg, false);
+        assert!(no_load.ice_exit.is_none());
+        assert_eq!((no_load.npc_kg, no_load.prop_scale), (0., 0.));
+        assert_eq!(no_load.npc_swim, cold.npc_swim);
+        assert_eq!(no_load.buoyancy, warm.buoyancy);
     }
 
     #[test]

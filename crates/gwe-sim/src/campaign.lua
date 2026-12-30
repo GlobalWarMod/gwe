@@ -9,7 +9,13 @@ local function dispatch(name, ...)
     end
     stat.subscribers = event_bus.callback_count(name)
     stat.dispatches = stat.dispatches + 1
-    stat.delivered = stat.delivered + event_bus.emit(name, ...)
+    local delivered
+    if name == "save_state" then
+        delivered = event_bus._snapshot(...)
+    else
+        delivered = event_bus.emit(name, ...)
+    end
+    stat.delivered = stat.delivered + delivered
     if event_bus.callback_errors(name) ~= before then error("campaign callback failed: " .. name) end
 end
 
@@ -110,6 +116,7 @@ local pending
 function campaign.apply_loaded()
     local state = assert(pending, "missing campaign state")
     pending = nil
+    data_bus._restore(state.gwe_bus)
     tasks = state.gwe_actor_tasks or {}
     for id, entry in pairs(tasks) do
         assert(type(entry) == "table" and entry.id == id, "invalid actor task")
@@ -180,6 +187,7 @@ function campaign.on_load()
     system_ini():section_exist("actor")
     install_tasks()
     gw_tasks.on_game_start()
+    gw_lastline_conquest.on_game_start()
     gwe.save.on_save(function(writer)
         -- Strict save hooks cannot query the host. The first restored tick reconciles the journal.
         local state = { gwe_actor_tasks = {} }
@@ -195,6 +203,7 @@ function campaign.on_load()
         if tasks[active_id] and state.gwe_actor_tasks[active_id] then state.gwe_active_task = active_id end
         task_manager.save_state(state)
         dispatch("save_state", state)
+        state.gwe_bus = data_bus._snapshot()
         writer:table(state)
     end)
     gwe.save.on_load(function(reader)
