@@ -155,6 +155,12 @@ impl Props {
         self.held = None;
     }
 
+    pub fn invalidate_render_poses(&mut self) {
+        for body in &mut self.bodies {
+            body.previous = None;
+        }
+    }
+
     pub fn queue_grenade(&mut self, actor: gwe_lua_api::SharedActor) {
         if let Some(grenades) = &mut self.grenades {
             grenades.queue(actor);

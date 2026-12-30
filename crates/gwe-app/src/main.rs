@@ -2190,11 +2190,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.level_transitions
         && (!cfg.play
-            || cfg.moving_prop.is_some()
+            || cfg.moving_prop.as_deref().is_some_and(|mode| mode != "interactive" || !cfg.sim)
             || cfg.free_cam
             || cfg.stress_platform)
     {
-        return Err("level transitions require --play without free camera or moving props".into());
+        return Err("level transitions require --play without free camera or stress platform; moving props require interactive mode with --sim".into());
     }
     if cfg.level_transitions && cfg.net_connect.is_some() && (!cfg.travel_route.is_empty() || cfg.npc_travel.is_some() || cfg.travel_alife) {
         return Err("only a host can control network travel or ALife".into());
@@ -4073,6 +4073,7 @@ fn run_headless(
                     net: net.as_mut(),
                     player: &mut player,
                     sim: &mut sim,
+                    props: &mut prop,
                     items: &mut items,
                     cull: &mut cull,
                     focus: &mut focus,
@@ -5461,6 +5462,7 @@ impl WindowedState {
         drop(assets.take());
         self.details = display.details.take();
         self.renderer = gpu.renderer;
+        if let Some(props) = &mut self.prop { props.invalidate_render_poses(); }
         self.device = gpu.device;
         self.instance = gpu.instance;
         self.surface = Some(gpu.surface);
@@ -7135,6 +7137,7 @@ fn run_windowed(
                                 net: st.net.as_mut(),
                                 player: &mut st.player,
                                 sim: &mut st.sim,
+                                props: &mut st.prop,
                                 items: &mut st.items,
                                 cull: &mut st.cull,
                                 focus: &mut st.focus,
@@ -10108,6 +10111,14 @@ mod tests {
         assert_eq!(cfg.travel_route, ["labx8", "pripyat"]);
         assert!(cfg.level_transitions);
         assert_eq!(cfg.npcs, 0);
+    }
+
+    #[test]
+    fn travel_interactive_physics_requires_local_simulation() {
+        let args = ["--play", "--level-transitions", "--moving-prop", "interactive"];
+        assert!(parse(&args).is_err());
+        assert!(parse(&[&args[..], &["--sim"]].concat()).is_ok());
+        assert!(parse(&[&args[..], &["--sim", "--host"]].concat()).is_err());
     }
 
     #[test]
