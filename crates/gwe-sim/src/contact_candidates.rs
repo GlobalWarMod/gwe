@@ -235,7 +235,22 @@ impl Block {
                                 self.extra.push((i, j as u32));
                                 continue;
                             }
-                            PairResult::Overlap => {}
+                            PairResult::Overlap => {
+                                // Both endpoints are unchanged stationary samples.
+                                // The swept minimum is the start distance. Rebuild
+                                // both allowances even if a deeper neighbour left.
+                                let depth = MIN_SEPARATION - capsule_distance(
+                                    grid.positions[idx], grid.positions[j as usize],
+                                );
+                                debug_assert!(depth > 0.0);
+                                self.allowance[idx] = self.allowance[idx].max(depth);
+                                self.allowance[j as usize] = self.allowance[j as usize].max(depth);
+                                self.report.colliding += 1;
+                                self.report.max_pen_before = self.report.max_pen_before.max(depth);
+                                self.watch.push((i, j));
+                                self.report.candidates += 1;
+                                continue;
+                            }
                         }
                     }
                     neighbour.result = evaluate_pair(
