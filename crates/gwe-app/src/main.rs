@@ -9615,6 +9615,9 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                 let dialogs = app.lua_dialogs();
                 app.enable_dialog(dialogs.clone());
                 if let Some(bridge) = sim.as_ref().and_then(|rt|rt.sim.lua()) {
+                    if bridge.module == "gwe_campaign" {
+                        bridge.api.dialogs().bind_campaign_journal(&dialogs);
+                    }
                     if let Ok(value)=bridge.api.eval("return gwe_campaign and gwe_campaign.task_labels") {
                         if let (Some(labels),Some(panel))=(value.as_str(),app.dialog_mut()) {
                             panel.set_task_labels(labels);

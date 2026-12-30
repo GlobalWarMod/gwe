@@ -1473,3 +1473,22 @@ fn gw_orders_all_simulation_templates_and_saved_stash() {
     assert!(collected > 0);
     println!("GW templates=14 caches={collected}");
 }
+
+#[test]
+fn campaign_journal_reads_from_player_across_vm_replacement() {
+    let (ui, root) = api_with_branch("campaign_player");
+    let sim = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+    let next = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+    sim.dialogs().bind_campaign_journal(ui.dialogs());
+    next.dialogs().inherit_campaign_journal(sim.dialogs());
+    ui.eval("assert(gwe.quests.accept('job','factory','giver','item','bread',10))").unwrap();
+    for bridge in [&sim, &next] {
+        assert_eq!(eval_str(bridge, "return gwe.quests.journal()[1].stage"), "active");
+        assert!(bridge.dialogs().quest_journal(None).is_empty());
+    }
+    ui.eval("assert(gwe.quests.cancel('job'))").unwrap();
+    assert_eq!(eval_str(&next, "return gwe.quests.journal()[1].stage"), "cancelled");
+    drop(ui);
+    assert_eq!(eval_int(&next, "return #gwe.quests.journal()"), 0);
+    let _ = std::fs::remove_dir_all(root);
+}

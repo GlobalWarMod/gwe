@@ -450,6 +450,7 @@ struct DialogInner {
     events: Vec<String>,
     infos: BTreeSet<String>,
     facts: BTreeSet<String>,
+    campaign_journal: Weak<Mutex<DialogInner>>,
     quest_timers: quests::QuestTimers,
     quest_catalog: Option<gwe_assets::ltx::LtxDocument>,
     quest_definitions: BTreeMap<String, legacy_quests::Definition>,
@@ -477,6 +478,7 @@ impl DialogInner {
             events: Vec::new(),
             infos: BTreeSet::new(),
             facts: BTreeSet::new(),
+            campaign_journal: Weak::new(),
             quest_timers: quests::QuestTimers::default(),
             quest_catalog: None,
             quest_definitions: BTreeMap::new(),
@@ -574,6 +576,18 @@ impl std::fmt::Debug for SharedDialogs {
 }
 
 impl SharedDialogs {
+    /// Let the simulation Lua VM read the player-owned journal without taking
+    /// ownership of UI inventory, callbacks or conversation state.
+    pub fn bind_campaign_journal(&self, player: &Self) {
+        self.lock().campaign_journal = Arc::downgrade(&player.inner);
+    }
+
+    /// Retain the same player across a replacement VM or a level transfer.
+    pub fn inherit_campaign_journal(&self, previous: &Self) {
+        let journal = previous.lock().campaign_journal.clone();
+        self.lock().campaign_journal = journal;
+    }
+
     /// Empty state: no game root, no database, empty inventory (used as the
     /// [`crate::LuaApiConfig::dialogs`] default; [`crate::LuaApi::open`] fills
     /// it from the opened root).

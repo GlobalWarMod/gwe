@@ -399,6 +399,9 @@ pub(super) fn quest_journal(
         Some(_) => Some(key(args, 0)?),
     };
     let string = |value: Option<String>| value.map_or(ScriptValue::Nil, ScriptValue::Str);
+    // Release the VM lock before reading a separate UI journal.
+    let owner = shared.lock().campaign_journal.upgrade().map(|inner| SharedDialogs { inner });
+    let shared = owner.as_ref().unwrap_or(shared);
     Ok(array(
         shared.quest_journal(level_filter).into_iter().map(|entry| {
             table(vec![
