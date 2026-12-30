@@ -843,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn snow_mesh_and_ice_changes_refresh_the_live_weather_settings() {
+    fn climate_changes_refresh_the_live_weather_settings() {
         let registry = cvars_app::new_registry();
         let mut runtime = RuntimeCvars::new(&registry);
         for (name, value) in [
@@ -856,6 +856,8 @@ mod tests {
             ("g_water_initial_c", "0"),
             ("r_ice_quality", "0"),
             ("r_cold_breath", "0.5"),
+            ("r_season_foliage", "0"),
+            ("r_season_foliage_strength", "0.5"),
         ] {
             assert_eq!(classify_change(name), ChangeKind::WeatherVisual);
             cvars_app::lock(&registry).set(name, value).unwrap();
