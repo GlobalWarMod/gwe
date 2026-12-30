@@ -565,6 +565,8 @@ impl LuaBridge {
         if !report.missing_blocks.is_empty() || !report.unconsumed.is_empty() {
             return Err("campaign hook mismatch".into());
         }
+        // Decode in strict mode. Resolve task INI data only on the disposable VM.
+        api.eval("gwe_campaign.apply_loaded()").map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -631,7 +633,7 @@ impl LuaBridge {
         };
         let section = restore()?;
         if campaign {
-            for name in ["axr_main", "bind_stalker", "task_manager", "gw_tasks"] {
+            for name in ["axr_main", "modules", "bind_stalker", "task_manager", "gw_tasks", "task_objects", "task_functor", "xr_logic", "xr_effects"] {
                 api.load_script_namespace(name).map_err(|e| format!("{name}: {e}"))?;
             }
             let errors = api.script_errors().map_err(|e| e.to_string())?;

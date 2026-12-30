@@ -198,13 +198,13 @@ impl Rotation {
         let mut p = self.ready.take().unwrap();
         let campaign = if self.campaign {
             p.sim.align_travel_clock(&host.sim)?;
-            p.sim.stage_campaign_from(&host.sim)?;
+            let snapshot = host.sim.append_travel_snapshot(p.source_check.take(), Vec::new(), 0)?;
+            p.sim.stage_campaign_from(&host.sim, &snapshot)?;
             let target = format!("Campaign/{}", self.cfg.level);
             let mut section = pack(
                 &host.level,
                 save::save_fingerprint(&host.identity),
-                host.sim
-                    .append_travel_snapshot(p.source_check.take(), Vec::new(), 0)?,
+                snapshot,
                 session.freeze_travel_items()?,
             )?;
             let items = session.stage_travel_items(p.frozen.as_deref())?;

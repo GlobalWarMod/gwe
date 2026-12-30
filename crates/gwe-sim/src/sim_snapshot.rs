@@ -1759,14 +1759,20 @@ impl WorldSim {
 
     /// Apply global quest and player progress only to a staged destination.
     /// Keep the destination's entity store, positions and level-specific timers local.
-    pub fn stage_campaign_from(&mut self, source: &Self) -> Result<(), String> {
+    pub fn stage_campaign_from(&mut self, source: &Self, snapshot: &[u8]) -> Result<(), String> {
         let campaign = |sim: &Self| sim.lua.as_ref().is_some_and(|l| l.module == "gwe_campaign");
         match (campaign(source), campaign(self)) {
             (false, false) => return Ok(()),
             (true, true) => (),
             _ => return Err("Lua campaign mode mismatch on travel".into()),
         }
-        let progress = source.lua.as_ref().unwrap().encode_progress()?;
+        // Reuse the exact bytes frozen for travel. Calling the source's save
+        // hooks twice could both duplicate side effects and fork the quest state.
+        let parsed = container::parse_container(snapshot).map_err(|e| e.to_string())?;
+        let section = source.decode_lua_section(parsed.section(SECTION_LUA).ok_or("missing Lua section")?)
+            .map_err(|e| e.to_string())?;
+        if section.module != "gwe_campaign" { return Err("wrong campaign module".into()); }
+        let progress = section.progress.ok_or("missing campaign progress")?;
         self.lua.as_ref().unwrap().apply_staged_campaign(&progress)
     }
 

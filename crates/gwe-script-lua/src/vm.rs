@@ -786,15 +786,11 @@ struct ModuleEntry {
 
 // Keep the original table identities. Replacing the global environment would
 // leave references held by other modules pointing at the rejected state.
-struct SavedTable {
-    table: Table,
-    meta: Option<Table>,
-    entries: Vec<(Value, Value)>,
-}
-
+// A Rust handle per key/value can exhaust LuaJIT's reference stack long
+// before the journal entry budget. Root the snapshot inside this Lua VM.
 struct LuaTableJournal {
-    tables: Vec<SavedTable>,
-    environments: Vec<(Function, Table)>,
+    tables: Table,
+    environments: Table,
 }
 
 impl LuaTableJournal {
@@ -802,23 +798,27 @@ impl LuaTableJournal {
         use std::collections::HashSet;
         const MAX_ENTRIES: usize = 262_144;
         const MAX_TABLES: usize = 32_768;
-        let mut pending = vec![vm.lua.globals()];
-        pending.extend(vm.modules.values().map(|m| m.export.clone()));
+        let pending = vm.lua.create_table()?;
+        let tables = vm.lua.create_table()?;
+        let environments = vm.lua.create_table()?;
         let mut seen = HashSet::new();
-        let mut tables = Vec::new();
-        let mut environments = Vec::new();
-        let mut functions = HashSet::new();
+        let mut enqueue = |table: Table| -> mlua::Result<()> {
+            if seen.insert(table.to_pointer()) {
+                if seen.len() > MAX_TABLES {
+                    return Err(mlua::Error::runtime("save journal table limit exceeded"));
+                }
+                pending.raw_push(table)?;
+            }
+            Ok(())
+        };
+        enqueue(vm.lua.globals())?;
+        for entry in vm.modules.values() { enqueue(entry.export.clone())?; }
         let mut total = 0;
-        while let Some(table) = pending.pop() {
-            if !seen.insert(table.to_pointer()) {
-                continue;
-            }
-            if seen.len() > MAX_TABLES {
-                return Err(mlua::Error::runtime("save journal table limit exceeded"));
-            }
+        while pending.raw_len() != 0 {
+            let table: Table = pending.raw_pop()?;
+            let entries = vm.lua.create_table()?;
             let meta = table.metatable();
-            pending.extend(meta.iter().cloned());
-            let mut entries = Vec::new();
+            if let Some(m) = &meta { enqueue(m.clone())?; }
             for pair in table.pairs::<Value, Value>() {
                 let (key, value) = pair?;
                 total += 1;
@@ -827,35 +827,40 @@ impl LuaTableJournal {
                 }
                 for v in [&key, &value] {
                     match v {
-                        Value::Table(child) => pending.push(child.clone()),
-                        // A module may return a table of functions with a
-                        // separate private environment (Lua 5.1 getfenv).
-                        Value::Function(f) if functions.insert(f.to_pointer()) => {
+                        Value::Table(t) => enqueue(t.clone())?,
+                        Value::Function(f) => {
                             if let Some(env) = f.environment() {
-                                pending.push(env.clone());
-                                environments.push((f.clone(), env));
+                                enqueue(env.clone())?;
+                                environments.raw_set(f.clone(), env)?;
                             }
                         }
                         _ => {}
                     }
                 }
-                entries.push((key, value));
+                entries.raw_set(key, value)?;
             }
-            tables.push(SavedTable { table, meta, entries });
+            let record = vm.lua.create_table()?;
+            record.raw_set(1, entries)?;
+            record.raw_set(2, meta)?;
+            tables.raw_set(table, record)?;
         }
         Ok(Self { tables, environments })
     }
 
     fn restore(self) -> mlua::Result<()> {
-        for (f, env) in self.environments {
+        for pair in self.environments.pairs::<Function, Table>() {
+            let (f, env) = pair?;
             if f.environment().is_none_or(|current| current.to_pointer() != env.to_pointer()) {
                 f.set_environment(env)?;
             }
         }
-        for SavedTable { table, meta, entries } in self.tables {
+        for pair in self.tables.pairs::<Table, Table>() {
+            let (table, record) = pair?;
+            let entries: Table = record.raw_get(1)?;
             table.clear()?;
-            table.set_metatable(meta)?;
-            for (key, value) in entries {
+            table.set_metatable(record.raw_get(2)?)?;
+            for pair in entries.pairs::<Value, Value>() {
+                let (key, value) = pair?;
                 table.raw_set(key, value)?;
             }
         }
