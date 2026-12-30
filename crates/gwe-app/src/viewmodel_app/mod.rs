@@ -295,6 +295,11 @@ impl ViewModelApp {
         self.aim_blend.is_active()
     }
 
+    pub(crate) fn suppresses_fire_camera(&self) -> bool {
+        self.visible && (self.aim_active() || self.laser_enabled()
+            || self.near_wall.as_ref().is_some_and(near_wall::Pose::raised))
+    }
+
     /// `--viewmodel` / `--viewmodel-aim` entry point: `None` (zero work, no
     /// asset access) when the flag is absent, otherwise the loaded viewmodel.
     /// A load failure is a plain `Err` message (the caller logs it and keeps

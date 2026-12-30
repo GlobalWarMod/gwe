@@ -326,6 +326,7 @@ fn register_visual_cvars(reg: &mut CVars) {
 /// plus the app-level save cvars (`save_autosave`) and the weather
 /// integration cvars (`r_weather_visual*`, `r_weather_dynamic*`).
 pub fn new_registry() -> SharedCVars {
+    use gwe_core::{CVarDef, CVarFlags};
     let mut registry = CVars::new();
     register_engine_cvars(&mut registry);
     register_visual_cvars(&mut registry);
@@ -348,6 +349,14 @@ pub fn new_registry() -> SharedCVars {
                 .flags(gwe_core::CVarFlags::new().archive()),
         );
     }
+    registry.register(CVarDef::new(
+        "camera_shot_shake", "70", CVarKind::Int { min: 0, max: 100 },
+        "First-person firing camera shake in percent",
+    ).flags(CVarFlags::new().archive()));
+    registry.register(CVarDef::new(
+        "accessibility_reduced_motion", "0", CVarKind::Bool,
+        "Reduce decorative camera motion",
+    ).flags(CVarFlags::new().archive()));
     register_weather_cvars(&mut registry);
     std::sync::Arc::new(std::sync::Mutex::new(registry))
 }

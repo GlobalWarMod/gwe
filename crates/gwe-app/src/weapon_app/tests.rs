@@ -788,6 +788,38 @@ fn weapon_keeps_the_remainder_over_the_90_plus_11_ms_tape() {
 }
 
 #[test]
+fn stepping_before_presentation_preserves_confirmations_and_contacts() {
+    let Some(registry) = load_registry() else { return };
+    let mut baseline = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).unwrap();
+    let mut split = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).unwrap();
+    let physics = RapierPhysicsWorld::new();
+    let mut expected = RecordingFx::default();
+    let mut observed = RecordingFx::default();
+    let profile = Profile::parse("0.4, 100").unwrap();
+    split.feedback_profile = profile;
+    let aim = aim_down_range();
+    for frame in 0..180 {
+        let input = WeaponInput { fire: frame % 12 == 0, reload: frame == 110 };
+        let dt = if frame % 7 == 0 { 0.045 } else { 0.009 };
+        let baseline_plan = baseline.update(dt, input, aim, &physics, None, None, &mut expected, None);
+        let plan = split.standalone_schedule(dt, false);
+        assert_eq!(plan, baseline_plan);
+        split.step_schedule(&plan, input, aim, &physics, None);
+        assert_eq!(split.visual_frame().shot_tick, baseline.visual_frame().shot_tick);
+        if plan.steps > 0 {
+            split.present_schedule(aim, &physics, None, &mut observed, None);
+            assert_eq!(split.events, baseline.events);
+        }
+        assert_eq!(split.ammo(), baseline.ammo());
+        assert_eq!(split.manager.shooters[0].rng, baseline.manager.shooters[0].rng);
+    }
+    assert_eq!(expected.flashes, observed.flashes);
+    assert_eq!(expected.tracers, observed.tracers);
+    assert_eq!(expected.impacts, observed.impacts);
+    assert!(!observed.flashes.is_empty());
+}
+
+#[test]
 fn restored_world_drops_future_fire_deadlines_and_unconsumed_commands() {
     let Some(registry) = load_registry() else { return };
     let mut app = WeaponApp::from_section(&registry, "wpn_pm_bas", Some(ROOT), 0).unwrap();

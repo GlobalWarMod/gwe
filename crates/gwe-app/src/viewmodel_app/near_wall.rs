@@ -161,6 +161,10 @@ impl Pose {
         self.blocks_aim = false;
     }
 
+    pub(super) fn raised(&self) -> bool {
+        self.blocks_aim || self.weight > 0.001
+    }
+
     pub(super) fn blocks_aim(&self) -> bool {
         self.blocks_aim
     }
