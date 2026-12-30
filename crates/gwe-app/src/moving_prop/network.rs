@@ -1,18 +1,24 @@
 use super::{persistence::read_error, Prop, Props, MAX_INTERACTIVE_PROPS};
 use crate::weapon_app::WeaponAim;
 use glam::Quat;
+use gwe_net::PeerId;
 use gwe_physics::{BodyDesc, BodyId, BodyKind, ColliderShape, PhysicsWorld, Transform, Vec3};
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_save::{Reader, Writer};
 use std::collections::BTreeMap;
 
-const VERSION: &[u8] = b"PRP1";
+const VERSION: &[u8] = b"PRP2";
 const DOOR_OPENED: u8 = 0x80;
 
 #[derive(Clone, Copy)]
 enum State {
     Door { opened: bool, tick: u8 },
     Crate(Transform),
+}
+
+struct Snapshot {
+    states: BTreeMap<u64, State>,
+    holders: Vec<PeerId>,
 }
 
 impl Props {
@@ -44,6 +50,10 @@ impl Props {
                 }
             }
         }
+        writer.u16(self.remote_grabs.len() as u16);
+        for peer in self.remote_grabs.keys() {
+            writer.u16(peer.raw());
+        }
         Ok(writer.into_vec())
     }
 
@@ -53,7 +63,7 @@ impl Props {
         world: &mut RapierPhysicsWorld,
         bytes: &[u8],
     ) -> Result<(), String> {
-        let states = self.decode_network_state(bytes)?;
+        let Snapshot { states, holders } = self.decode_network_state(bytes)?;
         for prop in &mut self.bodies {
             let (pose, opened, tick) = match states[&prop.spawn] {
                 State::Door { opened, tick } => {
@@ -66,10 +76,11 @@ impl Props {
             prop.tick = tick;
         }
         self.held = None;
+        self.replica_holders = holders;
         Ok(())
     }
 
-    fn decode_network_state(&self, bytes: &[u8]) -> Result<BTreeMap<u64, State>, String> {
+    fn decode_network_state(&self, bytes: &[u8]) -> Result<Snapshot, String> {
         let bytes = bytes
             .strip_prefix(VERSION)
             .ok_or("invalid network prop version")?;
@@ -113,6 +124,18 @@ impl Props {
                 return Err("duplicate network prop spawn".into());
             }
         }
+        let holder_count = usize::from(reader.u16().map_err(read_error)?);
+        if holder_count > states.values().filter(|state| matches!(state, State::Crate(_))).count() {
+            return Err("invalid prop holder count".into());
+        }
+        let mut holders = Vec::with_capacity(holder_count);
+        for _ in 0..holder_count {
+            let peer = PeerId::new(reader.u16().map_err(read_error)?);
+            if !peer.is_client() || holders.last().is_some_and(|last| *last >= peer) {
+                return Err("invalid prop holder".into());
+            }
+            holders.push(peer);
+        }
         if !reader.is_empty()
             || self.bodies.iter().any(|prop| {
                 !states
@@ -122,7 +145,7 @@ impl Props {
         {
             return Err("network prop snapshot differs from the level".into());
         }
-        Ok(states)
+        Ok(Snapshot { states, holders })
     }
 
     /// Publish the level's initial or restored poses before the first snapshot.
@@ -135,6 +158,8 @@ impl Props {
             install_replica(world, &mut prop.body, prop.half.to_array(), pose)?;
         }
         self.held = None;
+        self.remote_grabs.clear();
+        self.replica_holders.clear();
         Ok(())
     }
 
@@ -151,29 +176,74 @@ impl Props {
         Ok(())
     }
 
-    pub fn can_interact_door(&self, world: &dyn PhysicsWorld, aim: WeaponAim) -> bool {
-        self.door_at_aim(world, aim).is_some()
+    pub fn network_interaction_target(
+        &self,
+        world: &dyn PhysicsWorld,
+        aim: WeaponAim,
+    ) -> Option<u32> {
+        let (index, _) = self.interaction_target(world, aim)?;
+        u32::try_from(self.bodies[index].spawn).ok()
     }
 
-    pub fn interact_remote_door(&mut self, world: &dyn PhysicsWorld, aim: WeaponAim) -> bool {
-        let Some(index) = self.door_at_aim(world, aim) else {
+    pub fn replica_is_holding(&self, peer: PeerId) -> bool {
+        self.replica_holders.contains(&peer)
+    }
+
+    pub fn interact_remote(
+        &mut self,
+        world: &dyn PhysicsWorld,
+        peer: PeerId,
+        expected_spawn: u32,
+        aim: WeaponAim,
+    ) -> bool {
+        if self.remote_grabs.contains_key(&peer) {
+            return false;
+        }
+        let Some((index, hit)) = self.interaction_target(world, aim) else {
             return false;
         };
-        let door = &mut self.bodies[index];
-        door.opened = !door.opened;
-        true
+        let prop = &mut self.bodies[index];
+        if prop.spawn != u64::from(expected_spawn) {
+            return false;
+        }
+        if prop.door {
+            prop.opened = !prop.opened;
+            return true;
+        }
+        if let Some(grab) = self.try_grab(world, hit, index) {
+            self.remote_grabs.insert(peer, grab);
+            return true;
+        }
+        false
     }
 
-    fn door_at_aim(&self, world: &dyn PhysicsWorld, aim: WeaponAim) -> Option<usize> {
-        let hit = world.cast_ray_world(
-            Vec3::from_array(aim.origin),
-            Vec3::from_array(aim.direction),
-            2.,
-        );
-        let body = hit.body.filter(|_| hit.hit)?;
-        self.bodies
-            .iter()
-            .position(|prop| prop.interactive && prop.door && prop.body == Some(body))
+    pub fn clear_remote_grabs(&mut self) {
+        self.remote_grabs.clear();
+    }
+
+    pub fn release_remote(&mut self, peer: PeerId) {
+        self.remote_grabs.remove(&peer);
+    }
+
+    pub fn carry_remote(
+        &mut self,
+        world: &mut RapierPhysicsWorld,
+        mut aim_for_peer: impl FnMut(PeerId) -> Option<WeaponAim>,
+    ) -> Result<(), String> {
+        let mut error = None;
+        self.remote_grabs.retain(|&peer, grab| {
+            let Some(aim) = aim_for_peer(peer) else {
+                return false;
+            };
+            match Self::carry_grab(&self.bodies, world, *grab, aim) {
+                Ok(held) => held,
+                Err(failure) => {
+                    error.get_or_insert(failure);
+                    false
+                }
+            }
+        });
+        error.map_or(Ok(()), Err)
     }
 }
 
