@@ -1954,7 +1954,7 @@ impl CrowdStep {
     // second job per block just doubles queue traffic and timing writes.
     fn motion_block(n: usize, width: usize) -> usize {
         const WAVES: usize = 16;
-        if n >= LARGE_CROWD_BODIES && width >= 8 && n / Self::MOTION_BLOCK / WAVES < width {
+        if n >= CROWD_STEP_MIN && width >= 8 && n / Self::MOTION_BLOCK / WAVES < width {
             Self::MOTION_BLOCK / 2
         } else {
             Self::MOTION_BLOCK

@@ -3945,7 +3945,8 @@ impl WorldSim {
             self.commit(&outcomes, &mut counters);
             // Keep initialized rows so dense movement workers can overwrite
             // disjoint slices on the next step, even if the crowd shrinks.
-            if outcomes.len() >= 32_768 {
+            // Match the Rapier dense path, including medium-sized crowds.
+            if outcomes.len() >= CROWD_MIN {
                 self.batch_outcomes = outcomes;
             }
         }
@@ -4566,7 +4567,7 @@ impl WorldSim {
     /// Populate exact stationary pair rows on the scene worker. No physics
     /// step or gameplay clock advance. Movers invalidate their own entries.
     pub fn warm_travel_contacts(&mut self) {
-        if !(8192..=102_400).contains(&self.agents.len()) { return; }
+        if !(CROWD_MIN..=102_400).contains(&self.agents.len()) { return; }
         self.contact_positions.clear();
         self.contact_agents.clear();
         for (i,a) in self.agents.iter().enumerate() {
@@ -4582,7 +4583,7 @@ impl WorldSim {
         self.physics.warm_spawn_moves(&ids, self.dt);
         // Touch the large inline outcome buffer on the loading worker. The
         // live batch overwrites every row and never sees these sentinels.
-        if ids.len() >= 32_768 && self.batch_outcomes.capacity() < ids.len() {
+        if ids.len() >= CROWD_MIN && self.batch_outcomes.capacity() < ids.len() {
             self.batch_outcomes.clear();
             self.batch_outcomes.extend(ids.iter().map(|&id| CharacterMoveOutcome::failed(
                 id, Vec3::ZERO, gwe_physics::PhysicsError::InvalidCharacter(id),
@@ -11647,6 +11648,28 @@ return mod
                 assert!(actual.eq(expected), "each live slot must occur once, in source order");
             }
         });
+    }
+
+    #[test]
+    #[ignore = "requires GWE_ROOT and Factory"]
+    fn real_factory_large_medium_batch_replaces_warmup_rows_and_keeps_storage() {
+        let root = std::env::var("GWE_ROOT").unwrap();
+        let config = level_config(&root, "factory", 10_000);
+        let mut sim = WorldSim::new(&config).unwrap();
+        let n = sim.agent_count();
+        assert!((CROWD_MIN..32_768).contains(&n));
+        sim.warm_travel_contacts();
+        assert_eq!(sim.batch_outcomes.len(), n);
+        assert!(sim.batch_outcomes.iter().all(|row| row.error.is_some()));
+        for _ in 0..2 {
+            sim.tick();
+            assert_eq!(sim.batch_outcomes.len(), n);
+            assert_eq!(sim.requests.len(), n);
+            for (row, req) in sim.batch_outcomes.iter().zip(&sim.requests) {
+                assert_eq!(row.character, req.character);
+                assert!(row.error.is_none());
+            }
+        }
     }
 
     /// Plan 55 N1: labx8 with 5 000 / 10 000 agents (more than the 3 656
