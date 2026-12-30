@@ -27,6 +27,7 @@ mod actor_environment;
 mod items_app;
 mod level;
 mod npc;
+mod npc_snow;
 mod player_frame;
 mod camera_motion;
 mod fire_feedback;
@@ -4053,6 +4054,7 @@ fn run_headless(
     let mut motion = camera_motion::Motion::default();
     let mut fire_camera = fire_feedback::Feedback::default();
     let mut actor_views = world_view::WorldViewStore::new(1);
+    let mut npc_snow = npc_snow::NpcSnow::default();
     let mut stress = stress::Replay::open(cfg)?;
     let mut last_frame = Instant::now();
     // Deterministic headless stepping: one sim tick and one player step per frame.
@@ -4435,6 +4437,13 @@ fn run_headless(
             )
         });
         let after_publish = phase();
+        npc_snow.frame(
+            frames_done + 1,
+            published,
+            renderer.views().iter().find(|view| view.id == ViewId::PRIMARY)
+                .map(|view| view.camera.position),
+            &weather_rt.climate.tracks,
+        );
         let audio_epoch = published.map_or(audio_epoch, |view| view.header().epoch);
         if let Some(audio) = trace_audio.as_mut() {
             let gait = player.as_ref().map(|p| (audio_epoch, p.controller.gait_cycles_at(p.alpha())));
@@ -4800,6 +4809,11 @@ fn run_headless(
         log::info!("{line}");
     }
     weather_rt.sync_state(&cvars);
+    if cfg.sim {
+        let line = npc_snow.summary();
+        println!("{line}");
+        log::info!("{line}");
+    }
     if let Some(line) = weather_rt.climate.summary() {
         println!("{line}");
         log::info!("{line}");
@@ -5159,6 +5173,7 @@ struct WindowedState {
     /// Immutable published world versions for the render-side readers
     /// (plan 62 §4 T2): one publication per frame after the world steps.
     world_views: world_view::WorldViewStore,
+    npc_snow: npc_snow::NpcSnow,
     /// Separate one-shot delivery. Reusing an NPC pose never repeats a sound.
     sim_shots: Option<sim_app::ShotFrame>,
     /// Sim-driven skinned NPCs (`--sim`).
@@ -6329,6 +6344,7 @@ fn run_windowed(
                             world: world_id,
                             world_generation: epoch,
                             world_views,
+                            npc_snow: npc_snow::NpcSnow::default(),
                             sim_shots: (sim.is_some() && audio_for_handler.borrow().is_some())
                                 .then(sim_app::ShotFrame::default),
                             surface: Some(surface),
@@ -7791,6 +7807,13 @@ fn run_windowed(
                         hud.set_crosshair_offset(crosshair_offset);
                     }
                     drop(camera_zone);
+                    st.npc_snow.frame(
+                        st.frames_done + 1,
+                        frame_world.as_deref(),
+                        st.renderer.views().iter().find(|view| view.id == ViewId::PRIMARY)
+                            .map(|view| view.camera.position),
+                        &st.weather.climate.tracks,
+                    );
                     // 2b) per-view world culling (frustum + far distance).
                     if let Some(c) = st.cull.as_mut() {
                         c.update(&mut st.renderer);
