@@ -261,9 +261,12 @@ impl SimRuntime {
                 }
             };
             if let Some(settings) = motion.npc_swim {
-                self.sim.tick_with_npc_water(motion.npc_budget, settings, &mut contact, &|x, z| {
-                    tracks.water_height_at(x, z).map(|height| (height, tracks.ice_closed(x, z)))
-                });
+                let exit = motion.npc_exit.filter(|_| motion.npc_kg > 0. && tracks.ice_active());
+                self.sim.tick_with_npc_water_motion(
+                    motion.npc_budget, settings, motion.current, exit, &mut contact, &|x, z| {
+                        tracks.water_height_at(x, z).map(|height| (height, tracks.ice_closed(x, z)))
+                    },
+                );
             } else {
                 self.sim.tick_with_npc_ice(motion.npc_budget, &mut contact);
             }
@@ -649,6 +652,10 @@ impl SimRuntime {
                 ph.world_step_ms,
                 ph.commit_ms
             ),
+            {
+                let [scheduled, pairs, rejected, flanks] = self.sim.zone_tactics_counts();
+                format!("sim tactics: scheduled={scheduled} pairs={pairs} rejected={rejected} flanks={flanks}")
+            },
             {
                 let d = self.sim.avg_phase_detail();
                 format!(

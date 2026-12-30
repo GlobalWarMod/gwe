@@ -11,7 +11,8 @@
 //!   index parity (`team = index & 1`). Every AI target path (`target`,
 //!   `los_candidate`, damage reaction, squad alert, hearing, fire and
 //!   approach steps) goes through one predicate, `combat_hostile`, which is
-//!   [`attitude::is_hostile`]: only an agent of the other team is a target.
+//!   based on [`attitude::is_hostile`]: only living agents on opposing teams
+//!   can target one another.
 //!   Friendly fire is allowed and attributed — a hit from an ally is recorded
 //!   in `last_attacker` but never makes the ally a target (plan 72/S1, 70/B2).
 //!   The NPC attitude towards the player (friendly-fire penalty) lives in
@@ -1293,8 +1294,12 @@ impl WorldSim {
 
     #[inline]
     fn agents_hostile(agents: &[AgentSim], i: usize, t: usize) -> bool {
-        match (agents.get(i), agents.get(t)) {
-            (Some(a), Some(b)) => attitude::is_hostile(
+        let (Some(a), Some(b)) = (agents.get(i), agents.get(t)) else {
+            return false;
+        };
+        a.combat.alive
+            && b.combat.alive
+            && attitude::is_hostile(
                 attitude::Combatant::Agent {
                     team: a.combat.team,
                     attitude: a.attitude.attitude(),
@@ -1303,9 +1308,7 @@ impl WorldSim {
                     team: b.combat.team,
                     attitude: b.attitude.attitude(),
                 },
-            ),
-            _ => false,
-        }
+            )
     }
 
     /// Whether at least one living agent is hostile to `i`. With the two
@@ -6419,6 +6422,37 @@ mod tests {
             "an ally of the attacker gets no target from the squad alarm"
         );
         assert_eq!(c.alerts, 1, "only the victim acquires");
+    }
+
+    #[test]
+    fn p115_squad_does_not_target_a_dead_attacker() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(4);
+        place_agent(&mut sim, 0, 0.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 1, 10.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 2, 5.0, TEST_Y, 0.0);
+        place_agent(&mut sim, 3, 12.0, TEST_Y, 0.0);
+        sim.agents[0].squad = Some(9);
+        sim.agents[2].squad = Some(9);
+        let mut counters = TickCounters::default();
+        sim.combat_kill(1, 0, &mut counters);
+        begin_combat_tick(&mut sim, 5);
+        sim.combat.alert_budget = COMBAT_ALERT_BUDGET;
+
+        // A projectile already in flight can hit after its shooter dies.
+        sim.combat_on_damaged(1, 0, 100.0, 88.0, 5, &mut counters);
+        assert_eq!(sim.agents[0].combat.last_attacker, Some(1));
+        assert_eq!(sim.agent_combat_target(0), None);
+        assert_eq!(sim.agent_combat_target(2), None);
+        assert_eq!(sim.combat.alert_budget, COMBAT_ALERT_BUDGET);
+        assert_eq!(sim.combat.squad_alerts, 0);
+
+        sim.combat_on_damaged(3, 0, 88.0, 76.0, 5, &mut counters);
+        assert_eq!(sim.agent_combat_target(0), Some(3));
+        assert_eq!(sim.agent_combat_target(2), Some(3));
+        assert_eq!(sim.combat.squad_alerts, 1);
     }
 
     /// Plan 72/S1: the target search uses the single hostility predicate, not

@@ -1,15 +1,46 @@
 //! Fixed-tick loading of the liquid sheet by live NPC controllers.
 
-use super::{npc_controller, CharacterMoveOutcome, PhysicsWorld, Vec3, WorldSim};
-use gwe_physics::CharacterResumeState;
+use super::{npc_controller, CharacterMoveOutcome, PhysicsWorld, RapierPhysicsWorld, Vec3, WorldSim};
+use gwe_physics::{CharacterControllerDesc, CharacterId, CharacterResumeState};
 use std::collections::BTreeMap;
 
 pub(super) type IceContact<'a> = dyn FnMut(Vec3, f32, f32) -> bool + Send + 'a;
-pub(super) type Swim<'a> = ([f32; 3], &'a (dyn Fn(f32, f32) -> Option<(f32, bool)> + Sync));
+type WaterSurface<'a> = dyn Fn(f32, f32) -> Option<(f32, bool)> + Sync + 'a;
+
+pub(super) struct Swim<'a> {
+    settings: [f32; 3],
+    current: Vec3,
+    exit: Option<[f32; 2]>,
+    surface: &'a WaterSurface<'a>,
+}
+
 pub(super) type IceTick<'a> = (usize, &'a mut IceContact<'a>, Option<Swim<'a>>);
 
 const SUPPORT_EPS: f32 = 0.02;
 const MAX_SAMPLES: usize = 512;
+const EXIT_SCAN_PERIOD: u64 = 12;
+
+#[derive(Clone, Copy)]
+struct IceExit {
+    start: Vec3,
+    lip: Vec3,
+    end: Vec3,
+    support: f32,
+    elapsed: f32,
+    duration: f32,
+}
+
+impl IceExit {
+    fn pose(self, elapsed: f32) -> Vec3 {
+        let progress = (elapsed / self.duration).min(1.0);
+        let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+        if progress < 0.6 {
+            self.start + (self.lip - self.start) * smooth(progress / 0.6)
+        } else {
+            self.lip + (self.end - self.lip) * smooth((progress - 0.6) / 0.4)
+        }
+    }
+}
 
 struct Sample {
     index: usize,
@@ -24,6 +55,7 @@ pub(super) struct NpcIce {
     // its next move can stand on solid ground without hitting the sheet.
     through: BTreeMap<usize, u32>,
     swimming: BTreeMap<usize, u32>,
+    exiting: BTreeMap<usize, IceExit>,
     samples: Vec<Sample>,
 }
 
@@ -31,6 +63,126 @@ impl NpcIce {
     pub(super) fn falling(&self, index: usize) -> bool {
         self.through.contains_key(&index)
     }
+}
+
+fn footprint(point: Vec3, radius: f32, water: &WaterSurface<'_>, closed: bool) -> bool {
+    let d = radius * std::f32::consts::FRAC_1_SQRT_2;
+    [(0., 0.), (radius, 0.), (-radius, 0.), (0., radius), (0., -radius),
+        (d, d), (-d, d), (d, -d), (-d, -d)]
+        .into_iter().all(|(x, z)| {
+            let sample = water(point.x + x, point.z + z);
+            if closed {
+                sample.is_some_and(|(_, ice)| ice)
+            } else {
+                !sample.is_some_and(|(_, ice)| ice)
+            }
+        })
+}
+
+fn find_ice_exit(
+    physics: &mut RapierPhysicsWorld,
+    character: CharacterId,
+    body: &CharacterControllerDesc,
+    water: &WaterSurface<'_>,
+    start: Vec3,
+    [duration, reach]: [f32; 2],
+) -> Option<IceExit> {
+    let radius = body.radius + body.offset;
+    if !footprint(start, radius, water, false) {
+        return None;
+    }
+    let rest = body.half_height + radius;
+    let samples = ((reach / (radius * 0.25)).ceil() as usize).clamp(1, 64);
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    let directions = [(1., 0.), (d, d), (0., 1.), (-d, d), (-1., 0.), (-d, -d), (0., -1.), (d, -d)];
+    for i in 1..=samples {
+        let distance = reach * i as f32 / samples as f32;
+        for (x, z) in directions {
+            let mut end = start + Vec3::new(x, 0., z) * distance;
+            let Some((support, true)) = water(end.x, end.z) else { continue };
+            if !footprint(end, radius, water, true) {
+                continue;
+            }
+            end.y = support + rest + 0.001;
+            if !(body.offset..=2. * rest).contains(&(end.y - start.y)) {
+                continue;
+            }
+            let hit = physics.cast_ray_world(end, -Vec3::Y, rest + SUPPORT_EPS);
+            if !hit.body.is_some_and(|id| physics.is_liquid_sheet(id))
+                || (hit.point.y - support).abs() > SUPPORT_EPS
+            {
+                continue;
+            }
+            let lip = Vec3::new(start.x, end.y, start.z);
+            let climb = IceExit { start, lip, end, support, elapsed: 0., duration };
+            if clear_exit_path(physics, character, body, start, lip, end) {
+                return Some(climb);
+            }
+        }
+    }
+    None
+}
+
+fn clear_exit_path(
+    physics: &mut RapierPhysicsWorld,
+    character: CharacterId,
+    body: &CharacterControllerDesc,
+    from: Vec3,
+    bend: Vec3,
+    to: Vec3,
+) -> bool {
+    let clear = |physics: &RapierPhysicsWorld, a, b| {
+        physics.capsule_sweep(a, b - a, body.half_height, body.radius, Some(character)).is_none()
+    };
+    (from == bend || physics.with_liquid_passthrough(|p| clear(p, from, bend)))
+        && (bend == to || clear(physics, bend, to))
+}
+
+fn store_water_move(out: &mut CharacterMoveOutcome, from: Vec3, to: Vec3, grounded: bool, dt: f32) {
+    out.position = to;
+    out.translation = to - from;
+    out.velocity = out.translation / dt;
+    out.grounded = grounded;
+    out.sliding_down_slope = false;
+}
+
+fn step_ice_exit(
+    physics: &mut RapierPhysicsWorld,
+    out: &mut CharacterMoveOutcome,
+    body: &CharacterControllerDesc,
+    water: &WaterSurface<'_>,
+    contact: &mut IceContact<'_>,
+    from: Vec3,
+    mut climb: IceExit,
+    dt: f32,
+) -> Option<Option<IceExit>> {
+    let rising = climb.elapsed < climb.duration * 0.6;
+    climb.elapsed = (climb.elapsed + dt).min(climb.duration);
+    let to = climb.pose(climb.elapsed);
+    let bend = if !rising {
+        from
+    } else if climb.elapsed < climb.duration * 0.6 {
+        to
+    } else {
+        climb.lip
+    };
+    let radius = body.radius + body.offset;
+    let support_unchanged = water(climb.end.x, climb.end.z)
+        .is_some_and(|(y, closed)| closed && (y - climb.support).abs() <= 0.001);
+    if !support_unchanged || !footprint(climb.end, radius, water, true)
+        || (rising && !footprint(climb.start, radius, water, false))
+        || !clear_exit_path(physics, out.character, body, from, bend, to)
+    {
+        return None;
+    }
+    let grounded = climb.elapsed >= climb.duration;
+    if grounded && !contact(Vec3::new(to.x, climb.support, to.z), 0., dt) {
+        return None;
+    }
+    let next = CharacterResumeState::new(to, 0., grounded, grounded.then_some(climb.support));
+    physics.set_character_resume_state(out.character, &next).ok()?;
+    store_water_move(out, from, to, grounded, dt);
+    Some((!grounded).then_some(climb))
 }
 
 impl WorldSim {
@@ -43,7 +195,28 @@ impl WorldSim {
         contact: &mut (dyn FnMut(Vec3, f32, f32) -> bool + Send),
         surface: &(dyn Fn(f32, f32) -> Option<(f32, bool)> + Sync),
     ) -> super::TickCounters {
-        self.tick_with_ice(Some((budget, contact, Some((settings, surface)))))
+        self.tick_with_npc_water_motion(budget, settings, [0.; 2], None, contact, surface)
+    }
+
+    /// One local fixed step with horizontal current (m/s) and optional ice
+    /// exit settings (duration in seconds and search reach in metres).
+    pub fn tick_with_npc_water_motion(
+        &mut self,
+        budget: usize,
+        settings: [f32; 3],
+        [current_x, current_z]: [f32; 2],
+        exit: Option<[f32; 2]>,
+        contact: &mut (dyn FnMut(Vec3, f32, f32) -> bool + Send),
+        surface: &(dyn Fn(f32, f32) -> Option<(f32, bool)> + Sync),
+    ) -> super::TickCounters {
+        let swim = Swim {
+            settings,
+            current: Vec3::new(current_x, 0., current_z),
+            exit: exit.filter(|[duration, reach]| duration.is_finite() && *duration > 0.
+                && reach.is_finite() && *reach > 0.),
+            surface,
+        };
+        self.tick_with_ice(Some((budget, contact, Some(swim))))
     }
 
     pub fn npc_swimming(&self, index: usize) -> bool {
@@ -55,9 +228,19 @@ impl WorldSim {
             })
     }
 
-    pub(super) fn resolve_swimmers(&mut self, outcomes: &mut [CharacterMoveOutcome], swim: Option<Swim<'_>>) {
-        let Some(([depth, max_speed, vertical], water)) = swim else {
+    pub fn npc_climbing_ice(&self, index: usize) -> bool {
+        self.npc_ice.exiting.contains_key(&index) && self.npc_swimming(index)
+    }
+
+    pub(super) fn resolve_swimmers(
+        &mut self,
+        outcomes: &mut [CharacterMoveOutcome],
+        swim: Option<Swim<'_>>,
+        contact: &mut IceContact<'_>,
+    ) {
+        let Some(Swim { settings: [depth, max_speed, vertical], current, exit, surface: water }) = swim else {
             self.npc_ice.swimming.clear();
+            self.npc_ice.exiting.clear();
             return;
         };
         if self.npc_ice.samples.is_empty() { return; }
@@ -71,7 +254,32 @@ impl WorldSim {
             let Some(out) = outcomes.get_mut(index) else { continue };
             let active = self.npc_ice.swimming.remove(&index).is_some();
             let from = sample.before.position;
-            if out.error.is_some() || from.y > hi.y + half || from.y < lo.y - half
+            let pending = self.npc_ice.exiting.remove(&index);
+            if out.error.is_some() {
+                continue;
+            }
+            if let Some(climb) = pending {
+                if exit.is_some() {
+                    if let Some(climb) = step_ice_exit(
+                        &mut self.physics, out, &body, water, contact, from, climb, dt,
+                    ) {
+                        if let Some(climb) = climb {
+                            self.npc_ice.exiting.insert(index, climb);
+                            self.npc_ice.swimming.insert(index, self.agents[index].generation);
+                        } else {
+                            self.npc_ice.through.remove(&index);
+                        }
+                        continue;
+                    }
+                }
+                // Abort from the last committed climb pose. Never publish a
+                // walking result that may have snapped onto unchecked ice.
+                let reset = CharacterResumeState::new(from, 0., false, None);
+                if self.physics.set_character_resume_state(out.character, &reset).is_ok() {
+                    store_water_move(out, from, from, false, dt);
+                }
+            }
+            if from.y > hi.y + half || from.y < lo.y - half
                 || from.x < lo.x || from.x > hi.x || from.z < lo.z || from.z > hi.z
                 || !sample.through && self.npc_ice.through.len() >= MAX_SAMPLES
             {
@@ -89,6 +297,20 @@ impl WorldSim {
             if column < depth - if active { 0.06 } else { 0. } || column < submersion - 0.02 {
                 continue;
             }
+            if active && pending.is_none() && (self.tick + index as u64) % EXIT_SCAN_PERIOD == 0 {
+                if let Some(climb) = exit.and_then(|settings| find_ice_exit(
+                    &mut self.physics, out.character, &body, water, from, settings,
+                )) {
+                    self.npc_ice.exiting.insert(index, climb);
+                    self.npc_ice.swimming.insert(index, self.agents[index].generation);
+                    let reset = CharacterResumeState::new(from, 0., false, None);
+                    if self.physics.set_character_resume_state(out.character, &reset).is_ok() {
+                        store_water_move(out, from, from, false, dt);
+                        continue;
+                    }
+                    self.npc_ice.exiting.remove(&index);
+                }
+            }
             // The walking controller can already be embedded in the liquid
             // sheet. Its clipped movement is then zero even in open water.
             // Re-sweep the steering request with the swimmer's filter.
@@ -100,6 +322,7 @@ impl WorldSim {
             if dxz.length_squared() > limit * limit {
                 dxz = dxz.normalize_or_zero() * limit;
             }
+            dxz += current * dt;
             let desired = y + half - 1.36_f32.min(column - 0.08);
             let dy = (desired - from.y).clamp(-vertical * dt, vertical * dt);
             // The liquid filter only applies to this capsule. Sweep against the
@@ -121,11 +344,7 @@ impl WorldSim {
             if self.physics.set_character_resume_state(out.character, &next).is_err() {
                 continue;
             }
-            out.position = next.position;
-            out.translation = step;
-            out.velocity = step / dt;
-            out.grounded = false;
-            out.sliding_down_slope = false;
+            store_water_move(out, from, next.position, false, dt);
             let generation = self.agents[index].generation;
             self.npc_ice.through.insert(index, generation);
             self.npc_ice.swimming.insert(index, generation);
@@ -138,6 +357,7 @@ impl WorldSim {
         if budget == 0 || !self.physics.local_ice_ready() || !self.physics.has_liquid_sheet() {
             ice.through.clear();
             ice.swimming.clear();
+            ice.exiting.clear();
             return;
         }
         let state = |index: usize| {
@@ -152,6 +372,7 @@ impl WorldSim {
                 && state(index).is_some()
         });
         ice.swimming.retain(|i, gen_id| ice.through.get(i) == Some(gen_id));
+        ice.exiting.retain(|i, _| ice.swimming.contains_key(i));
         for &index in ice.through.keys() {
             if let Some(before) = state(index) {
                 ice.samples.push(Sample { index, before, through: true });
@@ -186,6 +407,9 @@ impl WorldSim {
         let gravity_delta = self.physics.gravity().y * desc.gravity_scale * self.dt;
         for sample in &self.npc_ice.samples {
             let index = sample.index;
+            if self.npc_ice.exiting.contains_key(&index) {
+                continue;
+            }
             let Some(out) = outcomes.get_mut(index) else { continue };
             if out.error.is_some() || (!out.grounded && !sample.through) {
                 continue;

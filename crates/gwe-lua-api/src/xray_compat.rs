@@ -280,6 +280,17 @@ function game.get_game_time() return game.CTime() end
 
 -- get_console() ------------------------------------------------------------
 local console = {}
+function console:get_string(name)
+  if not gwe.cvars or not gwe.cvars.get then return nil end
+  local value = gwe.cvars.get(name)
+  return value
+end
+function console:get_bool(name)
+  local value = self:get_string(name)
+  if value == nil then return nil end
+  value = tostring(value):lower()
+  return value == "true" or value == "1" or value == "on"
+end
 function console:execute(command)
   if type(command) ~= "string" then
     return

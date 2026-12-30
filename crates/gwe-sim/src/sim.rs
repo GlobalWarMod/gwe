@@ -3983,7 +3983,7 @@ impl WorldSim {
             };
         if let Some((_, contact, swim)) = ice {
             self.resolve_npc_ice(&mut outcomes, contact);
-            self.resolve_swimmers(&mut outcomes, swim);
+            self.resolve_swimmers(&mut outcomes, swim, contact);
         }
         let (world_step_ns, overlap) = self.step_physics(&outcomes, &mut counters);
 
@@ -6332,6 +6332,17 @@ impl WorldSim {
             }
             let squad_members = self.alife_members_scratch.len();
             let sid = squad.id as usize;
+            // Only fill vacant roles. Never reassign a surviving member or
+            // mutate combat teams. Observation must retain baseline bindings.
+            let coordinated = self.combat.zone_policy.is_some_and(|p| {
+                p.coordinate && p.mode == gwe_configs::zone_tactics::Mode::Combat
+            });
+            let mut anchor = coordinated.then(|| {
+                self.alife_members_scratch.iter().find_map(|&id| {
+                    let slot = *self.alife_member_slot.get(id as usize)? as usize;
+                    (slot < n).then_some(slot)
+                })
+            }).flatten();
             for mi in 0..squad_members {
                 let member_id = self.alife_members_scratch[mi];
                 let m = member_id as usize;
@@ -6349,6 +6360,30 @@ impl WorldSim {
                     if self.alife_occupied.get(cand) || self.agents[cand].squad.is_some_and(travel_label) || !self.alife_slot_live(cand) {
                         continue;
                     }
+                    if let Some(leader) = anchor {
+                        // Bounded lookahead after the first free slot. Nearby
+                        // teammates can actually see and engage a common target.
+                        let mut best = f32::INFINITY;
+                        let pos = self.combat_ecs_pos(leader);
+                        for d in off..n.min(off + 32) {
+                            let j = (start + d) % n;
+                            if self.alife_occupied.get(j)
+                                || self.agents[j].squad.is_some_and(travel_label)
+                                || !self.alife_slot_live(j)
+                                || self.agents[j].combat.team != self.agents[leader].combat.team
+                            {
+                                continue;
+                            }
+                            let dist = (pos - self.combat_ecs_pos(j)).length_squared();
+                            if dist < best {
+                                best = dist;
+                                found = Some(j);
+                            }
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
                     found = Some(cand);
                     break;
                 }
@@ -6356,6 +6391,9 @@ impl WorldSim {
                     deficit += 1;
                     continue;
                 };
+                if coordinated {
+                    anchor.get_or_insert(slot);
+                }
                 self.alife_member_slot[m] = slot as u32;
                 self.alife_member_generation[m] = self.agents[slot].generation;
                 self.agents[slot].squad = Some(squad.id);
@@ -9459,6 +9497,34 @@ return mod
     }
 
     #[test]
+    #[ignore = "requires installed labx8 and ALife data"]
+    fn zone_alife_prefers_teammates_without_rewriting_teams() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        let mut cfg = unified_config(256, None);
+        cfg.combat = true;
+        let mut sim = WorldSim::new(&cfg).unwrap();
+        let mut policy = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap();
+        policy.mode = Mode::Combat;
+        sim.combat.zone_policy = Some(policy);
+        let teams: Vec<_> = sim.agents.iter().map(|a| a.combat.team).collect();
+        for _ in 0..4 {
+            sim.tick();
+        }
+        let mut leaders = std::collections::BTreeMap::new();
+        let mut pairs = 0;
+        for (agent, team) in sim.agents.iter().zip(teams) {
+            assert_eq!(agent.combat.team, team);
+            if let Some(id) = agent.squad {
+                if let Some(first) = leaders.insert(id, team) {
+                    assert_eq!(first, team, "squad {id}");
+                    pairs += 1;
+                }
+            }
+        }
+        assert!(pairs > 0);
+    }
+
+    #[test]
     fn alife_online_squads_bind_agents_and_issue_orders() {
         if !level_available() {
             return;
@@ -12291,6 +12357,89 @@ return mod
         assert!(!sim.character_supported(0));
         sim.tick();
         assert!(!sim.npc_swimming(0));
+    }
+
+    #[test]
+    fn npc_swim_current_applies_after_speed_limit() {
+        let y = 1.65;
+        let assets = TempVfs::new("npc-swim-current");
+        let mut sim = npc_water_fixture(&assets, y);
+        let cfg = [1.2, 0.0, 1.4];
+        for _ in 0..100 {
+            sim.tick_with_npc_water(1, cfg, &mut |_, _, _| false, &|_, _| Some((y, false)));
+        }
+        assert!(sim.npc_swimming(0));
+        let from = sim.character_position(0).unwrap();
+        sim.tick_with_npc_water_motion(1, cfg, [0.4, -0.3], None, &mut |_, _, _| false,
+            &|_, _| Some((y, false)));
+        let step = sim.character_position(0).unwrap() - from;
+        assert!((step.x - 0.4 * sim.dt).abs() < 0.001);
+        assert!((step.z + 0.3 * sim.dt).abs() < 0.001);
+        assert!(sim.npc_swimming(0));
+    }
+
+    #[test]
+    fn npc_swim_finds_ice_edge_and_checks_landing_load() {
+        let y = 1.65;
+        let edge = 0.55;
+        for holds in [true, false] {
+            let assets = TempVfs::new(if holds { "npc-swim-exit" } else { "npc-swim-break" });
+            let mut sim = npc_water_fixture(&assets, y);
+            let mut tried = false;
+            let mut climbed = false;
+            for _ in 0..180 {
+                sim.tick_with_npc_water_motion(
+                    1, [1.2, 0.0, 1.4], [0.; 2], Some([0.8, 1.5]),
+                    &mut |point, speed, dt| {
+                        if point.x < edge {
+                            return false;
+                        }
+                        assert!(point.x >= edge + 0.35);
+                        assert!((point.y - y).abs() < 0.001);
+                        assert_eq!(speed, 0.);
+                        assert!(dt > 0.);
+                        tried = true;
+                        holds
+                    },
+                    &|x, _| Some((y, x >= edge)),
+                );
+                climbed |= sim.npc_climbing_ice(0);
+                assert!(sim.ecs_physics_max_error() < 0.001);
+                if tried {
+                    break;
+                }
+            }
+            assert!(climbed, "the NPC should choose an edge without steering input");
+            assert!(tried, "the climb should transfer weight to the ice");
+            assert!(sim.character_supported(0) == holds);
+            assert!(!sim.npc_climbing_ice(0));
+        }
+    }
+
+    #[test]
+    fn npc_swim_aborts_climb_when_the_opening_refreezes() {
+        let y = 1.65;
+        let assets = TempVfs::new("npc-swim-refreeze");
+        let mut sim = npc_water_fixture(&assets, y);
+        for _ in 0..100 {
+            sim.tick_with_npc_water_motion(
+                1, [1.2, 0.0, 1.4], [0.; 2], Some([0.8, 1.5]),
+                &mut |_, _, _| false, &|x, _| Some((y, x >= 0.55)),
+            );
+            if sim.npc_climbing_ice(0) {
+                break;
+            }
+        }
+        assert!(sim.npc_climbing_ice(0));
+        let before = sim.character_position(0).unwrap();
+        sim.tick_with_npc_water_motion(
+            1, [1.2, 0.0, 1.4], [0.; 2], Some([0.8, 1.5]),
+            &mut |_, _, _| panic!("the aborted climb must not transfer weight"),
+            &|_, _| Some((y, true)),
+        );
+        assert!(!sim.npc_climbing_ice(0));
+        assert!(!sim.character_supported(0));
+        assert!((sim.character_position(0).unwrap() - before).length() < 0.001);
     }
 
     #[test]

@@ -263,6 +263,7 @@ pub(super) fn step(
     input: &PlayerInput,
     dt: f32,
     [min_depth, speed, vertical_speed]: [f32; 3],
+    flow: [f32; 2],
 ) -> Result<Option<MoveOutcome>, String> {
     let feet = controller.player.position;
     let Some(column) = WaterColumn::at(
@@ -285,11 +286,15 @@ pub(super) fn step(
     let forward = input.forward.clamp(-1.0, 1.0);
     let strafe = input.strafe.clamp(-1.0, 1.0);
     let wish = (forward_xz(yaw) * forward + right_xz(yaw) * strafe).clamp_length_max(1.0) * speed;
-    let current = controller
-        .player
-        .horizontal_velocity
-        .clamp_length_max(speed);
-    let horizontal = accelerate_toward(current, wish, cfg.ground_accel, dt);
+    // Accelerate in the frame of the water. Subtract the previous
+    // advective velocity before adding it back or drift compounds per tick.
+    let drift = if flow[0].is_finite() && flow[1].is_finite() {
+        Vec3::new(flow[0], 0., flow[1])
+    } else {
+        Vec3::ZERO
+    };
+    let relative = (controller.player.horizontal_velocity - drift).clamp_length_max(speed);
+    let horizontal = accelerate_toward(relative, wish, cfg.ground_accel, dt) + drift;
 
     let rest_depth = column.rest_depth(cfg.eye_height);
     let neutral_y = column.surface - rest_depth;

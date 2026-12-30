@@ -223,6 +223,8 @@ fn register_visual_cvars(reg: &mut CVars) {
     let archive = CVarFlags::new().archive();
     reg.register(CVarDef::new("r_npc_face_material", "1", CVarKind::Bool,
         "Bind the separate NPC face texture at level load when available").flags(archive));
+    reg.register(CVarDef::new("g_swim_sound", "1", CVarKind::Bool, "Swimming sounds").flags(archive));
+    reg.register(CVarDef::new("g_swim_sound_volume", "1", CVarKind::Float { min: 0.0, max: 1.0 }, "Swimming sound volume").flags(archive));
     reg.register(CVarDef::new("g_step_length", "1.1", CVarKind::Float { min: 1., max: 2.2 },
         "Metres per walking contact, synchronized with gait, footsteps and snow").flags(archive));
     for &(name, default, kind, help) in RAY_CONTROLS {

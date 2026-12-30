@@ -38,7 +38,7 @@ impl Props {
             // Intact ice retains its solid support and applies no water forces.
             world.set_prop_liquid_passthrough(id, !closed || below_sheet);
             if let Some(settings) = motion.buoyancy.filter(|_| !closed) {
-                world.apply_prop_buoyancy(id, y, settings, dt);
+                world.apply_prop_current(id, y, settings, dt, motion.current);
             }
         }
     }
