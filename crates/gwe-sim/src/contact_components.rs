@@ -166,10 +166,75 @@ pub(super) struct Components {
     // The ordered union can then skip fixed pairs without fetching two
     // scattered movement flags again for every remaining edge.
     moving_masks: Vec<[u64; 2]>,
+    prepared_words: usize,
     // Stationary endpoints cannot be corrected. Finish their diagnostics
     // while classifying the watch list, outside the projection tail.
     fixed_totals: Vec<(u64, f32)>,
     used: usize,
+}
+
+const WORDS: usize = 32;
+const CLASSIFY_MIN: usize = 32_768;
+
+fn classify(
+    edges: &[(u32, u32)],
+    moved: &[bool],
+    positions: &[Vec3],
+    masks: &mut [[u64; 2]],
+    totals: &mut [(u64, f32)],
+) {
+    let process = |pairs: &[(u32, u32)], words: &mut [[u64; 2]], total: &mut (u64, f32)| {
+        let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/classify");
+        let mut report = ContactReport::default();
+        for (chunk, word) in pairs.chunks(64).zip(words) {
+            // Accumulate fixed residuals in encounter order as we
+            // classify. Every word is replaced, even a partial tail.
+            let mut masks = [0u64; 2];
+            let fixed = chunk.iter().enumerate().filter_map(|(b, &(i, j))| {
+                let (left, right) = (moved[i as usize], moved[j as usize]);
+                masks[0] |= u64::from(left) << b;
+                masks[1] |= u64::from(right) << b;
+                (!(left | right)).then_some((i, j))
+            });
+            Pass::residual_pairs(fixed, positions, &mut report);
+            *word = masks;
+        }
+        *total = (report.residual_pairs, report.max_pen_after);
+    };
+    if totals.len() == 1 {
+        process(edges, masks, &mut totals[0]);
+    } else if !edges.is_empty() {
+        rayon::in_place_scope(|scope| {
+            for ((pairs, words), total) in edges.chunks(64 * WORDS)
+                .zip(masks.chunks_mut(WORDS))
+                .zip(totals)
+            {
+                scope.spawn(move |_| process(pairs, words, total));
+            }
+        });
+    }
+}
+
+impl Components {
+    // The grid's watch list is an immutable prefix. Long sweeps and the
+    // budget filter can only append. Keep the final partial word for them.
+    pub(super) fn reset_prefix(&mut self) {
+        self.prepared_words = 0;
+    }
+
+    pub(super) fn can_prepare(&self, len: usize) -> bool {
+        matches!(self.mode, Mode::Auto | Mode::Movers)
+            && (CLASSIFY_MIN..=MAX_EDGES).contains(&len)
+    }
+
+    pub(super) fn prepare_prefix(&mut self, moved: &[bool], edges: &[(u32, u32)], positions: &[Vec3]) {
+        let _z = gwe_profiler::zone!("contacts/components/prefix");
+        let words = edges.len() / 64;
+        self.moving_masks.resize(words, [0; 2]);
+        self.fixed_totals.resize(words.div_ceil(WORDS), (0, 0.));
+        classify(&edges[..words * 64], moved, positions, &mut self.moving_masks, &mut self.fixed_totals);
+        self.prepared_words = words;
+    }
 }
 
 // Negative roots hold the number of vertices, all other entries are indices.
@@ -244,36 +309,17 @@ impl Components {
         };
         // Fixed pairs only contribute to the residual. Classify them on
         // workers before the ordered union, without changing edge order.
-        if split && edges.len() >= 32_768 && width >= 4 {
+        if split && edges.len() >= CLASSIFY_MIN && width >= 4 {
             let _z = gwe_profiler::tracy_zone!("contacts/components/classify");
-            const WORDS: usize = 32;
-            self.moving_masks.resize(edges.len().div_ceil(64), [0; 2]);
-            self.fixed_totals.resize(self.moving_masks.len().div_ceil(WORDS), (0, 0.));
-            rayon::in_place_scope(|scope| {
-                for ((pairs, words), total) in edges.chunks(64 * WORDS)
-                    .zip(self.moving_masks.chunks_mut(WORDS))
-                    .zip(&mut self.fixed_totals)
-                {
-                    scope.spawn(move |_| {
-                        let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/classify");
-                        let mut report = ContactReport::default();
-                        for (chunk, word) in pairs.chunks(64).zip(words) {
-                            // Accumulate fixed residuals in encounter order as we
-                            // classify. Every word is replaced, even a partial tail.
-                            let mut masks = [0u64; 2];
-                            let fixed = chunk.iter().enumerate().filter_map(|(b, &(i, j))| {
-                                let (left, right) = (writable(i), writable(j));
-                                masks[0] |= u64::from(left) << b;
-                                masks[1] |= u64::from(right) << b;
-                                (!(left | right)).then_some((i, j))
-                            });
-                            Pass::residual_pairs(fixed, positions, &mut report);
-                            *word = masks;
-                        }
-                        *total = (report.residual_pairs, report.max_pen_after);
-                    });
-                }
-            });
+            let ready = std::mem::take(&mut self.prepared_words);
+            let totals = ready.div_ceil(WORDS);
+            let words = edges.len().div_ceil(64);
+            self.moving_masks.resize(words, [0; 2]);
+            self.fixed_totals.resize(totals + (words - ready).div_ceil(WORDS), (0, 0.));
+            classify(
+                &edges[ready * 64..], moved, positions,
+                &mut self.moving_masks[ready..], &mut self.fixed_totals[totals..],
+            );
             drop(_z);
             for (word, &[left, right]) in self.moving_masks.iter().enumerate() {
                 let mut pending = left | right;
@@ -791,6 +837,31 @@ mod tests {
                     assert!(actual.eq((lane..len).step_by(count)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn prepared_grid_prefix_matches_classification_after_appending_edges() {
+        let edges: Vec<_> = (0..40_003u32).map(|i| (i, i + 1)).collect();
+        let moved: Vec<_> = (0..=edges.len()).map(|i| i % 7 == 0).collect();
+        let positions = vec![Vec3::ZERO; moved.len()];
+        let mut scratch = Components::default();
+        scratch.mode = Mode::Movers;
+        for (prefix, len) in [(32_768, 32_768), (32_829, 40_003), (39_997, 40_003), (32_769, 32_770)] {
+            scratch.reset_prefix();
+            scratch.prepare_prefix(&moved, &edges[..prefix], &positions);
+            let mut plain = Components::default();
+            plain.mode = Mode::Movers;
+            assert_eq!(
+                scratch.distribute(&moved, &edges[..len], 4, &positions),
+                plain.distribute(&moved, &edges[..len], 4, &positions)
+            );
+            assert_eq!(scratch.movable, plain.movable);
+            assert_eq!(scratch.moving_masks, plain.moving_masks);
+            let totals = |c: &Components| c.fixed_totals.iter().fold(
+                (0u64, 0f32), |(n, d), &(count, depth)| (n + count, d.max(depth)),
+            );
+            assert_eq!(totals(&scratch), totals(&plain));
         }
     }
 

@@ -620,6 +620,7 @@ impl AgentContacts {
     fn collect_or_prime(&mut self, agents: &[ContactAgent], positions: &[Vec3], prime: bool) -> ContactReport {
         let n = agents.len().min(positions.len());
         self.corrected.clear();
+        self.components.reset_prefix();
         let mut report = ContactReport::default();
         #[cfg(test)]
         {
