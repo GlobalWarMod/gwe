@@ -1952,16 +1952,15 @@ impl CrowdStep {
     const WALK_REUSED: u8 = 8;
     const MOTION_BLOCK: usize = 128;
 
-    // Target 16 independently stealable blocks per worker on
-    // wide pools. Once full blocks already cover that many waves, a
-    // second job per block just doubles queue traffic and timing writes.
+    // Aim for 24 jobs per worker. Round down to a multiple of 32 rows
+    // so the last worker has less geometry to finish after the queue
+    // empties. Keep the queue bounded for small pools and large crowds.
     fn motion_block(n: usize, width: usize) -> usize {
-        const WAVES: usize = 16;
-        if n >= CROWD_STEP_MIN && width >= 8 && n / Self::MOTION_BLOCK / WAVES < width {
-            Self::MOTION_BLOCK / 2
-        } else {
-            Self::MOTION_BLOCK
+        if n < CROWD_STEP_MIN || width < 8 {
+            return Self::MOTION_BLOCK;
         }
+        let rows = n / width / 24;
+        (rows / 32 * 32).clamp(64, Self::MOTION_BLOCK)
     }
 
     // All timestamps are relative to the same batch. A long block and

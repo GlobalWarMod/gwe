@@ -38,9 +38,13 @@ fn dense_motion_grain_keeps_full_blocks_when_enough_work_is_available() {
     assert_eq!(CrowdStep::motion_block(10_000, 21), 64);
     assert_eq!(CrowdStep::motion_block(32_767, 24), 64);
     assert_eq!(CrowdStep::motion_block(32_768, 4), 128);
-    assert_eq!(CrowdStep::motion_block(32_768, 16), 128);
-    assert_eq!(CrowdStep::motion_block(32_768, 17), 64);
-    assert_eq!(CrowdStep::motion_block(50_000, 21), 128);
+    assert_eq!(CrowdStep::motion_block(32_768, 8), 128);
+    assert_eq!(CrowdStep::motion_block(32_768, 16), 64);
+    assert_eq!(CrowdStep::motion_block(96 * 24 * 21 - 1, 21), 64);
+    assert_eq!(CrowdStep::motion_block(96 * 24 * 21, 21), 96);
+    assert_eq!(CrowdStep::motion_block(50_000, 21), 96);
+    assert_eq!(CrowdStep::motion_block(128 * 24 * 21 - 1, 21), 96);
+    assert_eq!(CrowdStep::motion_block(128 * 24 * 21, 21), 128);
     assert_eq!(CrowdStep::motion_block(50_000, 32), 64);
 }
 
