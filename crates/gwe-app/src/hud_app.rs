@@ -291,6 +291,7 @@ pub struct HudApp {
     net_indicator: Option<crate::net_app::intents::NetIndicator>,
     /// Formatted network badge text (empty when offline).
     net_text: String,
+    grenade_stock: Option<[u32; 2]>,
 }
 
 impl HudApp {
@@ -342,6 +343,7 @@ impl HudApp {
             stats: HudStats::default(),
             net_indicator: None,
             net_text: String::new(),
+            grenade_stock: None,
         }
     }
 
@@ -401,6 +403,13 @@ impl HudApp {
         &self.net_text
     }
 
+    pub fn set_grenade_stock(&mut self, stock: Option<[u32; 2]>) {
+        if self.grenade_stock != stock {
+            self.grenade_stock = stock;
+            self.mark_dirty();
+        }
+    }
+
     /// Adds the compact top-right network badge to `tree` (no nodes when offline).
     fn build_net_badge(&self, tree: &mut UiTree, root: gwe_ui::tree::NodeId) {
         if self.net_text.is_empty() {
@@ -418,9 +427,16 @@ impl HudApp {
                 .radius(4.0)
                 .pointer_events(false),
         );
+        let text = if let Some([rgd5, f1]) = self.grenade_stock {
+            let rgd5_name = display_name(&self.items, self.strings.as_deref(), "grenade_rgd5");
+            let f1_name = display_name(&self.items, self.strings.as_deref(), "grenade_f1");
+            format!("{} | {rgd5_name} ×{rgd5} | {f1_name} ×{f1}", self.net_text)
+        } else {
+            self.net_text.clone()
+        };
         tree.text(
             panel,
-            self.net_text.clone(),
+            text,
             NodeProps::new()
                 .font_size(14.0)
                 .font_weight(700)
