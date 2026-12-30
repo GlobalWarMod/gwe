@@ -223,7 +223,7 @@ impl Search {
             });
         };
         if self.queries.len() >= 128 && rayon::current_num_threads() > 1 {
-            self.queries.par_chunks_mut(16).for_each(|chunk| {
+            dispatch::for_each_lane(self.queries.par_chunks_mut(16), |chunk| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/search");
                 chunk.iter_mut().for_each(query);
             });
