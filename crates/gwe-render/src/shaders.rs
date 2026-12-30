@@ -381,7 +381,9 @@ mod tests {
             "@group(1) @binding(1) var tex_sampler: sampler;",
             "@location(1) uv: vec2<f32>,",
             "const SHADOW_ALPHA_CUTOFF: f32 = 0.5;",
-            "textureSample(tex, tex_sampler, in.uv).a < SHADOW_ALPHA_CUTOFF",
+            "let base = textureSample(tex, tex_sampler, in.uv);",
+            "base.a < SHADOW_ALPHA_CUTOFF",
+            "seasonal_leaf_missing(in.world_pos, living_leaf_mask(base.rgb))",
             "discard;",
         ] {
             assert!(alpha.contains(needle), "shadow_alpha shader missing {needle}");

@@ -484,6 +484,11 @@ mod tests {
         assert_eq!(tracks.ice_contact([1., 2., 0.], 0., 0.02), Some(2.));
         assert_eq!(tracks.ice_contact(FEET, 0., 0.02), None);
         tracks.configure_ice([12.; 3], -10., 7200., 5., 80., 1.15);
+        // 1.5 hours close the opening, one more hour heals 0.65 of
+        // the residual 0.70 crack. The surface already carries weight.
+        assert!((tracks.ice_damage()[0][3] - 0.05).abs() < 0.001);
+        assert_eq!(tracks.ice_contact(FEET, 0., 0.02), Some(2.));
+        tracks.configure_ice([12.; 3], -10., 600., 5., 80., 1.15);
         assert!(tracks.ice_damage().is_empty());
         assert_eq!(tracks.ice_contact(FEET, 0., 0.02), Some(2.));
 
