@@ -2,6 +2,16 @@
 //! player ID, position, item, price or journal.
 use super::*;
 
+const PART: &str = "gwe_order_part_v1";
+const NEXT: &str = "gwe_order_next_v1";
+const CHUNK: usize = 16 * 1024;
+const MAX_VIEW: usize = 2 * 1024 * 1024;
+
+pub(super) struct Transfer {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
 const REQUEST: &str = "gwe_order_req_v1";
 const VIEW: &str = "gwe_order_view_v1";
 
@@ -19,6 +29,7 @@ impl NetSession {
     }
 
     pub(super) fn discard_orders(&mut self, peer: PeerId) {
+        self.order_parts.remove(&peer);
         self.order_books.remove(&peer);
         self.order_revisions.remove(&peer);
         self.order_inventories.remove(&peer);
@@ -86,6 +97,21 @@ impl NetSession {
                     self.enqueue_order(sender, revision, call.args[4]);
                 }
             }
+            NEXT => {
+                if self.role == NetRole::Host && call.args.len() == 8 {
+                    if self.order_parts.get(&sender).is_some_and(|t| {
+                        t.bytes[..4] == call.args[..4]
+                            && (t.offset as u32).to_le_bytes() == call.args[4..]
+                    }) {
+                        self.send_order_part(sender);
+                    }
+                }
+            }
+            PART => {
+                if self.role == NetRole::Client && sender == PeerId::SERVER && self.is_connected() {
+                    self.accept_order_part(&call.args);
+                }
+            }
             VIEW => {
                 if self.role == NetRole::Client
                     && sender == PeerId::SERVER
@@ -94,6 +120,7 @@ impl NetSession {
                     && call.args[4] <= 1
                     && call.args[5] <= 1
                 {
+                    self.order_partial.clear();
                     self.order_inbox = Some(call.args.clone());
                 }
             }
@@ -102,13 +129,77 @@ impl NetSession {
         true
     }
 
+    // Pace snapshots by acknowledgements so a large bag cannot fill the reliable
+    // window. Only one revision per peer can be in flight.
+    fn send_order_part(&mut self, peer: PeerId) {
+        let Some(t) = self.order_parts.get_mut(&peer) else {
+            return;
+        };
+        let end = (t.offset + CHUNK).min(t.bytes.len());
+        let mut args = Vec::with_capacity(12 + end - t.offset);
+        args.extend_from_slice(&t.bytes[..4]);
+        args.extend((t.offset as u32).to_le_bytes());
+        args.extend((t.bytes.len() as u32).to_le_bytes());
+        args.extend_from_slice(&t.bytes[t.offset..end]);
+        t.offset = end;
+        let done = end == t.bytes.len();
+        let msg = NetMessage::Rpc(RpcCall {
+            name: PART.into(),
+            args,
+        });
+        if let Err(e) = self.send(peer, Channel::ReliableOrdered, &msg) {
+            log::warn!("order part failed: {e}");
+            self.order_parts.remove(&peer);
+        } else if done {
+            self.order_parts.remove(&peer);
+        }
+    }
+
+    fn accept_order_part(&mut self, args: &[u8]) {
+        if !(13..=12 + CHUNK).contains(&args.len()) {
+            return;
+        }
+        let offset = u32::from_le_bytes(args[4..8].try_into().unwrap()) as usize;
+        let total = u32::from_le_bytes(args[8..12].try_into().unwrap()) as usize;
+        if !(CHUNK + 1..=MAX_VIEW + 6).contains(&total)
+            || offset >= total
+            || args.len() - 12 != CHUNK.min(total - offset)
+        {
+            return;
+        }
+        if offset == 0 {
+            if args[12..16] != args[..4] || args[16] > 1 || args[17] > 1 {
+                return;
+            }
+            self.order_partial.clear();
+        } else if self.order_partial.len() != offset
+            || self.order_partial.get(..4) != Some(&args[..4])
+        {
+            return;
+        }
+        self.order_partial.extend_from_slice(&args[12..]);
+        if self.order_partial.len() == total {
+            self.order_inbox = Some(std::mem::take(&mut self.order_partial));
+        } else {
+            let mut ack = args[..4].to_vec();
+            ack.extend((self.order_partial.len() as u32).to_le_bytes());
+            let msg = NetMessage::Rpc(RpcCall {
+                name: NEXT.into(),
+                args: ack,
+            });
+            if let Err(e) = self.send(PeerId::SERVER, Channel::ReliableOrdered, &msg) {
+                log::warn!("order continuation failed: {e}");
+            }
+        }
+    }
+
     pub(super) fn send_order_view(&mut self, peer: PeerId, open: bool, success: bool) {
         let rev = self.order_revisions.get(&peer).copied().unwrap_or_default();
         let mut args = rev.to_le_bytes().to_vec();
         args.extend([open as u8, success as u8]);
         if let Some(book) = self.order_books.get(&peer) {
             match book.encode_order_view() {
-                Ok(data) if data.len() <= 32762 => args.extend(data),
+                Ok(data) if data.len() <= MAX_VIEW => args.extend(data),
                 _ => {
                     log::warn!("order snapshot rejected for peer {}", peer.raw());
                     return;
@@ -118,6 +209,18 @@ impl NetSession {
         if peer == PeerId::SERVER {
             self.order_inbox = Some(args);
         } else if self.clients.iter().any(|c| c.peer == peer) {
+            self.order_parts.remove(&peer);
+            if args.len() > CHUNK {
+                self.order_parts.insert(
+                    peer,
+                    Transfer {
+                        bytes: args,
+                        offset: 0,
+                    },
+                );
+                self.send_order_part(peer);
+                return;
+            }
             let msg = NetMessage::Rpc(RpcCall {
                 name: VIEW.into(),
                 args,
@@ -176,7 +279,7 @@ impl NetSession {
             let peer = PeerId::new(r.u16().map_err(|e| e.to_string())?);
             let token = r.u64().map_err(|e| e.to_string())?;
             let payload = r
-                .bytes_limited(32762, "player journal")
+                .bytes_limited(MAX_VIEW, "player journal")
                 .map_err(|e| e.to_string())?;
             if !grace.iter().any(|e| e.peer == peer && e.token == token) {
                 continue;
