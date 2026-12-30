@@ -215,6 +215,9 @@ const TRACKED_CVARS: &[&str] = &[
     "r_snow_canopy",
     "r_snow_foliage",
     "r_snow_quality",
+    "r_snow_mesh",
+    "r_snow_mesh_height",
+    "r_snow_mesh_tracks",
     "r_snow_particles",
     // Weather visual / dynamic
     "r_weather_visual",
@@ -296,6 +299,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_snow_history" | "g_snow_npc_radius" | "g_snow_npc_budget"
         | "g_snow_compaction" | "g_snow_slowdown" | "r_snow_tracks" | "snd_snow_steps"
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
+        | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
         | "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
         | "r_weather_wet" | "r_weather_rain_layers" | "r_weather_gust"
@@ -826,6 +830,24 @@ mod tests {
         assert_eq!(classify_change("r_backend"), ChangeKind::Restart);
         assert_eq!(classify_change("net_port"), ChangeKind::Ignored);
         assert_eq!(classify_change("in_sensitivity"), ChangeKind::Restart);
+    }
+
+    #[test]
+    fn snow_mesh_changes_refresh_the_live_weather_settings() {
+        let registry = cvars_app::new_registry();
+        let mut runtime = RuntimeCvars::new(&registry);
+        for (name, value) in [
+            ("r_snow_mesh", "2"),
+            ("r_snow_mesh_height", "1.5"),
+            ("r_snow_mesh_tracks", "0.5"),
+        ] {
+            assert_eq!(classify_change(name), ChangeKind::WeatherVisual);
+            cvars_app::lock(&registry).set(name, value).unwrap();
+            let changes = runtime.poll_changes(&registry).expect("revision changed");
+            assert_eq!(changes.changed, [(name.to_owned(), value.to_owned())]);
+            assert_ne!(changes.values.weather_opts, runtime.weather_opts);
+            runtime.weather_opts = changes.values.weather_opts;
+        }
     }
 
     #[test]
