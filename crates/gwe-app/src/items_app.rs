@@ -110,6 +110,7 @@ pub(crate) struct DetectorSignal {
 
 #[derive(Default)]
 struct DetectorScan {
+    equipment: Option<(u64, Option<u64>)>,
     signal: Option<DetectorSignal>,
     until_scan: f32,
     until_beep: f32,
@@ -361,6 +362,7 @@ impl ItemsApp {
     pub fn install_ui_actor(&mut self, actor: SharedActor) {
         self.inventory = actor.inventory().clone();
         self.actor = actor;
+        self.detector_scan = DetectorScan::default();
     }
 
     /// Live inventory (tests / host-side reads).
@@ -484,10 +486,13 @@ impl ItemsApp {
         Some(self.take_pickup(idx))
     }
 
-    fn equipped_detector(&self) -> Option<&DetectorProfile> {
+    fn equipped_detector(&self) -> Option<(u64, &DetectorProfile)> {
         self.inventory.with_read(|inventory| {
             let item = inventory.instances().find(|item| item.slot == Some(9))?;
-            (item.condition != 0).then(|| self.detector_profiles.get(&item.section)).flatten()
+            if item.condition == 0 {
+                return None;
+            }
+            Some((item.id, self.detector_profiles.get(&item.section)?))
         })
     }
 
@@ -508,7 +513,7 @@ impl ItemsApp {
     }
 
     fn detector_signal(&self, eye: [f32; 3]) -> Option<DetectorSignal> {
-        let detector = self.equipped_detector()?;
+        let (_, detector) = self.equipped_detector()?;
         let eye = glam::Vec3::from_array(eye);
         let radius = detector.radius;
         let (min_x, min_z) = detector_cell(eye.x - radius, eye.z - radius);
@@ -547,8 +552,8 @@ impl ItemsApp {
         nearest
     }
 
-    /// The HUD reads a cached sample every frame. Spatial queries run at most
-    /// eight times per second while active and never catch up in a burst.
+    /// The HUD reads a cached sample every frame. While the detector stays
+    /// equipped, spatial queries are spaced 125 ms apart and never catch up in a burst.
     pub(crate) fn update_detector(
         &mut self,
         eye: Option<[f32; 3]>,
@@ -558,14 +563,30 @@ impl ItemsApp {
             self.detector_scan = DetectorScan::default();
             return (None, false);
         };
+        if self.detector_cells.is_empty() {
+            return (None, false);
+        }
+        let revision = self.inventory.revision();
+        if self.detector_scan.equipment.is_none_or(|(cached, _)| cached != revision) {
+            let detector = self.equipped_detector().map(|(id, _)| id);
+            let previous = self.detector_scan.equipment.and_then(|(_, id)| id);
+            if detector != previous {
+                self.detector_scan = DetectorScan::default();
+            }
+            self.detector_scan.equipment = Some((revision, detector));
+        }
+        let equipment = self.detector_scan.equipment;
+        if equipment.and_then(|(_, id)| id).is_none() {
+            return (None, false);
+        }
+        if self.actor.snapshot().hp <= 0.0 {
+            self.detector_scan = DetectorScan { equipment, ..DetectorScan::default() };
+            return (None, false);
+        }
         self.detector_scan.until_scan -= dt;
         self.detector_scan.until_beep -= dt;
         if self.detector_scan.until_scan <= 0.0 {
-            self.detector_scan.signal = if self.detector_cells.is_empty() || self.actor.snapshot().hp <= 0.0 {
-                None
-            } else {
-                self.detector_signal(eye)
-            };
+            self.detector_scan.signal = self.detector_signal(eye);
             self.detector_scan.until_scan = DETECTOR_SCAN_SECONDS;
         }
         let Some(signal) = self.detector_scan.signal else {
@@ -601,7 +622,8 @@ impl ItemsApp {
     ) -> Option<usize> {
         let forward = [-yaw.sin(), -yaw.cos()];
         let min_dot = PICKUP_HALF_ANGLE_DEG.to_radians().cos();
-        let detector = use_detector.then(|| self.equipped_detector()).flatten();
+        let detector = use_detector.then(|| self.equipped_detector()).flatten()
+            .map(|(_, profile)| profile);
         let mut candidates: Vec<(f32, usize)> = Vec::new();
         for (idx, item) in self.world.iter().enumerate() {
             if item.taken {
@@ -1176,7 +1198,28 @@ mod tests {
         assert_eq!(app.update_detector(None, 0.0), (None, false));
         assert!(app.update_detector(Some([0.0; 3]), 0.0).1);
         equipment.unequip_slot(&app.inventory, 9).unwrap();
-        assert_eq!(app.update_detector(Some([0.0; 3]), 0.2), (None, false));
+        assert_eq!(app.update_detector(Some([0.0; 3]), 0.0), (None, false));
+
+        equipment.equip(&app.inventory, "detector_simple").unwrap();
+        assert!(app.update_detector(Some([0.0; 3]), 0.0).1);
+        app.actor.set_hp(0.0);
+        assert_eq!(app.update_detector(Some([0.0; 3]), 0.0), (None, false));
+        app.actor.set_hp(100.0);
+        assert!(app.update_detector(Some([0.0; 3]), 0.0).1);
+
+        let outside_radius = [0.0, 0.0, 100.0];
+        app.inventory.add("detector_simple", 1);
+        let replacement = app.inventory.with_lock(|inventory| inventory.identify("detector_simple")).unwrap();
+        let (cached, beep) = app.update_detector(Some(outside_radius), 0.0);
+        assert_eq!(cached.map(|signal| signal.target), Some(1));
+        assert!(!beep);
+        equipment.equip_instance(&app.inventory, replacement).unwrap();
+        assert_eq!(app.update_detector(Some(outside_radius), 0.0), (None, false));
+        assert!(app.update_detector(Some([0.0; 3]), DETECTOR_SCAN_SECONDS).1);
+
+        let (id, _) = app.equipped_detector().unwrap();
+        assert_eq!(app.inventory.with_lock(|inventory| inventory.wear(id, u16::MAX)), Some(0));
+        assert_eq!(app.update_detector(Some([0.0; 3]), 0.0), (None, false));
     }
 
     #[test]
