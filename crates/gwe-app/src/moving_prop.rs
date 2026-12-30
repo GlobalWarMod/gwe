@@ -6,6 +6,8 @@ use gwe_render::WORLD_VERTEX_FLOATS as STRIDE;
 use std::ops::Range;
 
 mod grenades;
+mod persistence;
+pub(crate) use persistence::PhysicsState;
 use grenades::Grenades;
 
 const MAX_INTERACTIVE_PROPS: usize = 256;
@@ -149,12 +151,6 @@ impl Props {
     pub fn queue_grenade(&mut self, actor: gwe_lua_api::SharedActor) {
         if let Some(grenades) = &mut self.grenades {
             grenades.queue(actor);
-        }
-    }
-
-    pub fn clear_grenades(&mut self, world: &mut RapierPhysicsWorld) {
-        if let Some(grenades) = &mut self.grenades {
-            grenades.clear(world);
         }
     }
 
@@ -461,22 +457,24 @@ impl Prop {
         })
     }
 
+    fn descriptor(&self) -> BodyDesc {
+        let shape = ColliderShape::box_shape(V::from_array(self.half.to_array()));
+        let desc = if self.door {
+            BodyDesc::kinematic(shape)
+        } else {
+            BodyDesc::dynamic(shape)
+                .with_mass(1.)
+                .with_ccd()
+                .with_damping(0.3, 1.)
+        };
+        desc.at(V::from_array(self.center.to_array()))
+    }
+
     pub fn before_tick(&mut self, world: &mut RapierPhysicsWorld) -> Result<(), String> {
         let id = match self.body {
             Some(id) => id,
             None => {
-                let shape = ColliderShape::box_shape(V::from_array(self.half.to_array()));
-                let desc = if self.door {
-                    BodyDesc::kinematic(shape)
-                } else {
-                    BodyDesc::dynamic(shape)
-                        .with_mass(1.)
-                        .with_ccd()
-                        .with_damping(0.3, 1.)
-                };
-                let id = world
-                    .add_body(&desc.at(V::from_array(self.center.to_array())))
-                    .map_err(|e| e.to_string())?;
+                let id = world.add_body(&self.descriptor()).map_err(|e| e.to_string())?;
                 self.body = Some(id);
                 id
             }
@@ -638,6 +636,73 @@ mod tests {
             world.cast_ray_world(V::new(1.5, 0., -1.), V::Z, 2.).body,
             props.bodies[0].body
         );
+    }
+
+    #[test]
+    fn interactive_physics_restores_mid_swing_crate_motion_and_live_fuse() {
+        let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        let mut door = sample_door();
+        door.interactive = true;
+        door.opened = true;
+        let mut crate_prop = sample_door();
+        crate_prop.door = false;
+        crate_prop.interactive = true;
+        crate_prop.spawn += 1;
+        crate_prop.center = Vec3::new(0., 0., 8.);
+        let mut props = Props {
+            bodies: vec![door, crate_prop],
+            held: None,
+            grenades: Some(Grenades::default()),
+        };
+        let inventory = gwe_lua_api::SharedInventory::empty();
+        inventory.add("grenade_rgd5", 1);
+        let actor = gwe_lua_api::SharedActor::new(Default::default(), inventory.clone());
+        let release = WeaponAim {
+            origin: [0., 0., -10.],
+            direction: [-1., 0., 0.],
+        };
+        props.queue_grenade(actor.clone());
+        props.advance_local(&mut world, 20, Some(release)).unwrap();
+        assert_eq!(inventory.count("grenade_rgd5"), 0);
+        let crate_id = props.bodies[1].body.unwrap();
+        world.apply_impulse(crate_id, V::new(0., 0., 2.)).unwrap();
+        let crate_pose = world.body_transform(crate_id).unwrap();
+        let crate_speed = world.body_velocity(crate_id).unwrap();
+        let saved = props.encode_state(&world).unwrap();
+
+        // Missing recipients and malformed bytes are refused before restoration.
+        assert!(PhysicsState::decode(&saved, &props, false).is_err());
+        assert!(PhysicsState::decode(&saved[..saved.len() - 1], &props, true).is_err());
+        let mut invalid = saved.clone();
+        invalid[2..10].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(PhysicsState::decode(&invalid, &props, true).is_err());
+        assert_eq!(props.encode_state(&world).unwrap(), saved);
+
+        for _ in 0..2 {
+            props.advance_local(&mut world, 5, None).unwrap();
+            let state = PhysicsState::decode(&saved, &props, true).unwrap();
+            props.restore_state(&mut world, state, Some(&actor)).unwrap();
+            assert_eq!(world.body_count(), 3);
+            assert_eq!(props.bodies[0].tick, 20);
+            assert!(props.bodies[0].opened);
+            let restored = props.bodies[1].body.unwrap();
+            assert_eq!(world.body_transform(restored).unwrap().position, crate_pose.position);
+            assert_eq!(world.body_velocity(restored).unwrap().linear, crate_speed.linear);
+            assert_eq!(inventory.count("grenade_rgd5"), 0);
+        }
+        // The throw tick leaves the full 150-tick fuse, then 19 ticks elapsed.
+        props.advance_local(&mut world, 130, None).unwrap();
+        assert_eq!(world.body_count(), 3);
+        props.advance_local(&mut world, 1, None).unwrap();
+        assert_eq!(world.body_count(), 2);
+        props.advance_local(&mut world, 1, None).unwrap();
+        assert_eq!(world.body_count(), 2);
+        assert!(props.bodies[0].passage_clear(&world));
+
+        props.restore_state(&mut world, PhysicsState::default(), Some(&actor)).unwrap();
+        assert_eq!(world.body_count(), 2);
+        assert_eq!(props.bodies[0].tick, 0);
+        assert_eq!(props.bodies[1].center.to_array(), world.body_transform(props.bodies[1].body.unwrap()).unwrap().position.to_array());
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 fn inputs<'a>(cvars: &'a gwe_core::SharedCVars) -> SaveInputs<'a> {
     SaveInputs {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -20,6 +21,7 @@ fn inputs<'a>(cvars: &'a gwe_core::SharedCVars) -> SaveInputs<'a> {
 
 fn targets<'a>(cvars: &'a gwe_core::SharedCVars) -> LoadTargets<'a> {
     LoadTargets {
+        props: None,
         sim: None,
         player: None,
         items: None,

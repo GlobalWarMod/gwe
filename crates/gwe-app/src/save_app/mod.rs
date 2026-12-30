@@ -131,6 +131,7 @@ pub const VERSION_WORLD: u32 = 1;
 /// Player controller / physics state section.
 pub const SECTION_PLAYER: &str = "Player";
 const SECTION_MOTION: &str = "PlayerMotion";
+const SECTION_PHYSICS: &str = "InteractivePhysics";
 /// Section payload version of [`SECTION_PLAYER`].
 pub const VERSION_PLAYER: u32 = 2;
 /// Actor vitals section.
@@ -235,6 +236,7 @@ pub type SaveState = SaveFile;
 
 /// Live state sources for building a save.
 pub struct SaveInputs<'a> {
+    pub(crate) props: Option<&'a crate::moving_prop::Props>,
     /// World simulation (`--sim`).
     pub sim: Option<&'a SimRuntime>,
     /// First-person player (`--play`).
@@ -249,6 +251,7 @@ pub struct SaveInputs<'a> {
 
 /// Live state targets for applying a load.
 pub struct LoadTargets<'a> {
+    pub(crate) props: Option<&'a mut crate::moving_prop::Props>,
     /// World simulation (`--sim`).
     pub sim: Option<&'a mut SimRuntime>,
     /// First-person player (`--play`).
@@ -379,6 +382,13 @@ pub fn build_save_file(
     if let Some(player) = inputs.player {
         let motion = gameplay::encode_motion(player.controller.motion_resume())?;
         put_section(&mut file, Section::new(SECTION_MOTION, 1, motion))?;
+    }
+
+    if let Some(props) = inputs.props.filter(|props| props.persistent()) {
+        let physics = inputs.sim.map(|rt| &rt.sim.physics)
+            .or_else(|| inputs.player.and_then(|pl| pl.physics_world(None)))
+            .ok_or("InteractivePhysics requires a physics world")?;
+        put_section(&mut file, Section::new(SECTION_PHYSICS, 1, props.encode_state(physics)?))?;
     }
 
     // ---- Shared gameplay handles -----------------------------------------
@@ -614,6 +624,7 @@ pub fn save_to_slot(
 pub fn console_save(
     store: &mut SaveStore,
     slot: Option<&str>,
+    props: Option<&crate::moving_prop::Props>,
     sim: Option<&SimRuntime>,
     player: Option<&PlayerSystem>,
     items: Option<&ItemsApp>,
@@ -622,6 +633,7 @@ pub fn console_save(
 ) -> Result<String, String> {
     let slot = slot.unwrap_or(QUICK_SLOT);
     let inputs = SaveInputs {
+        props,
         sim,
         player,
         items,
@@ -659,6 +671,7 @@ pub fn console_save(
 pub fn console_load(
     store: &mut SaveStore,
     slot: &str,
+    props: Option<&mut crate::moving_prop::Props>,
     sim: Option<&mut SimRuntime>,
     player: Option<&mut PlayerSystem>,
     items: Option<&mut ItemsApp>,
@@ -666,7 +679,7 @@ pub fn console_load(
     cull: Option<&mut crate::cull::CullContext>,
     cvars: &SharedCVars,
 ) -> Result<String, String> {
-    console_load_summary(store, slot, sim, player, items, ui_lua, cull, cvars)
+    console_load_summary(store, slot, props, sim, player, items, ui_lua, cull, cvars)
         .map(|(line, _)| line)
 }
 
@@ -677,6 +690,7 @@ pub fn console_load(
 pub fn console_load_summary(
     store: &mut SaveStore,
     slot: &str,
+    props: Option<&mut crate::moving_prop::Props>,
     sim: Option<&mut SimRuntime>,
     player: Option<&mut PlayerSystem>,
     items: Option<&mut ItemsApp>,
@@ -685,6 +699,7 @@ pub fn console_load_summary(
     cvars: &SharedCVars,
 ) -> Result<(String, LoadSummary), String> {
     let mut targets = LoadTargets {
+        props,
         sim,
         player,
         items,

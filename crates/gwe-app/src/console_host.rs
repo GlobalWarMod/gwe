@@ -44,6 +44,7 @@ use super::ui_lua_app::LuaUiApp;
 
 /// Console host over the live application state.
 pub struct AppConsoleHost<'a> {
+    pub(crate) props: Option<&'a mut crate::moving_prop::Props>,
     /// Lua VM of the UI pass (`lua <code>`); `None` when no VM is loaded.
     pub lua: Option<&'a mut LuaUiApp>,
     /// Camera override applied by the frame loop (`cam ...`).
@@ -159,6 +160,7 @@ impl AppConsoleHost<'_> {
         }
         let slot = args.first().map(String::as_str);
         let Self {
+            props,
             sim,
             player,
             items,
@@ -177,6 +179,7 @@ impl AppConsoleHost<'_> {
         save_app::console_save(
             store,
             slot,
+            props.as_deref(),
             sim.as_deref(),
             player.as_deref(),
             items.as_deref(),
@@ -193,6 +196,7 @@ impl AppConsoleHost<'_> {
             return Err("usage: load <slot>".to_owned());
         }
         let Self {
+            props,
             sim,
             player,
             items,
@@ -212,6 +216,7 @@ impl AppConsoleHost<'_> {
         let (line, summary) = save_app::console_load_summary(
             store,
             slot,
+            props.as_deref_mut(),
             sim.as_deref_mut(),
             player.as_deref_mut(),
             items.as_deref_mut(),
@@ -773,6 +778,7 @@ mod tests {
             gwe_items::ItemRegistries::empty(),
         );
         let mut host = AppConsoleHost {
+            props: None,
             lua: None,
             camera: &mut cam,
             cvars: cvars.clone(),
@@ -899,6 +905,7 @@ mod tests {
         let mut cam: Option<[f32; 5]> = None;
         let stats = stats_app::shared_summary();
         let mut host = AppConsoleHost {
+            props: None,
             lua: None,
             camera: &mut cam,
             cvars: cvars.clone(),
@@ -954,6 +961,7 @@ mod tests {
         let mut cam: Option<[f32; 5]> = None;
         let stats = stats_app::shared_summary();
         let mut host = AppConsoleHost {
+            props: None,
             lua: None,
             camera: &mut cam,
             cvars: cvars.clone(),
@@ -1004,6 +1012,7 @@ mod tests {
         let mut console2 =
             ConsoleApp::new(cvars.clone()).with_settings_path(root.join("gwe_settings.ltx"));
         let mut host2 = AppConsoleHost {
+            props: None,
             lua: None,
             camera: &mut cam,
             cvars: cvars.clone(),
@@ -1036,6 +1045,7 @@ mod tests {
         let registries =
             crate::registry_app::RegistryApp::startup(gwe_items::ItemRegistries::empty());
         let mut host = AppConsoleHost {
+            props: None,
             lua: None,
             camera: &mut cam,
             cvars: cvars.clone(),
@@ -1130,6 +1140,7 @@ mod tests {
         let mut console = ConsoleApp::new(cvars.clone());
         let mut cam: Option<[f32; 5]> = None;
         let mut host = AppConsoleHost {
+            props: None,
             lua: None,
             camera: &mut cam,
             cvars: cvars.clone(),
@@ -1168,6 +1179,7 @@ mod tests {
         let mut console = ConsoleApp::new(cvars.clone());
         let mut cam: Option<[f32; 5]> = None;
         let mut host = AppConsoleHost {
+            props: None,
             lua: None,
             camera: &mut cam,
             cvars: cvars.clone(),
@@ -1263,6 +1275,7 @@ mod tests {
 
     fn plan70_inputs(cvars: &gwe_core::SharedCVars) -> save_app::SaveInputs<'_> {
         save_app::SaveInputs {
+            props: None,
             sim: None,
             player: None,
             items: None,
@@ -1295,6 +1308,7 @@ mod tests {
     ) -> ExecOutcome {
         let mut cam: Option<[f32; 5]> = None;
         let mut host = AppConsoleHost {
+            props: None,
             lua: None,
             camera: &mut cam,
             cvars: cvars.clone(),
@@ -1337,6 +1351,7 @@ mod tests {
         plan70_set_weather(&fresh_cvars, "weather_live", "1");
         let mut fresh_store = save_app::SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
         let mut targets = save_app::LoadTargets {
+            props: None,
             sim: None,
             player: None,
             items: None,
@@ -1476,6 +1491,7 @@ gwe.save.on_load(function(r) r:u32(); error("boom in on_load") end)
             &mut store,
             "hookslot",
             &save_app::SaveInputs {
+                props: None,
                 sim: None,
                 player: None,
                 items: None,
@@ -1491,6 +1507,7 @@ gwe.save.on_load(function(r) r:u32(); error("boom in on_load") end)
         let mut console = ConsoleApp::new(cvars.clone());
         let mut cam: Option<[f32; 5]> = None;
         let mut host = AppConsoleHost {
+            props: None,
             lua: Some(&mut ui),
             camera: &mut cam,
             cvars: cvars.clone(),

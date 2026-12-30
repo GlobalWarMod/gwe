@@ -92,6 +92,7 @@ impl World {
 
     fn inputs(&self) -> SaveInputs<'_> {
         SaveInputs {
+            props: None,
             sim: Some(&self.sim),
             player: None,
             items: Some(&self.items),
@@ -160,6 +161,7 @@ fn reject_then_control(
         console_load(
             store,
             variant,
+            None,
             Some(&mut world.sim),
             None,
             Some(&mut world.items),
@@ -170,6 +172,7 @@ fn reject_then_control(
         .expect_err("variant must be rejected")
     } else {
         let mut targets = LoadTargets {
+            props: None,
             sim: Some(&mut world.sim),
             player: None,
             items: Some(&mut world.items),
@@ -206,6 +209,7 @@ fn reject_then_control(
     // Control: the valid save loads and restores the saved state.
     {
         let mut targets = LoadTargets {
+            props: None,
             sim: Some(&mut world.sim),
             player: None,
             items: Some(&mut world.items),
@@ -469,6 +473,7 @@ fn rejected_late_sections_leave_the_world_unchanged_and_the_control_loads() {
     let before = world.state();
     let err = {
         let mut targets = LoadTargets {
+            props: None,
             sim: Some(&mut world.sim),
             player: None,
             items: None,
@@ -537,6 +542,7 @@ fn rejected_late_sections_with_a_lua_ui_pass_leave_handles_and_world_unchanged()
         &mut store,
         &base,
         &SaveInputs {
+            props: None,
             sim: Some(&world.sim),
             player: None,
             items: Some(&world.items),
@@ -652,6 +658,7 @@ fn rejected_late_sections_with_a_lua_ui_pass_leave_handles_and_world_unchanged()
         let before_ui = ui_state(&ui);
         let err = {
             let mut targets = LoadTargets {
+                props: None,
                 sim: Some(&mut world.sim),
                 player: None,
                 items: Some(&mut world.items),
@@ -681,6 +688,7 @@ fn rejected_late_sections_with_a_lua_ui_pass_leave_handles_and_world_unchanged()
     world.diverge();
     {
         let mut targets = LoadTargets {
+            props: None,
             sim: Some(&mut world.sim),
             player: None,
             items: Some(&mut world.items),
@@ -739,6 +747,7 @@ fn missing_dialogs_and_equipment_sections_reset_previous_state() {
         &mut store,
         &base,
         &SaveInputs {
+            props: None,
             sim: Some(&world.sim),
             player: None,
             items: Some(&world.items),
@@ -771,6 +780,7 @@ fn missing_dialogs_and_equipment_sections_reset_previous_state() {
 
     {
         let mut targets = LoadTargets {
+            props: None,
             sim: Some(&mut world.sim),
             player: None,
             items: Some(&mut world.items),
@@ -838,6 +848,7 @@ fn quick_load_restores_exact_equipped_copy_magazine_and_modules() {
     let world_id = crate::world_barrier::mount_world_at(world.sim.world_epoch());
     store.bind_world(world_id);
     submit_interactive_save(&mut store, QUICK_SLOT, &SaveInputs {
+        props: None,
         ui_lua: Some(&ui), ..world.inputs()
     }, false).expect("F5");
     equipment.equip_instance(&inv, first).expect("swap copies");
@@ -848,6 +859,7 @@ fn quick_load_restores_exact_equipped_copy_magazine_and_modules() {
     let started = Instant::now();
     loop {
         let mut targets = LoadTargets {
+            props: None,
             sim: Some(&mut world.sim), player: None, items: Some(&mut world.items),
             ui_lua: Some(&mut ui), cull: None, cvars: &world.cvars,
         };

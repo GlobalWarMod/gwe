@@ -263,6 +263,7 @@ impl QuickSlot {
             &mut store,
             save_app::QUICK_SLOT,
             &save_app::SaveInputs {
+                props: None,
                 items: Some(&picked),
                 sim: None,
                 player: None,
@@ -281,6 +282,7 @@ impl QuickSlot {
             &mut self.store,
             save_app::QUICK_SLOT,
             &mut save_app::LoadTargets {
+                props: None,
                 items: Some(&mut restored),
                 sim: None,
                 player: None,

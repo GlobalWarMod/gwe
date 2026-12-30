@@ -73,9 +73,7 @@ impl SharedDialogs {
                     .map(|def| def.fail.clone())
                     .unwrap_or_default();
                 if let Err(error) = inner.transact(None, &BTreeMap::new(), |host| {
-                    for effect in &effects {
-                        effect.apply(host)?;
-                    }
+                    effects.apply(host)?;
                     host.facts.remove(&record);
                     host.facts.insert(with_stage(&record, "expired"));
                     Ok(())
@@ -145,9 +143,7 @@ fn accept(
     };
     let result = inner.transact(None, &BTreeMap::new(), |host| {
         if let Some(definition) = definition {
-            for effect in &definition.init {
-                effect.apply(host)?;
-            }
+            definition.init.apply(host)?;
         }
         host.facts.insert(record.clone());
         Ok(())
@@ -239,7 +235,7 @@ pub(super) fn quest_finish(
     let stage = if pay { "completed" } else { "cancelled" };
     let result = inner.transact(None, &BTreeMap::new(), |host| {
         let stage = if let Some(definition) = definition {
-            let (stage, effects) = if pay {
+            let (stage, effects, rewards) = if pay {
                 let (outcome, branch_effects) = definition
                     .matching(host.infos, host.inventory)
                     .ok_or("quest condition refused")?;
@@ -251,12 +247,15 @@ pub(super) fn quest_finish(
                 for effect in branch_effects {
                     effect.apply(host)?;
                 }
-                (stage, effects)
+                (stage, effects, outcome == Outcome::Complete)
             } else {
-                ("cancelled", &definition.cancel)
+                ("cancelled", &definition.cancel, false)
             };
-            for effect in effects {
-                effect.apply(host)?;
+            effects.apply(host)?;
+            if rewards {
+                for effect in &definition.rewards {
+                    effect.apply(host)?;
+                }
             }
             stage
         } else if pay {
@@ -312,12 +311,31 @@ pub(super) fn quest_journal(
                         .is_some_and(|(outcome, _)| outcome == Outcome::Complete),
                     _ => false,
                 };
-            let definition = inner.quest_catalog.as_ref()?.section(id);
+            let section = inner.quest_catalog.as_ref()?.section(id);
+            let definition = inner
+                .quest_definitions
+                .get(id)
+                .filter(|_| kind == "catalog");
+            let project = |name| definition?.project(name, &inner.infos, &inner.inventory);
+            let target = if kind == "catalog"
+                && (condition == "auto_target"
+                    || (condition == "-"
+                        && section.and_then(|section| section.get("target")) == Some(target)))
+            {
+                project("target")
+            } else {
+                Some(target)
+            };
+            if level_filter.is_some() && target.is_none() {
+                return None;
+            }
             let text = |name| {
-                definition
-                    .and_then(|section| section.get(name))
-                    .map(|value| ScriptValue::Str(value.into()))
-                    .unwrap_or(ScriptValue::Nil)
+                let value = if definition.is_some() && matches!(name, "title" | "descr") {
+                    project(name)
+                } else {
+                    section.and_then(|section| section.get(name))
+                };
+                value.map_or(ScriptValue::Nil, |value| ScriptValue::Str(value.into()))
             };
             Some(table(vec![
                 ("title", text("title")),
@@ -343,11 +361,9 @@ pub(super) fn quest_journal(
                 ),
                 (
                     "target",
-                    if active {
-                        ScriptValue::Str(target.into())
-                    } else {
-                        ScriptValue::Nil
-                    },
+                    target
+                        .filter(|_| active)
+                        .map_or(ScriptValue::Nil, |target| ScriptValue::Str(target.into())),
                 ),
             ]))
         })
@@ -459,13 +475,12 @@ pub(super) fn quest_accept_catalog(
     let Some(definition) = inner.quest_definitions.get(&id).cloned() else {
         return Ok(ScriptValue::Bool(false));
     };
-    let Some(target) = target
-        .or_else(|| inner.quest_catalog.as_ref()?.section(&id)?.get("target"))
-        .filter(|target| valid_key(target))
-    else {
-        return Ok(ScriptValue::Bool(false));
+    let (target, mode) = match target {
+        Some(target) => (target, "custom_target"),
+        None if definition.has_target() => ("-", "auto_target"),
+        None => return Ok(ScriptValue::Bool(false)),
     };
-    let record = format!("{PREFIX}{id}|active|{level}|{target}|catalog|-|0");
+    let record = format!("{PREFIX}{id}|active|{level}|{target}|catalog|{mode}|0");
     Ok(ScriptValue::Bool(accept(
         &mut inner,
         record,
