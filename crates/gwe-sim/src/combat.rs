@@ -594,6 +594,9 @@ pub(super) struct TacticsMetrics {
     assigned: u64,
     completed: u64,
     held_fire: u64,
+    blocked_since: std::collections::BTreeMap<usize, (usize, u64)>,
+    resumed_ticks: Vec<u64>,
+    switched: usize,
     flank_arrivals: u64,
 }
 
@@ -2590,6 +2593,11 @@ impl WorldSim {
             #[cfg(test)]
             if let Some(metrics) = &mut self.combat.tactics_metrics {
                 metrics.held_fire += 1;
+                let start = metrics.blocked_since.entry(i).or_insert((t, tick));
+                if start.0 != t {
+                    metrics.switched += 1;
+                    *start = (t, tick);
+                }
             }
             self.try_lane_step(i, t, tick, counters);
             // The LOS ray consumed quota, but the queued action can retry.
@@ -2609,6 +2617,16 @@ impl WorldSim {
         #[cfg(test)]
         if let Some(record) = self.combat.tactics_metrics.as_mut().and_then(|m| m.last_shot.get_mut(i)) {
             *record = Some((tick, t));
+        }
+        #[cfg(test)]
+        if let Some(metrics) = &mut self.combat.tactics_metrics {
+            if let Some((target, start)) = metrics.blocked_since.remove(&i) {
+                if target == t {
+                    metrics.resumed_ticks.push(tick.saturating_sub(start));
+                } else {
+                    metrics.switched += 1;
+                }
+            }
         }
         counters.shots += 1;
         // Plan 73 E0 / plan 98 E1: surface the shot on the shared event
@@ -4550,6 +4568,10 @@ mod tests {
             elapsed.sort_unstable();
             let counts = sim.zone_tactics_counts();
             let m = sim.combat.tactics_metrics.as_ref().unwrap();
+            let mut delays = m.resumed_ticks.clone();
+            delays.sort_unstable();
+            let p95 = delays.get((delays.len() * 95).div_ceil(100).saturating_sub(1));
+            println!("zone resume={} p95_ticks={p95:?} switched={} pending={}", delays.len(), m.switched, m.blocked_since.len());
             println!("zone mode={mode:?} p50_us={} p95_us={} groups_pairs_rejected_committed={counts:?} held_fire={} flank_arrivals={}",elapsed[119],elapsed[227],m.held_fire,m.flank_arrivals);
             let state = (sim.snapshot(),sim.agents.iter().map(|a| (a.combat.alive,a.combat.target,a.combat.ammo)).collect::<Vec<_>>());
             match mode {
