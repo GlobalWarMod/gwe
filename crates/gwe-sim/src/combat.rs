@@ -1659,9 +1659,11 @@ impl WorldSim {
                 if self.combat_pos_dist(j, shooter) <= self.combat.weapons[j].range {
                     self.agents[j].combat.los_candidate = Some(shooter as u32);
                     self.agents[j].combat.candidate_since_tick = tick;
-                }
-                if let Some(word) = self.combat.hearing_slots.get_mut(j / 64) {
-                    *word &= !(1 << (j % 64));
+                    // Only a claimed LOS slot excludes later shots. Hearing
+                    // a distant gun must not hide a nearer one this tick.
+                    if let Some(word) = self.combat.hearing_slots.get_mut(j / 64) {
+                        *word &= !(1 << (j % 64));
+                    }
                 }
                 // The agent heard this shot: the logic layer's `HeardRecent`
                 // (`on_signal`) rules read the tick from its scheme runtime.
@@ -3783,6 +3785,33 @@ mod tests {
             scan.next_candidate::<true>(&c, c.pos.len(), Vec3::ZERO, 3600.0)
         }).collect();
         assert_eq!(alerts, [0, 63, 128, 129, 194]);
+    }
+
+    #[test]
+    fn distant_noise_keeps_a_listener_available_for_the_next_local_shot() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(4);
+        begin_combat_tick(&mut sim, 3);
+        sim.combat.pos.fill(Vec3::ZERO);
+        sim.combat.pos[1].x = 30.;
+        sim.combat.pos[3].x = 10.;
+        sim.combat.weapons[0].range = 10.;
+        for dense in [false, true] {
+            sim.agents[0].combat.los_candidate = None;
+            sim.agents[0].combat.candidate_since_tick = 0;
+            sim.combat.hear_budget = 2;
+            sim.combat.hearing_slots = vec![1];
+            sim.combat.dense_hearing = dense;
+            sim.combat_noise(1);
+            assert_eq!(sim.combat.hearing_slots[0], 1);
+            assert_eq!(sim.agents[0].combat.los_candidate, None);
+            sim.combat_noise(3);
+            assert_eq!(sim.combat.hearing_slots[0], 0);
+            assert_eq!(sim.agents[0].combat.los_candidate, Some(3));
+            assert_eq!(sim.agents[0].combat.candidate_since_tick, 3);
+        }
     }
 
     #[test]
