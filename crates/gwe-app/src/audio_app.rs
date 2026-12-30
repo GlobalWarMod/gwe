@@ -173,6 +173,22 @@ fn new_npc_step_tick(cursor: &mut Option<(u64, u64)>, world: Option<&WorldView>)
 
 /// Parse and register once, after the base roles so they retain budget priority.
 /// Repeated paths in the material table map to one bank entry.
+// These shipped materials share the generic actor list despite having
+// dedicated recordings. Keep explicit mod lists and inherited fallbacks.
+fn dedicated_steps(list: &ActorSteps) -> Option<[String; 4]> {
+    if list.samples.is_empty() || !list.samples.iter()
+        .all(|p| p.starts_with("material/actor/step/n_default_")) {
+        return None;
+    }
+    let stem = match list.name.to_ascii_lowercase().replace('\\', "/").as_str() {
+        "materials/asphalt" => "asphalt",
+        "materials/flooring_tile" => "floortile",
+        _ => return None,
+    };
+    // Shipped asphalt variants 1 and 2 have identical PCM.
+    Some([1, 3, 2, 4].map(|i| format!("material/actor/step/{stem}{i}.ogg")))
+}
+
 fn register_steps(root: &Path, bank: &mut SoundBank) -> HashMap<u16, ActorSteps> {
     let path = root.join("gamedata/gamemtl.xr");
     let Some(lists) = std::fs::read(path).ok().and_then(|bytes| actor_steps(&bytes).ok()) else {
@@ -180,6 +196,12 @@ fn register_steps(root: &Path, bank: &mut SoundBank) -> HashMap<u16, ActorSteps>
     };
     let mut steps = HashMap::new();
     for list in lists {
+        for sample in dedicated_steps(&list).into_iter().flatten() {
+            let path = format!("gamedata/sounds/{sample}");
+            if root.join(&path).is_file() {
+                bank.register(&sample, path);
+            }
+        }
         for sample in &list.samples {
             bank.register(sample, format!("gamedata/sounds/{sample}"));
         }
@@ -393,6 +415,13 @@ impl AudioApp {
             }).collect()
         });
         for list in steps.values_mut() {
+            if let Some(paths) = dedicated_steps(list) {
+                let clips: Vec<_> = paths.into_iter().filter(|s| bank.has(s)).collect();
+                if !clips.is_empty() {
+                    list.samples = clips;
+                    continue;
+                }
+            }
             list.samples.retain(|sample| bank.has(sample));
         }
         let count = steps.values().filter(|list| !list.samples.is_empty()).count();
@@ -798,6 +827,20 @@ mod tests {
         assert_eq!(new_npc_step_tick(&mut cursor, Some(repeated)), None);
         let expired = world.publish(19, 0., 2, |i| row(i, 19, 0.81, 0.82, i as u32));
         assert!(expired.npc_contacts().is_empty());
+    }
+
+    #[test]
+    fn dedicated_ground_sounds_keep_custom_lists() {
+        let mut list = ActorSteps {
+            material: 4, name: r"materials\asphalt".into(),
+            samples: vec!["material/actor/step/n_default_1.ogg".into()],
+        };
+        let road = dedicated_steps(&list).unwrap();
+        assert!(road[0].ends_with("asphalt1.ogg") && road[1].ends_with("asphalt3.ogg"));
+        list.name = "materials/flooring_tile".into();
+        assert!(dedicated_steps(&list).unwrap()[0].ends_with("floortile1.ogg"));
+        list.samples.push("custom.ogg".into());
+        assert!(dedicated_steps(&list).is_none());
     }
 
     #[test]
