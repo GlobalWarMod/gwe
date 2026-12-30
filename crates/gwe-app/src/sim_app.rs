@@ -189,7 +189,8 @@ impl SimRuntime {
             nav_budget_us: 0,
             ..SimConfig::default()
         };
-        let sim = WorldSim::new_with_cform(&cfg, prepared).map_err(|e| format!("world sim: {e}"))?;
+        let mut sim = WorldSim::new_with_cform(&cfg, prepared).map_err(|e| format!("world sim: {e}"))?;
+        crate::pda_app::populate_residents(root, level, &mut sim)?;
         Ok(Self {
             sim,
             level: level.to_owned(),
