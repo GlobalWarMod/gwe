@@ -465,10 +465,10 @@ impl ItemsApp {
     pub(crate) fn detector_signal(&self, eye: [f32; 3]) -> Option<f32> {
         let detector = self.equipped_detector()?;
         let eye = glam::Vec3::from_array(eye);
-        self.world.iter().filter(|item| !item.taken && detector.targets.contains(&item.section))
-            .map(|item| eye.distance(glam::Vec3::from_array(item.position)))
-            .filter(|distance| *distance <= detector.radius)
-            .min_by(f32::total_cmp)
+        self.world.iter().filter(|item| !item.taken).filter_map(|item| {
+            let d2 = eye.distance_squared(glam::Vec3::from_array(item.position));
+            (d2 <= detector.radius * detector.radius && detector.targets.contains(&item.section)).then_some(d2)
+        }).min_by(f32::total_cmp).map(f32::sqrt)
     }
 
     pub fn pickup_candidate(
@@ -503,12 +503,6 @@ impl ItemsApp {
             if !(dx.is_finite() && dy.is_finite() && dz.is_finite()) {
                 continue;
             }
-            if use_detector && self.detector_profiles.values().any(|profile| profile.targets.contains(&item.section))
-                && !detector.is_some_and(|profile| profile.targets.contains(&item.section)
-                    && dx * dx + dy * dy + dz * dz <= profile.reveal_radius.powi(2))
-            {
-                continue;
-            }
             if dy.abs() > PICKUP_VERTICAL_TOLERANCE {
                 continue;
             }
@@ -522,6 +516,12 @@ impl ItemsApp {
                 if dot < min_dot {
                     continue;
                 }
+            }
+            if use_detector && self.detector_profiles.values().any(|profile| profile.targets.contains(&item.section))
+                && !detector.is_some_and(|profile| profile.targets.contains(&item.section)
+                    && dx * dx + dy * dy + dz * dz <= profile.reveal_radius.powi(2))
+            {
+                continue;
             }
             candidates.push((dist, idx));
         }

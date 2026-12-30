@@ -931,6 +931,15 @@ impl HudApp {
             .map(|d| d.kind.as_str().to_owned())
             .unwrap_or_else(|| "other".to_owned());
         self.stats.uses += 1;
+        // Avoid opening an inventory write transaction when no belt slot is available.
+        if def.as_ref().is_some_and(|item| gwe_items::is_artefact_class(&item.class)) {
+            let capacity = self.equipment.stats(&self.items).artefact_count as usize;
+            if self.equipment.equipped().iter().filter(|item| gwe_items::is_belt_slot(item.slot)).count() >= capacity {
+                self.status = format!("Выбрано {name} x{count} ({kind_text})");
+                self.mark_dirty();
+                return;
+            }
+        }
         if let Some((id, _)) = copy {
             self.status = match self.equipment.equip_instance(&self.inventory, id) {
                 Ok(_) => format!("(E) #{id} {name}"),
