@@ -1,13 +1,20 @@
 -- Opt-in campaign root. Native simulation remains the sole owner of NPC AI.
-local campaign = { ticks = 0, restores = 0 }
+local campaign = { ticks = 0, restores = 0, events = {} }
 local function dispatch(name, ...)
     local before = event_bus.callback_errors(name)
-    SendScriptCallback(name, ...)
+    local stat = campaign.events[name]
+    if not stat then
+        stat = {dispatches = 0, delivered = 0}
+        campaign.events[name] = stat
+    end
+    stat.subscribers = event_bus.callback_count(name)
+    stat.dispatches = stat.dispatches + 1
+    stat.delivered = stat.delivered + event_bus.emit(name, ...)
     if event_bus.callback_errors(name) ~= before then error("campaign callback failed: " .. name) end
 end
 
 -- Keep serializable task records separate from the methods and actor proxy.
-local tasks = {}
+local tasks, active_id = {}, nil
 local methods = {}
 for _, key in ipairs({"id", "type", "title", "description", "priority", "icon_name", "map_location", "map_object_id"}) do
     methods["set_" .. key] = function(self, value) self[key] = value end
@@ -20,11 +27,20 @@ local function install_tasks()
     _G.task = { storyline = 0, additional = 1, insignificant = 2, fail = 0, in_progress = 1, completed = 2 }
     _G.CGameTask = function() return setmetatable({}, task_meta) end
     function db.actor:get_task(id) return tasks[id] end
+    function db.actor:is_active_task(entry)
+        return entry ~= nil and tasks[active_id] == entry
+    end
+    function db.actor:set_active_task(entry)
+        if entry and tasks[entry.id] ~= entry then return false end
+        active_id = entry and entry.id
+        return true
+    end
     function db.actor:give_task(entry, deadline, check_existing, duration)
         assert(type(entry.id) == "string" and entry.id ~= "")
         if check_existing and tasks[entry.id] then return false end
         entry.deadline, entry.duration = deadline, duration
         tasks[entry.id] = entry
+        active_id = active_id or entry.id
         return true
     end
 end
@@ -38,6 +54,8 @@ function campaign.apply_loaded()
         assert(type(entry) == "table" and entry.id == id, "invalid actor task")
         setmetatable(entry, task_meta)
     end
+    active_id = state.gwe_active_task
+    assert(not active_id or tasks[active_id], "missing selected task")
     task_manager.get_task_manager().task_info = {}
     task_manager.load_state(state)
     for id, item in pairs(task_manager.get_task_manager().task_info) do
@@ -62,6 +80,7 @@ function campaign.on_load()
                 state.gwe_actor_tasks[id] = copy
             end
         end
+        if tasks[active_id] and state.gwe_actor_tasks[active_id] then state.gwe_active_task = active_id end
         task_manager.save_state(state)
         dispatch("save_state", state)
         writer:table(state)
@@ -73,6 +92,7 @@ function campaign.on_load()
         if campaign.ticks == 0 then
             dispatch("actor_on_first_update", db.actor, __campaign_tick_ms)
         end
+        task_manager.get_task_manager():update()
         campaign.ticks = campaign.ticks + 1
         dispatch("actor_on_update", db.actor, __campaign_tick_ms)
         if campaign.ticks == 1 or campaign.ticks % math.max(1, math.ceil(1000 / __campaign_tick_ms)) == 0 then
