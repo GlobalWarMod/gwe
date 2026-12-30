@@ -119,6 +119,7 @@ const NPC_STEPS_PER_FRAME: usize = 4;
 
 #[derive(Clone, Copy)]
 struct NpcStep {
+    support: Option<[f32; 3]>,
     position: [f32; 3],
     distance_sq: f32,
     speed: f32,
@@ -132,6 +133,7 @@ fn nearby_npc_steps(
     listener: [f32; 3],
 ) -> [NpcStep; NPC_STEPS_PER_FRAME] {
     let mut steps = [NpcStep {
+        support: None,
         position: [0.; 3],
         distance_sq: f32::INFINITY,
         speed: 0.,
@@ -150,6 +152,7 @@ fn nearby_npc_steps(
         if rank < steps.len() {
             steps.copy_within(rank..NPC_STEPS_PER_FRAME - 1, rank + 1);
             steps[rank] = NpcStep {
+                support: contact.feet,
                 position: contact.position,
                 distance_sq,
                 speed: contact.speed,
@@ -624,7 +627,7 @@ impl AudioApp {
                         })
                         .map(|(id, _)| id);
                     let layer = if surfaces.climate.step_gain() > 0. {
-                        snow_sample(self.director.bank(), surfaces.climate.tracks.footing(step.position),
+                        snow_sample(self.director.bank(), step.support.map(|p| surfaces.climate.tracks.footing(p)).unwrap_or_default(),
                             surfaces.climate.step_gain(), step.tick, self.previous_snow[1])
                     } else { None };
                     let mix = StepMix { ground: sample, snow: layer.map(|s| (s.0, s.1)) };

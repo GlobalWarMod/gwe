@@ -4438,13 +4438,6 @@ fn run_headless(
             )
         });
         let after_publish = phase();
-        npc_snow.frame(
-            frames_done + 1,
-            published,
-            renderer.views().iter().find(|view| view.id == ViewId::PRIMARY)
-                .map(|view| view.camera.position),
-            &weather_rt.climate.tracks,
-        );
         let audio_epoch = published.map_or(audio_epoch, |view| view.header().epoch);
         if let Some(audio) = trace_audio.as_mut() {
             let gait = player.as_ref().map(|p| (audio_epoch, p.controller.gait_cycles_at(p.alpha())));
@@ -4457,6 +4450,14 @@ fn run_headless(
             audio.frame(false, player.as_ref().map(audio_app::player_state), gait, surfaces, None, published);
         }
 
+        // Audio samples the uncompressed surface of this contact first.
+        npc_snow.frame(
+            frames_done + 1,
+            published,
+            renderer.views().iter().find(|view| view.id == ViewId::PRIMARY)
+                .map(|view| view.camera.position),
+            &weather_rt.climate.tracks,
+        );
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
             c.update(&mut renderer);
@@ -7816,13 +7817,6 @@ fn run_windowed(
                         hud.set_detector_signal(detector_signal);
                     }
                     drop(camera_zone);
-                    st.npc_snow.frame(
-                        st.frames_done + 1,
-                        frame_world.as_deref(),
-                        st.renderer.views().iter().find(|view| view.id == ViewId::PRIMARY)
-                            .map(|view| view.camera.position),
-                        &st.weather.climate.tracks,
-                    );
                     // 2b) per-view world culling (frustum + far distance).
                     if let Some(c) = st.cull.as_mut() {
                         c.update(&mut st.renderer);
@@ -8042,6 +8036,14 @@ fn run_windowed(
                             aud.play_flybys(&flybys);
                         }
                     }
+                    // Audio samples the uncompressed surface of this contact first.
+                    st.npc_snow.frame(
+                        st.frames_done + 1,
+                        frame_world.as_deref(),
+                        st.renderer.views().iter().find(|view| view.id == ViewId::PRIMARY)
+                            .map(|view| view.camera.position),
+                        &st.weather.climate.tracks,
+                    );
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {
                             log::warn!("ui resize rebuild failed: {e}");
