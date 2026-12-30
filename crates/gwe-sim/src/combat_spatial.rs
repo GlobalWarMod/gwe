@@ -28,8 +28,58 @@ fn cell(p: Vec3) -> (i32, i32) {
 }
 
 impl Grid {
+    // Reuse only the rectangle, never its occupancy. A changing roster
+    // invalidates every link, but most crowds stay inside the previous
+    // bounds. Relinking in slot order preserves ties and box visit order.
+    fn relink(&mut self, pos: &[Vec3], alive: &[u8]) -> bool {
+        let (x0, z0) = self.origin;
+        let width = self.width;
+        let height = self.heads.len() / width;
+        self.heads.fill(EMPTY);
+        self.next.resize(pos.len(), EMPTY);
+        let mut any = false;
+        let mut insert = |i: usize| {
+            let p = pos[i];
+            if !p.is_finite() || p.x.abs().max(p.z.abs()) > 1_000_000. {
+                return false;
+            }
+            let (x, z) = cell(p);
+            let (col, row) = ((x - x0) as usize, (z - z0) as usize);
+            if col >= width || row >= height {
+                return false;
+            }
+            let head = &mut self.heads[row * width + col];
+            self.next[i] = std::mem::replace(head, i as u32);
+            any = true;
+            true
+        };
+        // Skip empty slots eight at a time without branching per dead NPC.
+        let (groups, tail) = alive.as_chunks::<8>();
+        for (k, bytes) in groups.iter().enumerate() {
+            let mut mask = u64::from_le_bytes(*bytes);
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize / 8;
+                if !insert(k * 8 + lane) {
+                    return false;
+                }
+                mask &= !(0xff_u64 << (lane * 8));
+            }
+        }
+        for (k, &live) in tail.iter().enumerate() {
+            if live != 0 && !insert(groups.len() * 8 + k) {
+                return false;
+            }
+        }
+        any
+    }
+
     fn build(&mut self, pos: &[Vec3], alive: &[u8]) -> bool {
         let _zone = gwe_profiler::zone!("combat/search/grid");
+        if pos.len() >= CROWD_MIN && self.width != 0 && self.relink(pos, alive) {
+            return true;
+        }
+        // A new outer cell or an invalid point needs the exact bounds
+        // check. Rebuild all heads before exposing the new grid.
         let (mut x0, mut z0, mut x1, mut z1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
         for (&p, &live) in pos.iter().zip(alive) {
             if live == 0 {
@@ -223,7 +273,7 @@ impl Search {
             });
         };
         if self.queries.len() >= 128 && rayon::current_num_threads() > 1 {
-            self.queries.par_chunks_mut(16).for_each(|chunk| {
+            dispatch::for_each_lane(self.queries.par_chunks_mut(16), |chunk| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/search");
                 chunk.iter_mut().for_each(query);
             });
@@ -254,6 +304,40 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relink_handles_roster_changes_and_rebuilds_after_boundary_crossing() {
+        let mut grid = Grid::default();
+        let mut p = vec![Vec3::ZERO; CROWD_MIN + 3];
+        let mut live = vec![0; p.len()];
+        for i in [3, 5, 6, 8, CROWD_MIN + 2] {
+            live[i] = 1;
+            p[i] = Vec3::X * (i % 10) as f32;
+        }
+        assert!(grid.build(&p, &live));
+        live[5] = 0;
+        live[7] = 0xff;
+        p[7] = p[3];
+        assert!(grid.relink(&p, &live));
+        let check = |grid: &Grid, p: &[Vec3], alive: &[u8]| {
+            let mut reference = Grid::default();
+            assert!(reference.build(p, alive));
+            assert_eq!(grid.heads, reference.heads);
+            for (i, &v) in alive.iter().enumerate() {
+                if v != 0 {
+                    assert_eq!(grid.next[i], reference.next[i]);
+                }
+            }
+        };
+        check(&grid, &p, &live);
+        p[CROWD_MIN + 2].z = -13.;
+        assert!(grid.build(&p, &live));
+        check(&grid, &p, &live);
+        p[7].y = f32::NAN;
+        assert!(!grid.build(&p, &live));
+        live.fill(0);
+        assert!(!grid.build(&p, &live));
+    }
+
     #[test]
     fn exact_rings_and_fallback() {
         let mut g = Grid::default();

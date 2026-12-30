@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<string_table>
+    <string id="gwe_dynamic_intro"><text>Нужны припасы.</text></string>
+    <string id="gwe_dynamic_accept"><text>Возьмусь.</text></string>
+    <string id="gwe_dynamic_deliver"><text>Вот заказ.</text></string>
+    <string id="gwe_dynamic_exit"><text>До встречи.</text></string>
+    <string id="gwe_dynamic_taken"><text>Договорились.</text></string>
+    <string id="gwe_dynamic_paid"><text>Спасибо, держи оплату.</text></string>
+    <string id="gwe_dynamic_terms"><text>{item} × {count} · {reward} руб.</text></string>
+</string_table>

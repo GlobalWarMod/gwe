@@ -1536,16 +1536,22 @@ impl WorldSim {
         if n >= 24_000 && parallel {
             let blocks = &mut self.combat.listener_blocks;
             blocks.resize(n.div_ceil(CROWD_CHUNK) * (CROWD_CHUNK / 8), ListenerBlock::default());
-            positions.par_chunks_mut(CROWD_CHUNK).zip(alive.par_chunks_mut(CROWD_CHUNK))
+            let lanes = positions.par_chunks_mut(CROWD_CHUNK).zip(alive.par_chunks_mut(CROWD_CHUNK))
                 .zip(brains.par_chunks_mut(CROWD_CHUNK))
                 .zip(blocks.par_chunks_mut(CROWD_CHUNK / 8))
-                .enumerate().for_each(|(chunk, (((p, live), b), out))| {
+                .enumerate();
+            dispatch::timed_lanes(
+                lanes,
+                &mut self.dispatch_samples,
+                dispatch::batch_names!("mt/sensor_scan"),
+                |(chunk, (((p, live), b), out))| {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan_facts");
                     gather(chunk * CROWD_CHUNK, p, live, b);
                     for (dst, row) in out.iter_mut().zip(p.chunks_exact(8)) {
                         *dst = ListenerBlock::pack(row);
                     }
-                });
+                },
+            );
             blocks.truncate(n / 8);
         } else if parallel {
             self.combat.listener_blocks.clear();
@@ -2036,7 +2042,22 @@ impl WorldSim {
             let t = agents[i].combat.los_candidate.expect("validated candidate");
             *out = (t, combat_ray(physics, positions[i], positions[t as usize]));
         };
-        if used >= 16 && crowd_parallel(n) {
+        if used >= 256 && crowd_parallel(n) && rayon::current_num_threads() >= 8 {
+            // Rays against the same snapshot are independent. Bound each
+            // lane even when the last few rays hit complex static geometry.
+            let lanes = hits[..used].par_chunks_mut(4).zip(granted.par_chunks(4));
+            dispatch::timed_lanes(
+                lanes,
+                &mut self.dispatch_samples,
+                dispatch::batch_names!("mt/sensor_los"),
+                |(dest, requests)| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/los");
+                    for (out, req) in dest.iter_mut().zip(requests) {
+                        cast(out, req);
+                    }
+                },
+            );
+        } else if used >= 16 && crowd_parallel(n) {
             hits[..used]
                 .par_iter_mut()
                 .zip(granted)
@@ -4552,7 +4573,9 @@ mod tests {
                 }
                 place_agent(&mut sim, 1, 8., y, 2.);
                 place_agent(&mut sim, 3, 10., y, -2.);
-                let shooters = (0..96).step_by(2);
+                // 257 requests exercise a partial four-ray lane and leave
+                // enough quota for the alternate targets behind the wall.
+                let shooters = (0..514).step_by(2);
                 for i in shooters.clone() {
                     place_agent(&mut sim, i, 0., y, 0.);
                     sim.agents[i].combat.alive = true;
@@ -4574,7 +4597,9 @@ mod tests {
                 (scan.combat_los, scan.combat_los_blocked, scan.ray_hits, ammo, sim.combat.los_budget)
             })
         };
-        assert_eq!(run(1), run(4));
+        let serial = run(1);
+        assert_eq!(serial, run(4));
+        assert_eq!(serial, run(8));
     }
 
     #[test]

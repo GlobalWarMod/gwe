@@ -62,6 +62,7 @@ mod weather_app;
 mod weather_app_tests;
 mod hud_app;
 mod dialog_app;
+mod live_dialog;
 mod pda_app;
 mod console_app;
 mod console_host;
@@ -5212,6 +5213,7 @@ struct WindowedState {
     ui: Option<ui_app::UiScreen>,
     /// Lua UI overlay (`--ui-lua`).
     ui_lua: Option<ui_lua_app::LuaUiApp>,
+    live_dialog_speaker: Option<live_dialog::Speaker>,
     /// Per-view world visibility context (`None` = full batches:
     /// no level or the VB/IB pairing fallback).
     cull: Option<cull::CullContext>,
@@ -6395,6 +6397,7 @@ fn run_windowed(
                             free_cam,
                             ui,
                             ui_lua,
+                            live_dialog_speaker: None,
                             cull,
                             details,
                             items,
@@ -6475,6 +6478,13 @@ fn run_windowed(
                                         st.input.captured,
                                         st.input.paused
                                     );
+                                }
+                            }
+                            if cfg.dialog.as_deref() == Some(live_dialog::ID) {
+                                let store = save_store_for_handler.borrow();
+                                match st.open_live_dialog(store.level(), true) {
+                                    Ok(()) => route_input!(st.reconcile_input(&window, true)),
+                                    Err(error) => log::warn!("dialog: cannot open {}: {error}", live_dialog::ID),
                                 }
                             }
                             if st.console.visible() {
@@ -6622,14 +6632,19 @@ fn run_windowed(
                             }
                         }
                     }
-                    // Only the explicit --dialog harness owns J. Re-evaluate the
+                    // Re-evaluate the campaign or explicitly selected dialogue
                     // graph after gameplay changed inventory or restored a save.
                     if key == gwe_platform::Key::KeyJ && cfg.play {
-                        if let (Some(id), Some(st)) = (cfg.dialog.as_deref(), state.as_deref_mut()) {
+                        if let (Some(id), Some(st)) = (cfg.dialog.as_deref().or_else(|| cfg.lua_campaign.then_some(live_dialog::ID)), state.as_deref_mut()) {
                             if st.playing() && st.input.captured && !st.input_layer_open() {
                                 if pressed && !repeat {
-                                    if let Some(ui) = st.ui_lua.as_mut() {
-                                        if let Err(error) = ui.open_dialog(id) {
+                                    if st.ui_lua.is_some() {
+                                        let result = if id == live_dialog::ID {
+                                            st.open_live_dialog(save_store_for_handler.borrow().level(), cfg.dialog.is_some())
+                                        } else {
+                                            st.ui_lua.as_mut().unwrap().open_dialog(id)
+                                        };
+                                        if let Err(error) = result {
                                             log::warn!("dialog: cannot reopen {id}: {error}");
                                         }
                                         route_input!(st.reconcile_input(wref, true));
@@ -7356,6 +7371,7 @@ fn run_windowed(
                         .map_or(st.world_generation, |rt| rt.world_epoch());
                     let switched = st.world_views.epoch() != ui_epoch;
                     if switched {
+                        st.clear_live_dialog_speaker();
                         // This frame was sampled in the previous world. Present
                         // the restored state before advancing either clock.
                         st.input.clear();
@@ -7668,6 +7684,12 @@ fn run_windowed(
                     } else {
                         st.world_views.reader().pin(st.world_views.epoch())
                     };
+                    if st.live_dialog_speaker.is_some_and(|speaker| {
+                        frame_world.as_deref().is_some_and(|view| !speaker.is_alive(view))
+                    }) {
+                        st.clear_live_dialog_speaker();
+                        route_input!(st.reconcile_input(wref, true));
+                    }
                     if let Some(at) = frame_world.as_ref().and_then(|v| v.captured_at()) {
                         gwe_profiler::plot("world_view/age_at_pin_ms", at.elapsed().as_secs_f64() * 1000.0);
                     }
@@ -9510,7 +9532,9 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
     // engine over the shared inventory) and open the dialog. Without
     // `--ui-lua` the UI pass runs in overlay-only mode (the panel is the whole
     // frame).
-    if let Some(dialog_id) = cfg.dialog.clone() {
+    // Install the campaign journal before --load even without a startup panel.
+    let campaign_panel = cfg.lua_campaign && cfg.play && !cfg.headless;
+    if let Some(dialog_id) = cfg.dialog.clone().or_else(|| campaign_panel.then(|| live_dialog::ID.into())) {
         if !root_exists {
             println!("dialog: disabled (root '{}' does not exist)", cfg.root);
         } else {
@@ -9567,18 +9591,20 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                     println!("{line}");
                     log::info!("{line}");
                 }
-                match app.open_dialog(&dialog_id) {
-                    Ok(()) => {
-                        let line = format!(
-                            "dialog: opened '{dialog_id}' (--dialog); panel shown in the UI pass",
-                        );
-                        println!("{line}");
-                        log::info!("{line}");
-                    }
-                    Err(e) => {
-                        let line = format!("dialog: cannot open '{dialog_id}': {e}");
-                        println!("{line}");
-                        log::warn!("{line}");
+                if cfg.headless || dialog_id != live_dialog::ID {
+                    match app.open_dialog(&dialog_id) {
+                        Ok(()) => {
+                            let line = format!(
+                                "dialog: opened '{dialog_id}' (--dialog); panel shown in the UI pass",
+                            );
+                            println!("{line}");
+                            log::info!("{line}");
+                        }
+                        Err(e) => {
+                            let line = format!("dialog: cannot open '{dialog_id}': {e}");
+                            println!("{line}");
+                            log::warn!("{line}");
+                        }
                     }
                 }
                 for line in app.load_report_lines() {

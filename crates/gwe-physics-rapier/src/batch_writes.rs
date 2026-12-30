@@ -605,8 +605,9 @@ fn check_filter_order(n: usize) {
             // duplicate may leak into the compact run or its escape list.
             assert_eq!(crowd.staged.active()[1].rows.len(), COLLIDER_BLOCK.min(n) - 3);
             let actual_escapes = crowd.staged.active().iter().flat_map(|b| &b.escapes);
-            assert!(actual_escapes.copied().eq(crowd.staged.updates()
-                .filter(|u| u.escaped == Some(true)).map(|u| u.handle)));
+            let outside = |i: usize| (i + 1) * escapes / n != i * escapes / n;
+            assert!(actual_escapes.copied().eq(handles.iter().enumerate()
+                .filter_map(|(i, &h)| outside(i).then_some(h))));
             if escapes == 0 {
                 // The required prefix counts actual publications, even
                 // across holes from edits that superseded their targets.
@@ -653,9 +654,8 @@ fn check_filter_order(n: usize) {
                     &mut updates, &ids[..size], &[], &world.characters,
                     world.steps, tree, &colliders, params.prediction_distance() * 0.5,
                 );
-                let escaping: Vec<_> = updates.updates()
-                    .filter(|u| u.escaped == Some(true))
-                    .map(|u| u.handle)
+                let escaping: Vec<_> = handles[..size].iter().enumerate()
+                    .filter_map(|(i, &h)| outside(i).then_some(h))
                     .collect();
                 crowd.modified.clear();
                 let moved = CrowdStep::publish_staged(
@@ -798,6 +798,13 @@ fn dense_targets_track_changes_in_range_and_request_order() {
                 }
                 world.step(DT);
             }
+            // The final repeated batch reused initialized output with a
+            // single request in the last work block. Check the latter was
+            // scheduled, then exercise a dense prefix with a reordered tail.
+            assert_eq!(
+                world.crowd.motion_times.len(),
+                (CROWD_STEP_MIN + 1).div_ceil(CrowdStep::MOTION_BLOCK),
+            );
             let mut arrival = requests[..CROWD_STEP_MIN + 2].to_vec();
             arrival[CROWD_STEP_MIN] = requests[CROWD_STEP_MIN + 2];
             arrival[CROWD_STEP_MIN].desired_velocity = Vec3::X;

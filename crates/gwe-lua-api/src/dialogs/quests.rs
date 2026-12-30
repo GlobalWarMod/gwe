@@ -1,4 +1,6 @@
 //! One-shot quests persisted alongside dialogue information flags.
+pub(super) mod dynamic;
+pub(super) mod live;
 pub(super) mod offer;
 use super::legacy_quests::{Definition, Outcome};
 use super::*;
@@ -326,6 +328,8 @@ impl SharedDialogs {
                     && (deadline.is_none() || inner.quest_timers.now.is_some())
                     && match kind {
                         "info" => inner.infos.contains(condition),
+                        "gw_fetch" => live::requirement(condition)
+                            .is_some_and(|(section, count)| inner.inventory.count(section) >= count),
                         "item" => inner.inventory.count(condition) > 0,
                         "catalog" => inner
                             .quest_definitions

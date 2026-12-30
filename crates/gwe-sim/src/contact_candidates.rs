@@ -608,16 +608,23 @@ pub(super) fn parallel_grid(
     };
     const CHUNK: usize = 2048;
     if n >= 8192 {
-        solver
+        let lanes = solver
             .allowance
             .par_chunks_mut(CHUNK)
             .zip(solver.in_pair.par_chunks_mut(CHUNK))
             .zip(solver.budget.par_chunks_mut(CHUNK))
-            .enumerate()
-            .for_each(|(i, ((a, v), budget))| {
-                let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/merge");
-                reduce(i * CHUNK, a, v, budget);
-            });
+            .enumerate();
+        let merge = |(i, ((a, v), budget))| {
+            let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/merge");
+            reduce(i * CHUNK, a, v, budget);
+        };
+        // Keep individual output ranges stealable. Each range still visits
+        // the input blocks in the original floating-point reduction order.
+        if n > SMALL_MAX && width >= 8 {
+            dispatch::scoped_lanes(lanes, 1, merge);
+        } else {
+            lanes.for_each(merge);
+        }
     } else {
         reduce(0, &mut solver.allowance, &mut solver.in_pair, &mut solver.budget);
     }

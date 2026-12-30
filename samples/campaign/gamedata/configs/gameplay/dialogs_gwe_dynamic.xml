@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<game_dialogs>
+    <dialog id="gwe_dynamic">
+        <phrase_list>
+            <phrase id="0">
+                <text>gwe_dynamic_intro</text>
+                <next>1</next><next>2</next><next>3</next>
+            </phrase>
+            <phrase id="1">
+                <precondition>gw_fetch.available</precondition>
+                <text>gwe_dynamic_accept</text>
+                <action>gw_fetch.accept</action>
+                <next>4</next>
+            </phrase>
+            <phrase id="2">
+                <precondition>gw_fetch.ready</precondition>
+                <text>gwe_dynamic_deliver</text>
+                <action>gw_fetch.deliver</action>
+                <next>5</next>
+            </phrase>
+            <phrase id="3"><text>gwe_dynamic_exit</text></phrase>
+            <phrase id="4"><text>gwe_dynamic_taken</text></phrase>
+            <phrase id="5"><text>gwe_dynamic_paid</text></phrase>
+        </phrase_list>
+    </dialog>
+</game_dialogs>

@@ -1241,3 +1241,59 @@ fn supply_dialog_rechecks_delivery_and_rolls_back_overflow() {
     assert_eq!(d.quest_journal(None)[0].stage, "completed");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "requires installed GW campaign and dynamic dialogue XML"]
+fn live_delivery_follows_the_original_giver_and_rejects_recycled_slots() {
+    let root = std::env::var("GWE_ROOT").unwrap();
+    let inv = SharedInventory::empty();
+    let d = SharedDialogs::from_root(&root, inv.clone());
+    assert!(d.open("gwe_dynamic").is_err());
+    let giver = Some(("factory", 42, 3));
+    d.set_live_speaker(giver);
+    let (task, item, count, reward, target) = d.live_delivery().unwrap();
+    assert!(task.starts_with("simulation_task_"));
+    assert_eq!(target, "npc:42:3");
+    assert!((1..=4).contains(&count) && reward > 0);
+    let start = d.open("gwe_dynamic").unwrap();
+    d.select_presented(0, start.revision).unwrap();
+    let mut writer = gwe_save::Writer::new();
+    d.encode_state(&mut writer);
+    let bytes = writer.into_vec();
+    let d = SharedDialogs::from_root(root, inv.clone());
+    d.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+    assert!(d.active_dialog().is_none());
+    if count > 1 {inv.add(&item, count - 1);}
+    d.set_live_speaker(giver);
+    assert!(!d.open("gwe_dynamic").unwrap().replies[1].available);
+    inv.add(&item, 1);
+    let shown = d.open("gwe_dynamic").unwrap();
+    assert!(shown.replies[1].available);
+    for other in [None, Some(("factory",42,4)), Some(("factory",43,3)), Some(("labx8",42,3))] {
+        d.set_live_speaker(other);
+        assert!(d.select_presented(1, shown.revision).is_err());
+        if other.is_some() {
+            assert!(!d.open("gwe_dynamic").unwrap().replies[1].available);
+        }
+    }
+    assert_eq!(inv.money(),0);
+    assert_eq!(inv.count(&item),count);
+    d.set_live_speaker(giver);
+    let shown = d.open("gwe_dynamic").unwrap();
+    inv.set_money(i64::MAX);
+    assert!(d.select_presented(1,shown.revision).is_err());
+    assert_eq!(inv.count(&item),count);
+    inv.set_money(0);
+    d.select_presented(1,shown.revision).unwrap();
+    assert_eq!(inv.money(),i64::from(reward));
+    assert_eq!(inv.count(&item),0);
+    inv.add(&item,count);
+    let after = d.open("gwe_dynamic").unwrap();
+    assert!(!after.replies[0].available && !after.replies[1].available);
+    assert_eq!(d.quest_journal(None)[0].stage,"completed");
+    for (faction, id) in [("freedom","simulation_task_2"),("bandit","simulation_task_13"),("army","simulation_task_14")] {
+        d.bind_supply_giver(None,faction);
+        d.bind_supply_giver(giver,faction);
+        assert_eq!(d.live_delivery().unwrap().0,id);
+    }
+}
