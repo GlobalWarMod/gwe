@@ -70,3 +70,7 @@
 - Конспект Wolfire связывает читаемость оружия с видимым действием и свободным обзором. В GWE это критерий для кадра выстрела и сохранения обзора в ADS. [Wolfire, Animation Bootcamp](https://www.wolfire.com/blog/2013/04/GDC13-Summary-Animation-Bootcamp-Part-5-6/)
 - Марк Килборн показывает, как атака, корпус, механика и хвост различают звуки выстрела. В GWE по этим признакам сравниваем существующие ресурсы при выровненной громкости. [Pro Sound Effects, FPS Gunshot Sound Design](https://blog.prosoundeffects.com/how-to-sound-design-first-person-shooter-gunshot-sound-effects-with-mark-kilborn)
 - В XAG 117 описана возможность отключать декоративную тряску и другое непроизвольное движение. В GWE нулевая настройка применяется и к затухающему толчку. [Microsoft, Xbox Accessibility Guideline 117](https://learn.microsoft.com/en-us/xbox/accessibility/xbox-accessibility-guidelines/117)
+
+### Проверка прохода 13
+
+Проверены наследование вариантов выстрела, нормализация пути, положение и цвет вспышки в ADS и со встроенным глушителем. В локальный `D:/Games/GlobalWarRust/gamedata/sounds/weapons` добавлены из комплекта GlobalWar 9 декодированных и сверенных OGG (697273 байта) для wpn_pm_bas, wpn_ak74_n и wpn_eft_ak50. Эти файлы вне Git движка. Звучание на устройстве и визуальное сравнение требуют отдельной приёмки.
