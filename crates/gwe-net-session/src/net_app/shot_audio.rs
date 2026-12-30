@@ -197,15 +197,24 @@ impl NetSession {
             }
             candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             let mut passes = Vec::new();
+            let mut rays_left = MAX_RAYS;
             for (distance_sq, bullet, point) in candidates
                 .into_iter()
                 .filter(|&(_, bullet, _)| !recent.iter().any(|&(id, _)| id == bullet))
                 .take(MAX_RAYS)
             {
-                if clear(players.world(), point, eye)
-                    && clear(&sim.physics, point, eye)
-                    && !passes.iter().any(|pass: &ShotFlyby| pass.bullet == bullet)
-                {
+                if rays_left < 2 {
+                    break;
+                }
+                if passes.iter().any(|pass: &ShotFlyby| pass.bullet == bullet) {
+                    continue;
+                }
+                rays_left -= 1;
+                if !clear(players.world(), point, eye) {
+                    continue;
+                }
+                rays_left -= 1;
+                if clear(&sim.physics, point, eye) {
                     passes.push(ShotFlyby {
                         bullet,
                         position: point.to_array(),

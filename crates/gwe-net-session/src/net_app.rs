@@ -2678,7 +2678,7 @@ impl NetSession {
                     return;
                 }
                 self.props = props::PropStream::default();
-        self.shot_audio.reset();
+                self.shot_audio.reset();
                 if !matches!(self.phase, Some(ClientPhase::Rejected | ClientPhase::Failed) | None)
                     && self.schedule_return(now)
                 {
