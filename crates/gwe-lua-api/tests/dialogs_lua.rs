@@ -1456,11 +1456,18 @@ fn gw_orders_all_simulation_templates_and_saved_stash() {
             .unwrap();
         d.advance_quest_clock(Some(time));
         d.bind_campaign_giver(giver, community, &targets);
-        if d.open("gwe_dynamic").unwrap().replies[5].available {
-            d.select(5).unwrap();
-            assert!(!d.open("gwe_dynamic").unwrap().replies[5].available);
+        assert_eq!(d.open("gwe_dynamic").unwrap().replies.len(), 5);
+        for (spawn_id, [x, y, z]) in d.pending_stashes("factory") {
+            assert_eq!(d.collect_nearby_stash("labx8", [x, y, z]).unwrap(), None);
+            assert_eq!(d.collect_nearby_stash("factory", [x, y + 3.0, z]).unwrap(), None);
+            assert_eq!(d.collect_nearby_stash("factory", [x, y, z]).unwrap(), Some(spawn_id));
+            assert_eq!(d.collect_nearby_stash("factory", [x, y, z]).unwrap(), None);
             collected += 1;
         }
+        let mut writer = gwe_save::Writer::new();
+        d.encode_state(&mut writer);
+        d.decode_state(&mut gwe_save::Reader::new(&writer.into_vec())).unwrap();
+        assert!(d.pending_stashes("factory").is_empty());
         time += 1903;
     }
     assert!(collected > 0);

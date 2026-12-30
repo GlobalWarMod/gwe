@@ -210,6 +210,7 @@ pub struct DialogStepInfo {
 /// [`DialogHost`] over the shared actor state + the pre-resolved script
 /// predicates of one call.
 struct HostState<'a> {
+    stashes: &'a quests::stash::Catalog,
     live: &'a mut quests::live::Offers,
     now: Option<u128>,
     infos: &'a mut BTreeSet<String>,
@@ -319,7 +320,7 @@ impl DialogHost for HostState<'_> {
     }
 
     fn predicate(&mut self, name: &str, args: &[&str]) -> Option<bool> {
-        if let Some(result) = quests::stash::predicate(self, name, args) {
+        if let Some(result) = quests::stash::predicate(name) {
             return Some(result);
         }
         if let Some(result) = quests::live::predicate(self, name, args) {
@@ -337,7 +338,7 @@ impl DialogHost for HostState<'_> {
 
     fn action(&mut self, name: &str, args: &[&str]) -> bool {
         if quests::stash::handles(name) {
-            return quests::stash::apply(self, name, args);
+            return false;
         }
         if quests::live::handles(name) {
             return quests::live::apply(self, name, args);
@@ -437,6 +438,7 @@ struct HookReload {
 }
 
 struct DialogInner {
+    stashes: quests::stash::Catalog,
     live: quests::live::Offers,
     supplies: Option<quests::dynamic::Catalog>,
     world: Weak<RwLock<Arc<WorldView>>>,
@@ -463,6 +465,7 @@ struct DialogInner {
 impl DialogInner {
     fn new(root: Option<PathBuf>, inventory: SharedInventory) -> Self {
         Self {
+            stashes: Default::default(),
             live: Default::default(),
             supplies: None,
             world: Weak::new(),
@@ -502,6 +505,7 @@ impl DialogInner {
         let mut live = self.live.clone();
         self.inventory.exchange(|inventory| {
             let result = run(&mut HostState {
+                stashes: &self.stashes,
                 live: &mut live,
                 now: self.quest_timers.now,
                 infos: &mut infos,
@@ -526,6 +530,7 @@ impl DialogInner {
     /// Splits the mutable state into a [`HostState`] for one engine call.
     fn host<'a>(&'a mut self, resolved: &'a BTreeMap<String, bool>) -> HostState<'a> {
         HostState {
+            stashes: &self.stashes,
             live: &mut self.live,
             now: self.quest_timers.now,
             infos: &mut self.infos,
@@ -2250,6 +2255,7 @@ impl SharedDialogs {
         append_events(&mut inner.events, &events);
         inner.infos = infos.into_iter().collect();
         inner.facts = facts.into_iter().collect();
+        inner.stashes.invalidate_level();
         inner.quest_timers = quests::QuestTimers::restore(&inner.facts);
         inner.relation = relation;
         inner.faction = faction.filter(|f| !f.is_empty());
