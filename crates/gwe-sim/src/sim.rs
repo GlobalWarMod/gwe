@@ -8694,6 +8694,10 @@ fn alife_resume_index(online: &[OnlineSquad], saved: usize) -> usize {
 }
 
 #[cfg(test)]
+#[path = "yantar_natural.rs"]
+mod yantar_natural;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;

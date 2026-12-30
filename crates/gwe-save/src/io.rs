@@ -923,7 +923,7 @@ impl State {
 }
 
 struct Inner {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "commit-probe"))]
     commit_probe: Mutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>,
     manager: SlotManager,
     capacity: usize,
@@ -1015,7 +1015,7 @@ impl SlotIo {
         max_waiters: usize,
     ) -> Self {
         let inner = Arc::new(Inner {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "commit-probe"))]
             commit_probe: Mutex::new(None),
             manager,
             capacity: capacity.max(1),
@@ -1095,6 +1095,14 @@ impl SlotIo {
     /// queue lock, after the outcome of the job was published).
     pub fn set_completion_sink(&self, sink: Option<CompletionSink>) {
         lock(&self.inner.state).sink = sink;
+    }
+
+    /// Installs a test barrier before publication. Excluded from normal builds.
+    #[cfg(feature = "commit-probe")]
+    pub fn set_precommit_probe(&self, callback: fn()) {
+        *lock(&self.inner.commit_probe) = Some(Arc::new(move |committing| {
+            if !committing { callback(); }
+        }));
     }
 
     /// Replaces the test / measurement hooks.
@@ -1959,9 +1967,9 @@ fn slot_path(inner: &Inner, slot: &str) -> String {
 /// Serialize the final cancellation decision with shutdown. Do not hold
 /// the mutex during the filesystem call, which may block indefinitely.
 fn begin_commit(inner: &Inner, op: &QueuedOp) -> Result<(), SlotError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "commit-probe"))]
     let probe = lock(&inner.commit_probe).clone();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "commit-probe"))]
     if let Some(probe) = &probe {
         probe(false);
     }
@@ -1983,7 +1991,7 @@ fn begin_commit(inner: &Inner, op: &QueuedOp) -> Result<(), SlotError> {
         }
         state.running.as_mut().expect("checked running id").committing = true;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "commit-probe"))]
     if let Some(probe) = &probe {
         probe(true);
     }
