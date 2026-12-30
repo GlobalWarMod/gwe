@@ -32,10 +32,19 @@ fn crowd_colliders_share_only_identical_capsule_geometry() {
 
 #[cfg(feature = "parallel")]
 #[test]
-fn dense_motion_tail_distinguishes_queue_gaps_ties_and_block_time() {
+fn dense_motion_grain_keeps_full_blocks_when_enough_work_is_available() {
+    assert_eq!(CrowdStep::motion_block(10_000, 21), 128);
     assert_eq!(CrowdStep::motion_block(32_767, 24), 128);
     assert_eq!(CrowdStep::motion_block(32_768, 4), 128);
-    assert_eq!(CrowdStep::motion_block(32_768, 8), 64);
+    assert_eq!(CrowdStep::motion_block(32_768, 16), 128);
+    assert_eq!(CrowdStep::motion_block(32_768, 17), 64);
+    assert_eq!(CrowdStep::motion_block(50_000, 21), 128);
+    assert_eq!(CrowdStep::motion_block(50_000, 32), 64);
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn dense_motion_tail_distinguishes_queue_gaps_ties_and_block_time() {
     // Last start need not be the last finish. A gap before a late
     // block starts must not count towards time alone on the pool.
     assert_eq!(CrowdStep::motion_tail(&[(2, 20), (10, 15)], 24), [18, 4, 10, 2, 18, 5]);

@@ -1914,10 +1914,16 @@ impl CrowdStep {
     const WALK_REUSED: u8 = 8;
     const MOTION_BLOCK: usize = 128;
 
-    // Leave less work attached to a descheduled worker in the large
-    // batch. Small batches retain the previous task count.
+    // Target 16 independently stealable blocks per worker on
+    // wide pools. Once full blocks already cover that many waves, a
+    // second job per block just doubles queue traffic and timing writes.
     fn motion_block(n: usize, width: usize) -> usize {
-        if n >= LARGE_CROWD_BODIES && width >= 8 { Self::MOTION_BLOCK / 2 } else { Self::MOTION_BLOCK }
+        const WAVES: usize = 16;
+        if n >= LARGE_CROWD_BODIES && width >= 8 && n / Self::MOTION_BLOCK / WAVES < width {
+            Self::MOTION_BLOCK / 2
+        } else {
+            Self::MOTION_BLOCK
+        }
     }
 
     // All timestamps are relative to the same batch. A long block and
