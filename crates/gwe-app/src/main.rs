@@ -4142,6 +4142,7 @@ fn run_headless(
                 &mut neighbors,
                 journey::Active {
                     net: net.as_mut(),
+                    dialogs: None,
                     player: &mut player,
                     sim: &mut sim,
                     props: &mut prop,
@@ -7326,6 +7327,7 @@ fn run_windowed(
                             &mut neighbors,
                             journey::Active {
                                 net: st.net.as_mut(),
+                                dialogs: st.ui_lua.as_ref().map(|ui| ui.lua_dialogs()),
                                 player: &mut st.player,
                                 sim: &mut st.sim,
                                 props: &mut st.prop,

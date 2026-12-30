@@ -1314,7 +1314,10 @@ fn gw_orders_observe_death_cooldown_and_bounty_identity() {
     d.observe_quest_actors("labx8", |_| Some((3, false)));
     d.observe_quest_actors("factory", |_| None);
     assert_eq!(d.quest_journal(None)[0].stage, "active");
-    d.observe_quest_actors("factory", |_| Some((3, false)));
+    d.observe_quest_actor_deaths("labx8", &[(42, 3)]);
+    d.observe_quest_actor_deaths("factory", &[(42, 4)]);
+    assert_eq!(d.quest_journal(None)[0].stage, "active");
+    d.observe_quest_actor_deaths("factory", &[(42, 3)]);
     assert_eq!(d.quest_journal(None)[0].stage, "failed");
     assert!(d.select_presented(1, current.revision).is_err());
     let mut w = gwe_save::Writer::new();
@@ -1364,13 +1367,10 @@ fn gw_orders_observe_death_cooldown_and_bounty_identity() {
     );
     assert!(find("simulation_task_12"));
     d.select(0).unwrap();
-    d.observe_quest_actors("factory", |id| {
-        if id == 90 {
-            Some((2, false))
-        } else {
-            Some((4, true))
-        }
-    });
+    d.observe_quest_actor_deaths("factory", &[(90, 3)]);
+    assert!(find("simulation_task_12"));
+    assert!(!d.current().unwrap().replies[1].available);
+    d.observe_quest_actor_deaths("factory", &[(90, 2)]);
     assert!(find("simulation_task_12"));
     d.select(1).unwrap();
     assert_eq!(inv.count("wpn_sig550"), 1);
