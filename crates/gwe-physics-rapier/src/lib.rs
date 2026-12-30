@@ -27,6 +27,7 @@
 //! any number of threads (each character only reads the world and mutates its own state).
 
 mod character_scene;
+mod liquid_props;
 pub use character_scene::CharacterScene;
 
 use std::collections::HashMap;
@@ -370,7 +371,7 @@ struct BatchMove {
     walk_reused: bool,
 }
 
-// Fast queries ignore characters on an immutable single-collider level.
+// Fast queries ignore characters on immutable indexed terrain.
 // A contact correction can bring the capsule back to the exact start of
 // the previous move. Reuse that query only for identical input bits.
 struct CachedMove {
@@ -482,9 +483,8 @@ struct FanHit {
     blocked: bool,
 }
 
-// A Fast query over the single static terrain has exactly one possible
-// collider. Use the same posed mesh ray cast and strict TOI cutoff as the
-// one-leaf Rapier pipeline, without redoing the handle and filter lookups.
+// Use the same posed mesh ray cast and strict TOI cutoff as the Rapier
+// pipeline, without redoing the handle and filter lookups.
 #[derive(Clone, Copy)]
 struct WalkMesh<'a> {
     handle: ColliderHandle,
@@ -498,22 +498,39 @@ impl<'a> WalkMesh<'a> {
         let co = &colliders[handle];
         Some(Self { handle, pose: co.position(), shape: co.shape().as_trimesh()? })
     }
+
+    #[inline]
+    fn cast(self, ray: &Ray, limit: f32) -> Option<(ColliderHandle, RayIntersection)> {
+        use rapier3d::parry::query::RayCast;
+        let hit = self.shape.cast_ray_and_get_normal(self.pose, ray, limit, true)?;
+        (hit.time_of_impact < limit).then_some((self.handle, hit))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WalkMeshes<'a> {
+    floor: WalkMesh<'a>,
+    liquid: Option<WalkMesh<'a>>,
 }
 
 #[inline]
 fn walk_ray(
-    mesh: Option<WalkMesh<'_>>,
+    mesh: Option<WalkMeshes<'_>>,
     queries: &QueryPipeline<'_>,
     ray: &Ray,
     limit: f32,
 ) -> Option<(ColliderHandle, RayIntersection)> {
-    use rapier3d::parry::query::RayCast;
     if let Some(mesh) = mesh {
-        let hit = mesh.shape.cast_ray_and_get_normal(mesh.pose, ray, limit, true)?;
-        (hit.time_of_impact < limit).then_some((mesh.handle, hit))
-    } else {
-        queries.cast_ray_and_get_normal(ray, limit, true)
+        let floor = mesh.floor.cast(ray, limit);
+        let Some(liquid) = mesh.liquid else { return floor };
+        let Some(water) = liquid.cast(ray, limit) else { return floor };
+        match floor {
+            Some(hit) if hit.1.time_of_impact < water.1.time_of_impact => return Some(hit),
+            Some(hit) if hit.1.time_of_impact == water.1.time_of_impact => {}
+            _ => return Some(water),
+        }
     }
+    queries.cast_ray_and_get_normal(ray, limit, true)
 }
 
 /// Read-only view of the world used to resolve character moves. All members are shared
@@ -525,7 +542,7 @@ struct MoveCtx<'a> {
     probes: Option<&'a TerrainProbes>,
     terrain: Option<&'a BroadPhaseBvh>,
     ignored_liquid: Option<ColliderHandle>,
-    mesh: Option<WalkMesh<'a>>,
+    mesh: Option<WalkMeshes<'a>>,
     dispatcher: &'a dyn QueryDispatcher,
     bodies: &'a RigidBodySet,
     colliders: &'a ColliderSet,
@@ -593,23 +610,25 @@ impl MoveCtx<'_> {
     where
         F: Fn(ColliderHandle, &Collider) -> bool + 'b,
     {
-        // Fast casts ignore characters and may exclude dynamics. The one
-        // fixed mesh passes both predicates without any handle lookups.
+        let mut filter = QueryFilter::default().groups(GAMEPLAY_GROUPS);
+        if let Some(liquid) = self.ignored_liquid {
+            filter = filter.exclude_collider(liquid);
+        }
+        // Indexed terrain contains only fixed colliders, which both Fast
+        // predicates accept without any handle lookups.
         if let Some(terrain) = self.terrain {
             return terrain.as_query_pipeline(
                 self.dispatcher,
                 self.bodies,
                 self.colliders,
-                QueryFilter::default().groups(GAMEPLAY_GROUPS),
+                filter,
             );
         }
         self.broad_phase.as_query_pipeline(
             self.dispatcher,
             self.bodies,
             self.colliders,
-            QueryFilter::default().groups(GAMEPLAY_GROUPS)
-                .exclude_rigid_body(exclude)
-                .predicate(predicate),
+            filter.exclude_rigid_body(exclude).predicate(predicate),
         )
     }
 
@@ -941,7 +960,7 @@ impl MoveCtx<'_> {
                 let center = pos + vertical.shift;
                 let half = hh.min(0.46);
                 if let (Some(mesh), Some(probes)) = (self.mesh, self.probes) {
-                    terrain_capsule(mesh.shape, Some(&probes.walk), center, half, r)
+                    terrain_capsule(mesh, Some(&probes.walk), center, half, r)
                 } else {
                     let pose = Pose::from_translation(center);
                     let shape = Capsule::new_y(half, r);
@@ -1198,7 +1217,10 @@ impl MoveCtx<'_> {
                 pos.min(end) - extent,
                 pos.max(end) + extent,
             );
-            if mesh.shape.bvh().intersect_aabb(&bounds).next().is_none() {
+            let overlaps = |shape: &rapier3d::parry::shape::TriMesh| {
+                shape.bvh().intersect_aabb(&bounds).next().is_some()
+            };
+            if !overlaps(mesh.floor.shape) && !mesh.liquid.is_some_and(|water| overlaps(water.shape)) {
                 return fan;
             }
         }
@@ -1446,7 +1468,7 @@ fn lateral_axis(up: Vector) -> Vector {
 /// that starts inside a solid stays unconstrained instead of reporting the exit surface of
 /// the shape it is embedded in.
 fn cast_ray_skipping(
-    mesh: Option<WalkMesh<'_>>,
+    mesh: Option<WalkMeshes<'_>>,
     queries: &QueryPipeline<'_>,
     origin: Vector,
     dir: Vector,
@@ -1502,11 +1524,11 @@ pub struct RapierPhysicsWorld {
     crowd: CrowdStep,
     islands: IslandManager,
     broad_phase: BroadPhaseBvh,
-    // The usual level has one static mesh and many character capsules.
-    // Keep an index into the SAME ColliderSet for queries that exclude all
-    // characters. Full controllers, shots and player snapshots use the full BVH.
+    // Keep a static terrain index into the same ColliderSet. Full controllers,
+    // shots and player snapshots use the full BVH.
     guard_walk: bool,
-    terrain: Option<Box<BroadPhaseBvh>>,
+    terrain: Option<Box<TerrainIndex>>,
+    split_liquid_fast: bool,
     liquid: Option<ColliderHandle>,
     ignore_liquid: bool,
     local_ice_ready: bool,
@@ -2495,6 +2517,8 @@ impl RapierPhysicsWorld {
     }
 
     fn step_crowd(&mut self, single_move: bool, spawning: bool) {
+        #[cfg(feature = "parallel")]
+        let single_terrain = self.terrain.as_ref().is_some_and(|terrain| terrain.liquid.is_none());
         let single_move = single_move || spawning;
         // A wider change-detection margin lets a walking capsule stay in
         // its BVH leaf across more query steps. Only the index is padded:
@@ -2545,7 +2569,7 @@ impl RapierPhysicsWorld {
         let mut publish_bodies = |bodies: &mut RigidBodySet| {
             if single_move {
                 #[cfg(feature = "parallel")]
-                if spawning && crowd.targets.len() >= CROWD_STEP_MIN
+                if spawning && single_terrain && crowd.targets.len() >= CROWD_STEP_MIN
                     && rayon::current_num_threads() > 1
                     && CrowdStep::publish_spawn(masks, chars, bodies, inv_dt)
                 {
@@ -2574,7 +2598,7 @@ impl RapierPhysicsWorld {
         #[cfg(not(feature = "parallel"))]
         let split = false;
         // Interpolation typically outlasts collider publication. In this world
-        // the only bodies are one fixed level and position-controlled characters
+        // the only bodies are fixed level geometry and position-controlled characters
         // (index_terrain). With default collision types every possible pair is
         // rejected, even when Rapier treats a missing parent as fixed. There is
         // no soft CCD or motion margin on the capsules. Thus Rapier 0.36's BVH
@@ -2685,8 +2709,14 @@ impl RapierPhysicsWorld {
 
 const TERRAIN_PROBE_THRESHOLD: usize = 8192;
 
-// A world-only query against indexed terrain can see just one static
-// collider. Reuse its exact results across sweeps, workers and ticks, only
+struct TerrainIndex {
+    query_bvh: BroadPhaseBvh,
+    floor: ColliderHandle,
+    liquid: Option<ColliderHandle>,
+}
+
+// A world-only query against indexed terrain sees immutable static
+// geometry. Reuse its exact results across sweeps, workers and ticks, only
 // until invalidate_terrain. A busy slot is a miss, never a worker barrier.
 type ProbeSlots<T, const N: usize, const WAYS: usize = 1> =
     std::sync::OnceLock<Box<[std::sync::Mutex<[Option<([u32; N], T)>; WAYS]>]>>;
@@ -2707,7 +2737,7 @@ struct TerrainProbes {
 // Fast movement tests sensors as well. Callers that need only solid
 // geometry must reject sensors before consulting this unfiltered cache.
 fn terrain_capsule<const WAYS: usize>(
-    mesh: &rapier3d::parry::shape::TriMesh,
+    meshes: WalkMeshes<'_>,
     slots: Option<&ProbeSlots<bool, 5, WAYS>>,
     center: Vector,
     half_height: f32,
@@ -2716,15 +2746,17 @@ fn terrain_capsule<const WAYS: usize>(
     use rapier3d::parry::query::details::intersection_test_support_map_support_map;
     use rapier3d::parry::shape::Shape;
     // Same triangle-first GJK as Parry's composite dispatcher. The
-    // single identity terrain lets us traverse its BVH directly.
+    // identity meshes let us traverse their BVHs directly.
     let query = || {
         let shape = Capsule::new_y(half_height, radius);
         let pose = Pose::from_translation(center);
         let bounds = shape.compute_aabb(&pose);
-        let blocked = mesh.bvh().intersect_aabb(&bounds).any(|id| {
-            intersection_test_support_map_support_map(&pose, &mesh.triangle(id), &shape)
-        });
-        blocked
+        let intersects = |mesh: WalkMesh<'_>| {
+            mesh.shape.bvh().intersect_aabb(&bounds).any(|id| {
+                intersection_test_support_map_support_map(&pose, &mesh.shape.triangle(id), &shape)
+            })
+        };
+        intersects(meshes.floor) || meshes.liquid.is_some_and(intersects)
     };
     if let Some(slots) = slots {
         terrain_query(
@@ -2808,6 +2840,7 @@ impl RapierPhysicsWorld {
             broad_phase: BroadPhaseBvh::new(),
             guard_walk: false,
             terrain: None,
+            split_liquid_fast: false,
             liquid: None,
             ignore_liquid: false,
             local_ice_ready: false,
@@ -3062,29 +3095,64 @@ impl RapierPhysicsWorld {
         }
     }
 
-    // Only publish after Rapier has committed transforms. A second non-character
-    // collider would also require preserving ray tie order, so use the ordinary
-    // BVH in mixed worlds. CharacterScene's standalone colliders are not levels.
+    // Publish only registered static geometry, with no other gameplay bodies.
+    // CharacterScene's standalone colliders are not levels.
     fn index_terrain(&mut self) {
-        if self.terrain.is_some()
-            || self.bodies_by_id.len() != 1
-            || self.colliders.len() != self.collider_character.len() + 1
-        {
+        let count = self.bodies_by_id.len();
+        if self.terrain.is_some() || self.colliders.len() != self.collider_character.len() + count {
             return;
         }
-        let entry = self.bodies_by_id.values().next().unwrap();
-        if entry.kind != BodyKind::Static {
-            return;
+        let liquid = match count {
+            1 if self.liquid.is_none() => None,
+            2 if self.split_liquid_fast && self.liquid.is_some() => self.liquid,
+            _ => return,
+        };
+        let committed = self.query_pipeline(QueryFilter::default()).bvh;
+        let mut floor = None;
+        for entry in self.bodies_by_id.values() {
+            let handle = entry.collider;
+            let collider = &self.colliders[handle];
+            if entry.kind != BodyKind::Static
+                || committed.leaf_node(handle.into_raw_parts().0).is_none()
+                || self.bodies[entry.handle].position() != collider.position()
+                || (liquid.is_some()
+                    && (collider.position() != &Pose::IDENTITY
+                        || collider.shape().as_trimesh().is_none()
+                        || collider.is_sensor()
+                        // Level colliders also support cosmetic bodies. Test query
+                        // compatibility instead of requiring an exclusive group.
+                        || !QueryFilter::default().groups(GAMEPLAY_GROUPS)
+                            .test(&self.bodies, handle, collider)))
+            {
+                return;
+            }
+            if Some(handle) != liquid {
+                floor = Some(handle);
+            }
         }
-        let collider = &self.colliders[entry.collider];
-        let mut terrain = Box::new(BroadPhaseBvh::new());
-        terrain.set_aabb(
-            &self.integration_parameters,
-            entry.collider,
-            collider.compute_aabb(),
-        );
+        let Some(floor) = floor else { return };
+        let mut query_bvh = BroadPhaseBvh::new();
+        for handle in std::iter::once(floor).chain(liquid) {
+            query_bvh.set_aabb(
+                &self.integration_parameters,
+                handle,
+                self.colliders[handle].compute_aabb(),
+            );
+        }
         self.crowd.spawning = self.steps == 0 && self.characters.is_empty() && self.guard_walk;
-        self.terrain = Some(terrain);
+        self.terrain = Some(Box::new(TerrainIndex { query_bvh, floor, liquid }));
+    }
+
+    /// Enable indexed Fast queries for an authored terrain with a separate liquid mesh.
+    pub fn optimize_split_liquid(&mut self, enabled: bool) {
+        if self.split_liquid_fast == enabled {
+            return;
+        }
+        self.split_liquid_fast = enabled;
+        if self.liquid.is_some() {
+            self.invalidate_terrain();
+            self.index_terrain();
+        }
     }
 
     /// Builds a query pipeline over the current broad-phase state.
@@ -3132,21 +3200,34 @@ impl RapierPhysicsWorld {
         }
     }
 
-    // index_terrain guarantees one static obstacle. Only the identity pose
-    // lets the world-space ray bounds query the local mesh BVH directly.
+    // Identity poses let world-space bounds query the local mesh BVHs directly.
     fn movement_mesh(&self) -> Option<ColliderHandle> {
-        self.terrain.as_ref()?;
-        let handle = self.bodies_by_id.values().next()?.collider;
+        let handle = self.terrain.as_ref()?.floor;
         (self.colliders[handle].position() == &Pose::IDENTITY).then_some(handle)
     }
 
-    fn walk_mesh_handle(&self) -> Option<ColliderHandle> {
-        let handle = self.movement_mesh()?;
-        let co = &self.colliders[handle];
-        if !QueryFilter::default().groups(GAMEPLAY_GROUPS).test(&self.bodies, handle, co) {
+    fn terrain_bvh(&self) -> Option<&BroadPhaseBvh> {
+        self.terrain.as_ref().map(|terrain| &terrain.query_bvh)
+    }
+
+    fn walk_meshes<'a>(
+        terrain: Option<&TerrainIndex>,
+        bodies: &RigidBodySet,
+        colliders: &'a ColliderSet,
+        ignored_liquid: Option<ColliderHandle>,
+    ) -> Option<WalkMeshes<'a>> {
+        let terrain = terrain?;
+        let floor = &colliders[terrain.floor];
+        if floor.position() != &Pose::IDENTITY
+            || !QueryFilter::default().groups(GAMEPLAY_GROUPS).test(bodies, terrain.floor, floor)
+        {
             return None;
         }
-        Some(handle)
+        let liquid = terrain.liquid.filter(|&liquid| Some(liquid) != ignored_liquid);
+        Some(WalkMeshes {
+            floor: WalkMesh::get(colliders, Some(terrain.floor))?,
+            liquid: WalkMesh::get(colliders, liquid),
+        })
     }
 
     fn cache_movement(&self) -> bool {
@@ -3155,13 +3236,17 @@ impl RapierPhysicsWorld {
 
     /// Read-only context for resolving character moves (usable from rayon workers).
     fn move_ctx(&self) -> MoveCtx<'_> {
+        self.move_ctx_with_liquid_filter(self.ignored_liquid())
+    }
+
+    fn move_ctx_with_liquid_filter(&self, ignored_liquid: Option<ColliderHandle>) -> MoveCtx<'_> {
         MoveCtx {
             broad_phase: &self.broad_phase,
             guard_walk: self.guard_walk,
-            probes: self.cache_movement().then_some(&self.terrain_probes),
-            terrain: self.terrain.as_deref(),
-            ignored_liquid: self.ignored_liquid(),
-            mesh: WalkMesh::get(&self.colliders, self.walk_mesh_handle()),
+            probes: (ignored_liquid.is_none() && self.cache_movement()).then_some(&self.terrain_probes),
+            terrain: self.terrain_bvh(),
+            ignored_liquid,
+            mesh: Self::walk_meshes(self.terrain.as_deref(), &self.bodies, &self.colliders, ignored_liquid),
             dispatcher: self.narrow_phase.query_dispatcher(),
             bodies: &self.bodies,
             colliders: &self.colliders,
@@ -3175,8 +3260,26 @@ impl RapierPhysicsWorld {
     /// Marks the separate CFORM liquid sheet. It remains a normal collider
     /// except during explicitly scoped local movement queries.
     pub fn mark_liquid_sheet(&mut self, id: BodyId) -> Result<(), PhysicsError> {
-        self.liquid = Some(self.bodies_by_id.get(&id).ok_or(PhysicsError::InvalidBody(id))?.collider);
+        let handle = self.bodies_by_id.get(&id).ok_or(PhysicsError::InvalidBody(id))?.collider;
+        if self.liquid != Some(handle) {
+            self.liquid = Some(handle);
+            self.invalidate_terrain();
+        }
         Ok(())
+    }
+
+    pub fn has_liquid_sheet(&self) -> bool {
+        self.liquid.is_some()
+    }
+
+    /// Conservative world-space bounds for rejecting dry NPC supports before a ray.
+    pub fn liquid_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let bounds = self.colliders.get(self.liquid?)?.compute_aabb();
+        Some((from_vec(bounds.mins), from_vec(bounds.maxs)))
+    }
+
+    pub fn is_liquid_sheet(&self, id: BodyId) -> bool {
+        self.bodies_by_id.get(&id).is_some_and(|entry| Some(entry.collider) == self.liquid)
     }
 
     pub fn enable_local_ice(&mut self) {
@@ -3196,6 +3299,83 @@ impl RapierPhysicsWorld {
         let result = step(self);
         self.ignore_liquid = previous;
         result
+    }
+
+    /// Sweep a swimming capsule without walking gravity, steps or ground snap.
+    /// The caller can test the result against the local ice edge before committing
+    /// a pose. Rejected directions never move a body or invalidate a crowd batch.
+    pub fn swim_translation(
+        &self,
+        id: CharacterId,
+        velocity: Vec3,
+        dt: f32,
+    ) -> Result<Vec3, PhysicsError> {
+        if !dt.is_finite() || dt <= 0.0 || !velocity.is_finite() {
+            return Err(PhysicsError::InvalidArgument("invalid swimming motion"));
+        }
+        let ch = self.character(id).ok_or(PhysicsError::InvalidCharacter(id))?;
+        let ctx = self.move_ctx_with_liquid_filter(self.liquid);
+        let queries = ctx.pipeline(ch.body);
+        let controller = KinematicCharacterController {
+            snap_to_ground: None,
+            autostep: None,
+            ..ch.controller
+        };
+        let movement = controller.move_shape(
+            dt,
+            &queries,
+            &ch.shape,
+            &Pose::from_translation(ch.position),
+            to_vec(velocity) * dt,
+            |_| {},
+        );
+        Ok(from_vec(movement.translation))
+    }
+
+    /// Recompute vertical movement from the supplied pre-move height and corrected
+    /// horizontal position, letting this character pass through the liquid sheet.
+    pub fn replay_vertical_through_liquid(
+        &mut self,
+        id: CharacterId,
+        start: CharacterResumeState,
+        dt: f32,
+    ) -> Result<MoveResult, PhysicsError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(PhysicsError::InvalidArgument("dt must be finite and > 0"));
+        }
+        if !start.is_finite() {
+            return Err(PhysicsError::InvalidArgument("character state must be finite"));
+        }
+        if !self.crowd.pending || self.crowd.blocked || self.terrain.is_none() {
+            self.set_character_resume_state(id, &start)?;
+            return self.with_liquid_passthrough(|world| world.move_character(id, Vec3::ZERO, dt));
+        }
+
+        let entry = self.character(id).ok_or(PhysicsError::InvalidCharacter(id))?;
+        let computed = self.move_ctx_with_liquid_filter(self.liquid).compute_move(
+            &entry.setup(),
+            CharMoveState {
+                position: to_vec(start.position),
+                vertical_velocity: start.vertical_velocity,
+                grounded: start.grounded,
+                support_y: start.support_y,
+            },
+            Vector::ZERO,
+            dt,
+            true,
+        );
+        let entry = self.character_mut(id).unwrap();
+        entry.apply(&BatchMove::new(&computed, Some(entry.body)));
+        // Publish the correction just like a contact adjustment. The other
+        // deferred moves still use the query-only crowd step.
+        self.sync_character_pose(id);
+        Ok(MoveResult {
+            translation: from_vec(computed.translation),
+            velocity: from_vec(computed.translation) / dt,
+            grounded: computed.grounded,
+            sliding_down_slope: computed.sliding_down_slope,
+            collisions: computed.log.full.unwrap_or_default(),
+        })
     }
 
     fn cast_ray_with_filter(
@@ -3389,21 +3569,18 @@ impl RapierPhysicsWorld {
             return false;
         }
         let _zone = gwe_profiler::zone!("phys/capsule_blocked");
-        if let Some(h) = self.movement_mesh() {
-            let co = &self.colliders[h];
-            if let Some(mesh) = co.shape().as_trimesh() {
-                return !co.is_sensor() && terrain_capsule(
-                    mesh, self.cache_movement().then_some(&self.terrain_probes.capsules),
-                    to_vec(center), half_height, radius,
-                );
-            }
+        if let Some(meshes) = Self::walk_meshes(self.terrain.as_deref(), &self.bodies, &self.colliders, None) {
+            return !self.colliders[meshes.floor.handle].is_sensor() && terrain_capsule(
+                meshes, self.cache_movement().then_some(&self.terrain_probes.capsules),
+                to_vec(center), half_height, radius,
+            );
         }
         let shape = Capsule::new_y(half_height, radius);
         let pose = Pose::from_translation(to_vec(center));
         let world_only = |handle: ColliderHandle, collider: &Collider| {
             !collider.is_sensor() && !self.collider_character.contains_key(&handle)
         };
-        let obstacles = self.terrain.as_deref().unwrap_or(&self.broad_phase);
+        let obstacles = self.terrain_bvh().unwrap_or(&self.broad_phase);
         let queries = obstacles.as_query_pipeline(
             self.narrow_phase.query_dispatcher(),
             &self.bodies,
@@ -4209,8 +4386,11 @@ impl PhysicsWorld for RapierPhysicsWorld {
                     .exclude_collider(liquid).predicate(&skip_characters),
             );
         }
+        // The full BVH retains the existing hit order for coincident meshes
+        // and keeps triangle material lookup on the original shape.
+        let terrain = self.terrain.as_ref().filter(|terrain| terrain.liquid.is_none());
         let query = || self.cast_ray_with_filter(
-            self.terrain.as_deref().unwrap_or(&self.broad_phase),
+            terrain.map_or(&self.broad_phase, |terrain| &terrain.query_bvh),
             origin,
             direction,
             max_distance,
@@ -4218,7 +4398,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         );
         // Repeated support rays benefit from reuse. Leave arbitrary
         // directions (in particular fire confirmation) on the direct path.
-        if self.terrain.is_some()
+        if terrain.is_some()
             && self.characters.len() >= TERRAIN_PROBE_THRESHOLD
             && direction == -Vec3::Y
         {
@@ -4298,9 +4478,9 @@ impl RapierPhysicsWorld {
                 broad_phase: &self.broad_phase,
                 guard_walk: self.guard_walk,
                 probes: self.cache_movement().then_some(&self.terrain_probes),
-                terrain: self.terrain.as_deref(),
+                terrain: self.terrain.as_ref().map(|terrain| &terrain.query_bvh),
                 ignored_liquid: None,
-                mesh: WalkMesh::get(&self.colliders, self.walk_mesh_handle()),
+                mesh: Self::walk_meshes(self.terrain.as_deref(), &self.bodies, &self.colliders, None),
                 dispatcher: self.narrow_phase.query_dispatcher(),
                 bodies: &self.bodies,
                 colliders: &self.colliders,
@@ -4456,9 +4636,9 @@ impl RapierPhysicsWorld {
                 broad_phase: &self.broad_phase,
                 guard_walk: self.guard_walk,
                 probes: self.cache_movement().then_some(&self.terrain_probes),
-                terrain: self.terrain.as_deref(),
+                terrain: self.terrain.as_ref().map(|terrain| &terrain.query_bvh),
                 ignored_liquid: None,
-                mesh: WalkMesh::get(&self.colliders, self.walk_mesh_handle()),
+                mesh: Self::walk_meshes(self.terrain.as_deref(), &self.bodies, &self.colliders, None),
                 dispatcher: self.narrow_phase.query_dispatcher(),
                 bodies: &self.bodies,
                 colliders: &self.colliders,
@@ -4976,6 +5156,128 @@ mod stage4_contacts {
         world.step(1. / 60.);
         assert!(world.movement_mesh().is_none());
         check(&world);
+    }
+
+    fn split_liquid_fixture(world: &mut RapierPhysicsWorld) -> (BodyId, BodyId) {
+        let sheet = |y| ColliderShape::trimesh(
+            vec![
+                Vec3::new(-200., y, -200.),
+                Vec3::new(0., y, 200.),
+                Vec3::new(200., y, -200.),
+            ],
+            vec![[0, 1, 2]],
+        );
+        let bed = world.add_body(&BodyDesc::static_body(sheet(0.))).unwrap();
+        let liquid = world.add_body(&BodyDesc::static_body(sheet(2.))).unwrap();
+        world.mark_liquid_sheet(liquid).unwrap();
+        (bed, liquid)
+    }
+
+    #[test]
+    fn split_liquid_preserves_support_passthrough_and_material_hits() {
+        let mut world = RapierPhysicsWorld::new();
+        world.guard_npc_walks(true);
+        let (bed, liquid) = split_liquid_fixture(&mut world);
+        assert!(world.has_liquid_sheet());
+        assert!(world.is_liquid_sheet(liquid));
+        let (lo, hi) = world.liquid_bounds().unwrap();
+        assert_eq!((lo.y, hi.y), (2., 2.));
+        assert!(!world.is_liquid_sheet(bed));
+        world.set_triangle_materials(liquid, [0].into_iter(), [(0, "glass")].into_iter());
+        let dt = 1. / 60.;
+        world.step(dt);
+        assert!(world.terrain.is_none());
+        world.optimize_split_liquid(true);
+        assert!(world.move_ctx().mesh.unwrap().liquid.is_some());
+
+        let ray_origin = Vec3::new(0., 4., 0.);
+        let hit = world.cast_ray_world(ray_origin, -Vec3::Y, 8.);
+        assert_eq!(hit.body, Some(liquid));
+        assert_eq!(hit.surface, Some(gwe_physics::ImpactSurface::Glass));
+        assert_eq!(world.cast_ray(ray_origin, -Vec3::Y, 8.).body, Some(liquid));
+        assert!(world.capsule_blocked(Vec3::new(0., 2.2, 0.), 0.3, 0.15));
+        assert!(!world.capsule_blocked(Vec3::new(0., 1., 0.), 0.3, 0.15));
+
+        let desc = CharacterControllerDesc::human(ray_origin).with_mode(ControllerMode::Fast);
+        let npc = world.create_character(&desc).unwrap();
+        let start = world.character_resume_state(npc).unwrap();
+        let walk = |world: &mut RapierPhysicsWorld| {
+            for _ in 0..60 {
+                world.move_character(npc, Vec3::X, dt).unwrap();
+            }
+            world.character_resume_state(npc).unwrap()
+        };
+        let indexed = walk(&mut world);
+        assert!(indexed.grounded);
+        assert!(indexed.position.y > 2.5);
+        world.optimize_split_liquid(false);
+        world.set_character_resume_state(npc, &start).unwrap();
+        let reference = walk(&mut world);
+        assert_eq!(indexed.position, reference.position);
+        assert_eq!(indexed.support_y, reference.support_y);
+
+        world.optimize_split_liquid(true);
+        for mode in [ControllerMode::Fast, ControllerMode::Full] {
+            let swimmer = world.create_character(&desc.clone().with_mode(mode)).unwrap();
+            world.with_liquid_passthrough(|world| {
+                assert_eq!(world.cast_ray_world(ray_origin, -Vec3::Y, 8.).body, Some(bed));
+                for _ in 0..90 {
+                    world.move_character(swimmer, Vec3::ZERO, dt).unwrap();
+                }
+            });
+            assert!(world.character_grounded(swimmer).unwrap());
+            assert!(world.character_position(swimmer).unwrap().y < 1.1);
+            world.remove_character(swimmer).unwrap();
+        }
+        assert_eq!(world.cast_ray_world(ray_origin, -Vec3::Y, 8.).body, Some(liquid));
+
+        let prop = world.add_body(&BodyDesc::dynamic(ColliderShape::sphere(0.25))
+            .at(Vec3::new(20., 3., 0.))).unwrap();
+        world.step(dt);
+        assert!(world.terrain.is_none());
+        world.remove_body(prop).unwrap();
+        world.step(dt);
+        assert!(world.terrain.is_some());
+        world.remove_body(liquid).unwrap();
+        world.step(dt);
+        assert!(!world.has_liquid_sheet());
+        assert_eq!(world.liquid_bounds(), None);
+        assert!(world.move_ctx().mesh.unwrap().liquid.is_none());
+    }
+
+    #[test]
+    fn split_liquid_replay_keeps_crowd_query_step_and_other_supports() {
+        let dt = 1. / 60.;
+        let mut world = RapierPhysicsWorld::new();
+        world.guard_npc_walks(true);
+        world.optimize_split_liquid(true);
+        split_liquid_fixture(&mut world);
+        world.step(dt);
+        let mut desc = CharacterControllerDesc::human(Vec3::ZERO).with_mode(ControllerMode::Fast);
+        let mut requests = Vec::new();
+        for index in 0..CROWD_STEP_MIN {
+            desc.position = Vec3::new((index % 96) as f32 - 48., 2.92, (index / 96) as f32 - 80.);
+            let id = world.create_character(&desc).unwrap();
+            requests.push(CharacterMoveRequest::new(id, Vec3::ZERO));
+        }
+        let first = requests[0].character;
+        let other = requests[1].character;
+        let start = world.character_resume_state(first).unwrap();
+        world.resolve_batch(&requests, dt, Vec::new()).unwrap();
+        assert!(world.crowd.pending);
+        assert!(world.character_grounded(first).unwrap());
+        assert!(world.character_grounded(other).unwrap());
+
+        let result = world.replay_vertical_through_liquid(first, start, dt).unwrap();
+        assert!(result.translation.y < 0.);
+        assert!(!result.grounded);
+        assert!(world.crowd.pending && !world.crowd.blocked);
+        world.step(dt);
+        assert!(world.crowd.was_query_only);
+        assert!(world.character_position(first).unwrap().y < start.position.y);
+        assert!(world.character_grounded(other).unwrap());
+        let first = world.character(first).unwrap();
+        assert_eq!(world.colliders[first.collider].translation(), first.position);
     }
 
     #[test]

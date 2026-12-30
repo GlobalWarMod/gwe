@@ -1,0 +1,235 @@
+use super::{
+    accelerate_toward, forward_xz, from_p, horizontal_part, right_xz, to_p, MoveOutcome,
+    MovementEffort, PhysicsWorld, PlayerConfig, PlayerController, PlayerInput, PlayerPhysics,
+    RapierPlayerPhysics, Vec3, WaterField, PLAYER_CONTROLLER_OFFSET,
+};
+
+const ENTRY_SUBMERGENCE: f32 = 0.45;
+const EXIT_HYSTERESIS: f32 = 0.08;
+const FLOOR_CLEARANCE: f32 = 0.07;
+const EYE_ABOVE_WATER: f32 = 0.12;
+
+fn nominal_rest_depth(eye_height: f32) -> f32 {
+    (eye_height - EYE_ABOVE_WATER).max(ENTRY_SUBMERGENCE)
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct SwimState {
+    pub active: bool,
+    pub eye_drop: [f32; 2],
+}
+
+impl SwimState {
+    pub fn update_eye(&mut self, drop: f32, dt: f32) {
+        let current = self.eye_drop[1];
+        self.eye_drop = [
+            current,
+            current + (drop - current).clamp(-3.0 * dt, 3.0 * dt),
+        ];
+    }
+}
+
+struct WaterColumn {
+    surface: f32,
+    bottom: Option<f32>,
+}
+
+impl WaterColumn {
+    fn at(
+        physics: &mut RapierPlayerPhysics<'_>,
+        water: &WaterField,
+        feet: Vec3,
+        eye_height: f32,
+        min_depth: f32,
+        was_swimming: bool,
+        under_ice: bool,
+    ) -> Option<Self> {
+        let surface = water.surface_y(feet.x, feet.z)?;
+        let submergence = surface - feet.y;
+        if submergence < ENTRY_SUBMERGENCE - if was_swimming { EXIT_HYSTERESIS } else { 0.0 } {
+            return None;
+        }
+        let origin = Vec3::new(feet.x, surface + PLAYER_CONTROLLER_OFFSET, feet.z);
+        // Look past the feet and the intended floating pose. A ray that stops
+        // at the feet cannot see the bed while the capsule still has clearance.
+        let reach = submergence
+            .max(min_depth)
+            .max(nominal_rest_depth(eye_height))
+            + FLOOR_CLEARANCE
+            + PLAYER_CONTROLLER_OFFSET;
+        let bottom = physics.surface_below(origin, reach);
+        if let Some(bottom) = bottom {
+            let depth = surface - bottom;
+            let required = min_depth - if was_swimming { EXIT_HYSTERESIS } else { 0.0 };
+            // A deck or floor above the feet belongs to a different layer.
+            if bottom > feet.y + PLAYER_CONTROLLER_OFFSET
+                || (depth < required && !(was_swimming && under_ice))
+            {
+                return None;
+            }
+        }
+        Some(Self { surface, bottom })
+    }
+
+    fn rest_depth(&self, eye_height: f32) -> f32 {
+        let depth = nominal_rest_depth(eye_height);
+        self.bottom
+            .map_or(depth, |bed| depth.min(self.surface - bed - FLOOR_CLEARANCE))
+    }
+}
+
+pub(super) fn step(
+    controller: &mut PlayerController,
+    physics: &mut RapierPlayerPhysics<'_>,
+    water: &WaterField,
+    closed: impl Fn(f32, f32) -> bool,
+    input: &PlayerInput,
+    dt: f32,
+    [min_depth, speed, vertical_speed]: [f32; 3],
+) -> Result<Option<MoveOutcome>, String> {
+    let feet = controller.player.position;
+    let Some(column) = WaterColumn::at(
+        physics,
+        water,
+        feet,
+        controller.cfg.eye_height,
+        min_depth,
+        controller.swim.active,
+        closed(feet.x, feet.z),
+    ) else {
+        return Ok(None);
+    };
+    if !dt.is_finite() || dt <= 0.0 {
+        return Err("invalid swim step duration".into());
+    }
+
+    let cfg = controller.cfg;
+    let yaw = controller.player.yaw;
+    let forward = input.forward.clamp(-1.0, 1.0);
+    let strafe = input.strafe.clamp(-1.0, 1.0);
+    let wish = (forward_xz(yaw) * forward + right_xz(yaw) * strafe).clamp_length_max(1.0) * speed;
+    let current = controller
+        .player
+        .horizontal_velocity
+        .clamp_length_max(speed);
+    let horizontal = accelerate_toward(current, wish, cfg.ground_accel, dt);
+
+    let rest_depth = column.rest_depth(cfg.eye_height);
+    let neutral_y = column.surface - rest_depth;
+    let pitch = controller.player.pitch.sin() * forward;
+    let steer = if input.jump_held || input.jump {
+        1.0
+    } else {
+        pitch
+    };
+    let target_y = if steer.abs() <= 0.05 {
+        neutral_y
+    } else if steer > 0.0 {
+        // The ascent action returns the eyes to the air without a takeoff.
+        (neutral_y + EYE_ABOVE_WATER).min(column.surface - ENTRY_SUBMERGENCE)
+    } else {
+        column
+            .bottom
+            .map_or(f32::NEG_INFINITY, |bed| bed + FLOOR_CLEARANCE)
+    };
+    let limit = vertical_speed
+        * if steer.abs() <= 0.05 {
+            1.0
+        } else {
+            steer.abs()
+        };
+    let vertical = ((target_y - feet.y) / dt).clamp(-limit, limit);
+    let vertical = Vec3::Y * vertical;
+
+    // Let Rapier sweep the normal capsule against bridges, terrain and props.
+    // The local water/ice surface is separate from Rapier's solid geometry.
+    let mut state = physics
+        .world
+        .character_resume_state(physics.character)
+        .ok_or("missing swimming capsule")?;
+    let offset = Vec3::Y * cfg.capsule_center_offset();
+    let center = from_p(state.position);
+    let mut translation = Vec3::ZERO;
+    for desired in [horizontal + vertical, vertical, horizontal] {
+        let delta = physics.world.swim_translation(physics.character, to_p(desired), dt)
+            .map_err(|e| format!("swim sweep: {e}"))?;
+        let next = center + from_p(delta) - offset;
+        if ice_path_clear(feet, next, &cfg, water, &closed) {
+            translation = from_p(delta);
+            break;
+        }
+    }
+    let position = center + translation - offset;
+    let velocity = translation / dt;
+    state.position = to_p(center + translation);
+    state.grounded = false;
+    state.support_y = None;
+    state.vertical_velocity = velocity.y;
+    physics
+        .world
+        .set_character_resume_state(physics.character, &state)
+        .map_err(|e| format!("finish swim move: {e}"))?;
+    let outcome = MoveOutcome { position: center + translation, velocity, grounded: false };
+    controller.prev_position = feet;
+    controller.player.position = position;
+    controller.player.velocity = velocity;
+    controller.player.horizontal_velocity = horizontal_part(velocity);
+    controller.player.grounded = false;
+    controller.gait_cycles[0] = controller.gait_cycles[1];
+    controller.last_effort = MovementEffort::default();
+    controller.jump_buffer = 0.0;
+    controller.edge_grace = 0.0;
+    controller.reset_jump_hold();
+    if let Some(state) = controller.charged.as_mut() {
+        *state = Default::default();
+    }
+    controller.swim.active = true;
+    controller
+        .swim
+        .update_eye((cfg.eye_height - rest_depth - EYE_ABOVE_WATER).max(0.0), dt);
+    Ok(Some(outcome))
+}
+
+fn ice_path_clear(
+    from: Vec3,
+    to: Vec3,
+    cfg: &PlayerConfig,
+    water: &WaterField,
+    closed: &impl Fn(f32, f32) -> bool,
+) -> bool {
+    let height = 2.0 * cfg.capsule_center_offset();
+    let radius = cfg.capsule_radius;
+    let diag = radius * std::f32::consts::FRAC_1_SQRT_2;
+    let offsets = [
+        (0.0, 0.0),
+        (radius, 0.0),
+        (-radius, 0.0),
+        (0.0, radius),
+        (0.0, -radius),
+        (diag, diag),
+        (-diag, diag),
+        (diag, -diag),
+        (-diag, -diag),
+    ];
+    [from.lerp(to, 0.5), to].into_iter().all(|at| {
+        offsets.iter().all(|&(dx, dz)| {
+            let sample = |p: Vec3| {
+                let (x, z) = (p.x + dx, p.z + dz);
+                water.surface_y(x, z).filter(|_| closed(x, z))
+            };
+            let Some(y) = sample(at) else { return true };
+            let intersects = |feet_y: f32, plane: f32| {
+                feet_y < plane + PLAYER_CONTROLLER_OFFSET
+                    && feet_y + height > plane - PLAYER_CONTROLLER_OFFSET
+            };
+            // A moving capsule must stay entirely below or above solid ice.
+            // If ice formed around the capsule, allow it to move out or down.
+            if intersects(at.y, y) {
+                return sample(from).is_some_and(|plane| intersects(from.y, plane))
+                    && at.y <= from.y;
+            }
+            // Crossing to the opposite side of the plane is also blocked.
+            (from.y > y && at.y > y) || (from.y < y && at.y < y)
+        })
+    })
+}

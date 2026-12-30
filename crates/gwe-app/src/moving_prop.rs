@@ -7,6 +7,7 @@ use gwe_render::WORLD_VERTEX_FLOATS as STRIDE;
 use std::{collections::BTreeMap, ops::Range};
 
 mod grenades;
+mod water;
 mod network;
 mod persistence;
 pub(crate) mod ragdolls;
@@ -20,6 +21,7 @@ const MAX_INTERACTIVE_PROPS: usize = 256;
 pub(crate) struct Prop {
     pub(crate) vertices: Range<usize>,
     batches: Range<usize>,
+    visuals: Vec<u32>,
     rest: Vec<f32>,
     frame: Vec<f32>,
     pivot: Vec3,
@@ -70,6 +72,14 @@ struct Grab {
 }
 
 impl Props {
+    /// Only freely moving bodies can leave their baked swept bounds.
+    pub(crate) fn mobile_visuals(&self) -> impl Iterator<Item = (u32, Option<(Vec3, f32)>)> + '_ {
+        self.bodies.iter().filter(|p| !p.door).flat_map(|p| {
+            let pose = p.previous.map(|t| (Vec3::from_array(t.position.to_array()), p.half.length()));
+            p.visuals.iter().map(move |&id| (id, pose))
+        })
+    }
+
     pub fn vertex_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         self.bodies.iter().map(|p| p.vertices.clone())
     }
@@ -389,8 +399,21 @@ impl Props {
         steps: usize,
         aim: Option<WeaponAim>,
     ) -> Result<(), String> {
+        self.advance_local_water(world, steps, aim, None)
+    }
+
+    fn advance_local_water(
+        &mut self,
+        world: &mut RapierPhysicsWorld,
+        steps: usize,
+        aim: Option<WeaponAim>,
+        tracks: Option<&gwe_render::snow_tracks::SnowTracks>,
+    ) -> Result<(), String> {
         for _ in 0..steps {
             self.before_tick(world, aim, None)?;
+            if let Some(tracks) = tracks {
+                self.load_ice(world, tracks, 1. / 60.);
+            }
             world.step(1. / 60.);
         }
         Ok(())
@@ -407,11 +430,12 @@ impl Props {
             &mut rt.sim.physics
         } else {
             let aim = player.as_deref().map(crate::weapon_app::aim_from_player);
+            let tracks = player.as_deref().and_then(|pl| pl.climate_tracks()).cloned();
             let world = player
                 .and_then(|pl| pl.physics_world_mut(None))
                 .ok_or("missing physics world")?;
             // Standalone player movement does not advance rigid bodies.
-            self.advance_local(world, steps, aim)?;
+            self.advance_local_water(world, steps, aim, tracks.as_ref())?;
             world
         };
         if let Some(grenades) = &mut self.grenades {
@@ -457,6 +481,7 @@ impl Prop {
         let obj = level.spawn.as_ref()?.objects.get(index)?;
         let pivot = Vec3::from_array(obj.position);
         let door = obj.name.contains("door") || obj.section.contains("door");
+        let mut visuals = Vec::new();
         let mut vertices = usize::MAX..0;
         let mut batches = usize::MAX..0;
         // statics.rs emits contiguous, private vertices per spawn, even
@@ -465,6 +490,7 @@ impl Prop {
             if id != obj.spawn_id {
                 continue;
             }
+            visuals.push(visual);
             let draw = level.visuals.iter().find(|d| d.visual == visual)?;
             batches.start = batches.start.min(draw.batch as usize);
             batches.end = batches.end.max(draw.batch as usize + 1);
@@ -505,6 +531,7 @@ impl Prop {
         }
         Some(Self {
             interactive: false,
+            visuals,
             spawn: obj.spawn_id as u64,
             opened: false,
             passage: None,
@@ -687,6 +714,7 @@ mod tests {
     fn sample_door() -> Prop {
         let rest = vec![2., 0., 0., 0.3, 0.7, 1., 0., 0., 0., 0.];
         Prop {
+            visuals: vec![0],
             vertices: 3..4,
             batches: 1..2,
             frame: rest.clone(),

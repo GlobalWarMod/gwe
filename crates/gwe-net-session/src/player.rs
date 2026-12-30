@@ -41,6 +41,8 @@ use crate::player_clock::FixedClock;
 use crate::water_field::WaterField;
 use crate::player_step::{self, StepQuery};
 
+mod swim;
+
 /// Baseline walking speed of the actor (m/s). `actor.ltx` stores only the
 /// relative multipliers (`run_coef`, `sprint_koef`, ...) and the acceleration
 /// (`walk_accel`), not absolute speeds. GWE's walking speed is 4.4 m/s (the
@@ -1010,6 +1012,7 @@ pub struct PlayerController {
     /// and the one-shot jump decision of plan 96b §3; `None` before the first).
     last_jump_ticks: Option<u8>,
     charged: Option<ChargedJump>,
+    swim: swim::SwimState,
 }
 
 /// Physical effort confirmed by the last controller step.
@@ -1195,6 +1198,7 @@ impl PlayerController {
             jump_tick: crate::jump_input::JumpTick::default(),
             last_jump_ticks: None,
             charged: None,
+            swim: swim::SwimState::default(),
         }
     }
 
@@ -1218,7 +1222,7 @@ impl PlayerController {
 
     /// Eye position of the first-person camera (physics state).
     pub fn eye(&self) -> Vec3 {
-        self.player.position + Vec3::new(0.0, self.cfg.eye_height, 0.0)
+        self.player.position + Vec3::Y * (self.cfg.eye_height - self.swim.eye_drop[1])
     }
 
     /// Eye position of the render camera: the step start and end feet
@@ -1227,8 +1231,9 @@ impl PlayerController {
     /// renders smoothly at any frame rate instead of juddering at 400+ FPS.
     pub fn interpolated_eye(&self, alpha: f32) -> Vec3 {
         let a = alpha.clamp(0.0, 1.0);
+        let [before, after] = self.swim.eye_drop;
         self.prev_position.lerp(self.player.position, a)
-            + Vec3::new(0.0, self.cfg.eye_height, 0.0)
+            + Vec3::Y * (self.cfg.eye_height - (before + (after - before) * a))
     }
     /// Interpolated locomotion progress. Each full cycle has two foot contacts.
     pub fn gait_cycles_at(&self, alpha: f32) -> f64 {
@@ -1891,6 +1896,7 @@ impl PlayerController {
         self.jump_buffer = 0.0;
         self.edge_grace = 0.0;
         self.reset_jump_hold();
+        self.swim = swim::SwimState::default();
         if let Some(state) = self.charged.as_mut() {
             *state = ChargedJump::default();
         }
@@ -2642,6 +2648,15 @@ impl PlayerSystem {
         self.snow = Some(snow);
     }
 
+    /// Shared local climate state for the other actors in this fixed tick.
+    pub fn climate_tracks(&self) -> Option<&gwe_render::snow_tracks::SnowTracks> {
+        self.snow.as_ref()
+    }
+
+    pub fn swimming(&self) -> bool {
+        self.controller.swim.active
+    }
+
     pub fn step_snow(&self) -> [gwe_render::snow_tracks::SnowFooting; 2] {
         self.step_snow
     }
@@ -3343,17 +3358,41 @@ impl PlayerSystem {
         let scale = self.environment_scale();
         let world = shared.or(self.own_world.as_mut())
             .ok_or_else(|| "player has no physics world".to_string())?;
-        let liquid_passthrough = self.snow.as_ref()
-            .filter(|snow| local_ice && world.local_ice_ready() && snow.ice_enabled());
-        let outcome = if let Some(snow) = liquid_passthrough {
+        let local_climate = self.snow.as_ref()
+            .filter(|_| local_ice && world.local_ice_ready());
+        let swim_settings = local_climate.and_then(|snow| snow.swim_settings());
+        let liquid_passthrough = local_climate
+            .filter(|snow| swim_settings.is_some() || snow.ice_enabled());
+        let mut walking_input = *input;
+        if self.controller.swim.active {
+            walking_input.jump = false;
+            walking_input.jump_held = false;
+            walking_input.jump_release = false;
+        }
+        let (outcome, swam) = if let Some(snow) = liquid_passthrough {
             let ice = snow.ice_active().then_some(snow as &dyn IceSurface);
             world.with_liquid_passthrough(|world| {
-                self.controller.apply_ice(input, dt, scale, world, character, ice)
+                if let Some(settings) = swim_settings {
+                    let mut back = RapierPlayerPhysics { world: &mut *world, character };
+                    if let Some(outcome) = swim::step(
+                        &mut self.controller, &mut back, &self.water,
+                        |x, z| snow.ice_closed(x, z), input, dt, settings,
+                    )? {
+                        return Ok::<_, String>((outcome, true));
+                    }
+                }
+                self.controller.apply_ice(&walking_input, dt, scale, world, character, ice)
+                    .map(|outcome| (outcome, false))
             })?
         } else {
             let mut back = RapierPlayerPhysics { world, character };
-            self.controller.apply_scaled(input, dt, &mut back, scale)?
+            (self.controller.apply_scaled(&walking_input, dt, &mut back, scale)?, false)
         };
+        if swam {
+            return Ok(outcome);
+        }
+        self.controller.swim.active = false;
+        self.controller.swim.update_eye(0.0, dt);
         let [before, after] = self.controller.gait_cycles;
         let contact = (after * 2.0) as u64;
         if contact > (before * 2.0) as u64 {
@@ -6697,6 +6736,164 @@ jump_speed = 1\n";
         batch.index_start = 0;
         batch.index_count = 6;
         WaterField::from_level(&WorldMesh { vertices, indices }, &[batch])
+    }
+
+    fn swim_tick(
+        ctrl: &mut PlayerController,
+        world: &mut RapierPhysicsWorld,
+        character: CharacterId,
+        water: &WaterField,
+        closed: impl Fn(f32, f32) -> bool,
+        input: &PlayerInput,
+        depth: f32,
+    ) -> Option<MoveOutcome> {
+        let out = swim::step(
+            ctrl, &mut RapierPlayerPhysics { world, character }, water, closed, input,
+            FIXED_DT, [depth, 2.1, 1.4],
+        ).unwrap();
+        world.step(FIXED_DT);
+        out
+    }
+
+    fn swim_test_water(surface: f32) -> WaterField {
+        synthetic_water([
+            [-8.0, surface, -8.0], [8.0, surface, -8.0],
+            [8.0, surface, 2.0], [-8.0, surface, 2.0],
+        ])
+    }
+
+    #[test]
+    fn swimming_respects_requested_depth_and_leaves_through_open_water() {
+        let mut world = test_world();
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, character) = test_player(
+            &mut world, Vec3::Y * (cfg.capsule_center_offset() + 0.06),
+        );
+        ctrl.player.yaw = 0.0;
+        let water = swim_test_water(1.02);
+        let closed = |_: f32, z: f32| z < -1.0;
+        assert!(swim_tick(
+            &mut ctrl, &mut world, character, &water, closed, &PlayerInput::default(), 1.2,
+        ).is_none());
+        for _ in 0..30 {
+            assert!(swim_tick(
+                &mut ctrl, &mut world, character, &water, closed, &PlayerInput::default(), 0.8,
+            ).is_some());
+        }
+        // Walking snap must not pull the swimmer back down every few ticks.
+        for _ in 0..15 {
+            assert!(swim_tick(
+                &mut ctrl, &mut world, character, &water, closed, &PlayerInput::default(), 0.8,
+            ).is_some());
+            assert!(approx(ctrl.player.position.y, 0.07, 0.005), "{:?}", ctrl.player.position);
+        }
+        assert!(approx(ctrl.eye().y, 1.14, 0.01));
+        let into_ice = PlayerInput { forward: 1.0, ..Default::default() };
+        ctrl.player.pitch = -0.6;
+        for _ in 0..90 {
+            assert!(swim_tick(&mut ctrl, &mut world, character, &water, closed, &into_ice, 0.8).is_some());
+        }
+        assert!(ctrl.player.position.z < -0.35);
+        assert!(ctrl.player.position.z >= -1.0 + cfg.capsule_radius - 0.025);
+        assert!(ctrl.player.position.y >= 0.04);
+
+        let to_shore = PlayerInput { forward: -1.0, ..Default::default() };
+        ctrl.player.pitch = 0.0;
+        let left_water = (0..160).any(|_| {
+            swim_tick(&mut ctrl, &mut world, character, &water, closed, &to_shore, 0.8).is_none()
+        });
+        assert!(left_water && ctrl.player.position.z > 1.8);
+        for _ in 0..12 {
+            tick(&mut ctrl, &mut world, character, &to_shore);
+        }
+        assert!(ctrl.player.grounded);
+    }
+
+    #[test]
+    fn swimming_floats_dives_and_ascends_without_steps_or_jump() {
+        let mut world = test_world();
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, character) = test_player(
+            &mut world, Vec3::Y * (cfg.capsule_center_offset() + 0.15),
+        );
+        let water = swim_test_water(2.4);
+        ctrl.player.yaw = 0.0;
+        ctrl.gait_cycles = [2.4, 2.5];
+        ctrl.jump_buffer = 0.1;
+        ctrl.edge_grace = 0.1;
+        for _ in 0..60 {
+            assert!(swim_tick(
+                &mut ctrl, &mut world, character, &water, |_, _| false, &PlayerInput::default(), 1.2,
+            ).is_some());
+        }
+        let afloat = ctrl.player.position.y;
+        assert!(approx(afloat + cfg.eye_height, 2.52, 0.04));
+        ctrl.player.pitch = -0.65;
+        let dive = PlayerInput { forward: 1.0, ..Default::default() };
+        for _ in 0..30 {
+            let out = swim_tick(&mut ctrl, &mut world, character, &water, |_, _| false, &dive, 1.2)
+                .unwrap();
+            assert!(!out.grounded);
+        }
+        assert!(ctrl.player.position.y < afloat - 0.3);
+        assert!(ctrl.player.position.z < -0.8);
+        let ascend = PlayerInput { jump_held: true, forward: 1.0, ..Default::default() };
+        for _ in 0..35 {
+            let out = swim_tick(&mut ctrl, &mut world, character, &water, |_, _| false, &ascend, 1.2)
+                .unwrap();
+            assert!(!out.grounded && out.velocity.y <= 1.41);
+            assert_eq!(ctrl.last_effort(), MovementEffort::default());
+        }
+        assert!(ctrl.player.position.y > afloat);
+        assert_eq!(ctrl.gait_cycles, [2.5, 2.5]);
+        assert_eq!(ctrl.jump_buffer(), 0.0);
+        assert_eq!(ctrl.edge_grace, 0.0);
+    }
+
+    #[test]
+    fn swimming_cannot_ascend_through_a_bridge() {
+        let mut world = test_world();
+        add_static_box(&mut world, Vec3::Y * 2.2, Vec3::new(1.5, 0.1, 1.5));
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, character) = test_player(
+            &mut world, Vec3::Y * (cfg.capsule_center_offset() + 0.12),
+        );
+        let water = swim_test_water(2.0);
+        let ascend = PlayerInput { jump_held: true, ..Default::default() };
+        for _ in 0..60 {
+            let out = swim_tick(
+                &mut ctrl, &mut world, character, &water, |_, _| false, &ascend, 1.2,
+            ).unwrap();
+            let top = out.position.y + cfg.capsule_center_offset();
+            assert!(top <= 2.1 + 0.005);
+        }
+        assert!(ctrl.player.position.y > 0.20);
+    }
+
+    #[test]
+    fn swimming_beneath_deep_ice_cannot_surface_through_it() {
+        let mut world = test_world();
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, character) = test_player(
+            &mut world, Vec3::Y * (cfg.capsule_center_offset() + 0.7),
+        );
+        let surface = 3.2;
+        let water = swim_test_water(surface);
+        let closed = |_: f32, z: f32| z < -1.0;
+        ctrl.player.yaw = 0.0;
+        ctrl.player.pitch = -0.5;
+        let dive = PlayerInput { forward: 1.0, ..Default::default() };
+        for _ in 0..65 {
+            assert!(swim_tick(&mut ctrl, &mut world, character, &water, closed, &dive, 1.2).is_some());
+        }
+        assert!(ctrl.player.position.z < -1.8);
+        let ascend = PlayerInput { jump_held: true, ..Default::default() };
+        for _ in 0..90 {
+            let out = swim_tick(&mut ctrl, &mut world, character, &water, closed, &ascend, 1.2)
+                .unwrap();
+            assert!(out.position.y + cfg.capsule_center_offset() <= surface);
+        }
+        assert!(ctrl.player.position.y > 1.2);
     }
 
     #[test]

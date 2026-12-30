@@ -246,7 +246,18 @@ impl SimRuntime {
         player: Option<&crate::player::PlayerSystem>,
     ) -> f64 {
         let t = Instant::now();
-        self.sim.tick();
+        let lake = player
+            .and_then(|pl| pl.climate_tracks())
+            .filter(|t| self.sim.physics.local_ice_ready() && t.ice_active())
+            .map(|t| (t, t.water_motion()))
+            .filter(|(_, motion)| motion.npc_kg > 0. && motion.npc_budget > 0);
+        if let Some((tracks, motion)) = lake {
+            self.sim.tick_with_npc_ice(motion.npc_budget, &mut |feet, speed, dt| {
+                tracks.ice_contact_mass(feet.to_array(), speed, dt, motion.npc_kg).is_some()
+            });
+        } else {
+            self.sim.tick();
+        }
         if let Some(frame) = sounds.as_deref_mut() {
             let listener = player.map(|player| (
                 glam::Vec3::from_array(crate::audio_app::listener_position(player)),

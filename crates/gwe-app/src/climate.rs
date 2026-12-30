@@ -113,6 +113,66 @@ pub(crate) fn register(registry: &mut CVars) {
             "Enable local player support and breakage on seasonal ice",
         ),
         (
+            "g_swim",
+            "0",
+            Bool,
+            "Swim on deep water in offline play",
+        ),
+        (
+            "g_swim_depth",
+            "1.2",
+            Float { min: 0.6, max: 2. },
+            "Depth threshold for swimming, metres",
+        ),
+        (
+            "g_swim_speed",
+            "2.1",
+            Float { min: 0.5, max: 5. },
+            "Swimming speed in metres per second",
+        ),
+        (
+            "g_swim_vertical",
+            "1.4",
+            Float { min: 0.3, max: 4. },
+            "Vertical swimming speed in metres per second",
+        ),
+        (
+            "g_ice_npc",
+            "1",
+            Bool,
+            "NPCs can break local ice",
+        ),
+        (
+            "g_ice_npc_kg",
+            "80",
+            Float { min: 10., max: 300. },
+            "Effective ice load for one NPC in kg",
+        ),
+        (
+            "g_ice_npc_budget",
+            "64",
+            Int { min: 1, max: 512 },
+            "NPC ice contact budget per physics step",
+        ),
+        (
+            "g_ice_props",
+            "1",
+            Bool,
+            "Dynamic props can break local ice",
+        ),
+        (
+            "g_ice_prop_scale",
+            "1",
+            Float { min: 0.1, max: 1000. },
+            "Scale prop mass only when loading ice",
+        ),
+        (
+            "g_water_fast",
+            "1",
+            Bool,
+            "Use a compact pair of terrain and water meshes for crowd queries when possible",
+        ),
+        (
             "g_ice_min_cm",
             "5",
             Float { min: 1., max: 40. },
@@ -282,6 +342,7 @@ pub(crate) struct ClimateSettings {
     initial: f32,
     freeze: bool,
     ice_support: bool,
+    water_motion: gwe_render::snow_tracks::WaterMotion,
     ice_min_cm: f32,
     ice_load_kg: f32,
     ice_break_radius: f32,
@@ -330,6 +391,14 @@ impl ClimateSettings {
             initial: f("g_snow_initial", 0.),
             freeze: reg.get_bool("g_water_freeze").unwrap_or(false),
             ice_support: reg.get_bool("g_ice_support").unwrap_or(false),
+            water_motion: gwe_render::snow_tracks::WaterMotion {
+                swim: reg.get_bool("g_swim").unwrap_or(false).then(|| [
+                    f("g_swim_depth", 1.2), f("g_swim_speed", 2.1), f("g_swim_vertical", 1.4),
+                ]),
+                npc_kg: if reg.get_bool("g_ice_npc").unwrap_or(true) { f("g_ice_npc_kg", 80.) } else { 0. },
+                npc_budget: reg.get_i32("g_ice_npc_budget").unwrap_or(64) as usize,
+                prop_scale: if reg.get_bool("g_ice_props").unwrap_or(true) { f("g_ice_prop_scale", 1.) } else { 0. },
+            },
             ice_min_cm: f("g_ice_min_cm", 5.),
             ice_load_kg: f("g_ice_load_kg", 80.),
             ice_break_radius: f("g_ice_break_radius", 1.15),
@@ -530,6 +599,16 @@ impl ClimateRuntime {
         }
     }
 
+    fn configure_motion(&self, cfg: ClimateSettings, underground: bool) {
+        let mut motion = cfg.water_motion;
+        if underground {
+            motion = Default::default();
+        } else if !(cfg.enabled && cfg.freeze && cfg.ice_support) {
+            motion = gwe_render::snow_tracks::WaterMotion { swim: motion.swim, ..Default::default() };
+        }
+        self.tracks.configure_water_motion(motion);
+    }
+
     /// The player can enter the water before the first weather frame.
     /// Restore the support plane now, without advancing the calendar or heat.
     pub(super) fn prime_ice(&mut self, cvars: &gwe_core::SharedCVars, underground: bool) {
@@ -538,6 +617,7 @@ impl ClimateRuntime {
         }
         self.load(cvars, false);
         let cfg = ClimateSettings::read(&crate::cvars_app::lock(cvars));
+        self.configure_motion(cfg, underground);
         if !cfg.enabled || !cfg.freeze || !cfg.ice_support || underground {
             return;
         }
@@ -596,6 +676,7 @@ impl ClimateRuntime {
         cycle: f32,
     ) -> bool {
         let cfg = opts.climate;
+        self.configure_motion(cfg, renderer.is_underground());
         if !cfg.enabled {
             if self.calendar.is_none() {
                 return false;
@@ -913,6 +994,7 @@ mod tests {
         assert!(!defaults.freeze);
         assert_eq!(defaults.heat_exchange, 1.);
         assert!(!defaults.ice_support);
+        assert!(defaults.water_motion.swim.is_none());
         assert_eq!(defaults.ice_snow, 1.);
         assert_eq!(defaults.ice_min_cm, 5.);
         assert_eq!(defaults.ice_load_kg, 80.);
@@ -923,6 +1005,15 @@ mod tests {
         for (name, value) in [
             ("g_water_freeze", "2"),
             ("g_ice_support", "2"),
+            ("g_ice_npc", "3"),
+            ("g_ice_npc_kg", "0"),
+            ("g_ice_npc_budget", "513"),
+            ("g_ice_props", "2"),
+            ("g_ice_prop_scale", "0"),
+            ("g_swim", "-1"),
+            ("g_swim_depth", "0.5"),
+            ("g_swim_speed", "5.5"),
+            ("g_swim_vertical", "4.5"),
             ("g_ice_min_cm", "0.5"),
             ("g_ice_load_kg", "301"),
             ("g_ice_break_radius", "0.399"),
@@ -946,6 +1037,13 @@ mod tests {
             ("g_water_freeze", "1"),
             ("g_ice_heat_exchange", "20"),
             ("g_ice_support", "1"),
+            ("g_swim", "1"),
+            ("g_swim_depth", "0.8"),
+            ("g_swim_speed", "2.6"),
+            ("g_swim_vertical", "0.9"),
+            ("g_ice_npc_kg", "113"),
+            ("g_ice_npc_budget", "12"),
+            ("g_ice_prop_scale", "70"),
             ("g_ice_min_cm", "8"),
             ("g_ice_load_kg", "120"),
             ("g_ice_break_radius", "0.8"),
@@ -958,6 +1056,15 @@ mod tests {
         }
         let live = ClimateSettings::read(&reg);
         assert!(live.freeze);
+        assert_eq!(live.water_motion.swim, Some([0.8, 2.6, 0.9]));
+        assert_eq!(live.water_motion.npc_kg, 113.);
+        assert_eq!(live.water_motion.npc_budget, 12);
+        assert_eq!(live.water_motion.prop_scale, 70.);
+        let runtime = ClimateRuntime::default();
+        runtime.configure_motion(live, false);
+        assert_eq!(runtime.tracks.swim_settings(), live.water_motion.swim);
+        runtime.configure_motion(live, true);
+        assert_eq!(runtime.tracks.water_motion(), Default::default());
         assert_eq!(live.heat_exchange, 20.);
         assert_eq!(live.water_initial_c, 0.);
         assert_eq!(live.ice_quality, 1);
