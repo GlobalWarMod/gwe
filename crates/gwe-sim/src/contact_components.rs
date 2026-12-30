@@ -232,6 +232,7 @@ impl Components {
         };
         // Fixed pairs only contribute to the residual. Classify them on
         // workers before the ordered union, without changing edge order.
+        self.moving_masks.clear();
         if split && edges.len() >= 32_768 && width >= 4 {
             let _z = gwe_profiler::tracy_zone!("contacts/components/classify");
             edges
@@ -382,6 +383,30 @@ fn fixed_pairs<'a>(
     edges.iter().copied().filter(|&(i, j)| !(moved[i as usize] | moved[j as usize]))
 }
 
+// Reuse the union pass classification. Partition by whole words so
+// adjacent workers never visit the same edge, including a partial tail.
+fn fixed_from_masks<'a>(
+    edges: &'a [(u32, u32)],
+    masks: &'a [u64],
+    lane: usize,
+    lanes: usize,
+) -> impl Iterator<Item = (u32, u32)> + 'a {
+    debug_assert_eq!(masks.len(), edges.len().div_ceil(64));
+    let words = masks.len() * lane / lanes..masks.len() * (lane + 1) / lanes;
+    words.flat_map(move |word| {
+        let start = 64 * word;
+        let mut fixed = !masks[word] & (u64::MAX >> (64 - (edges.len() - start).min(64)));
+        std::iter::from_fn(move || {
+            if fixed == 0 {
+                return None;
+            }
+            let index = start + fixed.trailing_zeros() as usize;
+            fixed &= fixed - 1;
+            Some(edges[index])
+        })
+    })
+}
+
 fn proposals_clear(watch: &[(u32, u32)], positions: &[Vec3]) -> bool {
     watch.iter().all(|&(i, j)| {
         let a = positions[i as usize];
@@ -453,6 +478,7 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         return false;
     }
     scratch.used = count;
+    let masks = &scratch.moving_masks;
     let groups = &mut scratch.groups[..count];
     let split = scratch.mode != Mode::Components;
     drop(components);
@@ -502,7 +528,10 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
             let _zone = gwe_profiler::tracy_zone!(rayon, "worker/contacts/residual");
             let (pass, _, p, r) = g.pass();
             pass.residual(p, r);
-            if split {
+            if !masks.is_empty() {
+                let fixed = fixed_from_masks(&solver.watch, masks, i, count);
+                Pass::residual_pairs(fixed, original, &mut g.report);
+            } else if split {
                 let edges = &solver.watch;
                 let range = edges.len() * i / count..edges.len() * (i + 1) / count;
                 let fixed = fixed_pairs(&edges[range], &solver.moved);
@@ -783,6 +812,16 @@ mod tests {
                 .filter(|&(i, j)| moved[i as usize] || moved[j as usize])
                 .collect();
             assert_eq!(scratch.movable, expected);
+            if len < 32_768 {
+                assert!(scratch.moving_masks.is_empty());
+            } else {
+                for lanes in [1, 21, 96] {
+                    let actual = (0..lanes).flat_map(|lane| {
+                        fixed_from_masks(&edges[..len], &scratch.moving_masks, lane, lanes)
+                    });
+                    assert!(actual.eq(fixed_pairs(&edges[..len], &moved)));
+                }
+            }
         }
         moved.fill(false);
         assert_eq!(scratch.distribute(&moved, &edges, 4), 0);

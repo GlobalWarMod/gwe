@@ -4236,7 +4236,7 @@ impl WorldSim {
         let positions = &self.combat.pos;
         let alive = &self.combat.steering_alive;
         let tick = self.tick;
-        self.requests.clear();
+        // Each steering lane overwrites its entire request range.
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
         let step = speed_step(self.dt);
@@ -4557,49 +4557,68 @@ impl WorldSim {
             }
         };
         if parallel && n >= 32_768 {
-            // Count per source chunk before splitting both destination buffers.
-            // A hole near the start used to shift the whole roster on one thread.
+            // Reuse the packed boundaries as a prediction only. The common
+            // case needs one pass over the large outcome records and one
+            // Rayon join. Source slots, including holes, are always resampled.
             const BLOCK: usize = 2048;
             let mut offsets = [0usize; MAX_SIM_AGENTS.div_ceil(BLOCK) + 1];
             let offsets = &mut offsets[..n.div_ceil(BLOCK) + 1];
-            offsets[1..].par_iter_mut()
-                .zip(agents[..n].par_chunks(BLOCK))
-                .zip(outcomes[..n].par_chunks(BLOCK))
-                .for_each(|((count, aa), oo)| {
-                    *count = aa.iter().zip(oo).filter(|(a, o)| !a.removed && o.error.is_none()).count();
-                });
-            for i in 1..offsets.len() {
-                offsets[i] += offsets[i - 1];
+            let previous = &self.contact_agents;
+            for (block, end) in offsets.iter_mut().enumerate().skip(1) {
+                let stop = (block * BLOCK).min(n);
+                *end = if previous.len() == n || previous.is_empty() {
+                    stop
+                } else {
+                    previous.partition_point(|a| a.agent < stop)
+                };
             }
-            let live = offsets[offsets.len() - 1];
-            self.contact_agents.resize(live, sample(0));
-            self.contact_positions.resize(live, Vec3::ZERO);
-            let rows = self.contact_agents.as_mut_slice();
-            let poses = self.contact_positions.as_mut_slice();
-            let offsets = &*offsets;
-            rayon::iter::split((0, offsets.len() - 1, rows, poses), |(lo, hi, r, p)| {
-                if hi - lo == 1 { return ((lo, hi, r, p), None); }
-                let mid = (lo + hi) / 2;
-                let cut = offsets[mid] - offsets[lo];
-                let (ra, rb) = r.split_at_mut(cut);
-                let (pa, pb) = p.split_at_mut(cut);
-                ((lo, mid, ra, pa), Some((mid, hi, rb, pb)))
-            }).for_each(|(lo, hi, rows, poses)| {
-                let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/collect");
-                // Rayon may stop splitting before reaching a single block.
-                // Fill the entire source range owned by these output slices.
-                let start = lo * BLOCK;
-                let mut dst = 0;
-                for i in start..(hi * BLOCK).min(n) {
-                    let row = sample(i);
-                    if row.agent != usize::MAX {
-                        rows[dst] = row;
-                        poses[dst] = row.proposed;
-                        dst += 1;
+            let mut fill = |offsets: &[usize]| {
+                let live = offsets[offsets.len() - 1];
+                self.contact_agents.resize(live, sample(0));
+                self.contact_positions.resize(live, Vec3::ZERO);
+                let rows = self.contact_agents.as_mut_slice();
+                let poses = self.contact_positions.as_mut_slice();
+                rayon::iter::split((0, offsets.len() - 1, rows, poses), |(lo, hi, r, p)| {
+                    if hi - lo == 1 { return ((lo, hi, r, p), None); }
+                    let mid = (lo + hi) / 2;
+                    let cut = offsets[mid] - offsets[lo];
+                    let (ra, rb) = r.split_at_mut(cut);
+                    let (pa, pb) = p.split_at_mut(cut);
+                    ((lo, mid, ra, pa), Some((mid, hi, rb, pb)))
+                }).all(|(lo, hi, rows, poses)| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/collect");
+                    // Rayon can hand us several blocks at once. Only the
+                    // total for this disjoint destination slice matters.
+                    let mut dst = 0;
+                    for i in lo * BLOCK..(hi * BLOCK).min(n) {
+                        let row = sample(i);
+                        if row.agent != usize::MAX {
+                            if dst == rows.len() {
+                                return false;
+                            }
+                            rows[dst] = row;
+                            poses[dst] = row.proposed;
+                            dst += 1;
+                        }
                     }
+                    dst == rows.len()
+                })
+            };
+            if !fill(offsets) {
+                // A removal, failure or arrival changed a range. Discard
+                // partial writes and replay against exact, immutable counts.
+                let _retry = gwe_profiler::zone!("sim/contacts/recount");
+                offsets[1..].par_iter_mut()
+                    .zip(agents[..n].par_chunks(BLOCK))
+                    .zip(outcomes[..n].par_chunks(BLOCK))
+                    .for_each(|((count, aa), oo)| {
+                        *count = aa.iter().zip(oo).filter(|(a, o)| !a.removed && o.error.is_none()).count();
+                    });
+                for i in 1..offsets.len() {
+                    offsets[i] += offsets[i - 1];
                 }
-                debug_assert_eq!(dst, rows.len());
-            });
+                assert!(fill(offsets), "contact counts changed during collection");
+            }
         } else if parallel {
             (0..n)
                 .into_par_iter()
@@ -11416,8 +11435,15 @@ return mod
         assert_eq!(sim.agent_count(), count);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         pool.install(|| {
-            for removed in [None, Some(1), Some(2048)] {
+            // Reuse a sparse layout, move a hole across a block boundary
+            // without changing the total and finally grow back to dense.
+            for (removed, restored) in [
+                (None, None), (Some(1), None), (None, None),
+                (Some(2048), Some(1)), (Some(count - 1), None),
+                (None, None), (None, Some(2048)), (None, Some(count - 1)),
+            ] {
                 if let Some(i) = removed { assert!(sim.remove_agent(i)); }
+                if let Some(i) = restored { assert!(sim.respawn_agent(i, None)); }
                 sim.tick();
                 let actual = sim.contact_agents.iter().map(|a| a.agent);
                 let expected = (0..count).filter(|&i| !sim.agents[i].removed);
