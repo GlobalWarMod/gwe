@@ -1111,6 +1111,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the local detector profiles and a quiet benchmark host"]
+    fn detector_index_large_world() {
+        let root = Path::new(ROOT);
+        let world = (0..100_000).map(|id| {
+            let section = if id % 10 == 0 { "af_cristall" } else { "bread" };
+            world_item(id, section, [(id % 500) as f32 * 2., 0., (id / 500) as f32 * 2.])
+        }).collect();
+        let mut app = ItemsApp::from_parts(ItemRegistry::load(root), world, &[]);
+        let equipment = gwe_lua_api::SharedEquipment::load_configs(root);
+        app.inventory.add("detector_simple", 1);
+        equipment.equip(&app.inventory, "detector_simple").unwrap();
+        let mut samples = Vec::with_capacity(4096);
+        for i in 0..4096 {
+            let eye = [(i % 950) as f32, 0., (i % 390) as f32];
+            let start = std::time::Instant::now();
+            let nearest = std::hint::black_box(app.detector_signal(eye)).unwrap();
+            samples.push(start.elapsed().as_nanos());
+            if i % 128 == 0 {
+                let reference = app.world.iter().enumerate()
+                    .filter(|(_, item)| item.section == "af_cristall")
+                    .map(|(index, item)| (glam::Vec3::from_array(item.position)
+                        .distance_squared(glam::Vec3::from_array(eye)), index))
+                    .min_by(|a,b| a.partial_cmp(b).unwrap()).unwrap();
+                assert_eq!(nearest.target, reference.1);
+            }
+        }
+        samples.sort_unstable();
+        println!("detector items=100000 queries=4096 p50_ns={} p95_ns={} p99_ns={}",
+            samples[2047], samples[3891], samples[4055]);
+    }
+
+    #[test]
     fn detector_samples_during_movement_and_clears_after_pickup() {
         if !has_configs() { return; }
         let root = Path::new(ROOT);
