@@ -35,9 +35,9 @@ impl IceExit {
         let progress = (elapsed / self.duration).min(1.0);
         let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
         if progress < 0.6 {
-            self.start.lerp(self.lip, smooth(progress / 0.6))
+            self.start + (self.lip - self.start) * smooth(progress / 0.6)
         } else {
-            self.lip.lerp(self.end, smooth((progress - 0.6) / 0.4))
+            self.lip + (self.end - self.lip) * smooth((progress - 0.6) / 0.4)
         }
     }
 }
