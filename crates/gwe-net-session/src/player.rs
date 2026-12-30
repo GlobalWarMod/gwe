@@ -3396,7 +3396,7 @@ impl PlayerSystem {
                 if let Some(settings) = swim_settings {
                     if let Some(outcome) = swim::step(
                         &mut self.controller, &mut back, &self.water,
-                        |x, z| snow.ice_closed(x, z), input, dt, settings,
+                        |x, z| snow.ice_closed(x, z), input, dt, settings, water_motion.current,
                     )? {
                         return Ok::<_, String>((outcome, true));
                     }
@@ -6770,7 +6770,7 @@ jump_speed = 1\n";
     ) -> Option<MoveOutcome> {
         let out = swim::step(
             ctrl, &mut RapierPlayerPhysics { world, character }, water, closed, input,
-            FIXED_DT, [depth, 2.1, 1.4],
+            FIXED_DT, [depth, 2.1, 1.4], [0.; 2],
         ).unwrap();
         world.step(FIXED_DT);
         out

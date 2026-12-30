@@ -23,6 +23,12 @@ impl RapierPhysicsWorld {
     /// Apply buoyancy and drag to an awake dynamic cuboid for one fixed step.
     /// Density scale changes displaced mass while preserving the rigid body's mass.
     pub fn apply_prop_buoyancy(&mut self, id: BodyId, surface: f32, settings: [f32; 3], dt: f32) {
+        self.apply_prop_current(id, surface, settings, dt, [0.; 2]);
+    }
+
+    /// Drag is relative to the surrounding water in world XZ.
+    pub fn apply_prop_current(&mut self, id: BodyId, surface: f32, settings: [f32; 3], dt: f32, flow: [f32; 2]) {
+        if !flow.iter().all(|v| v.is_finite()) { return; }
         let [density_scale, linear_drag, angular_drag] = settings;
         if !surface.is_finite()
             || !dt.is_finite()
@@ -41,7 +47,8 @@ impl RapierPhysicsWorld {
             return;
         }
         let rb = &mut self.bodies[entry.handle];
-        if rb.is_sleeping() || rb.mass() <= 0. {
+        let moving = flow != [0.; 2] && linear_drag > 0.;
+        if (rb.is_sleeping() && !moving) || rb.mass() <= 0. {
             return;
         }
         let Some(cuboid) = self.colliders[entry.collider].shape().as_cuboid() else {
@@ -61,11 +68,16 @@ impl RapierPhysicsWorld {
         let gravity = (self.gravity.y * rb.gravity_scale()).min(0.);
         // A shallow-floating light body can displace its own mass in a thin layer.
         let drag_share = (wet * displacement_ratio).clamp(wet, 1.);
-        let mut velocity = rb.linvel() * (-linear_drag * drag_share * dt).exp();
+        let drag = (-linear_drag * drag_share * dt).exp();
+        let mut velocity = rb.linvel() * drag;
+        if moving {
+            velocity.x += flow[0] * (1. - drag);
+            velocity.z += flow[1] * (1. - drag);
+        }
         let predicted = level - (velocity.y + gravity * dt) * dt;
         let full_lift = -gravity * displacement_ratio * dt;
         velocity.y += section.lift(predicted, full_lift, dt);
-        rb.set_linvel(velocity, false);
+        rb.set_linvel(velocity, moving);
         rb.set_angvel(rb.angvel() * (-angular_drag * drag_share * dt).exp(), false);
     }
 
@@ -196,6 +208,20 @@ mod tests {
         assert_eq!(section.fraction(2.), 1.);
         let tilted = WaterSection::new(Vector::splat(1.));
         assert!((tilted.fraction(-1.) - 1. / 48.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn buoyancy_current_carries_only_submerged_bodies_and_stays_bounded() {
+        let mut world = RapierPhysicsWorld::new();
+        let id = world.add_body(&BodyDesc::dynamic(ColliderShape::cuboid(0.25, 0.25, 0.25))
+            .at(Vec3::new(0., 0.1, 0.)).with_mass(50.)).unwrap();
+        let dt = 1. / 60.;
+        for _ in 0..120 {
+            world.apply_prop_current(id, 0., [1., 3., 2.], dt, [1., -0.5]);
+            world.step(dt);
+        }
+        let ([x, _, z], _, _) = world.liquid_load(id).unwrap();
+        assert!((1.3..2.).contains(&x) && (z + x * 0.5).abs() < 0.01);
     }
 
     #[test]
