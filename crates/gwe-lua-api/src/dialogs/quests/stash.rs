@@ -339,6 +339,17 @@ impl SharedDialogs {
         level: &str,
         position: [f32; 3],
     ) -> Result<Option<u32>, String> {
+        self.collect_reachable_stash(level, position, |_| true)
+    }
+
+    /// Check world geometry only for reward boxes in reach. The predicate
+    /// runs under the journal lock and must never call back into dialogs.
+    pub fn collect_reachable_stash(
+        &self,
+        level: &str,
+        position: [f32; 3],
+        visible: impl Fn([f32; 3]) -> bool,
+    ) -> Result<Option<u32>, String> {
         let mut inner = self.lock();
         if !has_records(&inner.facts, level) {
             return Ok(None);
@@ -353,10 +364,12 @@ impl SharedDialogs {
             .iter()
             .filter_map(|(&id, pos)| {
                 let distance: f32 = pos.iter().zip(position).map(|(a, b)| (a - b).powi(2)).sum();
-                (distance <= REACH_SQUARED)
-                    .then(|| (distance, id, pending(&inner.facts, level, id)))
+                if !(distance <= REACH_SQUARED) {
+                    return None;
+                }
+                let row = pending(&inner.facts, level, id)?;
+                visible(*pos).then_some((distance, id, row))
             })
-            .filter_map(|(distance, id, row)| Some((distance, id, row?)))
             .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let Some((_, id, row)) = candidate else {
             return Ok(None);
@@ -397,6 +410,10 @@ mod tests {
             ));
             inner.inventory.clone()
         };
+        assert_eq!(
+            dialogs.collect_reachable_stash("factory", [10.0, 0.0, 20.0], |_| false).unwrap(),
+            None
+        );
         inventory.add("medkit", u32::MAX);
         assert!(dialogs
             .collect_nearby_stash("factory", [10.0, 0.0, 20.0])

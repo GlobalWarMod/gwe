@@ -7499,9 +7499,16 @@ fn run_windowed(
                             let store = save_store_for_handler.borrow();
                             match (store.level(), st.player.as_ref(), st.ui_lua.as_ref()) {
                                 (Some(level), Some(player), Some(ui)) => {
-                                    match ui.lua_dialogs().collect_nearby_stash(
+                                    let eye = player.controller.eye().to_array();
+                                    match ui.lua_dialogs().collect_reachable_stash(
                                         level,
                                         player.controller.player.position.to_array(),
+                                        |[x, y, z]| player.physics_world(shared).is_some_and(|world| {
+                                            // Some boxes have their spawn origin inside baked geometry.
+                                            [0.0, 0.45, 0.9].into_iter().any(|dy| {
+                                                items_app::pickup_line_clear(world, eye, [x, y + dy, z], None)
+                                            })
+                                        }),
                                     ) {
                                         Ok(Some(spawn_id)) => {
                                             log::info!("quest stash: collected {level}/{spawn_id}");
