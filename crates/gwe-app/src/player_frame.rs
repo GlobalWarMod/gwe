@@ -12,14 +12,19 @@ pub(crate) fn advance(
     input: &PlayerInput,
     raw_dt: f32,
     paused: bool,
-    shared: Option<&mut RapierPhysicsWorld>,
+    mut shared: Option<&mut RapierPhysicsWorld>,
 ) -> Result<usize, String> {
     match session {
         Some(net) => net.step_local_player(input, raw_dt, paused, player, shared),
         // Even a deterministic 1/60 s frame may start with a fractional
         // remainder and a jump latched before a save. A forced single step
         // would clear both and override the interpolation factor.
-        None => player.apply_frame(input, raw_dt, paused, shared),
+        None => {
+            if let Some(world) = player.physics_world_mut(shared.as_deref_mut()) {
+                world.clear_network_character_proxies().map_err(|error| error.to_string())?;
+            }
+            player.apply_frame(input, raw_dt, paused, shared)
+        }
     }
 }
 
@@ -72,6 +77,11 @@ impl WorldInput<'_> {
 
     pub fn before(&mut self, world: &mut gwe_headless::sim::WorldSim, tick: u64) -> Result<(), String> {
         if let Some(pl) = self.player.as_mut() {
+            if let Some(host) = self.host.as_ref() {
+                host.sync_host_player_collision(pl, &mut world.physics)?;
+            } else {
+                world.physics.clear_network_character_proxies().map_err(|error| error.to_string())?;
+            }
             let _zone = gwe_profiler::zone!("player/fixed_step");
             let input = self.auto.map_or(self.input, |charged| crate::net_auto_input(tick, charged));
             pl.step_world_input(input, &mut world.physics)?;

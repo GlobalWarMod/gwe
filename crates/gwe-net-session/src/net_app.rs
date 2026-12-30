@@ -1976,6 +1976,29 @@ impl NetSession {
         }
     }
 
+    /// Synchronize joined peers into the host player's movement world before its step.
+    pub fn sync_host_player_collision(
+        &self,
+        player: &crate::player::PlayerSystem,
+        world: &mut gwe_physics_rapier::RapierPhysicsWorld,
+    ) -> Result<(), String> {
+        players::sync_collision_poses(world, &player.controller.cfg, &self.host_player_collision_poses(&player.controller.cfg))
+    }
+
+    fn host_player_collision_poses(
+        &self,
+        config: &crate::player::PlayerConfig,
+    ) -> Vec<(u32, gwe_physics::Vec3)> {
+        if self.closed || self.travel_target().is_some() {
+            return Vec::new();
+        }
+        let Some(server) = self.server_players.as_ref() else { return Vec::new() };
+        self.clients.iter()
+            .filter_map(|client| server.state_of(client.peer))
+            .filter_map(|state| players::collision_pose(&state, config))
+            .collect()
+    }
+
     /// Local-player step of this frame (wave 22B):
     ///
     /// * **Host**: the host player runs its local `PlayerSystem` unchanged and its state is
@@ -1993,6 +2016,11 @@ impl NetSession {
     ) -> Result<usize, String> {
         match self.role {
             NetRole::Host => {
+                let config = player.controller.cfg;
+                let poses = self.host_player_collision_poses(&config);
+                if let Some(world) = player.physics_world_mut(shared.as_deref_mut()) {
+                    players::sync_collision_poses(world, &config, &poses)?;
+                }
                 let steps = player.apply_frame(input, frame_dt, paused, shared.as_deref_mut())?;
                 let state = players::state_from_player_opt(
                     PeerId::SERVER,
@@ -2006,7 +2034,21 @@ impl NetSession {
                 Ok(steps)
             }
             NetRole::Client => {
-                if matches!(self.phase, Some(ClientPhase::Connected)) {
+                let connected = !self.closed
+                    && self.travel_target().is_none()
+                    && matches!(self.phase, Some(ClientPhase::Connected));
+                let config = player.controller.cfg;
+                let poses: Vec<_> = if connected {
+                    self.remote_players.collision_states()
+                        .filter_map(|state| players::collision_pose(state, &config))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if let Some(world) = player.physics_world_mut(shared.as_deref_mut()) {
+                    players::sync_collision_poses(world, &config, &poses)?;
+                }
+                if connected {
                     if let Some(pred) = self.predictor.as_mut() {
                         if pred.try_sync(player, shared.as_deref_mut())? {
                             let steps = pred.step_frame(

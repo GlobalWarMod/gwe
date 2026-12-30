@@ -1490,6 +1490,7 @@ pub struct RapierPhysicsWorld {
     /// monotonic, so the table only grows; removed characters leave `None`).
     characters: Vec<Option<CharacterEntry>>,
     collider_character: HashMap<ColliderHandle, CharacterId>,
+    network_character_proxies: Vec<(u32, CharacterId)>,
     /// Reusable batch scratch: per-request resolved move, rewritten for `[..n]` on every call.
     batch_computed: Vec<Option<BatchMove>>,
     #[cfg(feature = "parallel")]
@@ -2075,6 +2076,79 @@ impl RapierPhysicsWorld {
         self.triangle_surfaces.get(&handle)?.ids.get(hit.subshape as usize).copied()
     }
 
+    /// Publish an authoritative player capsule to movement queries immediately.
+    /// The server player world does not run the general physics pipeline.
+    pub fn publish_character_collision(&mut self, id: CharacterId, active: bool) {
+        let Some(ch) = self.character(id) else { return };
+        let (body, collider, position) = (ch.body, ch.collider, ch.position);
+        let groups = if active { GAMEPLAY_GROUPS } else { InteractionGroups::none() };
+        if self.colliders[collider].collision_groups() != groups {
+            self.colliders[collider].set_collision_groups(groups);
+        }
+        if !active {
+            return;
+        }
+        let pose = Pose::from_translation(position);
+        if *self.bodies[body].position() != pose || *self.bodies[body].next_position() != pose {
+            self.bodies[body].set_position(pose, true);
+        }
+        if *self.colliders[collider].position() != pose {
+            self.colliders[collider].set_position(pose);
+        }
+        self.broad_phase.set_aabb(
+            &self.integration_parameters,
+            collider,
+            self.colliders[collider].compute_aabb(),
+        );
+    }
+
+    /// Replace the remote player capsules in this level's local physics world.
+    /// These colliders participate in controller casts without exerting forces
+    /// on locally simulated props.
+    pub fn sync_network_character_proxies(
+        &mut self,
+        poses: &[(u32, Vec3)],
+        half_height: f32,
+        radius: f32,
+    ) -> Result<(), PhysicsError> {
+        let mut i = 0;
+        while i < self.network_character_proxies.len() {
+            let (peer, id) = self.network_character_proxies[i];
+            if poses.iter().any(|&(key, _)| key == peer) {
+                i += 1;
+            } else {
+                self.remove_character(id)?;
+                self.network_character_proxies.swap_remove(i);
+            }
+        }
+        for &(peer, center) in poses {
+            let id = match self.network_character_proxies.iter().find(|&&(key, _)| key == peer) {
+                Some(&(_, id)) => id,
+                None => {
+                    let desc = CharacterControllerDesc::human(center).with_capsule(half_height, radius);
+                    let id = self.create_character(&desc)?;
+                    let collider = self.character(id).expect("new character exists").collider;
+                    self.colliders[collider].set_solver_groups(InteractionGroups::none());
+                    self.network_character_proxies.push((peer, id));
+                    id
+                }
+            };
+            let ch = self.characters[id.0 as usize].as_mut().expect("registered proxy exists");
+            ch.position = to_vec(center);
+            self.publish_character_collision(id, true);
+        }
+        Ok(())
+    }
+
+    /// Release every remote capsule when the local world leaves a session.
+    pub fn clear_network_character_proxies(&mut self) -> Result<(), PhysicsError> {
+        while let Some(&(_, id)) = self.network_character_proxies.last() {
+            self.remove_character(id)?;
+            self.network_character_proxies.pop();
+        }
+        Ok(())
+    }
+
     // Restores, teleports and contact corrections set both poses immediately.
     fn sync_character_pose(&mut self, id: CharacterId) {
         let ch = self.characters[id.0 as usize].as_mut().unwrap();
@@ -2443,6 +2517,7 @@ impl RapierPhysicsWorld {
             joints: HashMap::new(),
             characters: Vec::new(),
             collider_character: HashMap::new(),
+            network_character_proxies: Vec::new(),
             batch_computed: Vec::new(),
             #[cfg(feature = "parallel")]
             filter_body_writes: match std::env::var("GWE_MT_BODY_WRITES").as_deref() {
