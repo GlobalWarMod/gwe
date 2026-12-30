@@ -124,6 +124,8 @@ fn block_limit(slots: usize) -> usize {
 struct Block {
     timing: dispatch::Sample,
     work: u64,
+    // Exclusive upper bound of all slots touched by a complete search.
+    touched_end: usize,
     stamps: Vec<u16>,
     allowance: Vec<f32>,
     watch: Vec<(u32, u32)>,
@@ -195,6 +197,7 @@ impl Block {
             return false;
         }
         // A skewed partition can span more than one stamp generation.
+        let mut highest = 0u32;
         let mut reused = 0u64;
         let mut rebuilt = 0u64;
         for (local, &i) in order.iter().enumerate() {
@@ -214,6 +217,7 @@ impl Block {
                     if self.watch.len() == limit || self.extra.len() == limit {
                         return false;
                     }
+                    highest = highest.max(j);
                     self.stamps[j as usize] = stamp;
                     if fixed && grid.unchanged[j as usize] {
                         match neighbour.result {
@@ -279,6 +283,7 @@ impl Block {
                         if self.stamps[other] == stamp {
                             continue;
                         }
+                        highest = highest.max(j);
                         self.stamps[other] = stamp;
                         // Both lists are bounded before the rule can push.
                         if self.watch.len() == limit || self.extra.len() == limit {
@@ -331,6 +336,15 @@ impl Block {
         // empty rows a cost too, and charge bucket lookup on a cache miss.
         self.work = order.len() as u64 * 6 + rebuilt * 16 + self.report.candidates * 5 + reused;
         self.report.candidates += reused;
+        // Only canonical grids guarantee that the neighbour slot is
+        // greater than the source. Other layouts need the full span.
+        self.touched_end = if self.report.candidates == 0 {
+            0
+        } else if grid.rectangles.len() == n {
+            highest as usize + 1
+        } else {
+            n
+        };
         true
     }
 }
@@ -560,13 +574,17 @@ pub(super) fn parallel_grid(
             if first >= span.end {
                 break;
             }
-            let offset = first - base;
-            for (dst, &x) in allowance[offset..].iter_mut().zip(&b.allowance[first..span.end]) {
+            let end = b.touched_end.min(span.end);
+            if end <= first {
+                continue;
+            }
+            let local = first - base..end - base;
+            for (dst, &x) in allowance[local.clone()].iter_mut().zip(&b.allowance[first..end]) {
                 if x > *dst {
                     *dst = x;
                 }
             }
-            for (dst, &x) in active[offset..].iter_mut().zip(&b.stamps[first..span.end]) {
+            for (dst, &x) in active[local].iter_mut().zip(&b.stamps[first..end]) {
                 *dst |= x != 0;
             }
         }
@@ -1177,6 +1195,49 @@ mod tests {
             assert!(actual.workers.last_ranges > 1);
             assert_eq!(actual.rectangles.is_empty(), reverse);
             assert!(actual.allowance[0] > 0. && actual.allowance[8192] > 0.);
+        }
+    }
+
+    #[test]
+    fn cached_overlaps_rebuild_allowances_across_inline_and_overflow_slots() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let mut serial = AgentContacts::new();
+        serial.workers.mode = Mode::Serial;
+        let mut cached = AgentContacts::new();
+        cached.workers.mode = Mode::Parallel;
+        let mut agents = scene(8192, 4.);
+        for (i, a) in agents.iter_mut().enumerate() {
+            a.id = i as u32;
+            if i <= INLINE + 4 {
+                a.old = Vec3::new(i as f32 * 0.01, 0., 0.);
+            }
+        }
+        let last = INLINE + 4;
+        // Put the deepest penetration at the end of the overflow slice.
+        agents[last].old = agents[0].old;
+        for tick in 0..6 {
+            if tick == 2 {
+                agents[last].old.y = 5.;
+            }
+            if tick == 4 {
+                agents[1].old.x = 0.4;
+            }
+            let mut ends: Vec<_> = agents.iter().map(|a| a.old).collect();
+            ends[100].z += 0.1;
+            let expected = serial.collect_pairs(&agents, &ends);
+            let actual = pool.install(|| cached.collect_pairs(&agents, &ends));
+            assert_eq!(expected, actual);
+            serial.test_grid_equivalence(&cached);
+            assert!(cached.workers.last_ranges > 0);
+            assert!(cached.workers.rows[0].len as usize > INLINE);
+            if tick > 0 {
+                assert!(cached.workers.unchanged[0] && cached.workers.unchanged[2]);
+            }
+            assert_eq!(cached.allowance[0], MIN_SEPARATION - match tick {
+                0 | 1 => 0.,
+                2 | 3 => 0.01,
+                _ => 0.02,
+            });
         }
     }
 
