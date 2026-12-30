@@ -4611,14 +4611,18 @@ mod tests {
         sim.agents[0].squad = Some(7);
         sim.agents[2].combat.team = sim.agents[0].combat.team;
         let y = sim.nav_y_offset;
-        for (x, height, z, blocked) in [(4.,0.,0.,true),(4.,3.,0.,false),
+        for (x, height, z, blocked) in [(4.,0.,0.,true),(4.,0.,0.2,true),(4.,0.,-0.2,true),(4.,3.,0.,false),
             (9.,0.,0.,false),(4.,0.,0.6,false),(-1.,0.,0.,false)] {
             place_agent(&mut sim, 2, x, y + height, z);
             begin_combat_tick(&mut sim, 1);
             for mode in [Mode::Off, Mode::Observe, Mode::Combat] {
                 policy.mode = mode;
                 sim.combat.zone_policy = Some(policy);
-                assert_eq!(sim.blocked_lane_side(0, 1).is_some(), blocked && mode == Mode::Combat);
+                let side = sim.blocked_lane_side(0, 1);
+                assert_eq!(side.is_some(), blocked && mode == Mode::Combat);
+                if blocked && z != 0. && mode == Mode::Combat {
+                    assert_eq!(side, Some(-z.signum() as i8));
+                }
             }
         }
     }
