@@ -12194,15 +12194,14 @@ return mod
         assert_eq!(pair.curr.position.x, last.x, "snapshot is the committed position");
     }
 
-    #[test]
-    fn npc_ice_uses_physical_support_and_commits_the_fall() {
+    fn npc_water_fixture(y: f32) -> WorldSim {
         use gwe_assets_xray::level::CformFace;
 
         let assets = TempVfs::new("npc-ice");
         let mut config = small_config(2, 0);
         config.root = assets.root.to_string_lossy().into_owned();
         config.no_nav = true;
-        let (x, y, z) = (0.0, 0.7, 0.0);
+        let (x, z) = (0.0, 0.0);
         let mesh = CformMesh {
             version: 4,
             declared_verts: 4,
@@ -12237,6 +12236,62 @@ return mod
             assert!(sim.remove_agent(index));
             assert!(sim.respawn_agent(index, Some(pos)));
         }
+        sim
+    }
+
+    #[test]
+    fn npc_swim_avoids_bridges_and_resets_stale_slots() {
+        let y = 1.65;
+        let mut sim = npc_water_fixture(y);
+        let cfg = [1.2, 0.6, 1.4];
+        for _ in 0..100 {
+            let from = sim.character_position(0).unwrap();
+            sim.tick_with_npc_water(1, cfg, &mut |_, _, _| false, &|_, _| Some((y, false)));
+            assert!(!sim.npc_swimming(1));
+            if sim.npc_swimming(0) {
+                let d = sim.character_position(0).unwrap() - from;
+                assert!(d.y.abs() <= cfg[2] * sim.dt + 0.001);
+                assert!(d.x.hypot(d.z) <= cfg[1] * sim.dt + 0.001);
+                assert!(!sim.character_supported(0));
+                assert!(sim.character_step_position(0).is_none());
+            }
+        }
+        assert!(sim.npc_swimming(0));
+        assert!(sim.ecs_physics_max_error() < 0.001);
+        assert!((sim.character_position(0).unwrap().y - (y + 0.9 - 1.36)).abs() < 0.02);
+        assert!(sim.remove_agent(0));
+        assert!(!sim.npc_swimming(0));
+        assert!(sim.respawn_agent(0, Some(Vec3::new(0., y + 0.92, 0.))));
+        assert!(!sim.npc_swimming(0));
+        for _ in 0..40 {
+            sim.tick_with_npc_water(1, cfg, &mut |_, _, _| true, &|_, _| Some((y, true)));
+            assert!(!sim.npc_swimming(0));
+        }
+        assert!(sim.character_supported(0));
+    }
+
+    #[test]
+    fn npc_swim_requires_sufficient_depth_and_releases_when_disabled() {
+        let y = 0.95;
+        let mut sim = npc_water_fixture(y);
+        for _ in 0..60 {
+            sim.tick_with_npc_water(2, [1.2, 1.6, 1.4], &mut |_, _, _| false, &|_, _| Some((y, false)));
+            assert!(!sim.npc_swimming(0));
+        }
+        assert!(sim.character_supported(0));
+        for _ in 0..20 {
+            sim.tick_with_npc_water(2, [0.8, 1.6, 1.4], &mut |_, _, _| false, &|_, _| Some((y, false)));
+        }
+        assert!(sim.npc_swimming(0));
+        assert!(!sim.character_supported(0));
+        sim.tick();
+        assert!(!sim.npc_swimming(0));
+    }
+
+    #[test]
+    fn npc_ice_uses_physical_support_and_commits_the_fall() {
+        let (x, y) = (0.0, 0.7);
+        let mut sim = npc_water_fixture(y);
         let mut contacts = Vec::new();
         sim.tick_with_npc_ice(0, &mut |_, _, _| panic!("zero budget called ice"));
         assert!(sim.character_supported(0));
