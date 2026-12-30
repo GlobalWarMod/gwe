@@ -296,3 +296,31 @@ fn barrel_302_blocks_the_review_ray() {
     );
     assert!(hit.hit && (hit.distance - 0.247).abs() < 0.03, "{hit:?}");
 }
+
+/// Installs the authored liquid faces separately so the offline player's
+/// queries can pass through them while ordinary world queries still see them.
+pub fn install_liquid_sheet(
+    world: &mut gwe_physics_rapier::RapierPhysicsWorld,
+    water: CformTrimesh,
+    materials: Option<&GameMaterials>,
+) -> Result<(), String> {
+    use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3};
+
+    if !water.indices.is_empty() {
+        let vertices = water.vertices.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect();
+        let body = world.add_body(
+            &BodyDesc::static_body(ColliderShape::trimesh(vertices, water.indices))
+                .with_material(0.9, 0.0),
+        ).map_err(|e| format!("liquid trimesh rejected: {e}"))?;
+        world.mark_liquid_sheet(body).map_err(|e| e.to_string())?;
+        if let Some(table) = materials {
+            world.set_triangle_materials(
+                body,
+                water.surfaces.iter().map(|s| s.material),
+                table.materials.iter().map(|m| (m.id, m.name.as_str())),
+            );
+        }
+    }
+    world.enable_local_ice();
+    Ok(())
+}
