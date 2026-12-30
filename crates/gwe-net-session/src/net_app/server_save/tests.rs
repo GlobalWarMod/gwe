@@ -21,6 +21,7 @@ fn command(seq: u32, jump: bool, run: bool, sprint: bool) -> InputCommand {
 
 fn state(peer: PeerId, position: [f32; 3]) -> PlayerState {
     PlayerState {
+        gait_phase: None,
         peer,
         acked_seq: 7,
         position,

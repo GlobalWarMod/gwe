@@ -197,7 +197,9 @@ pub fn validate_meta(meta: &DedicatedMeta, expect: &SaveExpect<'_>) -> Result<()
             expect.level
         ));
     }
-    if meta.protocol_version != gwe_net::PROTOCOL_VERSION {
+    // Protocol 8 adds gait phase to live player packets. The saved Players
+    // section still has the v7 layout and starts a fresh phase after load.
+    if !matches!(meta.protocol_version, 7 | gwe_net::PROTOCOL_VERSION) {
         return Err(format!(
             "save protocol version {} (this build speaks v{})",
             meta.protocol_version,

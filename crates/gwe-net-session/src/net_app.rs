@@ -5009,6 +5009,7 @@ mod tests {
 
     fn floor_state(peer: PeerId, position: [f32; 3]) -> gwe_net::PlayerState {
         gwe_net::PlayerState {
+            gait_phase: None,
             peer,
             acked_seq: 0,
             position,

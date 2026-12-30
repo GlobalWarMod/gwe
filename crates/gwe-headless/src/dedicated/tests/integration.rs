@@ -158,6 +158,7 @@ fn dedicated_two_clients_move_intents_events_replication_and_limits() {
         .set_peer_state(
             bob_peer,
             gwe_net::PlayerState {
+                gait_phase: None,
                 peer: bob_peer,
                 acked_seq: 0,
                 position: [shot_from[0], shot_from[1] - 0.9, shot_from[2]],
