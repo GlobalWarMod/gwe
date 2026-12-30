@@ -121,6 +121,7 @@ impl Driver {
         input: Input,
         tick: u64,
         time: Instant,
+        environment: Option<crate::actor_environment::ActorEnvironment>,
     ) -> Result<Self, String> {
         let state = physics
             .character_resume_state(p.character)
@@ -139,7 +140,7 @@ impl Driver {
         let worker = thread::Builder::new()
             .name("gwe-player".into())
             .spawn(move || {
-                let result = run(p, link, time);
+                let result = run(p, link, time, environment);
                 gwe_profiler::flush_thread();
                 result
             })
@@ -214,6 +215,7 @@ fn run(
     mut p: player::PlayerSystem,
     port: Port,
     mut time: Instant,
+    environment: Option<crate::actor_environment::ActorEnvironment>,
 ) -> Result<player::PlayerSystem, String> {
     #[cfg(feature = "tracy")]
     if let Some(c) = gwe_profiler::tracy_client::Client::running() {
@@ -276,7 +278,11 @@ fn run(
         pending = pending.or(input.jump_mark);
         let before = p.controller.player.position;
         p.character = *local;
-        let count = p.apply_frame(&input.movement, raw, false, Some(physics))?;
+        let count = p.apply_frame_observed(&input.movement, raw, false, Some(physics), |player| {
+            if let Some(environment) = &environment {
+                environment.step(player);
+            }
+        })?;
         p.character = initial.id;
         if count == 0 {
             continue;
@@ -367,7 +373,7 @@ mod tests {
     fn player_moves_and_jumps_while_the_world_is_stopped() {
         let (world, p) = standing();
         let before = world.character_resume_state(p.character).unwrap();
-        let driver = Driver::spawn(p, &world, Input::default(), 11, Instant::now()).unwrap();
+        let driver = Driver::spawn(p, &world, Input::default(), 11, Instant::now(), None).unwrap();
         let mut input = Input::default();
         input.movement.forward = 1.;
         input.movement.jump = true;

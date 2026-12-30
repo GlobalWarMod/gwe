@@ -149,6 +149,7 @@ struct Voice {
 
 /// Real-time mixer. Not thread-safe by design: the audio thread owns it exclusively.
 pub struct Mixer {
+    muffle: Muffle,
     config: MixerConfig,
     voices: Vec<Voice>,
     listener: ListenerPose,
@@ -180,6 +181,7 @@ impl Mixer {
         let mut events = VecDeque::new();
         events.reserve(config.max_voices * 2 + 8);
         Self {
+            muffle: Muffle::default(),
             config,
             voices: Vec::with_capacity(config.max_voices),
             listener: ListenerPose::default(),
@@ -342,9 +344,38 @@ impl Mixer {
         if frames == 0 || self.config.sample_rate == 0 {
             return;
         }
+        let filtered = self.muffle.remaining != 0;
+        self.render_bus(out, out_channels, frames, filtered.then_some(false));
+        if filtered {
+            self.muffle.render(out, out_channels);
+            self.render_bus(out, out_channels, frames, Some(true));
+        }
+        let master = self.master_volume;
+        for sample in out.iter_mut() {
+            *sample = soft_limit(*sample * master);
+        }
+    }
+
+    pub(crate) fn blast_muffle(&mut self, exposure: f32) {
+        let rate = self.config.sample_rate as f32;
+        let exposure = if exposure.is_finite() { exposure.clamp(0., 1.) } else { 0. };
+        let duration = if exposure == 0. { 0.05 } else { 0.4 + 1.06 * exposure };
+        let muffle = &mut self.muffle;
+        muffle.remaining = (rate * duration) as u32;
+        muffle.delay = if exposure > 0. && muffle.level == 0. { (0.02 * rate) as u32 } else { 0 };
+        muffle.attack = if exposure > 0. { (0.04 * rate) as u32 } else { 0 };
+        muffle.target = if exposure > 0. { exposure.max(muffle.level).max(muffle.target) } else { 0. };
+        muffle.coefficient = if rate > 0. { 1. - (-2. * std::f32::consts::PI * 650. / rate).exp() } else { 0. };
+    }
+
+    fn render_bus(&mut self, out: &mut [f32], out_channels: usize, frames: usize, bypass: Option<bool>) {
         let listener = self.listener;
         let mut index = 0;
         while index < self.voices.len() {
+            if bypass.is_some_and(|dry| self.voices[index].desc.bypass_muffle != dry) {
+                index += 1;
+                continue;
+            }
             let finished = self.render_voice(index, out, out_channels, frames, &listener);
             if finished {
                 let voice = self.voices.swap_remove(index);
@@ -353,10 +384,6 @@ impl Mixer {
             } else {
                 index += 1;
             }
-        }
-        let master = self.master_volume;
-        for sample in out.iter_mut() {
-            *sample = soft_limit(*sample * master);
         }
     }
 
@@ -443,6 +470,46 @@ impl Mixer {
     }
 }
 
+#[derive(Default)]
+struct Muffle {
+    delay: u32,
+    attack: u32,
+    remaining: u32,
+    level: f32,
+    target: f32,
+    coefficient: f32,
+    low: [f32; 2],
+}
+
+impl Muffle {
+    fn render(&mut self, out: &mut [f32], channels: usize) {
+        for frame in out.chunks_exact_mut(channels) {
+            if self.remaining == 0 {
+                break;
+            }
+            if self.delay > 0 {
+                self.delay -= 1;
+            } else if self.attack > 0 {
+                self.level += (self.target - self.level) / self.attack as f32;
+                self.attack -= 1;
+            } else {
+                self.level -= self.level / self.remaining as f32;
+                self.target = self.level;
+            }
+            for (sample, low) in frame.iter_mut().zip(&mut self.low) {
+                *low += self.coefficient * (*sample - *low);
+                *sample = (*sample + self.level * (*low - *sample)) * (1. - 0.7 * self.level);
+            }
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.level = 0.;
+                self.target = 0.;
+                self.low = [0.; 2];
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,6 +531,22 @@ mod tests {
             max_voices,
             master_volume: 1.0,
         })
+    }
+
+    #[test]
+    fn blast_muffle_has_dry_onset_and_recovers_while_ui_stays_clear() {
+        let mut mixer = stereo_mixer(4);
+        let mut dry = voice(2).with_looping(true).with_pan(1.);
+        dry.bypass_muffle = true;
+        assert!(mixer.play(voice(1).with_looping(true).with_pan(-1.), const_audio(48_000, 1, 4, 0.4)));
+        assert!(mixer.play(dry, const_audio(48_000, 1, 4, 0.2)));
+        mixer.blast_muffle(1.);
+        let mut samples = vec![0.; 48_000 * 4];
+        mixer.render(&mut samples);
+        assert!((samples[0] - 0.4).abs() < 0.001);
+        assert!(samples[6000] < 0.14);
+        assert!((samples[6001] - samples[1]).abs() < 0.001);
+        assert!((samples[samples.len() - 2] - samples[0]).abs() < 0.001);
     }
 
     fn voice(id: u64) -> VoiceDesc {

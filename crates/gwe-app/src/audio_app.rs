@@ -218,6 +218,12 @@ pub struct AudioApp {
     footstep_cursor: FootstepCursor,
     npc_step_tick: Option<(u64, u64)>,
     detach_pending: bool,
+    flyby_volume: f32,
+    flyby_scale: f32,
+    muffle_enabled: bool,
+    blast_muffle: bool,
+    blast_listener_alive: bool,
+    last_flyby: [Option<Instant>; 4],
     steps: HashMap<u16, ActorSteps>,
     previous_step: Option<SoundId>,
     previous_npc_step: Option<SoundId>,
@@ -316,6 +322,10 @@ impl AudioApp {
                 }
             }
         }
+        for (role, pcm) in [("flyby_a", synth::flyby(0)), ("flyby_b", synth::flyby(1)), ("blast", synth::blast())] {
+            bank.register_decoded(role, Arc::new(pcm));
+            role_lines.push(format!("audio: sound '{role}' <- procedural effect"));
+        }
         let mut steps = register_steps(root_path, &mut bank);
         let bank_stats = bank.load(root_path);
         for list in steps.values_mut() {
@@ -372,6 +382,14 @@ impl AudioApp {
             footstep_cursor: FootstepCursor::default(),
             npc_step_tick: None,
             detach_pending: false,
+            flyby_scale: 1.0,
+            muffle_enabled: true,
+            flyby_volume: std::env::var("GWE_FLYBY_VOLUME").ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite()).unwrap_or(1.).clamp(0., 1.),
+            blast_muffle: std::env::var("GWE_BLAST_MUFFLE").as_deref() != Ok("0"),
+            last_flyby: [None; 4],
+            blast_listener_alive: true,
             steps,
             previous_step: None,
             previous_npc_step: None,
@@ -385,7 +403,57 @@ impl AudioApp {
         })
     }
 
+    pub(crate) fn play_blast(&mut self, position: [f32; 3], exposure: f32, blocked: bool) {
+        self.director.play_blast(position, blocked);
+        if self.muffle_enabled && self.blast_muffle && !blocked && exposure > 0. {
+            self.director.blast_muffle(exposure);
+        }
+    }
+
+    pub(crate) fn apply_combat_settings(&mut self, vars: &gwe_core::SharedCVars) {
+        let (volume, enabled) = {
+            let vars = crate::cvars_app::lock(vars);
+            (vars.get_i32("audio_flyby_volume").unwrap_or(100), vars.get_bool("audio_blast_muffle").unwrap_or(true))
+        };
+        self.flyby_scale = volume as f32 * 0.01;
+        if std::mem::replace(&mut self.muffle_enabled, enabled) && !enabled {
+            self.clear_blast_muffle();
+        }
+    }
+
+    pub(crate) fn update_blast_listener(&mut self, alive: bool) {
+        if std::mem::replace(&mut self.blast_listener_alive, alive) && !alive {
+            self.clear_blast_muffle();
+        }
+    }
+
+    fn clear_blast_muffle(&self) {
+        self.director.blast_muffle(0.);
+    }
+
+    pub(crate) fn play_flybys(&mut self, flybys: &[crate::sim_app::Flyby]) {
+        if self.flyby_scale == 0. || self.flyby_volume == 0. || self.detach_pending {
+            return;
+        }
+        let forward = glam::Vec3::from_array(self.listener.forward);
+        let right = glam::Vec3::Y.cross(forward);
+        let eye = glam::Vec3::from_array(self.listener.position);
+        let now = Instant::now();
+        for flyby in flybys.iter().take(2) {
+            let delta = glam::Vec3::from_array(flyby.position) - eye;
+            let sector = usize::from(delta.dot(forward) >= 0.) * 2 + usize::from(delta.dot(right) >= 0.);
+            let recent = self.last_flyby[sector]
+                .is_some_and(|then| now.duration_since(then).as_millis() < 80);
+            if !recent && self.director.play_flyby(flyby.position, flyby.bullet, self.flyby_volume * self.flyby_scale) {
+                self.last_flyby[sector] = Some(now);
+                gwe_profiler::plot("audio/flyby_played", 1.);
+            }
+        }
+    }
+
     pub fn detach_sources(&mut self) {
+        self.clear_blast_muffle();
+        self.last_flyby = [None; 4];
         self.footstep_cursor = FootstepCursor::default();
         self.npc_step_tick = None;
         self.previous_step = None;

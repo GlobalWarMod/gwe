@@ -231,6 +231,7 @@ pub(super) struct Output {
     clock: Option<FrameSchedule>,
     effects: Effects,
     shots: Vec<gwe_sound::PositionalShot>,
+    pub flybys: Vec<sim_app::Flyby>,
     sound: Option<gwe_sound::SimSnapshot>,
     dropped_shots: u64,
     peak_visuals: usize,
@@ -251,6 +252,7 @@ impl Output {
     ) {
         if let (Some(a), Some(snapshot)) = (audio.as_deref_mut(), self.sound.take()) {
             a.present(state, None, Some((snapshot, &self.shots)));
+            a.play_flybys(&self.flybys);
         }
         self.effects.play(renderer, audio, 0.);
         self.effects.account(weapon);
@@ -517,6 +519,7 @@ impl World {
                 let local = self.player.as_mut().map(|pl| crate::player_frame::WorldInput {
                     prop: None,
                     player: Some(pl),
+                    actor: None,
                     input: input.movement,
                     auto: input.auto,
                     host: None,
@@ -524,12 +527,10 @@ impl World {
                     environment: self.environment.as_ref(),
                 });
                 let run_start = warm.map(|_| Instant::now());
-                self.rt.run_ticks(&plan, local, self.shots.as_mut(), Some(&mut effects))?;
-                if let (Some(environment), Some(pose)) = (&self.environment, pose) {
-                    let feet = glam::Vec3::from_array(pose.body.feet.to_array());
-                    let eye = glam::Vec3::from_array(pose.aim.origin);
-                    environment.step_at(feet.lerp(eye, 0.5));
+                if let Some(shots) = self.shots.as_mut() {
+                    shots.owner_listener = pose.map(|p| (glam::Vec3::from_array(p.aim.origin), p.id));
                 }
+                self.rt.run_ticks(&plan, local, self.shots.as_mut(), Some(&mut effects))?;
                 let run_end = warm.map(|_| Instant::now());
                 let pose = if let Some(pl) = self.player.as_ref() {
                     use gwe_physics::PhysicsWorld;
@@ -569,7 +570,7 @@ impl World {
                 );
                 // The request version is applied on every tick: a toggle that
                 // happened between two ticks still invalidates the schedule
-                // and the stored points immediately (plan 97 §3).
+                // and the stored points immediately (plan 97 Â§3).
                 self.cutaway.apply_request_revision(input.cut_revision);
                 self.cutaway.compute(cutaway_app::CutawayInput {
                     options: input.cuts,
@@ -599,12 +600,19 @@ impl World {
                 if let Some(pl) = self.player.as_ref().filter(|_| input.camera_motion) {
                     frame.motion_sample = frame.motion_sample.checked(pl, &self.rt.sim.physics);
                 }
+                let flybys = self.shots.as_mut()
+                    .map(|shots| shots.take_flybys(self.rt.world_epoch())).unwrap_or_default();
                 let shots = self
                     .shots
                     .as_mut()
                     .and_then(|s| s.take(self.rt.world_epoch()));
                 {
                     let mut out = output.lock().unwrap();
+                    let current_tick = frame.view.header().tick;
+                    out.flybys.retain(|pass| current_tick.saturating_sub(pass.tick) <= 8);
+                    out.flybys.extend(flybys);
+                    out.flybys.sort_by(sim_app::Flyby::compare);
+                    out.flybys.truncate(2);
                     out.merge(plan, frame, &mut effects, shots);
                 }
                 if let (Some(start), Some(a), Some(b)) = (warm, run_start, run_end) {
@@ -660,6 +668,7 @@ pub(super) struct Owner {
     pub look: Option<player::PlayerController>,
     effects: Effects,
     shots: Vec<gwe_sound::PositionalShot>,
+    pub flybys: Vec<sim_app::Flyby>,
     sound: Option<gwe_sound::SimSnapshot>,
     pub fresh: bool,
     remainder: f64,
@@ -685,6 +694,7 @@ impl Owner {
                     input,
                     player_tick,
                     Instant::now(),
+                    world.environment.clone(),
                 )
             })
             .transpose()?;
@@ -723,6 +733,7 @@ impl Owner {
             look,
             effects: Effects::default(),
             shots: vec![],
+            flybys: vec![],
             sound: None,
             fresh: false,
             remainder,
@@ -738,7 +749,7 @@ impl Owner {
         if let Some(movement) = &self.movement {
             movement.send(input)?;
             // The movement thread owns the jump triple (press / held /
-            // release); the world queue never needs it (plan 96b §3).
+            // release); the world queue never needs it (plan 96b Â§3).
             input.movement.jump = false;
             input.movement.jump_held = false;
             input.movement.jump_release = false;
@@ -765,6 +776,8 @@ impl Owner {
             std::mem::swap(&mut self.effects.visuals, &mut o.effects.visuals);
             std::mem::swap(&mut self.effects.sounds, &mut o.effects.sounds);
             self.shots.clear();
+            self.flybys.clear();
+            std::mem::swap(&mut self.flybys, &mut o.flybys);
             std::mem::swap(&mut self.shots, &mut o.shots);
             self.sound = o.sound.take();
             (o.latest.take(), o.clock.take())

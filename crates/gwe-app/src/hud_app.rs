@@ -273,6 +273,7 @@ pub struct HudApp {
     // ---- UI state --------------------------------------------------------
     inventory_open: bool,
     optic_visible: bool,
+    crosshair_offset: [f32; 2],
     selected: usize,
     rendered_bag: Vec<(String, Option<u64>)>,
     scroll: f32,
@@ -291,6 +292,7 @@ pub struct HudApp {
     net_indicator: Option<crate::net_app::intents::NetIndicator>,
     /// Formatted network badge text (empty when offline).
     net_text: String,
+    grenade_stock: Option<[u32; 2]>,
 }
 
 impl HudApp {
@@ -328,6 +330,7 @@ impl HudApp {
             last_visual_rev: 0,
             inventory_open: false,
             optic_visible: false,
+            crosshair_offset: [0.0; 2],
             selected: 0,
             rendered_bag: Vec::new(),
             scroll: 0.0,
@@ -342,6 +345,7 @@ impl HudApp {
             stats: HudStats::default(),
             net_indicator: None,
             net_text: String::new(),
+            grenade_stock: None,
         }
     }
 
@@ -401,6 +405,13 @@ impl HudApp {
         &self.net_text
     }
 
+    pub fn set_grenade_stock(&mut self, stock: Option<[u32; 2]>) {
+        if self.grenade_stock != stock {
+            self.grenade_stock = stock;
+            self.mark_dirty();
+        }
+    }
+
     /// Adds the compact top-right network badge to `tree` (no nodes when offline).
     fn build_net_badge(&self, tree: &mut UiTree, root: gwe_ui::tree::NodeId) {
         if self.net_text.is_empty() {
@@ -418,9 +429,16 @@ impl HudApp {
                 .radius(4.0)
                 .pointer_events(false),
         );
+        let text = if let Some([rgd5, f1]) = self.grenade_stock {
+            let rgd5_name = display_name(&self.items, self.strings.as_deref(), "grenade_rgd5");
+            let f1_name = display_name(&self.items, self.strings.as_deref(), "grenade_f1");
+            format!("{} | {rgd5_name} ×{rgd5} | {f1_name} ×{f1}", self.net_text)
+        } else {
+            self.net_text.clone()
+        };
         tree.text(
             panel,
-            self.net_text.clone(),
+            text,
             NodeProps::new()
                 .font_size(14.0)
                 .font_weight(700)
@@ -623,6 +641,13 @@ impl HudApp {
         }
     }
 
+    pub(crate) fn set_crosshair_offset(&mut self, offset: [f32; 2]) {
+        if self.crosshair_offset != offset {
+            self.crosshair_offset = offset;
+            self.mark_dirty();
+        }
+    }
+
     fn hud_model(&self) -> HudModel {
         let snap = self.actor.snapshot();
         let hints = if self.inventory_open {
@@ -749,6 +774,14 @@ impl HudApp {
         let mut tree = UiTree::new(self.theme.clone());
         let root = tree.root();
         let hud_nodes = build_hud(&mut tree, root, &hud_model);
+        if self.crosshair_offset != [0.0; 2] {
+            let dp = gwe_ui::units::UiScale::from_viewport(self.viewport, self.user_scale).dp(1.0);
+            let [x, y] = self.crosshair_offset;
+            let anchor = Anchor::center().with_offset(x * self.viewport[0] / dp, y * self.viewport[1] / dp);
+            for &node in &hud_nodes.crosshair {
+                tree.node_mut(node).anchor = Some(anchor);
+            }
+        }
         self.build_net_badge(&mut tree, root);
         let inv_nodes = if self.inventory_open {
             Some(build_inventory(&mut tree, root, &inv_model))

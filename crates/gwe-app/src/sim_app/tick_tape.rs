@@ -34,6 +34,7 @@ fn replay(root: &str, fps: u32, perturb: bool) -> Vec<Commit> {
         let inputs = WorldInput {
             prop: None,
             player: Some(&mut pl),
+            actor: None,
             host: None,
             cull: None,
             environment: None,

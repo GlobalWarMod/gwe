@@ -14,10 +14,13 @@ const THROW_ITEMS: &[(&str, f32)] = &[("grenade_rgd5", 4.), ("grenade_f1", 5.)];
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Grenades {
+    local_actor: Option<SharedActor>,
     pending: VecDeque<SharedActor>,
     active: Vec<Grenade>,
     blasts: Vec<Blast>,
     effects: Vec<Vec3>,
+    audio_effects: Vec<([f32; 3], Option<(f32, bool)>)>,
+    received_snapshot: bool,
     recent_blasts: VecDeque<(u16, u64, Vec3)>,
     serial: u64,
     last_blast: u64,
@@ -28,7 +31,6 @@ pub(super) struct Grenades {
 struct Grenade {
     body: BodyId,
     remaining: u16,
-    owner: Option<SharedActor>,
     radius: f32,
 }
 
@@ -83,9 +85,11 @@ impl Grenades {
         saved: Vec<SavedGrenade>,
         owner: Option<&SharedActor>,
     ) -> Result<Self, String> {
-        let mut grenades = Self::default();
+        if !saved.is_empty() && owner.is_none() {
+            return Err("saved grenades require a local actor".into());
+        }
+        let mut grenades = Self { local_actor: owner.cloned(), ..Self::default() };
         for entry in saved {
-            let owner = owner.ok_or("saved grenades require a local actor")?.clone();
             let body = match entry.motion.install(world, Self::descriptor()) {
                 Ok(body) => body,
                 Err(error) => {
@@ -97,7 +101,6 @@ impl Grenades {
                 body,
                 remaining: entry.remaining,
                 radius: entry.radius,
-                owner: Some(owner),
             });
         }
         Ok(grenades)
@@ -113,6 +116,7 @@ impl Grenades {
 
     pub fn queue(&mut self, actor: SharedActor) {
         if self.pending.len() + self.active.len() < MAX_ACTIVE {
+            self.local_actor = Some(actor.clone());
             self.pending.push_back(actor);
         }
     }
@@ -124,8 +128,14 @@ impl Grenades {
         *self = Self::default();
     }
 
-    pub fn tick(&mut self, world: &mut dyn PhysicsWorld, aim: Option<WeaponAim>) {
+    pub fn tick(
+        &mut self,
+        world: &mut dyn PhysicsWorld,
+        aim: Option<WeaponAim>,
+        local_actor: Option<&SharedActor>,
+    ) {
         self.blasts.clear();
+        let local_actor = local_actor.or(self.local_actor.as_ref());
         for (remaining, _, _) in &mut self.recent_blasts {
             *remaining -= 1;
         }
@@ -145,11 +155,15 @@ impl Grenades {
                     radius: grenade.radius,
                 };
                 blast.push_bodies(world);
-                if let (Some(aim), Some(owner)) = (aim, &grenade.owner) {
+                if let (Some(aim), Some(actor)) = (aim, local_actor) {
                     let eye = Vec3::from_array(aim.origin);
-                    owner.change_hp(-blast.strength(world, eye, None) * 120.);
+                    actor.change_hp(-blast.strength(world, eye, None) * 120.);
                 }
                 self.blasts.push(blast);
+                if self.audio_effects.len() < MAX_ACTIVE {
+                    let exposure = aim.map(|aim| blast_exposure(world, blast.center, Vec3::from_array(aim.origin)));
+                    self.audio_effects.push((blast.center.to_array(), exposure));
+                }
                 self.serial += 1;
                 if self.recent_blasts.len() == MAX_ACTIVE {
                     self.recent_blasts.pop_front();
@@ -179,9 +193,7 @@ impl Grenades {
         let &(section, radius) = THROW_ITEMS
             .iter()
             .find(|(section, _)| inventory.count(section) > 0)?;
-        let mut grenade = Self::spawn(world, aim, radius, || inventory.remove(section, 1))?;
-        grenade.owner = Some(actor);
-        Some(grenade)
+        Self::spawn(world, aim, radius, || inventory.remove(section, 1))
     }
 
     pub fn launch_remote(
@@ -239,7 +251,6 @@ impl Grenades {
         Some(Grenade {
             body,
             remaining: FUSE_TICKS,
-            owner: None,
             radius,
         })
     }
@@ -281,14 +292,22 @@ impl Grenades {
 
     pub fn apply_network(&mut self, snapshot: GrenadeSnapshot) {
         self.replicas = snapshot.positions;
+        let had_snapshot = std::mem::replace(&mut self.received_snapshot, true);
         for (id, center) in snapshot.blasts {
             if id > self.last_blast {
                 self.last_blast = id;
+                if had_snapshot && self.audio_effects.len() < MAX_ACTIVE {
+                    self.audio_effects.push((center.to_array(), None));
+                }
                 if self.effects.len() < MAX_ACTIVE {
                     self.effects.push(center);
                 }
             }
         }
+    }
+
+    pub fn drain_audio(&mut self) -> impl Iterator<Item = ([f32; 3], Option<(f32, bool)>)> + '_ {
+        self.audio_effects.drain(..)
     }
 
     pub fn render(&mut self, renderer: &mut Renderer) {
@@ -390,6 +409,13 @@ impl Blast {
     }
 }
 
+pub(super) fn blast_exposure(world: &dyn PhysicsWorld, center: Vec3, eye: Vec3) -> (f32, bool) {
+    let distance = center.distance(eye);
+    let blocked = distance < 70. && crate::sim_app::acoustic_blocked(world, center, eye);
+    let exposure = if blocked { 0. } else { (1. - distance / 5.).clamp(0., 1.) };
+    (exposure, blocked)
+}
+
 fn v(p: Vec3) -> V {
     V::from_array(p.to_array())
 }
@@ -429,7 +455,7 @@ mod tests {
         let mut grenades = Grenades::default();
         let actor = actor();
         grenades.queue(actor.clone());
-        grenades.tick(&mut world, Some(aim(0.)));
+        grenades.tick(&mut world, Some(aim(0.)), None);
         assert_eq!(actor.inventory().count("grenade_rgd5"), 0);
         assert_eq!(world.body_count(), 1);
         assert!(
@@ -441,13 +467,13 @@ mod tests {
                 > 0.
         );
         for _ in 1..FUSE_TICKS {
-            grenades.tick(&mut world, Some(aim(-20.)));
+            grenades.tick(&mut world, Some(aim(-20.)), None);
         }
         assert_eq!(world.body_count(), 1);
-        grenades.tick(&mut world, Some(aim(-20.)));
+        grenades.tick(&mut world, Some(aim(-20.)), None);
         assert_eq!(world.body_count(), 0);
         assert_eq!(grenades.blasts.len(), 1);
-        grenades.tick(&mut world, Some(aim(-20.)));
+        grenades.tick(&mut world, Some(aim(-20.)), None);
         assert!(grenades.blasts.is_empty());
     }
 
@@ -465,21 +491,37 @@ mod tests {
         let actor = actor();
         actor.inventory().add("grenade_rgd5", 1);
         grenades.queue(actor.clone());
-        grenades.tick(&mut world, Some(aim(0.)));
+        grenades.tick(&mut world, Some(aim(0.)), None);
         world.step(1. / 60.);
         for _ in 0..FUSE_TICKS {
-            grenades.tick(&mut world, Some(aim(-1.)));
+            grenades.tick(&mut world, Some(aim(-1.)), None);
         }
         assert!(world.body_velocity(crate_body).unwrap().linear.z > 0.);
         assert!(actor.snapshot().hp < 100.);
         assert_eq!(world.body_count(), 1);
         grenades.queue(actor);
-        grenades.tick(&mut world, Some(aim(0.)));
+        grenades.tick(&mut world, Some(aim(0.)), None);
         assert_eq!(world.body_count(), 2);
         grenades.clear(&mut world);
         assert!(grenades.active.is_empty());
         assert!(grenades.effects.is_empty());
         assert_eq!(world.body_count(), 1);
+    }
+
+    #[test]
+    fn remote_grenade_damages_the_exposed_local_actor_once() {
+        let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        let actor = actor();
+        let mut grenade = Grenades::spawn(&mut world, aim(0.), 4., || true).unwrap();
+        grenade.remaining = 1;
+        let mut grenades = Grenades::default();
+        grenades.active.push(grenade);
+        grenades.tick(&mut world, Some(aim(-1.)), Some(&actor));
+        let hp = actor.snapshot().hp;
+        assert!(hp > 0. && hp < 100.);
+        grenades.tick(&mut world, Some(aim(-1.)), Some(&actor));
+        assert_eq!(actor.snapshot().hp, hp);
+        assert_eq!(actor.inventory().count("grenade_rgd5"), 1);
     }
 
     #[test]
@@ -499,7 +541,7 @@ mod tests {
         let mut client = Grenades::default();
         let actor = actor();
         host.queue(actor.clone());
-        host.tick(&mut world, Some(aim(0.)));
+        host.tick(&mut world, Some(aim(0.)), None);
         sync(&host, &world, &mut client);
         assert_eq!(actor.inventory().count("grenade_rgd5"), 0);
         assert_eq!(client.replicas.len(), 1);
@@ -507,7 +549,7 @@ mod tests {
         assert!(client.effects.is_empty());
 
         for _ in 0..FUSE_TICKS {
-            host.tick(&mut world, None);
+            host.tick(&mut world, None, None);
         }
         assert_eq!(world.body_count(), 0);
         sync(&host, &world, &mut client);

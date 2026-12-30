@@ -79,6 +79,7 @@ pub fn render_props(
 pub(crate) struct WorldInput<'a> {
     pub prop: Option<&'a mut crate::moving_prop::Props>,
     pub player: Option<&'a mut PlayerSystem>,
+    pub actor: Option<&'a gwe_lua_api::SharedActor>,
     pub host: Option<&'a mut NetSession>,
     pub cull: Option<&'a mut crate::cull::CullContext>,
     pub environment: Option<&'a crate::actor_environment::ActorEnvironment>,
@@ -131,7 +132,7 @@ impl WorldInput<'_> {
                     }
                 }
             }
-            prop.before_tick(&mut world.physics, aim)?;
+            prop.before_tick(&mut world.physics, aim, self.actor)?;
             if let Some(host) = self.host.as_mut() {
                 let target = host.prop_world_mut().ok_or("missing network player collision world")?;
                 prop.sync_server_colliders(&world.physics, target)?;

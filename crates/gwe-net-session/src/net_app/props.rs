@@ -7,6 +7,7 @@ const SNAPSHOT: &[u8; 4] = b"GWP1";
 const INTERACT: &[u8; 4] = b"GWI2";
 const PICKUP_GRENADE: &[u8; 4] = b"GWK1";
 const GRENADE_PICKED: &[u8; 4] = b"GWK2";
+const GRENADE_STOCK: &[u8; 4] = b"GWK3";
 const MAX_PICKED_GRENADE_BATCH: usize = 64;
 const THROW_GRENADE: &[u8; 4] = b"GWG1";
 const RELEASE: &[u8; 4] = b"GWR1";
@@ -32,6 +33,8 @@ pub(super) struct PropStream {
     grenade_pickups: VecDeque<(PeerId, u32)>,
     picked_grenades: BTreeSet<u32>,
     grenade_sync: BTreeMap<PeerId, usize>,
+    sent_grenade_stock: BTreeMap<PeerId, [u32; 2]>,
+    grenade_stock: Option<[u32; 2]>,
     reset_grabs: bool,
     client_may_hold: bool,
 }
@@ -44,6 +47,7 @@ impl PropStream {
         self.grenade_throws.retain(|pending| *pending != peer);
         self.grenade_pickups.retain(|&(pending, _)| pending != peer);
         self.grenade_sync.remove(&peer);
+        self.sent_grenade_stock.remove(&peer);
     }
 
     pub(super) fn clear_pending(&mut self) {
@@ -55,6 +59,8 @@ impl PropStream {
         self.grenade_pickups.clear();
         self.picked_grenades.clear();
         self.grenade_sync.clear();
+        self.sent_grenade_stock.clear();
+        self.grenade_stock = None;
         self.reset_grabs = true;
         self.client_may_hold = false;
     }
@@ -86,6 +92,7 @@ impl NetSession {
             return Err("prop snapshot size is outside the supported range".into());
         }
         self.sync_picked_grenades();
+        self.sync_grenade_stock();
         // Idle objects need only an occasional full refresh. A join or
         // disconnect must force the next update even at equal peer counts.
         if self.props.last_sent == data && self.props.last_clients == self.clients.len()
@@ -182,6 +189,32 @@ impl NetSession {
 
     pub fn take_picked_grenade(&mut self) -> Option<u32> {
         self.props.picked_grenades.pop_first()
+    }
+
+    /// The local client's confirmed RGD-5 and F-1 counts, in that order.
+    pub fn grenade_stock(&self) -> Option<[u32; 2]> {
+        self.props_active().then_some(self.props.grenade_stock).flatten()
+    }
+
+    fn sync_grenade_stock(&mut self) {
+        for client in &self.clients {
+            let peer = client.peer;
+            let inventory = self.wave22c.authority.items().peer_inventory(peer);
+            let stock = ["grenade_rgd5", "grenade_f1"].map(|section| {
+                inventory.iter().find(|(name, _)| name == section).map_or(0, |(_, count)| *count)
+            });
+            if self.props.sent_grenade_stock.get(&peer) == Some(&stock) {
+                continue;
+            }
+            let mut bytes = GRENADE_STOCK.to_vec();
+            for count in stock {
+                bytes.extend_from_slice(&count.to_le_bytes());
+            }
+            let bytes = self.travel_bytes(peer, bytes);
+            if self.transport.send(peer, INTERACT_CHANNEL, &bytes).is_ok() {
+                self.props.sent_grenade_stock.insert(peer, stock);
+            }
+        }
     }
 
     pub(super) fn apply_grenade_pickups(&mut self) -> Vec<u32> {
@@ -364,6 +397,19 @@ impl NetSession {
             }
             return true;
         }
+        if let Some(payload) = bytes.strip_prefix(GRENADE_STOCK) {
+            if self.role == NetRole::Client
+                && peer == PeerId::SERVER
+                && channel == INTERACT_CHANNEL
+                && self.props_active()
+            {
+                let (counts, remainder) = payload.as_chunks::<4>();
+                if let ([rgd5, f1], true) = (counts, remainder.is_empty()) {
+                    self.props.grenade_stock = Some([u32::from_le_bytes(*rgd5), u32::from_le_bytes(*f1)]);
+                }
+            }
+            return true;
+        }
         if bytes.starts_with(THROW_GRENADE) {
             if bytes == THROW_GRENADE
                 && self.role == NetRole::Host
@@ -419,6 +465,8 @@ mod tests {
         let mut client = NetSession::client_map(&loopback_addr(&host), "Client", map).unwrap();
         assert!(pump(&mut host, &mut client, |h, c| h.joined_count() == 1 && c.is_connected()));
         let peer = client.assigned_peer().unwrap();
+        host.send_props(b"props test").unwrap();
+        assert!(pump(&mut host, &mut client, |_, c| c.grenade_stock() == Some([0, 0])));
         let [x, y, z] = host.server_players().unwrap().state_of(peer).unwrap().position;
         let eye = y + crate::player::EYE_HEIGHT;
         let items = host.authority_mut().items_mut();
@@ -446,6 +494,8 @@ mod tests {
         assert!(pump(&mut host, &mut client, |_, c| c.props.picked_grenades.contains(&16)));
         assert_eq!(client.take_picked_grenade(), Some(16));
         assert_eq!(client.take_picked_grenade(), None);
+        host.send_props(b"props test").unwrap();
+        assert!(pump(&mut host, &mut client, |_, c| c.grenade_stock() == Some([0, 1])));
 
         let map = host.map.clone().unwrap();
         let mut late = NetSession::client_map(&loopback_addr(&host), "Late", map).unwrap();
@@ -454,15 +504,17 @@ mod tests {
         host.send_props(b"props test").unwrap();
         assert!(pump(&mut host, &mut late, |_, c| c.props.picked_grenades.contains(&16)));
         assert_eq!(late.take_picked_grenade(), Some(16));
+        assert!(pump(&mut host, &mut late, |_, c| c.grenade_stock() == Some([0, 0])));
         assert!(host.authority().items().peer_inventory(late_peer).is_empty());
         late.send_grenade_pickup(16).unwrap();
         assert!(pump(&mut host, &mut late, |h, _| !h.props.grenade_pickups.is_empty()));
         host.apply_grenade_pickups();
         assert!(host.authority().items().peer_inventory(late_peer).is_empty());
-        late.shutdown();
-
         assert!(host.consume_prop_item(peer, "grenade_f1"));
         assert!(!host.consume_prop_item(peer, "grenade_f1"));
+        host.send_props(b"props test").unwrap();
+        assert!(pump(&mut host, &mut client, |_, c| c.grenade_stock() == Some([0, 0])));
+        late.shutdown();
         client.shutdown();
         host.shutdown();
         std::fs::remove_dir_all(&root).unwrap();

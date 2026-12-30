@@ -41,6 +41,7 @@ impl ShotManager {
         tick: u64,
         exclude_character: Option<CharacterId>,
     ) {
+        self.flight_segments.clear();
         if !self.active() {
             return;
         }
@@ -113,8 +114,19 @@ impl ShotManager {
         let step = if self.flight_speed == 0 { remaining } else {
             remaining.min(self.flight_speed as f32 / self.hz.max(1) as f32)
         };
-        let hit = physics.cast_ray_excluding(origin + direction * traveled, direction, step, None, exclude);
-        if !hit.hit && step < remaining {
+        let from = origin + direction * traveled;
+        let hit = physics.cast_ray_excluding(from, direction, step, None, exclude);
+        let continues = !hit.hit && step < remaining;
+        self.push_flight_segment(FlightSegment {
+            bullet: bullet_id,
+            tick,
+            from: from.to_array(),
+            to: (if hit.hit { hit.point } else { from + direction * step }).to_array(),
+            source: exclude,
+            contact: hit.character,
+            continues,
+        });
+        if continues {
             f.traveled += step;
             return true;
         }

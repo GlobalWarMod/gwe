@@ -186,6 +186,25 @@ impl Props {
         }
     }
 
+    pub fn play_blast_audio(
+        &mut self,
+        audio: &mut crate::audio_app::AudioApp,
+        listener: Option<(&dyn PhysicsWorld, [f32; 3])>,
+        alive: bool,
+        paused: bool,
+    ) {
+        let Some(grenades) = self.grenades.as_mut() else { return };
+        for (center, exposure) in grenades.drain_audio() {
+            if paused {
+                continue;
+            }
+            let (strength, blocked) = exposure.or_else(|| listener.map(|(world, eye)| {
+                grenades::blast_exposure(world, glam::Vec3::from_array(center), glam::Vec3::from_array(eye))
+            })).unwrap_or((0., false));
+            audio.play_blast(center, if alive { strength } else { 0. }, blocked);
+        }
+    }
+
     pub fn apply_blasts(&mut self, world: &mut gwe_headless::sim::WorldSim) {
         if let Some(grenades) = &mut self.grenades {
             grenades.apply_blasts(world);
@@ -338,13 +357,14 @@ impl Props {
         &mut self,
         world: &mut RapierPhysicsWorld,
         aim: Option<WeaponAim>,
+        local_actor: Option<&gwe_lua_api::SharedActor>,
     ) -> Result<(), String> {
         self.carry(world, aim)?;
         for p in &mut self.bodies {
             p.before_tick(world)?;
         }
         if let Some(grenades) = &mut self.grenades {
-            grenades.tick(world, aim);
+            grenades.tick(world, aim, local_actor);
         }
         Ok(())
     }
@@ -356,7 +376,7 @@ impl Props {
         aim: Option<WeaponAim>,
     ) -> Result<(), String> {
         for _ in 0..steps {
-            self.before_tick(world, aim)?;
+            self.before_tick(world, aim, None)?;
             world.step(1. / 60.);
         }
         Ok(())

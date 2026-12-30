@@ -1,11 +1,13 @@
 //! Level-local radiation fields built from compiled spawn geometry.
+use crate::player::{GroundEffort, MovementEffort};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use glam::{EulerRot, Mat3, Vec3};
 use gwe_alife::spawn::{SpawnFile, TriggerShape};
 use gwe_configs::ConfigDb;
-use gwe_lua_api::{ConditionRates, SharedActor};
+use gwe_lua_api::{ConditionRates, SharedActor, SharedItems};
+use gwe_net_session::player_clock::FIXED_HZ;
 
 const CELL_METRES: f32 = 16.0;
 const MAX_CELLS: i64 = 256;
@@ -177,19 +179,97 @@ pub(crate) struct ActorEnvironment {
     pub(super) fields: Arc<Fields>,
     pub(super) actor: SharedActor,
     pub(super) rates: ConditionRates,
+    pub(super) stamina: StaminaRates,
+    pub(super) load_cache: LoadCache,
+    pub(super) items: SharedItems,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct LoadCache(Arc<std::sync::Mutex<Option<(u64, f64)>>>);
+
+impl LoadCache {
+    fn get(&self, revision: u64, read: impl FnOnce() -> f64) -> f64 {
+        // Do not hold the cache lock while accessing the inventory.
+        if let Some((key, value)) = *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            if key == revision {
+                return value;
+            }
+        }
+        let value = read();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((revision, value));
+        value
+    }
 }
 
 impl ActorEnvironment {
     pub(crate) fn step(&self, player: &crate::player::PlayerSystem) {
         let position = player.controller.player.position;
         let eye = player.controller.eye();
-        self.step_at(Vec3::from_array(position.lerp(eye, 0.5).to_array()));
+        let effort = player.controller.last_effort();
+        let weight = if effort.jumped || matches!(
+            effort.ground, Some(GroundEffort::Walk | GroundEffort::Run | GroundEffort::Sprint)
+        ) {
+            let inventory = self.actor.inventory();
+            self.load_cache.get(inventory.revision(), || {
+                f64::from(inventory.weight(self.items.registry()) / gwe_items::BASE_MAX_WEIGHT)
+            })
+        } else {
+            0.0
+        };
+        let midpoint = Vec3::from_array(position.lerp(eye, 0.5).to_array());
+        let dose = self.fields.dose_per_second(midpoint) / f64::from(FIXED_HZ);
+        self.actor.step_condition_with_rates(
+            [0.0, self.stamina.delta(effort, weight), dose, 0.0, 0.0],
+            self.rates,
+        );
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct StaminaRates {
+    stand: f64,
+    walk: f64,
+    walk_weight: f64,
+    overweight_walk: f64,
+    run: f64,
+    sprint: f64,
+    jump: f64,
+    jump_weight: f64,
+    overweight_jump: f64,
+}
+
+impl StaminaRates {
+    pub(super) fn from_configs(configs: &ConfigDb) -> Self {
+        let read = |key, fallback| {
+            number(configs, "actor_condition", key).map(f64::from).unwrap_or(fallback)
+        };
+        Self {
+            stand: read("stand_power", 0.0),
+            walk: read("walk_power", 0.0),
+            walk_weight: read("walk_weight_power", 0.0),
+            overweight_walk: read("overweight_walk_k", 1.0),
+            run: read("accel_k", 1.0),
+            sprint: read("sprint_k", 1.0),
+            jump: read("jump_power", 0.0),
+            jump_weight: read("jump_weight_power", 0.0),
+            overweight_jump: read("overweight_jump_k", 1.0),
+        }
     }
 
-    pub(crate) fn step_at(&self, position: Vec3) {
-        let dose = self.fields.dose_per_second(position) / 60.0;
-        self.actor
-            .step_condition_with_rates([0.0, 0.0, dose, 0.0, 0.0], self.rates);
+    fn delta(self, effort: MovementEffort, weight: f64) -> f64 {
+        if effort.jumped {
+            let multiplier = if weight > 1.0 { self.overweight_jump } else { 1.0 };
+            return -(self.jump + self.jump_weight * weight * multiplier);
+        }
+        let multiplier = match effort.ground {
+            None => return 0.0,
+            Some(GroundEffort::Stand) => return -self.stand / f64::from(FIXED_HZ),
+            Some(GroundEffort::Walk) => 1.0,
+            Some(GroundEffort::Run) => self.run,
+            Some(GroundEffort::Sprint) => self.sprint,
+        };
+        let weight_multiplier = if weight > 1.0 { self.overweight_walk } else { 1.0 };
+        -(self.walk + self.walk_weight * weight * weight_multiplier) * multiplier / f64::from(FIXED_HZ)
     }
 }
 
@@ -215,6 +295,95 @@ pub(super) fn condition_rates(configs: &ConfigDb) -> ConditionRates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::player::{spawn_player, PlayerConfig, PlayerInput};
+    use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as PhysicsVec};
+    use gwe_physics_rapier::RapierPhysicsWorld;
+
+    #[test]
+    fn movement_weight_is_shared_until_inventory_changes() {
+        let c = LoadCache::default();
+        assert_eq!(c.get(0, || 0.25), 0.25);
+        assert_eq!(c.clone().get(0, || panic!("duplicate scan")), 0.25);
+        assert_eq!(c.get(1, || 0.75), 0.75);
+    }
+
+    #[test]
+    fn movement_stamina_uses_real_steps_and_one_takeoff() {
+        fn run(fps: u32) -> [f32; 3] {
+            let config = PlayerConfig::default();
+            let mut world = RapierPhysicsWorld::with_gravity(PhysicsVec::new(0.0, config.gravity, 0.0));
+            world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(50.0, 1.0, 50.0))
+                .at(PhysicsVec::new(0.0, -1.0, 0.0))).unwrap();
+            world.step(1.0 / 60.0);
+            let mut player = spawn_player(
+                &mut world,
+                &config,
+                gwe_render::ViewFocus { center: Vec3::new(0.0, 0.5, 0.0), radius: 4.0 },
+            ).unwrap();
+            for _ in 0..60 {
+                player.apply(&PlayerInput::default(), 1.0 / 60.0, Some(&mut world)).unwrap();
+                world.step(1.0 / 60.0);
+            }
+            assert!(player.controller.player.grounded);
+
+            let environment = ActorEnvironment {
+                load_cache: Default::default(),
+                fields: Default::default(),
+                actor: SharedActor::default(),
+                rates: ConditionRates::default(),
+                stamina: StaminaRates { stand: -0.02, walk: 0.01, sprint: 12.0, jump: 0.1, ..Default::default() },
+                items: SharedItems::new(gwe_items::ItemRegistry::empty()),
+            };
+            let frame_dt = 1.0 / fps as f32;
+            let mut frame = |input, paused| {
+                player.apply_frame_observed(&input, frame_dt, paused, Some(&mut world), |player| {
+                    environment.step(player);
+                }).unwrap()
+            };
+            let sprint = PlayerInput { forward: 1.0, run: true, sprint: true, ..Default::default() };
+            for _ in 0..fps {
+                frame(sprint, false);
+            }
+            let after_sprint = environment.actor.snapshot().stamina;
+            assert!(after_sprint < 90.0);
+            for _ in 0..fps {
+                assert_eq!(frame(PlayerInput::default(), true), 0);
+            }
+            assert_eq!(environment.actor.snapshot().stamina, after_sprint);
+            for _ in 0..fps {
+                frame(PlayerInput::default(), false);
+            }
+            let after_rest = environment.actor.snapshot().stamina;
+            assert!((after_rest - after_sprint - 2.0).abs() < 0.005);
+            frame(PlayerInput { jump: true, ..Default::default() }, false);
+            for _ in 1..fps / 10 {
+                frame(PlayerInput::default(), false);
+            }
+            let after_jump = environment.actor.snapshot().stamina;
+            assert!((after_rest - after_jump - 10.0).abs() < 0.005);
+            [after_sprint, after_rest, after_jump]
+        }
+
+        assert_eq!(run(60), run(120));
+    }
+
+    #[test]
+    fn stamina_cost_uses_weight_and_movement_tier() {
+        let rates = StaminaRates {
+            walk: 0.01, walk_weight: 0.02, overweight_walk: 5.0, run: 3.0,
+            sprint: 10.0, jump: 0.01, jump_weight: 0.02, overweight_jump: 5.0,
+            ..Default::default()
+        };
+        let walk = MovementEffort { ground: Some(GroundEffort::Walk), jumped: false };
+        let run = MovementEffort { ground: Some(GroundEffort::Run), jumped: false };
+        let sprint = MovementEffort { ground: Some(GroundEffort::Sprint), jumped: false };
+        let jump = MovementEffort { ground: None, jumped: true };
+        assert!(rates.delta(walk, 1.0) > rates.delta(run, 1.0));
+        assert!(rates.delta(run, 1.0) > rates.delta(sprint, 1.0));
+        assert!(rates.delta(sprint, 1.0) > rates.delta(sprint, 2.0));
+        assert!(rates.delta(jump, 1.0) > rates.delta(jump, 2.0));
+        assert_eq!(rates.delta(MovementEffort::default(), 2.0), 0.0);
+    }
 
     #[test]
     #[ignore = "requires GWE_ROOT with the Factory and Lab X8 campaign assets"]
