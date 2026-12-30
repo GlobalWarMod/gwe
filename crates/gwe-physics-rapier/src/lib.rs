@@ -47,7 +47,7 @@ use rapier3d::prelude::{
     InteractionTestMode, IslandManager,
     MultibodyJointSet, NarrowPhase, PhysicsPipeline, Pose, QueryFilter, QueryPipeline,
     RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SoftBodySet,
-    SphericalJointBuilder, Vector,
+    SharedShape, SphericalJointBuilder, Vector,
 };
 
 // Static level colliders retain Rapier's all-groups default so that both
@@ -2590,6 +2590,15 @@ impl RapierPhysicsWorld {
                     if overlap {
                         let _bvh = gwe_profiler::zone!("phys/rapier/query_bvh");
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_collision");
+                        // Classify the actual input, not Rapier's internal choice
+                        // of refit or reinsertion (which also depends on history).
+                        let _input = match stable_leaves {
+                            None => gwe_profiler::zone!("phys/rapier/bvh/topology"),
+                            Some(_) if modified.is_empty() => gwe_profiler::zone!("phys/rapier/bvh/empty"),
+                            Some(n) if modified.len() < n.div_ceil(16) =>
+                                gwe_profiler::zone!("phys/rapier/bvh/sparse"),
+                            Some(_) => gwe_profiler::zone!("phys/rapier/bvh/bulk"),
+                        };
                         self.broad_phase.update(
                             &params, colliders, &empty, modified, &crowd.departed, &mut crowd.events,
                         );
@@ -3771,8 +3780,17 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
         .pose(Pose::from_translation(position));
         let body = self.bodies.insert(rb);
+        // A spawn wave usually has identical Y capsules. Keep a single
+        // immutable shape hot for Rapier's per-leaf AABB queries. Bodies,
+        // collider flags and transforms are still unique. Exact dimensions
+        // only, and no cache to invalidate when the previous slot is gone.
+        let geometry = self.characters.last().and_then(Option::as_ref)
+            .filter(|prev| prev.desc.half_height.to_bits() == desc.half_height.to_bits()
+                && prev.desc.radius.to_bits() == desc.radius.to_bits())
+            .map(|prev| self.colliders[prev.collider].shared_shape().clone())
+            .unwrap_or_else(|| SharedShape::capsule_y(desc.half_height, desc.radius));
         let collider = self.colliders.insert_with_parent(
-            ColliderBuilder::capsule_y(desc.half_height, desc.radius)
+            ColliderBuilder::new(geometry)
                 .friction(0.0)
                 .collision_groups(GAMEPLAY_GROUPS),
             body,

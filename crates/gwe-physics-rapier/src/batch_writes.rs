@@ -1,5 +1,35 @@
 use super::*;
 
+#[test]
+fn crowd_colliders_share_only_identical_capsule_geometry() {
+    let mut world = RapierPhysicsWorld::with_gravity(Vec3::ZERO);
+    let mut desc = CharacterControllerDesc::human(Vec3::ZERO);
+    let a = world.create_character(&desc).unwrap();
+    desc.position = Vec3::X * 4.;
+    desc.mode = ControllerMode::Fast;
+    let b = world.create_character(&desc).unwrap();
+    desc.radius = desc.radius.next_up();
+    desc.position = Vec3::X * 8.;
+    let c = world.create_character(&desc).unwrap();
+    desc.half_height = desc.half_height.next_up();
+    desc.position = Vec3::X * 12.;
+    let d = world.create_character(&desc).unwrap();
+    let shape = |id: CharacterId| {
+        let handle = world.characters[id.0 as usize].as_ref().unwrap().collider;
+        &world.colliders[handle].shared_shape().0
+    };
+    assert!(Arc::ptr_eq(shape(a), shape(b)));
+    assert!(!Arc::ptr_eq(shape(b), shape(c)));
+    assert!(!Arc::ptr_eq(shape(c), shape(d)));
+    world.remove_character(a).unwrap();
+    world.remove_character(d).unwrap();
+    let e = world.create_character(&desc).unwrap();
+    world.step(1. / 60.);
+    for (x, expected) in [(0., None), (4., Some(b)), (8., Some(c)), (12., Some(e))] {
+        assert_eq!(world.cast_ray(Vec3::new(x, 2., 0.), -Vec3::Y, 4.).character, expected);
+    }
+}
+
 #[cfg(feature = "parallel")]
 #[test]
 fn dense_motion_tail_distinguishes_queue_gaps_ties_and_block_time() {
