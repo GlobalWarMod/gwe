@@ -47,7 +47,7 @@ use rapier3d::prelude::{
     InteractionTestMode, IslandManager,
     MultibodyJointSet, NarrowPhase, PhysicsPipeline, Pose, QueryFilter, QueryPipeline,
     RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SoftBodySet,
-    SphericalJointBuilder, Vector,
+    SharedShape, SphericalJointBuilder, Vector,
 };
 
 // Static level colliders retain Rapier's all-groups default so that both
@@ -1914,6 +1914,41 @@ impl CrowdStep {
     const WALK_REUSED: u8 = 8;
     const MOTION_BLOCK: usize = 128;
 
+    // Leave less work attached to a descheduled worker in the large
+    // batch. Small batches retain the previous task count.
+    fn motion_block(n: usize, width: usize) -> usize {
+        if n >= LARGE_CROWD_BODIES && width >= 8 { Self::MOTION_BLOCK / 2 } else { Self::MOTION_BLOCK }
+    }
+
+    // All timestamps are relative to the same batch. A long block and
+    // the block that finishes last need not be the same one.
+    fn motion_tail(samples: &[(u64, u64)], joined: u64) -> [u64; 6] {
+        let (mut last, mut second, mut start) = (0, 0, 0);
+        let (mut latest, mut longest) = (0, 0);
+        for &(begin, end) in samples {
+            latest = latest.max(begin);
+            longest = longest.max(end.saturating_sub(begin));
+            if end > last {
+                second = last;
+                last = end;
+                start = begin;
+            } else {
+                second = second.max(end);
+                if end == last {
+                    start = start.min(begin);
+                }
+            }
+        }
+        [
+            longest,
+            joined.saturating_sub(last),
+            latest,
+            start,
+            last.saturating_sub(start),
+            last.saturating_sub(second.max(start)),
+        ]
+    }
+
     fn decision(row: &BatchMove) -> u8 {
         let write = row.target.is_some();
         let invalid = write && !row.position.is_finite();
@@ -2555,6 +2590,15 @@ impl RapierPhysicsWorld {
                     if overlap {
                         let _bvh = gwe_profiler::zone!("phys/rapier/query_bvh");
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_collision");
+                        // Classify the actual input, not Rapier's internal choice
+                        // of refit or reinsertion (which also depends on history).
+                        let _input = match stable_leaves {
+                            None => gwe_profiler::zone!("phys/rapier/bvh/topology"),
+                            Some(_) if modified.is_empty() => gwe_profiler::zone!("phys/rapier/bvh/empty"),
+                            Some(n) if modified.len() < n.div_ceil(16) =>
+                                gwe_profiler::zone!("phys/rapier/bvh/sparse"),
+                            Some(_) => gwe_profiler::zone!("phys/rapier/bvh/bulk"),
+                        };
                         self.broad_phase.update(
                             &params, colliders, &empty, modified, &crowd.departed, &mut crowd.events,
                         );
@@ -3736,8 +3780,17 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
         .pose(Pose::from_translation(position));
         let body = self.bodies.insert(rb);
+        // A spawn wave usually has identical Y capsules. Keep a single
+        // immutable shape hot for Rapier's per-leaf AABB queries. Bodies,
+        // collider flags and transforms are still unique. Exact dimensions
+        // only, and no cache to invalidate when the previous slot is gone.
+        let geometry = self.characters.last().and_then(Option::as_ref)
+            .filter(|prev| prev.desc.half_height.to_bits() == desc.half_height.to_bits()
+                && prev.desc.radius.to_bits() == desc.radius.to_bits())
+            .map(|prev| self.colliders[prev.collider].shared_shape().clone())
+            .unwrap_or_else(|| SharedShape::capsule_y(desc.half_height, desc.radius));
         let collider = self.colliders.insert_with_parent(
-            ColliderBuilder::capsule_y(desc.half_height, desc.radius)
+            ColliderBuilder::new(geometry)
                 .friction(0.0)
                 .collision_groups(GAMEPLAY_GROUPS),
             body,
@@ -4430,18 +4483,18 @@ impl RapierPhysicsWorld {
                     if self.crowd.pending && outcomes.len() >= dense_len
                         && dense_len >= CROWD_STEP_MIN && rayon::current_num_threads() >= 4
                     {
-                        const BLOCK: usize = CrowdStep::MOTION_BLOCK;
+                        let block = CrowdStep::motion_block(dense_len, rayon::current_num_threads());
                         outcomes.truncate(dense_len);
                         self.crowd.decisions.resize(dense_len, 0);
                         let samples = &mut self.crowd.motion_times;
-                        samples.resize(dense_len.div_ceil(BLOCK), (0, 0));
+                        samples.resize(dense_len.div_ceil(block), (0, 0));
                         let start = gwe_profiler::enabled().then(std::time::Instant::now);
                         let elapsed = || start.map_or(0, |t| t.elapsed().as_nanos() as u64);
-                        let blocks = computed[..dense_len].chunks_mut(BLOCK)
-                            .zip(requests[..dense_len].chunks(BLOCK))
-                            .zip(entries.chunks_mut(BLOCK))
-                            .zip(outcomes.chunks_mut(BLOCK))
-                            .zip(self.crowd.decisions.chunks_mut(BLOCK));
+                        let blocks = computed[..dense_len].chunks_mut(block)
+                            .zip(requests[..dense_len].chunks(block))
+                            .zip(entries.chunks_mut(block))
+                            .zip(outcomes.chunks_mut(block))
+                            .zip(self.crowd.decisions.chunks_mut(block));
                         let resolve = &resolve;
                         rayon::in_place_scope(|scope| {
                             for (((((slots, reqs), chars), out), flags), time) in blocks.zip(samples.iter_mut()) {
@@ -4456,13 +4509,16 @@ impl RapierPhysicsWorld {
                             }
                         });
                         if start.is_some() {
-                            let joined = elapsed();
-                            let last = samples.iter().map(|&(_, end)| end).max().unwrap_or(0);
-                            let longest = samples.iter().map(|&(begin, end)| end - begin).max().unwrap_or(0);
-                            for (name, value) in [
-                                ("mt/capsules/longest_ms", longest),
-                                ("mt/capsules/join_tail_ms", joined.saturating_sub(last)),
-                            ] {
+                            let tail = CrowdStep::motion_tail(samples, elapsed());
+                            let names = [
+                                "mt/capsules/longest_ms",
+                                "mt/capsules/join_tail_ms",
+                                "mt/capsules/last_start_ms",
+                                "mt/capsules/finisher_start_ms",
+                                "mt/capsules/finisher_duration_ms",
+                                "mt/capsules/solo_tail_ms",
+                            ];
+                            for (name, value) in names.into_iter().zip(tail) {
                                 gwe_profiler::record_ns(name, value);
                                 gwe_profiler::plot(name, value as f64 * 1e-6);
                             }
