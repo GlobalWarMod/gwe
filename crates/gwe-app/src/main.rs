@@ -6476,7 +6476,7 @@ fn run_windowed(
                             }
                             if cfg.dialog.as_deref() == Some(live_dialog::ID) {
                                 let store = save_store_for_handler.borrow();
-                                match st.open_live_dialog(store.level()) {
+                                match st.open_live_dialog(store.level(), true) {
                                     Ok(()) => route_input!(st.reconcile_input(&window, true)),
                                     Err(error) => log::warn!("dialog: cannot open {}: {error}", live_dialog::ID),
                                 }
@@ -6626,15 +6626,15 @@ fn run_windowed(
                             }
                         }
                     }
-                    // Only the explicit --dialog harness owns J. Re-evaluate the
+                    // Re-evaluate the campaign or explicitly selected dialogue
                     // graph after gameplay changed inventory or restored a save.
                     if key == gwe_platform::Key::KeyJ && cfg.play {
-                        if let (Some(id), Some(st)) = (cfg.dialog.as_deref(), state.as_deref_mut()) {
+                        if let (Some(id), Some(st)) = (cfg.dialog.as_deref().or_else(|| cfg.lua_campaign.then_some(live_dialog::ID)), state.as_deref_mut()) {
                             if st.playing() && st.input.captured && !st.input_layer_open() {
                                 if pressed && !repeat {
                                     if st.ui_lua.is_some() {
                                         let result = if id == live_dialog::ID {
-                                            st.open_live_dialog(save_store_for_handler.borrow().level())
+                                            st.open_live_dialog(save_store_for_handler.borrow().level(), cfg.dialog.is_some())
                                         } else {
                                             st.ui_lua.as_mut().unwrap().open_dialog(id)
                                         };
@@ -9521,7 +9521,9 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
     // engine over the shared inventory) and open the dialog. Without
     // `--ui-lua` the UI pass runs in overlay-only mode (the panel is the whole
     // frame).
-    if let Some(dialog_id) = cfg.dialog.clone() {
+    // Install the campaign journal before --load even without a startup panel.
+    let campaign_panel = cfg.lua_campaign && cfg.play && !cfg.headless;
+    if let Some(dialog_id) = cfg.dialog.clone().or_else(|| campaign_panel.then(|| live_dialog::ID.into())) {
         if !root_exists {
             println!("dialog: disabled (root '{}' does not exist)", cfg.root);
         } else {

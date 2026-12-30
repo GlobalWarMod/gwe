@@ -34,6 +34,11 @@ impl SharedDialogs {
     /// Bind the latest live speaker selected by the gameplay owner. Changing
     /// identity invalidates the displayed choices before any further exchange.
     pub fn set_live_speaker(&self, speaker: Option<(&str, u64, u64)>) {
+        self.bind_supply_giver(speaker, "stalker");
+    }
+
+    /// Use the real squad community when the simulation has an ALife binding.
+    pub fn bind_supply_giver(&self, speaker: Option<(&str, u64, u64)>, faction: &str) {
         let mut inner = self.lock();
         if let (Some((level, slot, generation)), Some(old)) = (speaker, inner.live.as_ref()) {
             if old.level == level && old.target == format!("npc:{slot}:{generation}") {
@@ -51,6 +56,15 @@ impl SharedDialogs {
             return;
         }
         let target = format!("npc:{slot}:{generation}");
+        if inner.supplies.is_none() {
+            if let Some(root) = inner.root.as_deref() {
+                match dynamic::Catalog::load(root) {
+                    Ok(data) => inner.supplies = Some(data),
+                    Err(e) => log::warn!("supplies catalog unavailable: {e}"),
+                }
+            }
+        }
+        let seed = slot.wrapping_mul(0x9e3779b97f4a7c15) ^ generation;
         // Restore the exact agreed terms, even if the current data pack changed.
         let saved = records(&inner.facts).find_map(|r| {
             let ([task, ACTIVE, home, giver, "gw_fetch", condition, reward], None) = fields(r)?
@@ -74,11 +88,10 @@ impl SharedDialogs {
             inner.live = saved;
             return;
         }
-        let Some(root) = inner.root.as_deref() else {
+        let Some(catalog) = inner.supplies.as_ref() else {
             return;
         };
-        let seed = slot.wrapping_mul(0x9e3779b97f4a7c15) ^ generation;
-        let delivery = match dynamic::resolve(root, seed) {
+        let delivery = match catalog.resolve(seed, faction) {
             Ok(value) => value,
             Err(error) => {
                 log::warn!("dynamic task unavailable: {error}");
@@ -93,6 +106,15 @@ impl SharedDialogs {
             count: delivery.count,
             reward: delivery.reward,
         });
+    }
+
+    /// Localization key from the original item section.
+    pub fn supply_label(&self, item: &str) -> Option<String> {
+        self.lock()
+            .supplies
+            .as_ref()?
+            .label(item)
+            .map(str::to_owned)
     }
 
     /// Return durable supply requirements without depending on an open panel.

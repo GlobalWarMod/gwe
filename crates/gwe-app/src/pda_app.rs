@@ -683,6 +683,8 @@ impl PdaApp {
             let mut entries = self.dialogs.quest_journal(None);
             for entry in &mut entries {
                 if let Some((item, count)) = self.dialogs.delivery_requirement(&entry.id) {
+                    let item = self.dialogs.supply_label(&item)
+                        .map(|id| self.localized(&id, &item).to_owned()).unwrap_or(item);
                     let terms = self.localized("gwe_dynamic_terms", "{item} × {count} / {reward}")
                         .replace("{item}", &item)
                         .replace("{count}", &count.to_string())

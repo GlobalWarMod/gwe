@@ -1,5 +1,5 @@
 //! One-shot quests persisted alongside dialogue information flags.
-mod dynamic;
+pub(super) mod dynamic;
 pub(super) mod live;
 pub(super) mod offer;
 use super::legacy_quests::{Definition, Outcome};

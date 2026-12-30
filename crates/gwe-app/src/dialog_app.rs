@@ -214,6 +214,8 @@ impl DialogApp {
         }
         if text == "gwe_dynamic_intro" {
             if let Some((task, item, count, reward, _)) = self.dialogs.live_delivery() {
+                let item = self.dialogs.supply_label(&item)
+                    .and_then(|id| self.strings.resolve(&id).map(str::to_owned)).unwrap_or(item);
                 let key = format!("{task}_fetch_about");
                 let intro = self.strings.resolve(&key).or_else(|| self.strings.resolve(text)).unwrap_or(text);
                 let terms = self.strings.resolve("gwe_dynamic_terms").unwrap_or("{item} × {count} / {reward}")
@@ -375,7 +377,7 @@ impl DialogApp {
             .map(|reply| {
                 let row = DialogReplyRow::new(reply.index, reply.phrase.clone(), self.localize(&reply.text))
                     .key(reply.text.clone())
-                    .available(reply.available, reply.reason().unwrap_or("").to_owned())
+                    .available(reply.available, if snapshot.id == "gwe_dynamic" { String::new() } else { reply.reason().unwrap_or("").to_owned() })
                     .final_phrase(reply.is_final)
                     .dummy(reply.is_dummy);
                 row
@@ -405,7 +407,7 @@ impl DialogApp {
             },
             replies,
             offset: self.scroll,
-            status: self.status.clone(),
+            status: if snapshot.id == "gwe_dynamic" { String::new() } else { self.status.clone() },
             finished: snapshot.finished,
             finish_reason: snapshot.finish_reason.clone().unwrap_or_default(),
             hints: DialogModel::default_hints(),

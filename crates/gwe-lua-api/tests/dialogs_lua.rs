@@ -1291,4 +1291,9 @@ fn live_delivery_follows_the_original_giver_and_rejects_recycled_slots() {
     let after = d.open("gwe_dynamic").unwrap();
     assert!(!after.replies[0].available && !after.replies[1].available);
     assert_eq!(d.quest_journal(None)[0].stage,"completed");
+    for (faction, id) in [("freedom","simulation_task_2"),("bandit","simulation_task_13"),("army","simulation_task_14")] {
+        d.bind_supply_giver(None,faction);
+        d.bind_supply_giver(giver,faction);
+        assert_eq!(d.live_delivery().unwrap().0,id);
+    }
 }

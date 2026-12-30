@@ -431,6 +431,7 @@ struct HookReload {
 
 struct DialogInner {
     live: Option<quests::live::Offer>,
+    supplies: Option<quests::dynamic::Catalog>,
     world: Weak<RwLock<Arc<WorldView>>>,
     root: Option<PathBuf>,
     db: Option<Arc<DialogDb>>,
@@ -456,6 +457,7 @@ impl DialogInner {
     fn new(root: Option<PathBuf>, inventory: SharedInventory) -> Self {
         Self {
             live: None,
+            supplies: None,
             world: Weak::new(),
             root,
             db: None,

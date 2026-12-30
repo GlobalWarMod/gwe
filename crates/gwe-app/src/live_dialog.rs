@@ -18,7 +18,11 @@ impl Speaker {
 }
 
 impl WindowedState {
-    pub(super) fn open_live_dialog(&mut self, level: Option<&str>) -> Result<(), String> {
+    pub(super) fn open_live_dialog(
+        &mut self,
+        level: Option<&str>,
+        explicit: bool,
+    ) -> Result<(), String> {
         let level = level.ok_or("no loaded level for the live speaker")?;
         let (world, eye) = match &self.owner {
             Some(owner) => (owner.frame.view.as_ref(), owner.frame.eye),
@@ -31,11 +35,17 @@ impl WindowedState {
         let (distance_sq, speaker) = world
             .agents()
             .iter()
-            .filter(|agent| agent.alive)
+            .filter(|agent| {
+                agent.alive
+                    && !self
+                        .sim
+                        .as_ref()
+                        .is_some_and(|rt| rt.sim.is_hostile_to_player(agent.index as usize))
+            })
             .filter_map(|agent| {
                 let pos = Vec3::from_array(agent.pair.curr.position.to_array());
                 let distance_sq = eye.distance_squared(pos);
-                distance_sq.is_finite().then_some((
+                (distance_sq.is_finite() && (explicit || distance_sq <= 4.0 * 4.0)).then_some((
                     distance_sq,
                     Speaker {
                         index: agent.index,
@@ -50,8 +60,14 @@ impl WindowedState {
 
         let ui = self.ui_lua.as_mut().ok_or("dialog UI is unavailable")?;
         let (id, generation) = speaker.identity;
-        ui.lua_dialogs()
-            .set_live_speaker(Some((level, u64::from(id), u64::from(generation))));
+        let faction = self
+            .sim
+            .as_ref()
+            .and_then(|rt| rt.sim.travel_faction(speaker.index as usize));
+        ui.lua_dialogs().bind_supply_giver(
+            Some((level, u64::from(id), u64::from(generation))),
+            faction.as_deref().unwrap_or("stalker"),
+        );
         self.live_dialog_speaker = Some(speaker);
         if let Err(error) = ui.open_dialog(ID) {
             self.clear_live_dialog_speaker();
