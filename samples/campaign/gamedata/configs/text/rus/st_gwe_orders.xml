@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<string_table>
+    <string id="gwe_order_title"><text>Поручение</text></string>
+    <string id="gwe_order_locked"><text>[Недоступно]</text></string>
+    <string id="gwe_order_choose"><text>Ответить</text></string>
+    <string id="gwe_order_close"><text>Закрыть</text></string>
+    <string id="gwe_order_select"><text>Выбрать</text></string>
+</string_table>

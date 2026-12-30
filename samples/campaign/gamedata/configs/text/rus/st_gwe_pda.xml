@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<string_table>
+    <string id="st_pda_task_active"><text>В работе</text></string>
+    <string id="st_pda_task_ready"><text>Можно сдавать</text></string>
+    <string id="st_pda_task_completed"><text>Выполнено</text></string>
+    <string id="st_pda_task_failed"><text>Провалено</text></string>
+    <string id="st_pda_task_cancelled"><text>Отменено</text></string>
+    <string id="st_pda_map_loading"><text>Загрузка карты…</text></string>
+    <string id="st_pda_map_unavailable"><text>Карта недоступна</text></string>
+</string_table>

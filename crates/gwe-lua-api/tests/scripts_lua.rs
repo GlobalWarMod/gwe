@@ -841,6 +841,21 @@ fn campaign_bus_and_values_stay_local_to_the_vm() {
             assert(stalker_ids.action_script == 92 and stalker_ids.sound_script == 27)
             assert(move.stand == 2 and look.fire_point == 10)
             local p = net_packet()
+            p:w_dir(vector():set(1,0,0))
+            p:w_dir(vector():set(0,-1,0))
+            p:w_sdir(vector():set(0,0,-3))
+            p:w_sdir(vector():set(0,0,0))
+            assert(p:r_u16()==255 and p:r_u16()==0x407e)
+            assert(p:r_u16()==0x2000 and p:r_float()==3)
+            p:r_seek(0)
+            local target = vector()
+            p:r_dir(target)
+            assert(target.x==1 and p:r_dir().y==-1)
+            assert(p:r_sdir().z==-3 and p:r_sdir().z==0 and p:r_eof())
+            p:w_u16(1)
+            local cursor=p:r_tell()
+            assert(not pcall(function() p:r_sdir(target) end) and p:r_tell()==cursor)
+            p = net_packet()
             p:w_u16(65535)
             p:w_s32(-123)
             p:w_float(-1.25)
@@ -854,5 +869,73 @@ fn campaign_bus_and_values_stay_local_to_the_vm() {
             assert(t:time() >= 0)
         "#).unwrap();
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn campaign_packet_encodes_quantized_fields_and_affine_values() {
+    let root = temp_root("campaign-packet");
+    let api = LuaApi::open(
+        &root,
+        LuaApiConfig::new().with_xray_compat(XrayCompat {
+            shim: true,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    api.eval(
+        r#"
+        local p = net_packet()
+        p:w_float_q8(0, -2, 2)
+        p:w_float_q16(4, 0, 8)
+        p:w_angle8(-math.pi / 2)
+        p:w_angle16(2 * math.pi)
+        assert(p.bytes == string.char(128, 0, 128, 191, 255, 255))
+        assert(math.abs(p:r_float_q8(-2, 2) - 0.007842) < 0.000002)
+        assert(math.abs(p:r_float_q16(0, 8) - 4.000061) < 0.000002)
+        assert(math.abs(p:r_angle8() - 3 * math.pi / 2) < 0.007)
+        assert(math.abs(p:r_angle16() - 2 * math.pi) < 0.000001)
+        assert(p:r_eof())
+        assert(not pcall(function() p:w_float_q8(5, 0, 4) end))
+        assert(not pcall(function() p:w_angle16(math.huge) end))
+        assert(p:w_tell() == 6)
+
+        local id = ClientID()
+        assert(id:value() == 0)
+        id:set(0xfedcba98)
+        p:w_begin(0)
+        p:w_clientID(id)
+        assert(p.bytes:sub(3) == string.char(0x98, 0xba, 0xdc, 0xfe))
+        p:r_begin()
+        local result = p:r_clientID()
+        assert(result == id and not rawequal(result, id))
+        result:set(1)
+        assert(result ~= id and id:value() == 0xfedcba98)
+
+        local source = matrix()
+        source.c:set(-4, 5, 6)
+        source._14_, source._44_ = 100, -100
+        p:w_matrix(source)
+        assert(p:w_tell() == 54)
+        local expected = net_packet()
+        for _, vector in ipairs({source.i, source.j, source.k, source.c}) do
+            expected:w_vec3(vector)
+        end
+        assert(p.bytes:sub(7) == expected.bytes)
+        local target = matrix()
+        target._14_, target._24_, target._34_, target._44_ = 9, 9, 9, 9
+        local translation = target.c
+        p:r_matrix(target)
+        assert(rawequal(target.c, translation))
+        assert(target.i.x == 1 and target.j.y == 1 and target.k.z == 1)
+        assert(target.c.x == -4 and target.c.y == 5 and target.c.z == 6)
+        assert(target._14_ == 0 and target._24_ == 0 and target._34_ == 0 and target._44_ == 1)
+        assert(p:r_eof())
+        p:r_seek(7)
+        assert(not pcall(function() p:r_matrix(target) end))
+        assert(p:r_tell() == 7 and target.c.x == -4)
+        "#,
+    )
+    .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

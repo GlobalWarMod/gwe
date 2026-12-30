@@ -54,6 +54,13 @@ impl Catalog {
             .flatten()
             .map(String::as_str)
             .chain(generic_items.flatten())
+            .chain(
+                tasks
+                    .sections()
+                    .iter()
+                    .filter_map(|def| def.get("reward_item"))
+                    .flat_map(|list| list.split(':').map(str::trim)),
+            )
             .filter(|item| valid_key(item))
             .filter_map(|item| {
                 let section = system.section(item)?;
@@ -241,6 +248,7 @@ precondition = true
 status_functor = actor_has_fetch_item
 repeat_timeout = 86400
 fetch_func = %=setup_generic_fetch_task(fetch_meat:6:missing:mutant_part_dog_meat)%
+reward_item = ammo_bonus:ammo_bonus
 on_complete = %=reward_item_cost_mult_and_remove(fetch_meat:6:6) =reward_stash(true)%
 
 [supplies]
@@ -288,6 +296,8 @@ end
 [bandage]
 cost = 11
 inv_name = st_bandage
+[ammo_bonus]
+inv_name = ammo-bonus
 [mutant_part_dog_meat]
 cost = 20
 [af_medusa]
@@ -303,6 +313,7 @@ inv_name = st_wpn_rg-6
     #[test]
     fn offers_include_each_eligible_fetch_family_and_keep_supplies_first() {
         let catalog = fixture();
+        assert_eq!(catalog.label("ammo_bonus"), Some("ammo-bonus"));
         let seed = 2 << 32;
         let offers = catalog.offers(seed, "Stalker");
         let terms: Vec<_> = offers

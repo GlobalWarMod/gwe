@@ -434,6 +434,7 @@ impl NetSession {
         self.order_partial.clear();
         self.order_parts.clear();
         self.order_requests.clear();
+        self.order_pickups.clear();
         if self.role == NetRole::Client {
             let refresh = self.order_revision != 0 || self.order_inbox.is_some();
             self.order_inbox = None;

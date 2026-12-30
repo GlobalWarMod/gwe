@@ -108,7 +108,7 @@ impl NetSession {
         for peer in changed {
             self.publish_order(peer, false, true);
         }
-        while let Some((peer, revision, action)) = self.order_requests.pop_front() {
+        while let Some((peer, revision, action, spawn)) = self.order_requests.pop_front() {
             let valid = peer == PeerId::SERVER || self.clients.iter().any(|c| c.peer == peer);
             if !valid || self.order_root.is_empty() {
                 continue;
@@ -150,6 +150,31 @@ impl NetSession {
                     let eye = [pos[0], pos[1] + 1.5, pos[2]];
                     ok = match action {
                         10 => talk(sim, &book, &self.identity.name, eye),
+                        13 if fresh => spawn.is_some_and(|spawn| {
+                            let key = intents::ITEM_KEY_BASE + u64::from(spawn);
+                            let items = self.authority().items();
+                            let Some(item) = items.item(key) else {
+                                return false;
+                            };
+                            let stacks = items.peer_inventory(peer);
+                            if intents::is_grenade(&item.section)
+                                || item.section.len() > server_save::MAX_SAVED_STRING_BYTES
+                                || (stacks.len() >= server_save::MAX_SAVED_INVENTORY_ENTRIES
+                                    && !stacks.iter().any(|(s, _)| s == &item.section))
+                            {
+                                return false;
+                            }
+                            if self
+                                .wave22c
+                                .authority
+                                .pickup_item(peer, key, self.server_players.as_ref())
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            self.campaign_taken(spawn);
+                            self.sync_order_bag(peer, &inv)
+                        }),
                         11 if fresh => book
                             .collect_reachable_stash(&self.identity.name, pos, |p| {
                                 visible(sim, eye, p)

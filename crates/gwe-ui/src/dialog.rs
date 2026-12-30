@@ -276,6 +276,19 @@ pub struct DialogNodes {
 /// Builds the dialog panel into `parent` (normally `tree.root()`); the panel
 /// is centred on the viewport and drawn above the HUD.
 pub fn build_dialog(tree: &mut UiTree, parent: NodeId, model: &DialogModel) -> DialogNodes {
+    build_dialog_with_labels(tree, parent, model, None)
+}
+
+/// Localized gameplay labels. Without these the inspector keeps its diagnostic IDs.
+pub struct DialogLabels<'a> {
+    pub title: &'a str,
+    pub locked: &'a str,
+    pub choose: &'a str,
+    pub close: &'a str,
+}
+
+pub fn build_dialog_with_labels(tree: &mut UiTree, parent: NodeId, model: &DialogModel,
+                                text: Option<DialogLabels<'_>>) -> DialogNodes {
     let panel = tree.view(
         parent,
         NodeProps::new()
@@ -304,7 +317,7 @@ pub fn build_dialog(tree: &mut UiTree, parent: NodeId, model: &DialogModel) -> D
     );
     let title = tree.text(
         header,
-        model.title_text(),
+        text.as_ref().map_or_else(|| model.title_text(), |t| t.title.to_owned()),
         NodeProps::new()
             .grow(1.0)
             .font_size(14.0)
@@ -337,7 +350,12 @@ pub fn build_dialog(tree: &mut UiTree, parent: NodeId, model: &DialogModel) -> D
     );
 
     // ---- reply list -----------------------------------------------------
-    let labels = model.labels();
+    let labels = if let Some(t) = &text {
+        model.replies.iter().map(|row| {
+            let prefix = if row.available { "" } else { t.locked };
+            format!("  {prefix} {}", row.text.replace('\n', " "))
+        }).collect()
+    } else { model.labels() };
     let selected = if labels.is_empty() {
         None
     } else {
@@ -363,7 +381,10 @@ pub fn build_dialog(tree: &mut UiTree, parent: NodeId, model: &DialogModel) -> D
     // ---- selected reply detail ------------------------------------------
     let detail = tree.text(
         panel,
-        model.detail_text(),
+        text.as_ref().map_or_else(|| model.detail_text(), |t| {
+            model.selected_row().filter(|row| !row.available)
+                .map_or_else(String::new, |_| t.locked.to_owned())
+        }),
         NodeProps::new()
             .width(Dimension::pct(100.0))
             .height(Dimension::dp(20.0))
@@ -376,7 +397,7 @@ pub fn build_dialog(tree: &mut UiTree, parent: NodeId, model: &DialogModel) -> D
     );
 
     // ---- status line ----------------------------------------------------
-    let status_text = model.status_text();
+    let status_text = if text.is_some() { String::new() } else { model.status_text() };
     let status = tree.text(
         panel,
         if status_text.is_empty() {
@@ -408,14 +429,14 @@ pub fn build_dialog(tree: &mut UiTree, parent: NodeId, model: &DialogModel) -> D
     );
     let choose_button = tree.button(
         buttons,
-        "Choose",
+        text.as_ref().map_or("Choose", |t| t.choose),
         NodeProps::new()
             .size(Dimension::dp(140.0), Dimension::dp(32.0))
             .font_size(14.0),
     );
     let close_button = tree.button(
         buttons,
-        "Close",
+        text.as_ref().map_or("Close", |t| t.close),
         NodeProps::new()
             .size(Dimension::dp(120.0), Dimension::dp(32.0))
             .font_size(14.0),
