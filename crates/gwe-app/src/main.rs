@@ -2128,7 +2128,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
     if cfg.ui_screen.is_some() && cfg.ui_lua.is_none() {
         return Err("--ui-screen requires --ui-lua".to_string());
     }
-    if cfg.ui_hud && cfg.ui_lua.is_none() {
+    if cfg.ui_hud && cfg.ui_lua.is_none() && !(cfg.lua_campaign && cfg.play && !cfg.headless) {
         return Err("--ui-hud requires --ui-lua".to_string());
     }
     if cfg.hud_inventory && !cfg.ui_hud {
@@ -7211,6 +7211,10 @@ fn run_windowed(
                         }
                     }
                     if let (Some(session), Some(items)) = (st.net.as_mut(), st.items.as_mut()) {
+                        while let Some(spawn) = session.take_campaign_pickup() {
+                            let visuals = items.hide_campaign_pickup(spawn);
+                            cull::CullContext::picked(st.cull.as_mut(), &visuals);
+                        }
                         while let Some(spawn) = session.take_picked_grenade() {
                             let visuals = items.hide_picked_grenade(spawn);
                             cull::CullContext::picked(st.cull.as_mut(), &visuals);
@@ -7666,6 +7670,12 @@ fn run_windowed(
                                                 return None;
                                             }
                                             return Some(app.take_pickup(index));
+                                        }
+                                    }
+                                    if cfg.lua_campaign {
+                                        if let Some(net) = st.net.as_mut() {
+                                            net.request_campaign_pickup(candidate.spawn_id);
+                                            return None;
                                         }
                                     }
                                     app.take_offline_pickup(index, st.net.is_some())

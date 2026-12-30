@@ -175,6 +175,55 @@ end
 function packet:w_float(value) self:w_u32(float_to_bits(value)) end
 function packet:r_float() return bits_to_float(self:r_u32()) end
 
+-- X-Ray direction encoding: three sign bits and a folded octant triangle.
+local function single(n) return bits_to_float(float_to_bits(n)) end
+local function write_direction(self, v, scaled)
+  local x, y, z = single(v.x), single(v.y), single(v.z)
+  local magnitude = 1
+  if scaled then
+    magnitude = single(math.sqrt(single(single(single(x*x) + single(y*y)) + single(z*z))))
+    assert(magnitude < math.huge, "invalid scaled direction")
+    if magnitude <= 1e-7 then
+      x, y, z, magnitude = 0, 0, 1, 0
+    else
+      local inverse = single(1 / magnitude)
+      x, y, z = single(x*inverse), single(y*inverse), single(z*inverse)
+    end
+  end
+  local code = 0
+  local ax, ay, az = math.abs(x), math.abs(y), math.abs(z)
+  local sum = single(single(ax + ay) + az)
+  assert(sum < math.huge, "invalid packet direction")
+  if math.max(ax, ay, az) >= 1e-7 then
+    local scale = single(126 / sum)
+    local u, v = math.floor(single(ax*scale)), math.floor(single(ay*scale))
+    if u >= 64 then u, v = 127-u, 127-v end
+    code = u*128 + v + (x < 0 and 32768 or 0) + (y < 0 and 16384 or 0) + (z < 0 and 8192 or 0)
+  end
+  local suffix = scaled and encode_int(float_to_bits(magnitude), 4) or ""
+  append(self, encode_int(code, 2) .. suffix)
+end
+
+local function read_direction(self, out, scaled)
+  local bytes = peek(self, scaled and 6 or 2)
+  local code = decode_int(bytes:sub(1,2), false)
+  local u, v = math.floor(code / 128) % 64, code % 128
+  if u + v >= 127 then u, v = 127-u, 127-v end
+  local w = 126-u-v
+  local size = scaled and bits_to_float(decode_int(bytes:sub(3), false)) or 1
+  local scale = size / math.sqrt(u*u + v*v + w*w)
+  out = out or gwe.vector(0,0,0)
+  out.x = (code >= 32768 and -u or u)*scale
+  out.y = (code % 32768 >= 16384 and -v or v)*scale
+  out.z = (code % 16384 >= 8192 and -w or w)*scale
+  self.cursor = self.cursor + #bytes
+  return out
+end
+function packet:w_dir(v) write_direction(self, v, false) end
+function packet:w_sdir(v) write_direction(self, v, true) end
+function packet:r_dir(v) return read_direction(self, v, false) end
+function packet:r_sdir(v) return read_direction(self, v, true) end
+
 function packet:w_vec3(value)
   append(self, encode_int(float_to_bits(value.x), 4)
     .. encode_int(float_to_bits(value.y), 4)
@@ -212,7 +261,7 @@ for _, size in ipairs({ 1, 2 }) do
 end
 
 for _, method in ipairs({
-  "r_clientID", "w_clientID", "r_dir", "w_dir", "r_sdir", "w_sdir", "r_matrix", "w_matrix",
+  "r_clientID", "w_clientID", "r_matrix", "w_matrix",
   "r_angle8", "w_angle8", "r_angle16", "w_angle16",
   "r_float_q8", "w_float_q8", "r_float_q16", "w_float_q16",
 }) do

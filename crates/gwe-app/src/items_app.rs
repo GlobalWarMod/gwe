@@ -683,6 +683,13 @@ impl ItemsApp {
         self.mark_taken(index)
     }
 
+    pub fn hide_campaign_pickup(&mut self, spawn: u32) -> Vec<u32> {
+        let Some(index) = self.world.iter().position(|item| item.spawn_id == spawn && !item.taken) else {
+            return Vec::new();
+        };
+        self.mark_taken(index)
+    }
+
     fn mark_taken(&mut self, index: usize) -> Vec<u32> {
         if self.detector_scan.signal.is_some_and(|signal| signal.target == index) {
             self.detector_scan = DetectorScan::default();

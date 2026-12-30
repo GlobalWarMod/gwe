@@ -2,6 +2,7 @@
 //! player ID, position, item, price or journal.
 use super::*;
 
+const TAKEN: &str = "gwe_order_taken_v1";
 const PART: &str = "gwe_order_part_v1";
 const NEXT: &str = "gwe_order_next_v1";
 const CHUNK: usize = 16 * 1024;
@@ -33,7 +34,7 @@ impl NetSession {
         self.order_books.remove(&peer);
         self.order_revisions.remove(&peer);
         self.order_inventories.remove(&peer);
-        self.order_requests.retain(|(p, _, _)| *p != peer);
+        self.order_requests.retain(|(p, ..)| *p != peer);
     }
 
     pub(super) fn move_orders(&mut self, old: PeerId, new: PeerId) {
@@ -52,35 +53,71 @@ impl NetSession {
         }
     }
 
-    fn enqueue_order(&mut self, peer: PeerId, revision: u32, action: u8) -> bool {
-        if !matches!(action, 0..=4 | 10..=12)
+    fn enqueue_order(
+        &mut self,
+        peer: PeerId,
+        revision: u32,
+        action: u8,
+        spawn: Option<u32>,
+    ) -> bool {
+        if !matches!((action, spawn), (0..=4 | 10..=12,None) | (13,Some(_)))
             || self.order_requests.len() >= 256
             || self
                 .order_requests
                 .iter()
-                .filter(|(p, _, _)| *p == peer)
+                .filter(|(p, ..)| *p == peer)
                 .count()
                 >= 4
         {
             return false;
         }
-        self.order_requests.push_back((peer, revision, action));
+        self.order_requests
+            .push_back((peer, revision, action, spawn));
         true
     }
 
     /// Select a displayed reply (0–4), talk (10), collect (11), or refresh (12).
     pub fn request_order(&mut self, action: u8) -> bool {
-        if self.closed {
+        self.send_order_action(action, None)
+    }
+
+    pub fn request_campaign_pickup(&mut self, spawn: u32) -> bool {
+        self.send_order_action(13, Some(spawn))
+    }
+    pub fn take_campaign_pickup(&mut self) -> Option<u32> {
+        self.order_pickups.pop_front()
+    }
+
+    pub(super) fn campaign_taken(&mut self, spawn: u32) {
+        if self.order_pickups.len() < 4096 {
+            self.order_pickups.push_back(spawn);
+        }
+        let msg = NetMessage::Rpc(RpcCall {
+            name: TAKEN.into(),
+            args: spawn.to_le_bytes().to_vec(),
+        });
+        for peer in self.joined_peers() {
+            if let Err(e) = self.send(peer, Channel::ReliableOrdered, &msg) {
+                log::warn!("campaign pickup: {e}");
+            }
+        }
+    }
+
+    fn send_order_action(&mut self, action: u8, spawn: Option<u32>) -> bool {
+        if self.closed || self.travel_target().is_some() {
             return false;
         }
         if self.role == NetRole::Host {
-            return self.enqueue_order(PeerId::SERVER, self.order_revision, action);
+            return self.enqueue_order(PeerId::SERVER, self.order_revision, action, spawn);
         }
         if !self.is_connected() {
             return false;
         }
         let mut args = self.order_revision.to_le_bytes().to_vec();
         args.push(action);
+        if let Some(id) = spawn {
+            args.extend(id.to_le_bytes());
+        }
         let msg = NetMessage::Rpc(RpcCall {
             name: REQUEST.into(),
             args,
@@ -91,10 +128,24 @@ impl NetSession {
 
     pub(super) fn handle_order_rpc(&mut self, sender: PeerId, call: &RpcCall) -> bool {
         match call.name.as_str() {
+            TAKEN => {
+                if self.role == NetRole::Client
+                    && sender == PeerId::SERVER
+                    && call.args.len() == 4
+                    && self.order_pickups.len() < 4096
+                {
+                    self.order_pickups
+                        .push_back(u32::from_le_bytes(call.args[..].try_into().unwrap()));
+                }
+            }
             REQUEST => {
-                if self.role == NetRole::Host && call.args.len() == 5 {
+                if self.role == NetRole::Host
+                    && self.travel_target().is_none()
+                    && matches!(call.args.len(), 5 | 9)
+                {
                     let revision = u32::from_le_bytes(call.args[..4].try_into().unwrap());
-                    self.enqueue_order(sender, revision, call.args[4]);
+                    let spawn = call.args[5..].try_into().ok().map(u32::from_le_bytes);
+                    self.enqueue_order(sender, revision, call.args[4], spawn);
                 }
             }
             NEXT => {
