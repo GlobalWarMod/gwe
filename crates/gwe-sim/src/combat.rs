@@ -157,10 +157,26 @@ struct LosChunk {
     total: usize,
 }
 
+// Set bits in slot order, including candidates owned by dead NPCs. Those
+// must still pass through the ordinary validation and cancellation logic.
+fn pending_ids(words: &[u64], start: usize) -> impl Iterator<Item = usize> + '_ {
+    words.iter().enumerate().flat_map(move |(k, &bits)| {
+        let mut rest = bits;
+        std::iter::from_fn(move || {
+            if rest == 0 {
+                return None;
+            }
+            let id = start + 64 * k + rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            Some(id)
+        })
+    })
+}
+
 impl LosChunk {
     fn collect(
         &mut self,
-        slots: std::ops::Range<usize>,
+        slots: impl Iterator<Item = usize>,
         quota: usize,
         check: impl Fn(usize) -> CandidateCheck,
     ) {
@@ -499,6 +515,8 @@ pub(crate) struct CombatCtx {
     dense_hearing: bool,
     hearing_ranges: Vec<Vec<u64>>,
     /// `1` for alive agents of the current tick (scan buffer, reused).
+    // Rebuilt alongside the large sensor snapshot, consumed before firing.
+    scan_pending: Vec<u64>,
     pub scan_alive: Vec<u8>,
     // Perception stays frozen during a volley. Steering observes deaths
     // caused by this tick's confirmed fire and projectiles.
@@ -755,6 +773,7 @@ impl CombatCtx {
             hearing_slots: Vec::new(),
             dense_hearing: false,
             hearing_ranges: Vec::new(),
+            scan_pending: Vec::new(),
             scan_alive: vec![0u8; n],
             steering_alive: vec![0u8; n],
             search: spatial::Search::default(),
@@ -839,12 +858,20 @@ fn hearing_range(blocks: &[ListenerBlock], positions: &[Vec3], origin: Vec3, out
     debug_assert_eq!(blocks.len(), positions.len() / 8);
     out.clear();
     out.reserve(positions.len().div_ceil(64));
-    for chunk in blocks.chunks(8) {
-        let mut word = 0u64;
-        for (i, block) in chunk.iter().enumerate() {
-            word |= u64::from(block.mask::<false>(origin, HEAR_RADIUS_SQ)) << (8 * i);
+    // Form one listener word from eight SIMD masks. Keep the final
+    // incomplete word and the scalar tail in the same slot numbering.
+    let mut full = blocks.chunks_exact(8);
+    for chunk in &mut full {
+        let masks = chunk.first_chunk::<8>().unwrap()
+            .each_ref().map(|b| b.mask::<false>(origin, HEAR_RADIUS_SQ) as u8);
+        out.push(u64::from_le_bytes(masks));
+    }
+    if !full.remainder().is_empty() {
+        let mut masks = [0; 8];
+        for (dst, block) in masks.iter_mut().zip(full.remainder()) {
+            *dst = block.mask::<false>(origin, HEAR_RADIUS_SQ) as u8;
         }
-        out.push(word);
+        out.push(u64::from_le_bytes(masks));
     }
     out.resize(positions.len().div_ceil(64), 0);
     for (i, &p) in positions.iter().enumerate().skip(blocks.len() * 8) {
@@ -1525,12 +1552,17 @@ impl WorldSim {
         let threshold = self.combat.heal_threshold;
         let n = self.agents.len();
         let (agents, world) = (&self.agents, &self.world);
-        let gather = |base: usize, pos: &mut [Vec3], alive: &mut [u8], brains: &mut [AgentBrain]| {
+        let gather = |base: usize, pos: &mut [Vec3], alive: &mut [u8], brains: &mut [AgentBrain],
+                      pending: &mut [u64]| {
+            pending.fill(0);
             for (k, (p, live)) in pos.iter_mut().zip(alive).enumerate() {
                 let agent = &agents[base + k];
                 let position = world.get::<Position>(agent.entity);
                 *p = position.map_or(Vec3::ZERO, |p| Vec3::new(p.0.x, p.0.y, p.0.z));
                 *live = agent.combat.alive as u8;
+                if !pending.is_empty() && agent.combat.los_candidate.is_some() {
+                    pending[k / 64] |= 1 << (k % 64);
+                }
                 if SYNC_FACTS && agent.combat.alive {
                     if let Some(brain) = brains.get_mut(k) {
                         // An absent ECS position clears the scan, but leaves N_DIST
@@ -1552,20 +1584,27 @@ impl WorldSim {
         let parallel = brains.len() >= n && crowd_parallel(n);
         // Packing amortizes over several volleys at 30k/50k. A 10k scan
         // does not recover the extra memory traffic on every tick.
-        if n >= 24_000 && parallel {
+        let pending = &mut self.combat.scan_pending;
+        let packed = n >= 24_000 && parallel;
+        if !packed {
+            pending.clear();
+        }
+        if packed {
+            pending.resize(n.div_ceil(64), 0);
             let blocks = &mut self.combat.listener_blocks;
             blocks.resize(n.div_ceil(CROWD_CHUNK) * (CROWD_CHUNK / 8), ListenerBlock::default());
             let lanes = positions.par_chunks_mut(CROWD_CHUNK).zip(alive.par_chunks_mut(CROWD_CHUNK))
                 .zip(brains.par_chunks_mut(CROWD_CHUNK))
                 .zip(blocks.par_chunks_mut(CROWD_CHUNK / 8))
+                .zip(pending.par_chunks_mut(CROWD_CHUNK / 64))
                 .enumerate();
             dispatch::timed_lanes(
                 lanes,
                 &mut self.dispatch_samples,
                 dispatch::batch_names!("mt/sensor_scan"),
-                |(chunk, (((p, live), b), out))| {
+                |(chunk, ((((p, live), b), out), words))| {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan_facts");
-                    gather(chunk * CROWD_CHUNK, p, live, b);
+                    gather(chunk * CROWD_CHUNK, p, live, b, words);
                     for (dst, row) in out.iter_mut().zip(p.chunks_exact(8)) {
                         *dst = ListenerBlock::pack(row);
                     }
@@ -1578,11 +1617,11 @@ impl WorldSim {
                 .zip(brains.par_chunks_mut(CROWD_CHUNK))
                 .enumerate().for_each(|(chunk, ((p, live), b))| {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/scan_facts");
-                    gather(chunk * CROWD_CHUNK, p, live, b);
+                    gather(chunk * CROWD_CHUNK, p, live, b, &mut []);
                 });
         } else {
             self.combat.listener_blocks.clear();
-            gather(0, positions, alive, brains);
+            gather(0, positions, alive, brains, &mut []);
         }
         self.combat.steering_alive[..n].copy_from_slice(alive);
     }
@@ -1974,6 +2013,9 @@ impl WorldSim {
                 self.agents[i].combat.los_candidate = best;
                 if best.is_some() {
                     self.agents[i].combat.candidate_since_tick = tick;
+                    if let Some(word) = self.combat.scan_pending.get_mut(i / 64) {
+                        *word |= 1 << (i % 64);
+                    }
                 }
             }
         }
@@ -2024,11 +2066,19 @@ impl WorldSim {
             .los_budget
             .saturating_sub(self.combat.los_fire_reserve);
         let quota = self.combat.los_acquire_quota.min(budget_after_reserve);
+        let pending = &self.combat.scan_pending;
         let chunks = &mut self.combat.los_chunks;
         chunks.resize_with(n.div_ceil(LOS_CHUNK), LosChunk::default);
         let collect = |(chunk, out): (usize, &mut LosChunk)| {
             let start = chunk * LOS_CHUNK;
-            out.collect(start..(start + LOS_CHUNK).min(n), quota, check);
+            let end = (start + LOS_CHUNK).min(n);
+            if pending.is_empty() {
+                out.collect(start..end, quota, check);
+            } else {
+                const { assert!(LOS_CHUNK % 64 == 0 && CROWD_CHUNK % 64 == 0) };
+                let words = &pending[start / 64..end.div_ceil(64)];
+                out.collect(pending_ids(words, start), quota, check);
+            }
         };
         if crowd_parallel(n) {
             chunks.par_iter_mut().enumerate().for_each(|item| {
@@ -3277,7 +3327,13 @@ impl WorldSim {
                     out.clear();
                     for (offset, brain) in brains.iter_mut().enumerate() {
                         let i = start + offset;
-                        if agents[i].combat.target.is_none() && combat.scan_alive[i] != 0 {
+                        // Both the noise masks and timed actions use the
+                        // frozen sensor snapshot. Skip dead slots before
+                        // touching the much larger AgentSim records.
+                        if combat.scan_alive[i] == 0 {
+                            continue;
+                        }
+                        if agents[i].combat.target.is_none() {
                             let bit = 1 << (offset % 64);
                             // A panic cannot expire during this volley. It
                             // suppresses squad alerts but not hearing.
@@ -4370,7 +4426,19 @@ mod tests {
             let mut drops = Vec::new();
             let mut requests = 0;
             for begin in (0..n).step_by(LOS_CHUNK) {
-                chunk.collect(begin..(begin + LOS_CHUNK).min(n), quota, check);
+                let end = (begin + LOS_CHUNK).min(n);
+                chunk.collect(begin..end, quota, check);
+                let mut words = vec![0u64; (end - begin).div_ceil(64)];
+                for i in begin..end {
+                    if !matches!(check(i), CandidateCheck::Empty) {
+                        words[(i - begin) / 64] |= 1 << (i % 64);
+                    }
+                }
+                let mut sparse = LosChunk::default();
+                sparse.collect(pending_ids(&words, begin), quota, check);
+                assert_eq!(sparse.drop_slots, chunk.drop_slots);
+                assert_eq!(sparse.pending, chunk.pending);
+                assert_eq!(sparse.total, chunk.total);
                 queue.extend_from_slice(&chunk.pending);
                 drops.extend_from_slice(&chunk.drop_slots);
                 requests += chunk.total;

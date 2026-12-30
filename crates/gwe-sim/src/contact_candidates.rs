@@ -576,6 +576,15 @@ pub(super) fn parallel_grid(
     gwe_profiler::plot("contacts/fallback", 0.0);
     gwe_profiler::plot("contacts/ranges", ranges as f64);
     let _merge = gwe_profiler::zone!("contacts/merge");
+    for block in blocks.iter() {
+        report.candidates += block.report.candidates;
+        report.colliding += block.report.colliding;
+        report.max_pen_before = report.max_pen_before.max(block.report.max_pen_before);
+        solver.watch.extend_from_slice(&block.watch);
+        if !parallel_extra {
+            solver.watch_extra.extend_from_slice(&block.extra);
+        }
+    }
     // Each lane owns its destination slots. Fold the blocks in encounter
     // order, including for agents that occurred only as a neighbour.
     let canonical = grid.rectangles.len() == n;
@@ -621,7 +630,16 @@ pub(super) fn parallel_grid(
         // Keep individual output ranges stealable. Each range still visits
         // the input blocks in the original floating-point reduction order.
         if n > SMALL_MAX && width >= 8 {
-            dispatch::scoped_lanes(lanes, 1, merge);
+            // Classify stationary endpoints while other workers merge
+            // allowances. Neither job changes a pose or the watch prefix.
+            if solver.components.can_prepare(solver.watch.len()) {
+                rayon::join(
+                    || solver.components.prepare_prefix(&solver.moved, &solver.watch, positions),
+                    || dispatch::scoped_lanes(lanes, 1, merge),
+                );
+            } else {
+                dispatch::scoped_lanes(lanes, 1, merge);
+            }
         } else {
             lanes.for_each(merge);
         }
@@ -629,15 +647,6 @@ pub(super) fn parallel_grid(
         reduce(0, &mut solver.allowance, &mut solver.in_pair, &mut solver.budget);
     }
     // Keep ordered pairs separate from extra pairs until budgets are ready.
-    for block in blocks {
-        report.candidates += block.report.candidates;
-        report.colliding += block.report.colliding;
-        report.max_pen_before = report.max_pen_before.max(block.report.max_pen_before);
-        solver.watch.extend_from_slice(&block.watch);
-        if !parallel_extra {
-            solver.watch_extra.extend_from_slice(&block.extra);
-        }
-    }
     Some(if parallel_extra { ranges } else { 0 })
 }
 
