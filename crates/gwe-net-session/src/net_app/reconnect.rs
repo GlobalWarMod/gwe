@@ -789,6 +789,7 @@ impl NetSession {
         // discarded, so the accepted boundary coincides with the applied boundary the
         // client receives in its authoritative state and continues numbering from there.
         if let Some(server) = self.server_players.as_mut() {
+            server.set_peer_collision(peer, true);
             if let Some(boundary) = server.resume_input_stream(peer) {
                 log::info!(
                     "net: resume of peer {}: input stream applied seq {}, accepted seq {} ({} queued command(s) discarded); next input seq {}",
@@ -980,6 +981,7 @@ impl NetSession {
         // queued command, held axis, carried action or hold window of the broken connection
         // survives the departure, so the reserved body stays neutral while it waits.
         if let Some(server) = self.server_players.as_mut() {
+            server.set_peer_collision(peer, false);
             if let Some(boundary) = server.disable_control(peer) {
                 log::info!(
                     "net: peer {} in reconnect reserve: control disabled (applied seq {}, accepted seq {}, {} queued command(s) discarded)",

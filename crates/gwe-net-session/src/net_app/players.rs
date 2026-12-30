@@ -93,6 +93,23 @@ pub const PLAYER_FLAG_ALIVE: u32 = 1 << 0;
 /// `PlayerState::flags` bit: the capsule is grounded.
 pub const PLAYER_FLAG_GROUNDED: u32 = 1 << 1;
 
+pub(super) fn collision_pose(state: &PlayerState, config: &PlayerConfig) -> Option<(u32, gwe_physics::Vec3)> {
+    (state.flags & PLAYER_FLAG_ALIVE != 0).then(|| {
+        let mut center = gwe_physics::Vec3::from_array(state.position);
+        center.y += config.capsule_center_offset();
+        (u32::from(state.peer.raw()), center)
+    })
+}
+
+pub(super) fn sync_collision_poses(
+    world: &mut RapierPhysicsWorld,
+    config: &PlayerConfig,
+    poses: &[(u32, gwe_physics::Vec3)],
+) -> Result<(), String> {
+    world.sync_network_character_proxies(poses, config.capsule_half_height, config.capsule_radius)
+        .map_err(|error| error.to_string())
+}
+
 const GAIT_PHASE_SCALE: f64 = 65_536.0;
 const GAIT_COUNTER_CYCLES: f64 = 65_536.0;
 
@@ -233,6 +250,7 @@ pub fn state_from_player_opt(
 /// One server-side peer: its controller, pending command queue and applied seq.
 struct ServerPeer {
     system: PlayerSystem,
+    collision_active: bool,
     queue: VecDeque<InputCommand>,
     /// Server tick each queued command was accepted at (plan 66 I2 command age).
     queue_ticks: VecDeque<u64>,
@@ -429,10 +447,12 @@ impl ServerPlayers {
             u64::from(peer.raw()),
         )?;
         let state = state_from_player(peer, 0, &system, &self.world);
+        self.world.publish_character_collision(system.character, true);
         self.peers.insert(
             peer,
             ServerPeer {
                 system,
+                collision_active: true,
                 queue: VecDeque::new(),
                 queue_ticks: VecDeque::new(),
                 last_accepted_seq: None,
@@ -509,6 +529,10 @@ impl ServerPlayers {
             state.peer = PeerId::SERVER;
             state
         });
+        let pose = self.host_state.as_ref().and_then(|state| collision_pose(state, &self.config));
+        if let Err(error) = sync_collision_poses(&mut self.world, &self.config, pose.as_slice()) {
+            log::warn!("net: could not publish host collision: {error}");
+        }
     }
 
     /// Enqueues input commands of `packet` for `peer`: stale/duplicate `seq` values are dropped,
@@ -569,11 +593,39 @@ impl ServerPlayers {
         self.step_with_batch(self.peers.len() >= 4);
     }
 
+    pub(super) fn set_peer_collision(&mut self, peer: PeerId, active: bool) {
+        if let Some(entry) = self.peers.get_mut(&peer) {
+            entry.collision_active = active;
+            self.world.publish_character_collision(entry.system.character, active);
+        }
+    }
+
+    // Nearby players have to see earlier movement in this tick. Peers far
+    // enough apart can still use the common immutable query state in a batch.
+    fn peers_can_meet_this_tick(&self) -> bool {
+        let reach = 2.0 * (self.config.capsule_radius + 0.1
+            + self.config.walk_speed.max(self.config.run_speed).max(self.config.sprint_speed)
+                * PLAYER_DT * 2.0);
+        self.peers.iter().any(|(&peer, entry)| {
+            if !entry.collision_active {
+                return false;
+            }
+            let p = entry.system.controller.player.position;
+            self.peers.range((std::ops::Bound::Excluded(peer), std::ops::Bound::Unbounded))
+                .any(|(_, other)| {
+                    let delta = p - other.system.controller.player.position;
+                    other.collision_active && delta.x * delta.x + delta.z * delta.z <= reach * reach
+                })
+        })
+    }
+
     fn step_with_batch(&mut self, batch: bool) {
         let started = std::time::Instant::now();
+        let batch = batch && !self.peers_can_meet_this_tick();
         let Self { world, config, peers, stats, requests, prepared, .. } = self;
-        // The dedicated player world never steps between peers. Query
-        // colliders remain committed for the whole tick, including pre-lifts.
+        for state in peers.values() {
+            world.publish_character_collision(state.system.character, state.collision_active);
+        }
         // Consume commands in order, then commit each result in the same order.
         let prepare = gwe_profiler::zone!("net/players/prepare");
         requests.clear();
@@ -584,6 +636,9 @@ impl ServerPlayers {
             if !batch {
                 let result = state.system.apply_single(&input, PLAYER_DT, Some(world), false);
                 record_peer_step(state, peer, seq, result.map(|_| ()), world, stats);
+                if state.collision_active {
+                    world.publish_character_collision(state.system.character, true);
+                }
                 continue;
             }
             let plan = state.system.prepare_server_move(&input, PLAYER_DT, world).and_then(|plan| {
@@ -761,6 +816,7 @@ impl ServerPlayers {
             let _ = self.world.remove_character(entry.system.character);
         }
         self.peers.clear();
+        self.world.clear_network_character_proxies().map_err(|error| error.to_string())?;
         self.spawn_reserve.clear();
         self.host_state = saved.host.map(|state| {
             let mut state = state.sanitized();
@@ -799,6 +855,7 @@ impl ServerPlayers {
             last_state.peer = saved_peer.peer;
             let mut entry = ServerPeer {
                 system,
+                collision_active: false,
                 queue: VecDeque::new(),
                 queue_ticks: VecDeque::new(),
                 last_accepted_seq: saved_peer.last_accepted_seq,
@@ -1982,6 +2039,12 @@ impl RemotePlayers {
         self.tracks.values().map(|samples| samples.len()).sum()
     }
 
+    /// Current authoritative poses for collision. Render interpolation has a
+    /// separate delay and must not move these capsules backwards in time.
+    pub(super) fn collision_states(&self) -> impl Iterator<Item = &PlayerState> {
+        self.tracks.values().filter_map(|samples| samples.back().map(|sample| &sample.state))
+    }
+
     /// Drops every remote peer (disconnect).
     pub fn clear(&mut self) {
         self.tracks.clear();
@@ -2297,6 +2360,110 @@ mod tests {
             run: false,
             sprint: false,
         }
+    }
+
+    fn place_peer(server: &mut ServerPlayers, peer: PeerId, z: f32) {
+        server.add_peer(peer).unwrap();
+        let entry = server.peers.get_mut(&peer).unwrap();
+        entry.system.restore_state(
+            Vec3::new(0.0, 0.02, z), Vec3::ZERO, 0.0, true, 0.0, 0.0,
+            Some(&mut server.world),
+        ).unwrap();
+        entry.last_state = state_from_player(peer, 0, &entry.system, &server.world);
+    }
+
+    #[test]
+    fn network_players_block_each_other_and_grace_releases_the_passage() {
+        let mut server = server_players();
+        let a = PeerId::new(1);
+        let b = PeerId::new(2);
+        place_peer(&mut server, a, 1.2);
+        place_peer(&mut server, b, -1.2);
+        for seq in 1..=90 {
+            server.handle_input(a, &InputPacket::new(vec![wire_cmd(seq, 1.0, 0.0, false)]));
+            server.handle_input(b, &InputPacket::new(vec![wire_cmd(seq, -1.0, 0.0, false)]));
+            server.step();
+        }
+        let a_z = server.state_of(a).unwrap().position[2];
+        let b_z = server.state_of(b).unwrap().position[2];
+        let diameter = 2.0 * server.config.capsule_radius;
+        assert!((diameter - 0.01..diameter + 0.12).contains(&(a_z - b_z)), "{a_z} / {b_z}");
+        server.disable_control(b);
+        server.set_peer_collision(b, false);
+        for seq in 91..=180 {
+            server.handle_input(a, &InputPacket::new(vec![wire_cmd(seq, 1.0, 0.0, false)]));
+            server.step();
+        }
+        assert!(server.state_of(a).unwrap().position[2] < b_z - diameter);
+        assert!(server.has_peer(b));
+        assert!(server.remove_peer(b));
+    }
+
+    #[test]
+    fn authoritative_host_capsule_blocks_a_remote_player() {
+        let mut server = server_players();
+        let peer = PeerId::new(1);
+        place_peer(&mut server, peer, 1.2);
+        let host = PlayerState {
+            peer: PeerId::SERVER,
+            position: [0.0, 0.02, 0.0],
+            ..server.state_of(peer).unwrap()
+        };
+        server.set_host_state(Some(host));
+        for seq in 1..=90 {
+            server.handle_input(peer, &InputPacket::new(vec![wire_cmd(seq, 1.0, 0.0, false)]));
+            server.step();
+        }
+        let stopped = server.state_of(peer).unwrap().position[2];
+        let diameter = 2.0 * server.config.capsule_radius;
+        assert!((diameter - 0.01..diameter + 0.12).contains(&stopped), "{stopped}");
+        server.set_host_state(None);
+        for seq in 91..=180 {
+            server.handle_input(peer, &InputPacket::new(vec![wire_cmd(seq, 1.0, 0.0, false)]));
+            server.step();
+        }
+        assert!(server.state_of(peer).unwrap().position[2] < 0.0);
+    }
+
+    #[test]
+    fn client_prediction_blocks_on_remote_capsules_and_clears_them_on_disconnect() {
+        use crate::net_app::ClientPhase;
+        let mut session = NetSession::client("127.0.0.1:29999", "client", identity()).unwrap();
+        session.enable_client_predictor();
+        session.phase = Some(ClientPhase::Connected);
+        let peer = PeerId::new(1);
+        session.assigned_peer = Some(peer);
+
+        let mut world = flat_world();
+        let mut player = client_system(&mut world);
+        player.restore_state(
+            Vec3::new(0.0, 0.02, 1.2), Vec3::ZERO, 0.0, true, 0.0, 0.0,
+            Some(&mut world),
+        ).unwrap();
+        let local = state_from_player(peer, 0, &player, &world);
+        let remote = PlayerState {
+            peer: PeerId::SERVER,
+            position: [0.0, 0.02, 0.0],
+            ..local
+        };
+        session.handle_client_player_states(
+            PlayerStatesPacket::new(Tick::new(1), vec![local, remote]),
+            Instant::now(),
+        );
+        let walking = input(1.0, 0.0, false, false);
+        for _ in 0..90 {
+            session.step_local_player(&walking, PLAYER_DT, false, &mut player, Some(&mut world)).unwrap();
+        }
+        let stopped = player.controller.player.position.z;
+        let diameter = 2.0 * player.controller.cfg.capsule_radius;
+        assert!((diameter - 0.01..diameter + 0.12).contains(&stopped), "{stopped}");
+
+        session.phase = Some(ClientPhase::Failed);
+        session.reset_client_players();
+        for _ in 0..90 {
+            session.step_local_player(&walking, PLAYER_DT, false, &mut player, Some(&mut world)).unwrap();
+        }
+        assert!(player.controller.player.position.z < 0.0);
     }
 
     #[test]
