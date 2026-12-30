@@ -410,7 +410,7 @@ impl BatchMove {
         dt: f32,
         entry: &CharacterEntry,
         desired: Vector,
-    ) -> Option<MoveComputation> {
+    ) -> Option<CharacterMoveOutcome> {
         let previous = self.cached.as_ref()?;
         if previous.id != id || previous.dt != dt || previous.spawned == entry.grounded
             || !same_pose(entry, previous.start, if previous.spawned { None } else { self.support_y })
@@ -418,15 +418,18 @@ impl BatchMove {
         {
             return None;
         }
-        Some(MoveComputation {
-            position: self.position,
-            velocity: self.velocity,
-            translation: previous.translation,
-            vertical_velocity: self.vertical_velocity,
+        // Cached moves have no collisions. Write the caller's result
+        // directly, without rebuilding a collision log or cache entry.
+        Some(CharacterMoveOutcome {
+            character: id,
+            position: from_vec(self.position),
+            translation: from_vec(previous.translation),
+            velocity: from_vec(previous.translation) / dt,
             grounded: self.grounded,
             sliding_down_slope: self.sliding_down_slope,
-            support_y: self.support_y,
-            log: CollisionLog::bounded(),
+            collision_count: 0,
+            collisions: [MoveCollision::NONE; BATCH_MAX_COLLISIONS],
+            error: None,
         })
     }
 }
@@ -1909,48 +1912,50 @@ impl CrowdStep {
         // escapes there while the staged rows are still hot, so the
         // publisher only has to walk the update list once.
         staged.resize_with(edits.len() + targets.len(), || None);
-        edits
-            .par_iter()
-            .chain(targets.par_iter())
-            .enumerate()
-            .with_min_len(256)
-            .map_init(
-                || gwe_profiler::tracy_zone!(rayon, "worker/phys/stage_colliders"),
-                |_, (i, id)| {
-                    let ch = chars[id.0 as usize].as_ref().unwrap();
-                    if i >= edits.len() && ch.edited_step == steps {
-                        return None;
-                    }
-                    let co = &colliders[ch.collider];
-                    if co.translation() == ch.position {
-                        return None;
-                    }
-                    debug_assert_eq!(co.parent(), Some(ch.body));
-                    debug_assert_eq!(co.position_wrt_parent(), Some(&Pose::IDENTITY));
-                    debug_assert_eq!(co.position().rotation, Rotation::IDENTITY);
-                    let bounds = Self::capsule_bounds(
-                        &ch.shape, ch.position, co.contact_skin() + prediction,
-                    );
-                    let escaped = (bounds.mins.is_finite() && bounds.maxs.is_finite()).then(|| {
-                        !tree.leaf_node(ch.collider.into_raw_parts().0)
-                            .is_some_and(|node| node.contains_aabb(&bounds))
-                    });
-                    Some(ColliderUpdate { handle: ch.collider, position: ch.position, escaped })
-                },
-            )
-            .zip(staged.par_iter_mut())
-            .fold(
-                || ColliderCounts::EMPTY,
-                |mut counts, (change, slot)| {
-                    if let Some(update) = &change {
+        let change = |id: CharacterId, target: bool| {
+            let ch = chars[id.0 as usize].as_ref().unwrap();
+            if target && ch.edited_step == steps {
+                return None;
+            }
+            let co = &colliders[ch.collider];
+            if co.translation() == ch.position {
+                return None;
+            }
+            debug_assert_eq!(co.parent(), Some(ch.body));
+            debug_assert_eq!(co.position_wrt_parent(), Some(&Pose::IDENTITY));
+            debug_assert_eq!(co.position().rotation, Rotation::IDENTITY);
+            let bounds = Self::capsule_bounds(
+                &ch.shape, ch.position, co.contact_skin() + prediction,
+            );
+            let escaped = (bounds.mins.is_finite() && bounds.maxs.is_finite()).then(|| {
+                !tree.leaf_node(ch.collider.into_raw_parts().0)
+                    .is_some_and(|node| node.contains_aabb(&bounds))
+            });
+            Some(ColliderUpdate { handle: ch.collider, position: ch.position, escaped })
+        };
+        // Keep the edit/target boundary outside the hot loop. Each job
+        // owns disjoint output slots, including the final partial block.
+        // Bound its size so another worker can steal the remaining blocks.
+        const BLOCK: usize = 256;
+        let (direct, pending) = staged.split_at_mut(edits.len());
+        edits.par_chunks(BLOCK).zip(direct.par_chunks_mut(BLOCK))
+            .map(|pair| (false, pair))
+            .chain(targets.par_chunks(BLOCK).zip(pending.par_chunks_mut(BLOCK))
+                .map(|pair| (true, pair)))
+            .with_max_len(1)
+            .map(|(target, (ids, rows))| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/stage_colliders");
+                let mut counts = ColliderCounts::EMPTY;
+                for (&id, slot) in ids.iter().zip(rows) {
+                    *slot = change(id, target);
+                    if let Some(update) = slot {
                         counts.moved += 1;
                         counts.escapes += usize::from(update.escaped == Some(true));
                         counts.valid &= update.escaped.is_some();
                     }
-                    *slot = change;
-                    counts
-                },
-            )
+                }
+                counts
+            })
             .reduce(
                 || ColliderCounts::EMPTY,
                 |a, b| ColliderCounts {
@@ -4134,35 +4139,42 @@ impl RapierPhysicsWorld {
                 // Fast ignores other characters. Setup is immutable for a
                 // character ID. Gravity and terrain changes clear all rows.
                 let desired = to_vec(req.desired_velocity);
-                let cacheable = ctx.terrain.is_some()
-                    && matches!(entry.desc.mode, ControllerMode::Fast)
-                    && entry.grounded
-                    && entry.vertical_velocity.to_bits() == 0;
-                let cached = if cacheable || (!entry.grounded && entry.vertical_velocity.to_bits() == 0
-                    && ctx.terrain.is_some() && matches!(entry.desc.mode, ControllerMode::Fast)) {
-                    slot.as_ref()
-                        .and_then(|row| row.cached_result(req.character, dt, entry, desired))
-                } else {
-                    None
-                };
-                let reused = cached.is_some();
-                let result = cached.unwrap_or_else(|| {
-                    ctx.compute_move(&entry.setup(), entry.state(), desired, dt, false)
-                });
-                // Recheck the target even on a cache hit.
+                // Even an exact query hit can have a different pending body pose.
                 #[cfg(feature = "parallel")]
-                let target = if filter
-                    && unchanged_batch_target(ctx.bodies, entry, result.position,
-                        committed_step.filter(|_| (req.character.0 as usize) < requests[0].character.0 as usize + dense_len))
-                {
-                    None
-                } else {
-                    Some(entry.body)
+                let target = |position| {
+                    let committed = committed_step.filter(|_| {
+                        (req.character.0 as usize) < requests[0].character.0 as usize + dense_len
+                    });
+                    if filter && unchanged_batch_target(ctx.bodies, entry, position, committed) {
+                        None
+                    } else {
+                        Some(entry.body)
+                    }
                 };
                 #[cfg(not(feature = "parallel"))]
-                let target = Some(entry.body);
-                let mut row = BatchMove::new(&result, target);
-                if cacheable
+                let target = |_: Vector| Some(entry.body);
+                let cacheable = ctx.terrain.is_some()
+                    && matches!(entry.desc.mode, ControllerMode::Fast)
+                    && entry.vertical_velocity.to_bits() == 0;
+                if cacheable {
+                    if let Some(row) = slot {
+                        if let Some(out) = row.cached_result(req.character, dt, entry, desired) {
+                            row.target = target(row.position);
+                            // Spawn probes are one-shot and do not count as
+                            // a resting or walking hit on a grounded capsule.
+                            if entry.grounded {
+                                row.reused = true;
+                                row.walk_reused = desired.to_array().map(f32::to_bits) != [0; 3];
+                            } else {
+                                row.cached = None;
+                            }
+                            return out;
+                        }
+                    }
+                }
+                let result = ctx.compute_move(&entry.setup(), entry.state(), desired, dt, false);
+                let mut row = BatchMove::new(&result, target(result.position));
+                if cacheable && entry.grounded
                     && result.grounded
                     && result.vertical_velocity.to_bits() == 0
                     && result.log.count == 0
@@ -4176,8 +4188,6 @@ impl RapierPhysicsWorld {
                         dt,
                         translation: result.translation,
                     });
-                    row.reused = reused;
-                    row.walk_reused = reused && desired.to_array().map(f32::to_bits) != [0; 3];
                 }
                 *slot = Some(row);
                 applied_outcome(req, &result, dt)

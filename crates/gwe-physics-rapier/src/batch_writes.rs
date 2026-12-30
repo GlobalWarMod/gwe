@@ -315,14 +315,14 @@ fn spawn_cache_is_live_after_terrain_step_and_rechecks_inputs() {
     for world in [&mut warm, &mut cold] {
         world.translate_character(ids[2], Vec3::new(7., 8.92, 0.)).unwrap();
     }
-    for _ in 0..2 {
+    for tick in 0..2 {
         let a = warm.move_characters_batch(&req, DT).unwrap();
         let b = cold.move_characters_batch(&req, DT).unwrap();
-        for (lhs, rhs) in a.iter().zip(&b) {
-            assert_eq!(lhs.position, rhs.position);
-            assert_eq!(lhs.velocity, rhs.velocity);
-            assert_eq!(lhs.grounded, rhs.grounded);
-            assert_eq!(lhs.collision_count, rhs.collision_count);
+        assert_eq!(a, b);
+        if tick == 0 {
+            let consumed = warm.batch_computed[0].as_ref().unwrap();
+            assert!(consumed.cached.is_none());
+            assert!(!consumed.reused && !consumed.walk_reused);
         }
         warm.step(DT);
         cold.step(DT);
@@ -600,6 +600,8 @@ fn check_filter_order(n: usize) {
                 )
             });
             assert_eq!(counts, ColliderCounts { moved: n, escapes, valid: true });
+            assert!(crowd.staged[3..6].iter().all(Option::is_none));
+            assert!(crowd.staged.iter().flatten().map(|u| u.handle).eq(handles.iter().copied()));
             crowd.modified.clear();
             let moved = CrowdStep::publish_staged(
                 &crowd.staged, &mut colliders, &mut crowd.modified, 0, Some(n), counts,
