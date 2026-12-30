@@ -471,8 +471,24 @@ fn resting_batch_matches_fresh_queries_on_stop_jump_and_restart() {
 }
 
 #[test]
+fn translated_capsule_bounds_match_parry_at_leaf_boundaries() {
+    use rapier3d::parry::bounding_volume::BoundingVolume;
+
+    for (half, radius) in [(0.0, 0.1), (0.53, 0.35), (1.1, 0.25)] {
+        let shape = Capsule::new_y(half, radius);
+        for y in [-4096.0_f32, -half, 0., half, 0.92, 1024., 1.0e20] {
+            for margin in [0., 0.001, 0.005, 0.125] {
+                let position = Vector::new(y.next_down(), y, y.next_up());
+                let expected = shape.aabb(&Pose::from_translation(position)).loosened(margin);
+                assert_eq!(CrowdStep::capsule_bounds(&shape, position, margin), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn crowd_filter_keeps_escaping_leaves_in_request_order() {
-    // At 547 entries the bulk minimum is 35, leaving exactly 512.
+    // Exercise both sides of the conservative padding threshold.
     for n in [546, 547, 2_051, 8_203] {
         check_filter_order(n);
     }
@@ -591,8 +607,6 @@ fn check_filter_order(n: usize) {
             assert_eq!(moved, n);
             let want = if escapes == 0 {
                 &[][..]
-            } else if n == 546 {
-                &handles[..]
             } else {
                 &expected[..]
             };
@@ -601,8 +615,15 @@ fn check_filter_order(n: usize) {
                 assert_eq!(colliders[h].position(), world.colliders[h].position());
             }
             // A stable sparse batch may omit contained leaves. At the
-            // threshold with escapes or during topology edits, forward all.
-            for (size, stable) in [(prefix - 1, Some(n)), (prefix, Some(n)), (prefix - 1, None)] {
+            // threshold with escapes keep only enough to stay bulk.
+            // Unknown topology must retain its conservative path.
+            for (size, stable) in [
+                (prefix - 1, Some(n)),
+                (prefix, Some(n)),
+                (prefix + 7, Some(n)),
+                (prefix + 7, None),
+                (prefix - 1, None),
+            ] {
                 for (&h, &p) in handles.iter().zip(&positions).take(size) {
                     colliders[h].set_translation(p);
                 }
@@ -621,12 +642,14 @@ fn check_filter_order(n: usize) {
                     sparse,
                 );
                 assert_eq!(moved, size);
-                let want = if stable.is_some() && (escaping.is_empty() || size < prefix) {
-                    &escaping[..]
+                if stable.is_none() {
+                    assert_eq!(crowd.modified, &handles[..size]);
+                } else if escaping.is_empty() || size < prefix {
+                    assert_eq!(crowd.modified, escaping);
                 } else {
-                    &handles[..size]
-                };
-                assert_eq!(crowd.modified, want);
+                    assert_eq!(crowd.modified.len(), prefix.max(escaping.len()));
+                    assert!(escaping.iter().all(|h| crowd.modified.contains(h)));
+                }
                 for &h in &handles[..size] {
                     assert_eq!(colliders[h].position(), world.colliders[h].position());
                 }
