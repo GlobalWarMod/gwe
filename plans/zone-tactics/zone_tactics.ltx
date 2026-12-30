@@ -1,0 +1,77 @@
+; GWE optional tactics profile v1. Staged data only.
+; Durations use simulation time. Distances are in metres.
+[gwe_zone_tactics]
+schema = 1
+enabled = false
+extra_enabled = false
+
+[gwe_zt_squad]
+monster_help = true
+monster_help_dist = 70
+escort_alert = true
+update_interval_ms = 1500
+role_ttl_ms = 4500
+contact_ms = 3000
+close_combat_dist = 10
+engage_dist = 90
+squad_radius = 55
+cover_radius = 7
+flank_step = 5
+min_spacing = 3
+max_floor_delta = 1.6
+stuck_ms = 2500
+retry_ms = 4000
+squads_per_tick = 2
+members_per_squad = 12
+temporary_covers = true
+cover_limit = 6
+cover_interval_ms = 600
+
+[gwe_zt_weapon_range]
+pistol = 35
+shotgun = 40
+primary = 65
+sniper = 90
+melee = 10
+
+[gwe_zt_extra]
+wounds = true
+medkits = true
+zombied = true
+fx = true
+reports = true
+refill = true
+strategy = true
+campfires = true
+campfire_delay_s = 25
+offline_zombification_probability = 0.12
+
+[gwe_zt_wounds]
+health_threshold = 0.30
+survive_lethal_probability = 0.50
+finish_walk_m = 60
+finish_march_m = 25
+finish_combat_m = 15
+attempt_timeout_s = 45
+
+[gwe_zt_hunt]
+check_radius_m = 60
+quiet_s = 10
+enemy_garrison_limit_m = 150
+other_limit_m = 45
+timeout_s = 120
+retry_s = 60
+own_garrison_exit_m = 35
+garrison_check_s = 20
+garrison_overflow_s = 300
+
+[gwe_zt_assault]
+assault_gather = true
+check_radius_m = 200
+gather_radius_m = 15
+gather_timeout_s = 45
+cancel_distance_m = 45
+crush_ratio = 2
+strength_radius_m = 85
+battle_turns = false
+phase_s = 6
