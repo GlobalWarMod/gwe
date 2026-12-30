@@ -374,6 +374,11 @@ fn run(
                         },
                     )
                     .map_err(|e| e.to_string())?;
+                    data.bind_snow_surface(&renderer.snow_tracks());
+                    let catalogue = std::path::Path::new(&root).join("gamedata/configs/game_maps_single.ltx");
+                    let underground = std::fs::read(catalogue).is_ok_and(|bytes|
+                        gwe_net_session::player::underground_map(&String::from_utf8_lossy(&bytes), &data.level_name));
+                    renderer.set_underground(underground);
                     renderer.set_next_dynamic_ranges(dynamic_ranges);
                     let mut used = 0;
                     renderer
@@ -411,7 +416,7 @@ fn run(
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                     }
-                    renderer.set_indoor_lamps(&data.indoor_lamps);
+                    if underground { renderer.set_indoor_lamps(&data.indoor_lamps); }
                     stop.check()?;
                     Ok(renderer)
                 })();

@@ -2975,16 +2975,20 @@ impl WorldSim {
         self.agents.get(index).and_then(|a| self.physics.character_grounded(a.character)) == Some(true)
     }
 
-    /// Resolve the surface material at a new contact using the controller's last support height.
-    pub fn character_step_material(&self, index: usize) -> Option<u16> {
+    /// Centre of a grounded foot contact at the controller's last support height.
+    pub fn character_step_position(&self, index: usize) -> Option<Vec3> {
         let character = self.agents.get(index)?.character;
         let state = self.physics.character_resume_state(character)?;
         if !state.grounded {
             return None;
         }
         let position = state.position;
-        let feet = Vec3::new(position.x, state.support_y?, position.z);
-        self.physics.footstep_material(feet)
+        Some(Vec3::new(position.x, state.support_y?, position.z))
+    }
+
+    /// Resolve the surface material at a new contact using the controller's last support height.
+    pub fn character_step_material(&self, index: usize) -> Option<u16> {
+        self.physics.footstep_material(self.character_step_position(index)?)
     }
 
     /// Physics capsule-center position of agent `index`.

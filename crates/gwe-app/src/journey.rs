@@ -924,6 +924,9 @@ impl Journey {
                 .map_err(|e| e.to_string())?;
             std::mem::swap(a.details, &mut scene.details);
             std::mem::swap(player, &mut next.player);
+            if a.net.is_none() {
+                player.set_snow_tracks(a.renderer.snow_tracks());
+            }
             std::mem::swap(a.sim, &mut next.sim);
             std::mem::swap(a.props, &mut next.props);
             if let Some(rt) = a.sim.as_mut() {

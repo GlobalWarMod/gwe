@@ -27,6 +27,7 @@ mod actor_environment;
 mod items_app;
 mod level;
 mod npc;
+mod npc_snow;
 mod player_frame;
 mod camera_motion;
 mod fire_feedback;
@@ -3284,6 +3285,7 @@ fn upload_paced(
 ) -> Result<gwe_render::ViewFocus, String> {
     let _z = gwe_profiler::zone!("assets/upload");
     let t = Instant::now();
+    assets.bind_snow_surface(&renderer.snow_tracks());
     renderer.set_next_dynamic_ranges(assets.moving_prop.iter().flat_map(|p| p.vertex_ranges()));
     let stats = renderer
         .upload_world_paced(
@@ -4010,6 +4012,10 @@ fn run_headless(
     if let Some(pl) = player.as_mut().filter(|_| net.is_none()) {
         pl.set_snow_tracks(renderer.snow_tracks());
     }
+    if let Some(pl) = player.as_mut() {
+        pl.controller.set_step_length(cvars_app::lock(&cvars).get_f32("g_step_length")
+            .unwrap_or(player::DEFAULT_STEP_LENGTH));
+    }
     let weather_opts = cvars_app::weather_from_cvars(&cvars_app::lock(&cvars));
     let weather_opts_rev = 1u64;
     let weather_generation = 0u64;
@@ -4052,11 +4058,13 @@ fn run_headless(
         None
     };
     let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root, cfg.no_audio, weapon.as_ref().map(weapon_app::WeaponApp::shot_samples));
+    let mut trace_shots = trace_audio.is_some().then(sim_app::ShotFrame::default);
     let start = Instant::now();
     let mut frames_done = 0u64;
     let mut motion = camera_motion::Motion::default();
     let mut fire_camera = fire_feedback::Feedback::default();
     let mut actor_views = world_view::WorldViewStore::new(1);
+    let mut npc_snow = npc_snow::NpcSnow::default();
     let mut stress = stress::Replay::open(cfg)?;
     let mut last_frame = Instant::now();
     // Deterministic headless stepping: one sim tick and one player step per frame.
@@ -4233,7 +4241,7 @@ fn run_headless(
                 input: pl_input,
                 auto: automatic,
             };
-            let ran = rt.run_ticks(&plan, Some(input), None, Some(&mut fx))?;
+            let ran = rt.run_ticks(&plan, Some(input), trace_shots.as_mut(), Some(&mut fx))?;
             sim_ticks += ran as u64;
             if let Some(replay) = stress.as_mut() {
                 replay.after_tick(rt.ticks(), ran as u64)?;
@@ -4448,9 +4456,21 @@ fn run_headless(
                 snow: player.as_ref().map(player::PlayerSystem::step_snow).unwrap_or_default(),
                 climate: &weather_rt.climate,
             };
-            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, surfaces, None, published);
+            let flybys = trace_shots.as_mut().map(|shots| shots.take_flybys(world_epoch)).unwrap_or_default();
+            let shots = trace_shots.as_mut().and_then(|shots| shots.take(world_epoch));
+            audio.apply_combat_settings(&cvars);
+            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, surfaces, shots, published);
+            audio.play_flybys(&flybys);
         }
 
+        // Audio samples the uncompressed surface of this contact first.
+        npc_snow.frame(
+            frames_done + 1,
+            published,
+            renderer.views().iter().find(|view| view.id == ViewId::PRIMARY)
+                .map(|view| view.camera.position),
+            &weather_rt.climate.tracks,
+        );
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
             c.update(&mut renderer);
@@ -4764,7 +4784,9 @@ fn run_headless(
     if let Some(replay) = stress {
         replay.finish()?;
     }
-    if let Some(audio) = trace_audio {
+    if let Some(mut audio) = trace_audio {
+        let clock_ticks = if sim.is_some() { sim_ticks } else { frames_done };
+        audio.report_trace_clock(wall_ms * 0.001, clock_ticks as f64 * f64::from(fixed_dt));
         for line in audio.report_lines() {
             println!("{line}");
         }
@@ -4804,6 +4826,11 @@ fn run_headless(
         log::info!("{line}");
     }
     weather_rt.sync_state(&cvars);
+    if cfg.sim {
+        let line = npc_snow.summary();
+        println!("{line}");
+        log::info!("{line}");
+    }
     if let Some(line) = weather_rt.climate.summary() {
         println!("{line}");
         log::info!("{line}");
@@ -5163,6 +5190,7 @@ struct WindowedState {
     /// Immutable published world versions for the render-side readers
     /// (plan 62 §4 T2): one publication per frame after the world steps.
     world_views: world_view::WorldViewStore,
+    npc_snow: npc_snow::NpcSnow,
     /// Separate one-shot delivery. Reusing an NPC pose never repeats a sound.
     sim_shots: Option<sim_app::ShotFrame>,
     /// Sim-driven skinned NPCs (`--sim`).
@@ -6333,6 +6361,7 @@ fn run_windowed(
                             world: world_id,
                             world_generation: epoch,
                             world_views,
+                            npc_snow: npc_snow::NpcSnow::default(),
                             sim_shots: (sim.is_some() && audio_for_handler.borrow().is_some())
                                 .then(sim_app::ShotFrame::default),
                             surface: Some(surface),
@@ -7343,12 +7372,18 @@ fn run_windowed(
                     }
                     drop(controls);
                     let (dt_raw, dt) = if switched { (0.0, 0.0) } else { (dt_raw, dt) };
-                    let requested = frame_pace::sanitize_cap(
-                        cvars_app::lock(&cvars_for_handler).get_i32("r_fps_cap").unwrap_or(0),
-                    );
+                    let (requested, step_length) = {
+                        let reg = cvars_app::lock(&cvars_for_handler);
+                        (frame_pace::sanitize_cap(reg.get_i32("r_fps_cap").unwrap_or(0)),
+                         reg.get_f32("g_step_length").unwrap_or(player::DEFAULT_STEP_LENGTH))
+                    };
+                    if let Some(pl) = st.player.as_mut() {
+                        pl.controller.set_step_length(step_length);
+                    }
                     let fps_cap = frame_pace::effective_cap(requested, cfg.vsync);
                     let controls_blocked = switched || controls_blocked;
                     let mut owner_input = sim_owner::Input::default();
+                    owner_input.step_length = step_length;
                     owner_input.tape = cfg.net_auto_move;
                     owner_input.camera_motion = cfg.camera_motion.is_some() && st.camera_override.is_none();
                     let player_zone = gwe_profiler::zone!("frame/player");
@@ -8007,9 +8042,9 @@ fn run_windowed(
                             st.sim_shots.as_mut().and_then(|shots| shots.take(st.world_views.epoch()))
                         };
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
+                        aud.apply_combat_settings(&cvars_for_handler);
                         aud.frame(paused, pl_state, gait, surfaces, sim_shots, frame_world.as_deref());
                         let alive = st.items.as_ref().is_none_or(|app| app.actor().snapshot().hp > 0.);
-                        aud.apply_combat_settings(&cvars_for_handler);
                         aud.update_blast_listener(alive);
                         if let Some(props) = st.prop.as_mut() {
                             let listener = st.player.as_ref().and_then(|player| {
@@ -8022,6 +8057,14 @@ fn run_windowed(
                             aud.play_flybys(&flybys);
                         }
                     }
+                    // Audio samples the uncompressed surface of this contact first.
+                    st.npc_snow.frame(
+                        st.frames_done + 1,
+                        frame_world.as_deref(),
+                        st.renderer.views().iter().find(|view| view.id == ViewId::PRIMARY)
+                            .map(|view| view.camera.position),
+                        &st.weather.climate.tracks,
+                    );
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {
                             log::warn!("ui resize rebuild failed: {e}");
@@ -12507,6 +12550,11 @@ mod tests {
         }
         assert!(wet > 0, "no wet cells in factory");
         let (px, py, pz) = pond.expect("no pond below y=-1 in factory");
+        assert!(f.blocks_snow([px,py,pz]));
+        assert!(f.blocks_snow([px,py-0.1,pz]));
+        assert!(!f.blocks_snow([px,py+0.5,pz]));
+        let water_y = f.surface_y(225.9555, 75.5316);
+        println!("factory snow near the east bank: water {water_y:?}, support 0.15");
         assert!(
             (py - (-3.1)).abs() < 0.2,
             "pond surface y {py:.2} (expected ~ -3.1)"

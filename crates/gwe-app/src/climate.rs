@@ -6,7 +6,7 @@ use gwe_core::{CVarDef, CVarFlags, CVarKind::*, CVars};
 use gwe_render::Renderer;
 
 pub const SNOW_STATE: &str = "g_snow_state";
-pub const STATE_MAX: usize = 4096;
+pub const STATE_MAX: usize = 74 * 1024;
 
 pub(crate) fn register(registry: &mut CVars) {
     registry.register(CVarDef::new(
@@ -104,6 +104,24 @@ pub(crate) fn register(registry: &mut CVars) {
             "Maximum offline speed loss in deep loose snow",
         ),
         (
+            "g_snow_history",
+            "512",
+            Int { min: 64, max: 1024 },
+            "Maximum footprint history across visited levels",
+        ),
+        (
+            "g_snow_npc_radius",
+            "24",
+            Float { min: 0., max: 60. },
+            "NPC snow contact range in metres, zero disables",
+        ),
+        (
+            "g_snow_npc_budget",
+            "8",
+            Int { min: 0, max: 32 },
+            "Maximum NPC snow contacts per frame, zero disables",
+        ),
+        (
             "g_snow_compaction",
             "0.4",
             Float { min: 0., max: 1. },
@@ -164,6 +182,9 @@ pub(crate) struct ClimateSettings {
     melt: f32,
     initial: f32,
     slowdown: f32,
+    history: usize,
+    npc_radius: f32,
+    npc_budget: usize,
     compaction: f32,
     relief: f32,
     step_gain: f32,
@@ -192,6 +213,9 @@ impl ClimateSettings {
             melt: f("g_snow_melt", 0.3),
             initial: f("g_snow_initial", 0.),
             slowdown: f("g_snow_slowdown", 0.1),
+            history: reg.get_i32("g_snow_history").unwrap_or(512) as usize,
+            npc_radius: f("g_snow_npc_radius", 24.),
+            npc_budget: reg.get_i32("g_snow_npc_budget").unwrap_or(8) as usize,
             compaction: f("g_snow_compaction", 0.4),
             relief: f("r_snow_tracks", 1.),
             step_gain: f("snd_snow_steps", 1.),
@@ -341,7 +365,6 @@ impl ClimateRuntime {
                 return false;
             }
             self.tracks.update(0., 0., 0., 0., true);
-            renderer.sync_snow_tracks();
             *self = Self {
                 tracks: self.tracks.clone(),
                 primed: true,
@@ -361,6 +384,9 @@ impl ClimateRuntime {
         if let Some(saved) = &self.pending {
             self.clock.resume = Some(saved.year);
             self.temperature.ground = Some(saved.ground);
+        }
+        if self.tracks.take_travel() {
+            self.clock.travel(self.stamp);
         }
         let now = self.clock.advance(
             self.stamp,
@@ -415,24 +441,22 @@ impl ClimateRuntime {
                 thermal.ground,
             );
         }
-        let mass = if underground {
-            0.
-        } else {
-            self.snow.water_mm as f32
-        };
-        self.tracks.update(
-            mass,
-            cfg.compaction,
-            cfg.slowdown,
-            if cfg.quality > 0 { cfg.relief } else { 0. },
+        self.tracks.configure(
+            self.snow.water_mm as f32,
+            gwe_render::snow_tracks::TrackConfig {
+                capacity: cfg.history,
+                npc_radius: cfg.npc_radius,
+                npc_budget: cfg.npc_budget,
+                underground,
+                compaction: cfg.compaction,
+                drag: cfg.slowdown,
+                strength: if cfg.quality > 0 { cfg.relief } else { 0. },
+            },
             reset,
         );
         if let Some(saved) = self.pending.take() {
-            if !underground {
-                self.tracks.restore(&saved.marks);
-            }
+            self.tracks.restore(&saved.marks);
         }
-        renderer.sync_snow_tracks();
         renderer.set_snowfall(solid, cfg.particles);
         renderer.set_snow_cover(
             if underground {
@@ -455,8 +479,9 @@ impl ClimateRuntime {
     pub fn summary(&self) -> Option<String> {
         let now = self.calendar.as_ref()?;
         let s = self.thermal.as_ref()?;
+        let (npc_contacts, pages, player_marks, gpu_marks) = self.tracks.history_stats();
         let (contacts, marks, uploads) = self.tracks.stats();
-        Some(format!("climate: day {} hour {:.4} air {:.3} ground {:.3} rain {:.4} snow {:.4} depth_cm {:.5} seasons {:.3}/{:.3}/{:.3}/{:.3} contacts {contacts} marks {marks} uploads {uploads}",
+        Some(format!("climate: day {} hour {:.4} air {:.3} ground {:.3} rain {:.4} snow {:.4} depth_cm {:.5} seasons {:.3}/{:.3}/{:.3}/{:.3} contacts {contacts} marks {marks} uploads {uploads} npc_contacts {npc_contacts} pages {pages} player_marks {player_marks} gpu_marks {gpu_marks}",
             now.day.floor(),now.hour,s.air,s.ground,self.flux*(1.-s.snow_fraction),self.flux*s.snow_fraction,
             self.snow.water_mm,s.season[0],s.season[1],s.season[2],s.season[3]))
     }
@@ -489,6 +514,10 @@ mod tests {
             ("g_snow_initial", "-1"),
             ("g_snow_compaction", "1.1"),
             ("g_snow_slowdown", "0.21"),
+            ("g_snow_history", "63"),
+            ("g_snow_history", "1025"),
+            ("g_snow_npc_radius", "60.1"),
+            ("g_snow_npc_budget", "33"),
             ("r_snow_tracks", "-0.1"),
             ("snd_snow_steps", "1.1"),
             ("r_snow_quality", "3"),

@@ -9,7 +9,7 @@ use gwe_audio::{
     Capabilities, DecodedAudio, DeviceInfo, ListenerPose, SoundId, VoiceDesc, VoiceId,
 };
 use gwe_sound::{
-    BankConfig, DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundBank, SoundDirector,
+    BankConfig, DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundBank, SoundDirector, VoiceKind,
     PRIORITY_AMBIENT, PRIORITY_PLAYER_SHOT, PRIORITY_SHOT, PRIORITY_STEP,
 };
 
@@ -314,7 +314,7 @@ fn positional_footsteps_use_the_surface_sample_and_keep_spatial_fallback() {
     assert!(director.play_positional_step_sound(3., position, 12., Some(SoundId(u64::MAX))));
     let voices = engine.voices();
     assert_eq!(voices.iter().map(|voice| voice.sound).collect::<Vec<_>>(), [wood, fallback]);
-    assert!(voices.iter().all(|voice| voice.spatial && voice.priority == PRIORITY_STEP));
+    assert!(voices.iter().all(|voice| voice.spatial && voice.priority < PRIORITY_SHOT));
     assert_eq!(director.stats().footsteps, 2);
 }
 
@@ -375,16 +375,15 @@ fn footsteps_follow_player_speed_and_ground() {
 }
 
 #[test]
-fn ambient_is_stolen_by_higher_priority_and_shots_are_budgeted() {
+fn combat_voice_budget_keeps_ambient_and_selects_nearest_shots() {
     let engine = MockEngine::new();
     let bank = bank_with(&["ambient", "shot", "footstep_a"]);
     let cfg = DirectorConfig {
-        max_voices: 2,
+        max_voices: 3,
         ..DirectorConfig::default()
     };
     let mut director = SoundDirector::new(engine.clone(), bank, cfg);
     assert!(director.play_ambient("ambient"));
-    let ambient_voice = engine.voices()[0].voice;
     assert!(engine.voices()[0].looping);
     assert_eq!(engine.voices()[0].priority, PRIORITY_AMBIENT);
 
@@ -420,9 +419,10 @@ fn ambient_is_stolen_by_higher_priority_and_shots_are_budgeted() {
     let stats = director.stats();
     assert_eq!(stats.shots, 2, "per-update shot budget");
     assert_eq!(stats.shots_dropped, 3, "one out of range + two over budget");
-    assert_eq!(stats.stolen, 1, "ambient voice stolen by the first shot");
-    assert!(engine.stopped().contains(&ambient_voice), "ambient stopped");
-    assert_eq!(director.active_voices(), 2, "voice budget respected");
+    assert_eq!(stats.stolen, 0);
+    assert!(engine.stopped().is_empty());
+    assert!(stats.ambient_active);
+    assert_eq!(director.active_voices(), 3, "voice budget respected");
 
     // No new shots while the same slice is not offered again.
     director.update(
@@ -648,9 +648,6 @@ fn local_shot_role_chooses_one_sample_and_falls_back_when_missing() {
     assert!(voices.iter().all(|voice| voice.priority == PRIORITY_PLAYER_SHOT));
 }
 
-/// Plan 73 A3: the ambient bed is stolen first (lowest priority) but is
-/// re-armed by the next update as soon as a slot is free; an explicit
-/// `stop_ambient` disables that.
 #[test]
 fn detach_drops_old_shots_and_late_completion_cannot_steal_new_ambient() {
     let engine = MockEngine::new();
@@ -670,7 +667,7 @@ fn detach_drops_old_shots_and_late_completion_cannot_steal_new_ambient() {
 }
 
 #[test]
-fn ambient_bed_returns_after_being_stolen_until_stopped() {
+fn combat_voice_budget_rearms_ambient_after_backend_loss() {
     let engine = MockEngine::new();
     let bank = bank_with(&["ambient", "shot"]);
     let cfg = DirectorConfig {
@@ -679,42 +676,80 @@ fn ambient_bed_returns_after_being_stolen_until_stopped() {
     };
     let mut director = SoundDirector::new(engine.clone(), bank, cfg);
     assert!(director.play_ambient("ambient"));
-    assert_eq!(director.stats().ambient_started, 1);
-    // First shot fills the second slot; second shot steals the ambient bed.
+    let ambient = engine.voices()[0].voice;
     assert!(director.play_shot([4.0, 0.0, 0.0], 0.35));
-    assert_eq!(director.active_voices(), 2);
-    assert!(director.play_shot([5.0, 0.0, 0.0], 0.35));
-    assert_eq!(director.stats().stolen, 1, "ambient bed stolen first");
+    for _ in 0..10 {
+        assert!(!director.play_shot([5.0, 0.0, 0.0], 0.35));
+        director.update(1.0 / 60.0, listener(), None, None, &[]);
+    }
+    assert!(engine.stopped().is_empty());
     assert_eq!(director.stats().ambient_started, 1);
-    assert_eq!(director.active_voices(), 2, "two shots, no ambient");
-    // The first shot finishes: the next update frees the slot and re-arms
-    // the remembered bed without touching the remaining shot.
-    let first_shot = engine.voices()[1].voice;
-    engine.push_event(AudioEvent::VoiceFinished { voice: first_shot });
-    director.update(
-        1.0 / 60.0,
-        listener(),
-        None,
-        Some(SimSnapshot { shots: 2 }),
-        &[],
-    );
-    assert_eq!(director.stats().finished, 1);
-    assert_eq!(
-        director.stats().ambient_started,
-        2,
-        "ambient bed re-armed after the slot was freed"
-    );
+    assert_eq!(director.voice_stats(VoiceKind::NpcShot).skipped, 10);
+    engine.push_event(AudioEvent::VoiceRejected { voice: ambient });
+    director.update(1.0 / 60.0, listener(), None, None, &[]);
+    assert_eq!(director.stats().ambient_started, 2);
+    assert_eq!(director.voice_stats(VoiceKind::Ambient).backend_rejected, 1);
     assert_eq!(director.active_voices(), 2);
-    let last = *engine.voices().last().unwrap();
-    assert_eq!(last.priority, PRIORITY_AMBIENT);
-    assert!(last.looping);
-    assert!(last.spatial == false && last.position == [0.0; 3]);
-    // Explicit stop disables the re-arm.
+    assert!(engine.voices().last().unwrap().looping);
     director.stop_ambient();
+    director.update(1.0 / 60.0, listener(), None, None, &[]);
+    assert_eq!(director.stats().ambient_started, 2);
     assert_eq!(director.active_voices(), 1);
-    director.update(1.0 / 60.0, listener(), None, Some(SimSnapshot { shots: 2 }), &[]);
-    assert_eq!(director.stats().ambient_started, 2, "no restart after stop");
-    assert_eq!(director.active_voices(), 1);
+}
+
+#[test]
+fn combat_voice_budget_caps_npc_sources_and_preserves_local_sounds() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["ambient", "shot", "footstep_a", "click"]);
+    let cfg = DirectorConfig { max_voices: 4, ..DirectorConfig::default() };
+    let mut director = SoundDirector::new(engine.clone(), bank, cfg);
+    director.set_npc_voice_limits(2, 1);
+    let point = [4.0, 0.0, 0.0];
+    assert!(director.play_ambient("ambient"));
+    assert!(director.play_positional_footstep(3., point, 16.));
+    assert!(!director.play_positional_footstep(3., point, 16.));
+    assert!(director.play_shot(point, 0.35));
+    assert!(director.play_shot(point, 0.35));
+    assert!(!director.play_shot(point, 0.35));
+    assert!(director.play_player_shot(point, 1.));
+    assert!(director.play_footstep(3.));
+    assert!(director.play_ui("click"));
+    assert_eq!(director.active_voices(), 4);
+    assert_eq!(director.voice_stats(VoiceKind::NpcStep).stolen, 1);
+    assert_eq!(director.voice_stats(VoiceKind::NpcShot).stolen, 2);
+    assert_eq!(director.voice_stats(VoiceKind::PlayerShot).active, 1);
+    assert_eq!(director.voice_stats(VoiceKind::PlayerStep).active, 1);
+    assert_eq!(director.stats().ui_started, 1);
+    assert!(director.stats().ambient_active);
+    assert!(!engine.stopped().contains(&engine.voices()[0].voice));
+}
+
+#[test]
+fn combat_voice_budget_sheds_secondary_layers_before_primary_contacts() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["ambient", "footstep_a", "snow"]);
+    let mix = gwe_sound::StepMix {
+        ground: bank.sound("footstep_a"),
+        snow: bank.sound("snow").map(|sound| (sound, 0.25)),
+    };
+    let cfg = DirectorConfig { max_voices: 6, ..DirectorConfig::default() };
+    let mut director = SoundDirector::new(engine.clone(), bank, cfg);
+    director.set_npc_voice_limits(0, 2);
+    let point = Some(([4.0, 0.0, 0.0], 16.));
+    assert!(director.play_layered_step(3., mix, point));
+    assert_eq!(director.voice_stats(VoiceKind::NpcStepLayer).active, 1);
+    assert!(director.play_layered_step(3., mix, point));
+    assert_eq!(director.voice_stats(VoiceKind::NpcStep).active, 2);
+    let layer = director.voice_stats(VoiceKind::NpcStepLayer);
+    assert_eq!((layer.active, layer.started, layer.skipped, layer.stolen), (0, 1, 1, 1));
+    assert!(director.play_ambient("ambient"));
+    assert!(director.play_layered_step(3., mix, None));
+    assert_eq!(director.voice_stats(VoiceKind::PlayerStep).active, 1);
+    assert_eq!(director.voice_stats(VoiceKind::PlayerStepLayer).skipped, 1);
+    assert_eq!(director.stats().rejected, 0);
+    director.set_npc_voice_limits(0, 0);
+    assert!(!director.play_positional_footstep(3., point.unwrap().0, 16.));
+    assert_eq!(director.voice_stats(VoiceKind::NpcStep).active, 2, "existing voices drain");
 }
 
 #[test]
