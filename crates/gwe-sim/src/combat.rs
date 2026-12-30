@@ -581,6 +581,7 @@ pub(super) struct TacticsMetrics {
     pub(super) nav_wait: Vec<u64>,
     acquire_wait: Vec<u64>,
     fire_wait: Vec<u64>,
+    last_shot: Vec<Option<(u64, usize)>>,
     first_contact: Vec<(Option<u64>, Option<(u64, usize)>)>,
     assigned: u64,
     completed: u64,
@@ -2441,6 +2442,10 @@ impl WorldSim {
         #[cfg(test)]
         if let Some(record) = self.combat.tactics_metrics.as_mut().and_then(|m| m.first_contact.get_mut(i)) {
             record.1.get_or_insert((tick, t));
+        }
+        #[cfg(test)]
+        if let Some(record) = self.combat.tactics_metrics.as_mut().and_then(|m| m.last_shot.get_mut(i)) {
+            *record = Some((tick, t));
         }
         counters.shots += 1;
         // Plan 73 E0 / plan 98 E1: surface the shot on the shared event
@@ -4372,6 +4377,69 @@ mod tests {
         assert!(sim.agents[1].combat.suppressed_until > 10);
         for slot in [2, 3, 5, 6] {
             assert_eq!(sim.agents[slot].combat.pressure_source, None, "slot {slot}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires real Factory level"]
+    fn real_factory_return_to_fire() {
+        // Follow the last opponent fired upon even when the brain drops it.
+        for agents in [1000, 5000, 10000] {
+            let mut sim = WorldSim::new(&SimConfig {
+                root: std::env::var("GWE_ROOT").unwrap(),
+                level: "factory".into(), agents, combat: true, hz: 60,
+                nav_budget_us: 0, plan_budget_us: 0, ..Default::default()
+            }).unwrap();
+            sim.combat_prepare_scan();
+            sim.combat.tactics_metrics = Some(TacticsMetrics {
+                last_shot: vec![None; agents], ..Default::default()
+            });
+            let mut hidden = vec![false; agents];
+            let mut pending = vec![None; agents];
+            let mut waits = Vec::new();
+            let (mut returns, mut lost, mut changed, mut died) = (0, 0, 0, 0);
+            for _ in 0..600 {
+                let metrics = sim.combat.tactics_metrics.as_ref().unwrap();
+                for (i, &shot) in metrics.last_shot.iter().enumerate() {
+                    let Some((_, j)) = shot else { continue };
+                    if !sim.agents[i].combat.alive || !sim.agents[j].combat.alive {
+                        died += usize::from(pending[i].take().is_some());
+                        hidden[i] = false;
+                        continue;
+                    }
+                    let pos = |slot| {
+                        let p = sim.agent_position(slot).unwrap();
+                        Vec3::new(p.x, p.y, p.z)
+                    };
+                    let (eye, goal) = (pos(i), pos(j));
+                    let seen = (eye - goal).length() <= COMBAT_SENSE_RANGE.min(sim.combat.weapons[i].range)
+                        && !combat_ray(&sim.physics, eye, goal).1;
+                    if seen && hidden[i] {
+                        pending[i] = Some((sim.tick, j));
+                        returns += 1;
+                    } else if !seen {
+                        lost += usize::from(pending[i].take().is_some());
+                    }
+                    hidden[i] = !seen;
+                }
+                let before = sim.tick;
+                sim.tick();
+                let metrics = sim.combat.tactics_metrics.as_ref().unwrap();
+                for (i, &shot) in metrics.last_shot.iter().enumerate() {
+                    if let Some((tick, j)) = shot {
+                        if tick != before { continue; }
+                        hidden[i] = false;
+                        if let Some((start, original)) = pending[i].take() {
+                            if j == original { waits.push(tick - start); } else { changed += 1; }
+                        }
+                    }
+                }
+            }
+            let open = pending.iter().flatten().count();
+            assert_eq!(returns, waits.len() + lost + changed + died + open);
+            waits.sort_unstable();
+            let stats = (!waits.is_empty()).then(|| [50, 95, 99, 100].map(|p| waits[(waits.len() * p).div_ceil(100) - 1]));
+            println!("return n={agents} returns={returns} fired={} stats={stats:?} lost={lost} switched={changed} died={died} open={open}", waits.len());
         }
     }
 
