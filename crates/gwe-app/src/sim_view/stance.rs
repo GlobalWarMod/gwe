@@ -26,6 +26,62 @@ fn stance_filters_floors_and_slopes() {
 }
 
 const LIMIT: usize = 8;
+const MAX_DISTANCE: f32 = 12.;
+const SLOT_HYSTERESIS: f32 = 0.35;
+const SLOT_FADE_SECONDS: f32 = 0.1;
+
+#[derive(Clone, Copy, Default)]
+struct Candidate {
+    id: usize,
+    slot: usize,
+    distance: f32,
+    previous_weight: f32,
+    intervals: [Option<(f32, f32)>; 2],
+}
+
+impl Candidate {
+    fn priority(self) -> f32 {
+        self.distance - SLOT_HYSTERESIS * self.previous_weight
+    }
+}
+
+#[derive(Default)]
+struct Nearest {
+    rows: [Candidate; LIMIT],
+    len: usize,
+    spare_single: Option<Candidate>,
+}
+
+impl Nearest {
+    fn insert(&mut self, candidate: Candidate) {
+        let order = |a: Candidate, b: Candidate| {
+            a.priority().total_cmp(&b.priority()).then(a.id.cmp(&b.id))
+        };
+        let index = self.rows[..self.len].partition_point(|row| order(*row, candidate).is_lt());
+        let overflow = if index == LIMIT {
+            Some(candidate)
+        } else if self.len == LIMIT {
+            Some(self.rows[LIMIT - 1])
+        } else {
+            None
+        };
+        if let Some(row) = overflow {
+            // A pair can leave one ray free after the main shortlist.
+            if row.intervals.iter().flatten().count() == 1
+                && self.spare_single.is_none_or(|old| order(row, old).is_lt())
+            {
+                self.spare_single = Some(row);
+            }
+        }
+        if index < LIMIT {
+            let end = self.len.min(LIMIT - 1);
+            self.rows.copy_within(index..end, index + 1);
+            self.rows[index] = candidate;
+            self.len = (self.len + 1).min(LIMIT);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Key {
     identity: (u32, u32),
@@ -41,6 +97,7 @@ struct Lock {
     point: Vec3,
     height: f32,
     normal: Vec3,
+    lod_weight: f32,
 }
 fn anchor(old: Option<Lock>, key: Key, frame: u64, point: Vec3) -> Lock {
     let keep = old.filter(|x| {
@@ -54,6 +111,7 @@ fn anchor(old: Option<Lock>, key: Key, frame: u64, point: Vec3) -> Lock {
         height: keep.map_or(0., |x| x.height),
         normal: keep.map_or(Vec3::Y, |x| x.normal),
         point: keep.map_or(point, |x| x.point),
+        lod_weight: 0.,
     }
 }
 #[derive(Clone, Copy)]
@@ -102,6 +160,7 @@ pub(super) struct Batch {
     pub(super) contacts: Contacts,
     locks: [Option<Lock>; LIMIT],
     corrected: [Vec<Mat4>; LIMIT],
+    corrected_slots: [Option<usize>; LIMIT],
     scratch: LayeredScratch,
     pose: LocalPose,
     globals: Vec<Mat4>,
@@ -109,10 +168,10 @@ pub(super) struct Batch {
 }
 impl Batch {
     pub(super) fn skin<'a>(&'a self, slot: usize, base: &'a [Mat4]) -> &'a [Mat4] {
-        self.corrected
-            .get(slot)
-            .filter(|v| !v.is_empty())
-            .map_or(base, Vec::as_slice)
+        self.corrected_slots
+            .iter()
+            .position(|&entry| entry == Some(slot))
+            .map_or(base, |i| self.corrected[i].as_slice())
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply(
@@ -122,6 +181,7 @@ impl Batch {
         frame: u64,
         dt: f32,
         eye: Vec3,
+        is_visible: impl Fn(Vec3) -> bool,
         ids: &[usize],
         models: &[Mat4],
         poses: &[SimPose],
@@ -132,20 +192,17 @@ impl Batch {
     ) {
         self.pending = Requests::default();
         let previous = std::mem::take(&mut self.locks);
-        for skin in &mut self.corrected {
-            skin.clear();
-        }
+        self.corrected_slots.fill(None);
         let Some(world) = world else { return };
         let feet = *self.feet.get_or_insert_with(|| {
             ["l_foot", "r_foot"]
                 .map(|tag| skeleton.bones().iter().position(|b| b.name.contains(tag)))
         });
-        let mut used = 0;
-        let blend = 1. - (-35. * dt.clamp(0., 0.1)).exp();
-        for (i, &id) in ids.iter().take(LIMIT).enumerate() {
-            let model = models[i];
-            let dist = eye.distance(model.w_axis.truncate());
-            if dist >= 12. {
+        let mut nearest = Nearest::default();
+        for (i, &id) in ids.iter().enumerate() {
+            let feet_position = models[i].w_axis.truncate();
+            let distance_squared = eye.distance_squared(feet_position);
+            if !(distance_squared < MAX_DISTANCE * MAX_DISTANCE) || !is_visible(feet_position) {
                 continue;
             }
             let Some(actor) = world.agent(id) else {
@@ -161,8 +218,6 @@ impl Batch {
             }
             let clip = layer_clip(lib, &view.base);
             let time = view.base.time;
-            // Reserve a whole stance before spending probes. Never leave one
-            // leg uncorrected only because the other took the final slot.
             let mut intervals = [None; 2];
             if view.base.clip == gwe_anim::AnimState::Idle {
                 intervals = [Some((-1., f32::INFINITY)); 2];
@@ -184,14 +239,60 @@ impl Batch {
                     }
                 }
             }
-            if used + intervals.iter().flatten().count() > LIMIT {
+            for (interval, foot) in intervals.iter_mut().zip(feet) {
+                if foot
+                    .and_then(|i| skeleton.bones()[i].parent)
+                    .and_then(|i| skeleton.bones()[i].parent)
+                    .is_none()
+                {
+                    *interval = None;
+                }
+            }
+            if intervals.iter().all(Option::is_none) {
                 continue;
             }
+            let previous_weight = previous
+                .iter()
+                .flatten()
+                .find(|lock| {
+                    lock.key.identity == actor.identity
+                        && lock.key.epoch == actor.pair.epoch
+                        && lock.frame.checked_add(1) == Some(frame)
+                })
+                .map_or(0., |lock| lock.lod_weight);
+            nearest.insert(Candidate {
+                slot: i,
+                id,
+                distance: distance_squared.sqrt(),
+                previous_weight,
+                intervals,
+            });
+        }
+
+        let mut used = 0;
+        let mut corrected = 0;
+        let blend = 1. - (-35. * dt.clamp(0., 0.1)).exp();
+        for candidate in nearest.rows[..nearest.len]
+            .iter()
+            .copied()
+            .chain(nearest.spare_single)
+        {
+            // Reserve both probes together when both feet are in stance.
+            if used + candidate.intervals.iter().flatten().count() > LIMIT {
+                continue;
+            }
+            let i = candidate.slot;
+            let actor = world.agent(candidate.id).expect("eligible stance actor");
+            let model = models[i];
+            let view = &poses[i];
+            let clip = layer_clip(lib, &view.base);
+            let time = view.base.time;
+            let lod_weight = (candidate.previous_weight + dt.max(0.) / SLOT_FADE_SECONDS).min(1.);
             let mut legs = [None; 2];
             let mut pelvis_y = 0.;
             let mut total = 0.;
             for side in 0..2 {
-                let Some((foot, (start, end))) = feet[side].zip(intervals[side]) else {
+                let Some((foot, (start, end))) = feet[side].zip(candidate.intervals[side]) else {
                     continue;
                 };
                 let Some(knee) = skeleton.bones()[foot].parent else {
@@ -231,11 +332,13 @@ impl Batch {
                 let (rise, normal) = contact.unwrap_or((0., Vec3::Y));
                 lock.height += (rise - lock.height) * blend;
                 lock.normal = lock.normal.lerp(normal, blend).normalize();
+                lock.lod_weight = lod_weight;
                 self.locks[used] = Some(lock);
                 used += 1;
                 let delta = Vec3::Y * lock.height + (lock.point - point) * Vec3::new(1., 0., 1.);
                 let weight = ((end - time).min(time - start) * 20.).clamp(0., 1.)
-                    * ((12. - dist) / 4.).min(1.);
+                    * ((MAX_DISTANCE - candidate.distance) / 4.).min(1.)
+                    * lod_weight;
                 pelvis_y += lock.height * weight;
                 total += weight;
                 legs[side] = Some((hip, knee, foot, local, delta, lock.normal, weight));
@@ -283,10 +386,13 @@ impl Batch {
                 }
             }
             if solved {
-                self.corrected[i].resize(skeleton.bone_count(), Mat4::IDENTITY);
-                compute_skin_matrices(skeleton, &self.pose, &mut self.corrected[i]);
+                self.corrected_slots[corrected] = Some(i);
+                let skin = &mut self.corrected[corrected];
+                corrected += 1;
+                skin.resize(skeleton.bone_count(), Mat4::IDENTITY);
+                compute_skin_matrices(skeleton, &self.pose, skin);
                 if pelvis.y != 0. {
-                    for bone in &mut self.corrected[i] {
+                    for bone in skin {
                         bone.w_axis += pelvis.extend(0.);
                     }
                 }
@@ -321,6 +427,45 @@ fn stance_releases_after_gap_teleport_or_identity_change() {
         .point,
         step
     );
+}
+
+#[test]
+fn stance_slots_keep_near_ties_and_admit_closer_challengers() {
+    let rows = |distance: f32, reverse: bool| {
+        let mut nearest = Nearest::default();
+        for i in 0..=LIMIT {
+            let id = if reverse { LIMIT - i } else { i };
+            nearest.insert(Candidate {
+                id,
+                slot: i,
+                distance: if id == LIMIT { distance } else { 5. },
+                previous_weight: if id == LIMIT { 0. } else { 1. },
+                intervals: [Some((0., 1.)), None],
+            });
+        }
+        nearest.rows.map(|row| row.id)
+    };
+
+    let original = std::array::from_fn(|i| i);
+    assert_eq!(rows(4.8, false), original);
+    assert_eq!(rows(4.8, true), original);
+    assert_eq!(rows(4.5, true), [LIMIT, 0, 1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn stance_shortlist_keeps_a_farther_single_for_the_last_ray() {
+    let mut nearest = Nearest::default();
+    for id in (0..=LIMIT + 1).rev() {
+        let single = id == 0 || id >= LIMIT;
+        nearest.insert(Candidate {
+            id,
+            distance: id as f32,
+            intervals: [Some((0., 1.)), (!single).then_some((0., 1.))],
+            ..Default::default()
+        });
+    }
+    assert_eq!(nearest.rows.map(|row| row.id), std::array::from_fn(|i| i));
+    assert_eq!(nearest.spare_single.unwrap().id, LIMIT);
 }
 
 #[test]
@@ -365,6 +510,7 @@ fn real_stance_reduces_horizontal_slip() {
             i,
             1. / 60.,
             Vec3::ZERO,
+            |_| true,
             &[0],
             &[Mat4::from_translation(shift)],
             &[view],
@@ -400,6 +546,7 @@ fn real_stance_reduces_horizontal_slip() {
             frame,
             1. / 60.,
             Vec3::ZERO,
+            |_| true,
             &[0],
             &[Mat4::IDENTITY],
             &[view],
@@ -432,6 +579,7 @@ fn real_stance_reduces_horizontal_slip() {
         1005,
         1. / 60.,
         Vec3::ZERO,
+        |_| true,
         &[0],
         &[Mat4::IDENTITY],
         &[view],
@@ -453,6 +601,7 @@ fn real_stance_reduces_horizontal_slip() {
             frame,
             1. / 60.,
             Vec3::ZERO,
+            |_| true,
             &[0],
             &[Mat4::IDENTITY],
             &[view],
@@ -496,6 +645,7 @@ fn real_stance_reduces_horizontal_slip() {
             frame,
             1. / 60.,
             Vec3::ZERO,
+            |_| true,
             &[0],
             &[Mat4::IDENTITY],
             &[view],
@@ -524,7 +674,8 @@ fn real_stance_reduces_horizontal_slip() {
     };
     world.publish(6, 0., LIMIT, agents);
     let crowd = world.publish(7, 0., LIMIT, agents);
-    let ids: [usize; LIMIT] = std::array::from_fn(|i| i);
+    let forward: [usize; LIMIT] = std::array::from_fn(|i| i);
+    let reverse: [usize; LIMIT] = std::array::from_fn(|i| LIMIT - 1 - i);
     let idle = vec![skins[0].clone(); LIMIT];
     let mut group = Batch::default();
     let before = std::time::Instant::now();
@@ -535,7 +686,8 @@ fn real_stance_reduces_horizontal_slip() {
             frame,
             1. / 60.,
             Vec3::ZERO,
-            &ids,
+            |_| true,
+            if frame % 2 == 0 { &reverse } else { &forward },
             &[Mat4::IDENTITY; LIMIT],
             &[view; LIMIT],
             &idle,
@@ -550,7 +702,10 @@ fn real_stance_reduces_horizontal_slip() {
         before.elapsed().as_secs_f64() * 1000.
     );
     assert_eq!(group.pending.0.iter().flatten().count(), LIMIT);
-    for (i, palette) in group.corrected.iter().enumerate() {
-        assert_eq!(!palette.is_empty(), i < LIMIT / 2);
+    for (i, base) in idle.iter().enumerate() {
+        assert_eq!(
+            !std::ptr::eq(group.skin(i, base), base.as_slice()),
+            reverse[i] < LIMIT / 2
+        );
     }
 }
