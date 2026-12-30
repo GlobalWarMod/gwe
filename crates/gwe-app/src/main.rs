@@ -7431,11 +7431,12 @@ fn run_windowed(
                                     .physics_world(shared)
                                     .map(|world| world as &dyn gwe_physics::PhysicsWorld);
                                 (|| {
-                                    let index = app.pickup_candidate(
+                                    let index = app.pickup_candidate_with_detector(
                                         eye,
                                         pl.controller.player.yaw,
                                         physics,
                                         None,
+                                        st.net.is_none(),
                                     )?;
                                     let candidate = &app.world()[index];
                                     if matches!(candidate.section.as_str(), "grenade_rgd5" | "grenade_f1")
@@ -7458,6 +7459,16 @@ fn run_windowed(
                             }
                             _ => None,
                         };
+                        if picked.is_none() && !used_prop && st.net.is_none() {
+                            if let Some(distance) = st.player.as_ref().zip(st.items.as_ref())
+                                .and_then(|(player, items)| items.detector_signal(player.controller.eye().to_array()))
+                            {
+                                if let Some(hud) = st.ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
+                                    hud.detector_signal(distance);
+                                }
+                                log::info!(target: "items", "detector: {distance:.1} m");
+                            }
+                        }
                         if let Some(pickup) = picked {
                             cull::CullContext::picked(st.cull.as_mut(), &pickup.visual_ids);
                             let fields = [
