@@ -5359,7 +5359,7 @@ impl Renderer {
             crate::rain_cover::RainCover::upload(rain_cover, &*self.device)?;
         // The water shaders have no roof lookup. Reuse those two material
         // slots for a stationary R8 coastline shared by all water batches.
-        let shore = rain_cover.filter(|c| c.shore_bytes() > 0 && batches.iter().any(|b| b.water))
+        let shore = rain_cover.filter(|c| !self.underground && c.shore_bytes() > 0 && batches.iter().any(|b| b.water))
             .map(|c| c.upload_shore(&*self.device)).transpose()?;
         let rain_cover_group = bind_rain_cover(
             &*self.device, &self.rain_cover_layout, &rain_cover_texture, &rain_cover_grid,
