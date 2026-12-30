@@ -149,8 +149,29 @@ impl CullWorld {
             visibility,
             forbidden: Vec::new(),
             forbidden_revision: 0,
-            bvh: ShadowBvh::build(&assets.bounds.visuals),
+            bvh: if let Some(props) = &assets.moving_prop {
+                let mut ids: Vec<_> = props.mobile_visuals().map(|(id, _)| id).collect();
+                ids.sort_unstable();
+                ShadowBvh::with_mobile(&assets.bounds.visuals, &ids)
+            } else {
+                ShadowBvh::build(&assets.bounds.visuals)
+            },
         })
+    }
+
+    fn move_visual(&mut self, visual: u32, center: glam::Vec3, radius: f32) -> bool {
+        let Some(b) = self.bounds.get_mut(visual as usize) else { return false };
+        let within = (center - radius).cmpge(glam::Vec3::from_array(b.min)).all()
+            && (center + radius).cmple(glam::Vec3::from_array(b.max)).all();
+        if within {
+            return false;
+        }
+        // Keep the draw lists cached for small displacements and rotations.
+        b.radius = radius + 0.75;
+        b.center = center.to_array();
+        b.min = (center - b.radius).to_array();
+        b.max = (center + b.radius).to_array();
+        true
     }
 
     fn batch_count(&self) -> usize {
@@ -589,6 +610,19 @@ impl CullContext {
         if replacement != *hidden {
             *hidden = replacement;
             self.items_changed();
+        }
+    }
+
+    pub(crate) fn follow_props(&mut self, props: &crate::moving_prop::Props) {
+        let mut changed = false;
+        for (visual, pose) in props.mobile_visuals() {
+            if let Some((center, radius)) = pose {
+                changed |= self.world.move_visual(visual, center, radius);
+            }
+        }
+        if changed {
+            // Invalidate view and shadow keys. The hidden index ranges are unchanged.
+            self.world.visibility.revision = self.world.visibility.revision.wrapping_add(1);
         }
     }
 
@@ -1487,6 +1521,27 @@ mod tests {
         c.near = near;
         c.far = far;
         c
+    }
+
+    #[test]
+    fn moved_prop_leaves_its_spawn_cell_and_keeps_pickup_masks() {
+        let mut world = test_world(
+            vec![visual_bounds(0, [90.; 3], [91.; 3], 6)], &[draw(0, 0, 0, 6)],
+        );
+        world.bvh = ShadowBvh::with_mobile(&world.bounds, &[0]);
+        let frustum = Frustum::from_camera([0.; 3], [0., 0., 1.], [0., 1., 0.], 60., 1., 0.1, 10.);
+        let visible = |w: &CullWorld, hidden| {
+            let mut out = [Vec::new()];
+            w.bvh.casters(&w.bounds, std::slice::from_ref(&frustum), &[hidden], &mut out, &mut Default::default());
+            out[0].clone()
+        };
+        assert!(visible(&world, false).is_empty());
+        assert!(world.move_visual(0, glam::Vec3::Z * 4., 0.4));
+        assert!(!world.move_visual(0, glam::Vec3::Z * 4.2, 0.4));
+        assert_eq!(visible(&world, false), vec![0]);
+        assert!(visible(&world, true).is_empty());
+        assert!(world.move_visual(0, -glam::Vec3::Z * 4., 0.4));
+        assert!(visible(&world, false).is_empty());
     }
 
     #[test]

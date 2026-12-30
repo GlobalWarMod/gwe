@@ -4496,6 +4496,9 @@ fn run_headless(
         );
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
+            if let Some(props) = &prop {
+                c.follow_props(props);
+            }
             c.update(&mut renderer);
         }
         // 3c) detail objects (grass / clutter): instances within the detail
@@ -7996,6 +7999,9 @@ fn run_windowed(
                     drop(camera_zone);
                     // 2b) per-view world culling (frustum + far distance).
                     if let Some(c) = st.cull.as_mut() {
+                        if let Some(props) = &st.prop {
+                            c.follow_props(props);
+                        }
                         c.update(&mut st.renderer);
                     }
                     // 2c) detail objects (grass / clutter) for every view, with

@@ -21,6 +21,7 @@ const MAX_INTERACTIVE_PROPS: usize = 256;
 pub(crate) struct Prop {
     pub(crate) vertices: Range<usize>,
     batches: Range<usize>,
+    visuals: Vec<u32>,
     rest: Vec<f32>,
     frame: Vec<f32>,
     pivot: Vec3,
@@ -71,6 +72,14 @@ struct Grab {
 }
 
 impl Props {
+    /// Only freely moving bodies can leave their baked swept bounds.
+    pub(crate) fn mobile_visuals(&self) -> impl Iterator<Item = (u32, Option<(Vec3, f32)>)> + '_ {
+        self.bodies.iter().filter(|p| !p.door).flat_map(|p| {
+            let pose = p.previous.map(|t| (Vec3::from_array(t.position.to_array()), p.half.length()));
+            p.visuals.iter().map(move |&id| (id, pose))
+        })
+    }
+
     pub fn vertex_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         self.bodies.iter().map(|p| p.vertices.clone())
     }
@@ -472,6 +481,7 @@ impl Prop {
         let obj = level.spawn.as_ref()?.objects.get(index)?;
         let pivot = Vec3::from_array(obj.position);
         let door = obj.name.contains("door") || obj.section.contains("door");
+        let mut visuals = Vec::new();
         let mut vertices = usize::MAX..0;
         let mut batches = usize::MAX..0;
         // statics.rs emits contiguous, private vertices per spawn, even
@@ -480,6 +490,7 @@ impl Prop {
             if id != obj.spawn_id {
                 continue;
             }
+            visuals.push(visual);
             let draw = level.visuals.iter().find(|d| d.visual == visual)?;
             batches.start = batches.start.min(draw.batch as usize);
             batches.end = batches.end.max(draw.batch as usize + 1);
@@ -520,6 +531,7 @@ impl Prop {
         }
         Some(Self {
             interactive: false,
+            visuals,
             spawn: obj.spawn_id as u64,
             opened: false,
             passage: None,
@@ -702,6 +714,7 @@ mod tests {
     fn sample_door() -> Prop {
         let rest = vec![2., 0., 0., 0.3, 0.7, 1., 0., 0., 0., 0.];
         Prop {
+            visuals: vec![0],
             vertices: 3..4,
             batches: 1..2,
             frame: rest.clone(),

@@ -44,19 +44,28 @@ pub(crate) struct ShadowBvh {
     leaves: Vec<u32>,
     /// Bounds with invalid / non-finite AABB: always considered a caster.
     unbounded: Vec<u32>,
+    // Freely moving props are tested separately against their live bounds.
+    mobile: Vec<u32>,
 }
 
 impl ShadowBvh {
     /// Builds the BVH once per world over the valid bounds (`index_count >= 3`
     /// visuals are collected here; empty visuals are ignored by the query).
     pub(crate) fn build(bounds: &[VisualBounds]) -> Self {
+        Self::with_mobile(bounds, &[])
+    }
+
+    pub(crate) fn with_mobile(bounds: &[VisualBounds], sorted_ids: &[u32]) -> Self {
+        let mut mobile = Vec::with_capacity(sorted_ids.len());
         let mut order: Vec<u32> = Vec::with_capacity(bounds.len());
         let mut unbounded = Vec::new();
         for (i, b) in bounds.iter().enumerate() {
             if b.index_count < 3 {
                 continue;
             }
-            if b.is_valid() && bounds_are_finite(b) {
+            if !sorted_ids.is_empty() && sorted_ids.binary_search(&b.visual).is_ok() {
+                mobile.push(i as u32);
+            } else if b.is_valid() && bounds_are_finite(b) {
                 order.push(i as u32);
             } else {
                 unbounded.push(b.visual);
@@ -75,6 +84,7 @@ impl ShadowBvh {
             nodes,
             leaves,
             unbounded,
+            mobile,
         }
     }
 
@@ -103,6 +113,18 @@ impl ShadowBvh {
         let full_mask: u32 = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
         if !self.nodes.is_empty() {
             self.visit(0, bounds, frustums, hidden, full_mask, out, stats);
+        }
+        for &index in &self.mobile {
+            let b = &bounds[index as usize];
+            if hidden.get(b.visual as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            stats.visuals_tested += 1;
+            for (f, slot) in frustums.iter().zip(out.iter_mut()) {
+                if !b.is_valid() || !bounds_are_finite(b) || f.intersects_aabb(b.min, b.max) {
+                    slot.push(b.visual);
+                }
+            }
         }
         // Invalid bounds are always kept for every cascade (conservative).
         for &visual in &self.unbounded {
