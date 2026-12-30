@@ -798,6 +798,13 @@ fn dense_targets_track_changes_in_range_and_request_order() {
                 }
                 world.step(DT);
             }
+            // The final repeated batch reused initialized output with a
+            // single request in the last work block. Check the latter was
+            // scheduled, then exercise a dense prefix with a reordered tail.
+            assert_eq!(
+                world.crowd.motion_times.len(),
+                (CROWD_STEP_MIN + 1).div_ceil(CrowdStep::MOTION_BLOCK),
+            );
             let mut arrival = requests[..CROWD_STEP_MIN + 2].to_vec();
             arrival[CROWD_STEP_MIN] = requests[CROWD_STEP_MIN + 2];
             arrival[CROWD_STEP_MIN].desired_velocity = Vec3::X;

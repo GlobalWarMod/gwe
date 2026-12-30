@@ -1662,6 +1662,8 @@ struct CrowdStep {
     // Dense workers emit only the bits needed by the ordered write pass.
     #[cfg(feature = "parallel")]
     decisions: Vec<u8>,
+    #[cfg(feature = "parallel")]
+    motion_times: Vec<(u64, u64)>,
     // Valid for reuse only if the previous batch reached step_crowd.
     #[cfg(feature = "parallel")]
     dense_range: Option<(CharacterId, usize)>,
@@ -1912,6 +1914,7 @@ impl CrowdStep {
     const INVALID: u8 = 2;
     const REUSED: u8 = 4;
     const WALK_REUSED: u8 = 8;
+    const MOTION_BLOCK: usize = 128;
 
     fn decision(row: &BatchMove) -> u8 {
         let write = row.target.is_some();
@@ -4394,32 +4397,79 @@ impl RapierPhysicsWorld {
                     // queries read the separate, immutable MoveCtx, including
                     // when the Full controller can see other capsules.
                     let start = requests[0].character.0 as usize;
-                    let resolved = computed[..dense_len]
-                        .par_iter_mut()
-                        .zip(requests[..dense_len].par_iter())
-                        .zip(self.characters[start..start + dense_len].par_iter_mut())
-                        .with_min_len(16)
-                        // Leave more dense movement ranges available to steal
-                        // when a worker is descheduled mid-batch.
-                        .with_max_len(128)
-                        .map_init(
-                            || gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense"),
-                            |_, ((slot, req), entry)| {
-                                let outcome = compute(slot, req, entry.as_ref());
-                                let decision = if let (Some(entry), Some(row)) = (entry, slot) {
-                                    entry.apply(row);
-                                    CrowdStep::decision(row)
-                                } else {
-                                    0
-                                };
-                                (outcome, decision)
-                            },
-                        );
+                    let resolve = |slot: &mut Option<BatchMove>,
+                                   req: &CharacterMoveRequest,
+                                   entry: &mut Option<CharacterEntry>| {
+                        let outcome = compute(slot, req, entry.as_ref());
+                        let decision = if let (Some(entry), Some(row)) = (entry, slot) {
+                            entry.apply(row);
+                            CrowdStep::decision(row)
+                        } else {
+                            0
+                        };
+                        (outcome, decision)
+                    };
+                    let entries = &mut self.characters[start..start + dense_len];
                     let mut outcomes = buffer;
-                    if self.crowd.pending {
-                        resolved.unzip_into_vecs(&mut outcomes, &mut self.crowd.decisions);
+                    // Reuse initialized output rows. Each task can finish without
+                    // waiting for another worker to propagate an unzip result.
+                    // A growing batch or a missing scratch buffer uses Rayon collection.
+                    if self.crowd.pending && outcomes.len() >= dense_len
+                        && dense_len >= CROWD_STEP_MIN && rayon::current_num_threads() >= 4
+                    {
+                        const BLOCK: usize = CrowdStep::MOTION_BLOCK;
+                        outcomes.truncate(dense_len);
+                        self.crowd.decisions.resize(dense_len, 0);
+                        let samples = &mut self.crowd.motion_times;
+                        samples.resize(dense_len.div_ceil(BLOCK), (0, 0));
+                        let start = gwe_profiler::enabled().then(std::time::Instant::now);
+                        let elapsed = || start.map_or(0, |t| t.elapsed().as_nanos() as u64);
+                        let blocks = computed[..dense_len].chunks_mut(BLOCK)
+                            .zip(requests[..dense_len].chunks(BLOCK))
+                            .zip(entries.chunks_mut(BLOCK))
+                            .zip(outcomes.chunks_mut(BLOCK))
+                            .zip(self.crowd.decisions.chunks_mut(BLOCK));
+                        let resolve = &resolve;
+                        rayon::in_place_scope(|scope| {
+                            for (((((slots, reqs), chars), out), flags), time) in blocks.zip(samples.iter_mut()) {
+                                scope.spawn(move |_| {
+                                    let begin = elapsed();
+                                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense");
+                                    for i in 0..slots.len() {
+                                        (out[i], flags[i]) = resolve(&mut slots[i], &reqs[i], &mut chars[i]);
+                                    }
+                                    *time = (begin, elapsed());
+                                });
+                            }
+                        });
+                        if start.is_some() {
+                            let joined = elapsed();
+                            let last = samples.iter().map(|&(_, end)| end).max().unwrap_or(0);
+                            let longest = samples.iter().map(|&(begin, end)| end - begin).max().unwrap_or(0);
+                            for (name, value) in [
+                                ("mt/capsules/longest_ms", longest),
+                                ("mt/capsules/join_tail_ms", joined.saturating_sub(last)),
+                            ] {
+                                gwe_profiler::record_ns(name, value);
+                                gwe_profiler::plot(name, value as f64 * 1e-6);
+                            }
+                        }
                     } else {
-                        resolved.map(|(outcome, _)| outcome).collect_into_vec(&mut outcomes);
+                        let resolved = computed[..dense_len]
+                            .par_iter_mut()
+                            .zip(requests[..dense_len].par_iter())
+                            .zip(entries.par_iter_mut())
+                            .with_min_len(16)
+                            .with_max_len(128)
+                            .map_init(
+                                || gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense"),
+                                |_, ((slot, req), entry)| resolve(slot, req, entry),
+                            );
+                        if self.crowd.pending {
+                            resolved.unzip_into_vecs(&mut outcomes, &mut self.crowd.decisions);
+                        } else {
+                            resolved.map(|(outcome, _)| outcome).collect_into_vec(&mut outcomes);
+                        }
                     }
                     for i in dense_len..n {
                         let req = &requests[i];
