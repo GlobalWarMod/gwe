@@ -7046,6 +7046,12 @@ fn run_windowed(
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
                     }
+                    if let (Some(session), Some(items)) = (st.net.as_mut(), st.items.as_mut()) {
+                        while let Some(spawn) = session.take_picked_grenade() {
+                            let visuals = items.hide_picked_grenade(spawn);
+                            cull::CullContext::picked(st.cull.as_mut(), &visuals);
+                        }
+                    }
                     // Wave 22C: apply queued client intents to the authoritative world and
                     // broadcast the resulting gameplay events; hide picked item visuals.
                     if let Some(session) = st.net.as_mut().filter(|_| st.sim.is_none() && !journey.packing()) {
@@ -7373,12 +7379,31 @@ fn run_windowed(
                                 let physics = pl
                                     .physics_world(shared)
                                     .map(|world| world as &dyn gwe_physics::PhysicsWorld);
-                                app.try_pickup_in_world(
-                                    eye,
-                                    pl.controller.player.yaw,
-                                    physics,
-                                    None,
-                                )
+                                (|| {
+                                    let index = app.pickup_candidate(
+                                        eye,
+                                        pl.controller.player.yaw,
+                                        physics,
+                                        None,
+                                    )?;
+                                    let candidate = &app.world()[index];
+                                    if matches!(candidate.section.as_str(), "grenade_rgd5" | "grenade_f1")
+                                        && st.prop.is_some()
+                                    {
+                                        if let Some(net) = st.net.as_mut() {
+                                            if predicted {
+                                                if let Err(e) = net.send_grenade_pickup(candidate.spawn_id) {
+                                                    log::warn!("grenade pickup: {e}");
+                                                }
+                                                return None;
+                                            }
+                                            if !net.claim_local_grenade(candidate.spawn_id) {
+                                                return None;
+                                            }
+                                        }
+                                    }
+                                    Some(app.take_pickup(index))
+                                })()
                             }
                             _ => None,
                         };

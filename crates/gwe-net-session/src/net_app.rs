@@ -3241,6 +3241,29 @@ impl NetSession {
         );
     }
 
+    /// One authoritative pickup attempt for a known grenade spawn in interactive play.
+    fn pickup_prop_grenade(&mut self, peer: PeerId, spawn: u32) -> Vec<u32> {
+        let key = intents::ITEM_KEY_BASE + u64::from(spawn);
+        let authority = &mut self.wave22c.authority;
+        let Some(item) = authority.items().item(key).filter(|item| {
+            matches!(item.section.as_str(), "grenade_rgd5" | "grenade_f1")
+        }) else {
+            return Vec::new();
+        };
+        if item.taken {
+            self.report_grenade_picked(peer, spawn);
+            return Vec::new();
+        }
+        if !authority.peer_can_act(peer) {
+            return Vec::new();
+        }
+        let Ok(item) = authority.pickup_item(peer, key, self.server_players.as_ref()) else {
+            return Vec::new();
+        };
+        self.broadcast_grenade_picked(spawn);
+        item.visual_ids
+    }
+
     /// Host: adds a synthetic demo item (`--net-demo-item`) at `position` and returns its
     /// replication key (`ITEM_KEY_BASE + 999_999`).
     pub fn add_demo_item(&mut self, section: &str, position: [f32; 3]) -> Option<u64> {
@@ -3410,7 +3433,9 @@ impl NetSession {
                 self.player_ticks_since_broadcast += 1;
             }
         }
-        self.apply_intents(Some(sim))
+        let mut picked = self.apply_intents(Some(sim));
+        picked.extend(self.apply_grenade_pickups());
+        picked
     }
 
     /// Expose confirmations and replication only after completing the world step.
@@ -5085,7 +5110,7 @@ mod tests {
 
     // ---- wave 22C: session-level intent / event / RPC / fault-injection tests ----------
 
-    fn flat_session_players() -> players::ServerPlayers {
+    pub(super) fn flat_session_players() -> players::ServerPlayers {
         use crate::player::PlayerConfig;
         use gwe_assets_xray::FoliageField;
         use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as PVec3};

@@ -335,6 +335,18 @@ impl ServerItems {
             .unwrap_or(&[])
     }
 
+    pub(super) fn claim_local_grenade(&mut self, spawn: u32) -> bool {
+        let key = ITEM_KEY_BASE + u64::from(spawn);
+        let Some(item) = self.items.iter_mut().find(|item| {
+            item.key == key && !item.taken
+                && matches!(item.section.as_str(), "grenade_rgd5" | "grenade_f1")
+        }) else {
+            return false;
+        };
+        item.taken = true;
+        true
+    }
+
     fn consume_peer_item(&mut self, peer: PeerId, section: &str) -> bool {
         let Some(inventory) = self.inventories.get_mut(&peer) else {
             return false;
@@ -1310,6 +1322,24 @@ impl ServerAuthority {
                 format!("object {} is not an item", intent.target),
             ));
         };
+        let taken = self.pickup_item(peer, key, players)?;
+        Ok(AcceptedIntent {
+            kind: IntentKind::Pickup,
+            events: vec![GameEvent::ItemPicked {
+                item: intent.target,
+                peer,
+                section: taken.section.clone(),
+            }],
+            picked_visual_ids: taken.visual_ids,
+        })
+    }
+
+    pub(super) fn pickup_item(
+        &mut self,
+        peer: PeerId,
+        key: u64,
+        players: Option<&ServerPlayers>,
+    ) -> Result<ServerItem, IntentRejection> {
         let item = self.items.item(key).cloned().ok_or_else(|| {
             IntentRejection::new(
                 IntentRejectCode::UnknownTarget,
@@ -1369,20 +1399,11 @@ impl ServerAuthority {
                 ));
             }
         }
-        let Some(taken) = self.items.pickup(key, peer) else {
-            return Err(IntentRejection::new(
+        self.items.pickup(key, peer).ok_or_else(|| {
+            IntentRejection::new(
                 IntentRejectCode::Unavailable,
                 format!("item '{}' is no longer available", item.section),
-            ));
-        };
-        Ok(AcceptedIntent {
-            kind: IntentKind::Pickup,
-            events: vec![GameEvent::ItemPicked {
-                item: intent.target,
-                peer,
-                section: taken.section.clone(),
-            }],
-            picked_visual_ids: taken.visual_ids,
+            )
         })
     }
 }

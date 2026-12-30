@@ -196,7 +196,7 @@ impl Grenades {
         }
         let inventory = host.authority().items().peer_inventory(peer);
         let Some(&(section, radius)) = THROW_ITEMS.iter().find(|(section, _)| {
-            inventory.iter().any(|(owned, count)| owned == section && *count > 0)
+            inventory.iter().any(|(owned, count)| owned.as_str() == *section && *count > 0)
         }) else {
             return false;
         };
