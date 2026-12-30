@@ -4364,7 +4364,7 @@ fn run_headless(
         let verbose = frame_no <= 2 || frame_no % 10 == 0 || cfg.frames == frame_no;
         if let (Some(sv), Some(view)) = (sim_view.as_mut(), published) {
             let cull = sim_view::SimCull::from_primary(&renderer, cfg.sim_distance);
-            match sv.update(view.header().dt, view, cull, &mut renderer) {
+            match sv.update(view.header().dt, view, prop.as_ref().map(|p| &p.ragdolls), cull, &mut renderer) {
                 Ok(st) => {
                     if verbose {
                         log::debug!(
@@ -7588,6 +7588,7 @@ fn run_windowed(
                                 sdt,
                                 Some(view),
                                 st.sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
+                                st.prop.as_ref().map(|p| &p.ragdolls),
                                 &remote_actors,
                                 cull,
                                 &mut st.renderer,
@@ -7610,6 +7611,7 @@ fn run_windowed(
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
                             match sv.update_with_remote(
                                 sdt,
+                                None,
                                 None,
                                 None,
                                 &remote_actors,

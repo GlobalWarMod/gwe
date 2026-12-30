@@ -43,11 +43,19 @@ use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterCo
 use rapier3d::parry::query::{QueryDispatcher, Ray, RayIntersection, ShapeCastOptions};
 use rapier3d::prelude::{
     Ball, BroadPhaseBvh, CCDSolver, Capsule, Collider, ColliderBuilder, ColliderHandle,
-    ColliderSet, FixedJointBuilder, ImpulseJointSet, IntegrationParameters, IslandManager,
+    ColliderSet, FixedJointBuilder, Group, ImpulseJointSet, IntegrationParameters, InteractionGroups,
+    InteractionTestMode, IslandManager,
     MultibodyJointSet, NarrowPhase, PhysicsPipeline, Pose, QueryFilter, QueryPipeline,
     RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SoftBodySet,
     SphericalJointBuilder, Vector,
 };
+
+// Static level colliders retain Rapier's all-groups default so that both
+// gameplay and cosmetic dynamics contact the level.
+const GAMEPLAY_GROUPS: InteractionGroups =
+    InteractionGroups::new(Group::GROUP_1, Group::GROUP_1, InteractionTestMode::And);
+const COSMETIC_GROUPS: InteractionGroups =
+    InteractionGroups::new(Group::GROUP_32, Group::GROUP_32, InteractionTestMode::And);
 
 // ---------------------------------------------------------------------------
 // Math conversions between the contract types and Rapier (glam) types.
@@ -534,7 +542,7 @@ impl MoveCtx<'_> {
             self.dispatcher,
             self.bodies,
             self.colliders,
-            QueryFilter::default().exclude_rigid_body(exclude),
+            QueryFilter::default().groups(GAMEPLAY_GROUPS).exclude_rigid_body(exclude),
         )
     }
 
@@ -555,14 +563,14 @@ impl MoveCtx<'_> {
                 self.dispatcher,
                 self.bodies,
                 self.colliders,
-                QueryFilter::default(),
+                QueryFilter::default().groups(GAMEPLAY_GROUPS),
             );
         }
         self.broad_phase.as_query_pipeline(
             self.dispatcher,
             self.bodies,
             self.colliders,
-            QueryFilter::default()
+            QueryFilter::default().groups(GAMEPLAY_GROUPS)
                 .exclude_rigid_body(exclude)
                 .predicate(predicate),
         )
@@ -2054,7 +2062,7 @@ impl RapierPhysicsWorld {
         let solid = |handle: ColliderHandle, co: &Collider| {
             !co.is_sensor() && !self.collider_character.contains_key(&handle)
         };
-        let queries = self.query_pipeline(QueryFilter::default().predicate(&solid));
+        let queries = self.query_pipeline(QueryFilter::default().groups(GAMEPLAY_GROUPS).predicate(&solid));
         let ray = Ray::new(to_vec(feet + Vec3::Y * 0.15), -Vector::Y);
         let (handle, hit) = queries.cast_ray_and_get_normal(&ray, 0.45, true)?;
         self.triangle_surfaces.get(&handle)?.ids.get(hit.subshape as usize).copied()
@@ -2209,7 +2217,7 @@ impl RapierPhysicsWorld {
                         self.narrow_phase.query_dispatcher(),
                         &empty,
                         colliders,
-                        QueryFilter::default(),
+                        QueryFilter::default().groups(GAMEPLAY_GROUPS),
                     );
                     let counts = CrowdStep::stage_colliders(
                         &mut crowd.staged,
@@ -2549,6 +2557,75 @@ impl RapierPhysicsWorld {
         Ok(())
     }
 
+    /// Inserts a dynamic visual body that contacts fixed geometry and other
+    /// cosmetic bodies. Gameplay casts and moving bodies ignore it.
+    pub fn add_cosmetic_body(&mut self, desc: &BodyDesc) -> Result<BodyId, PhysicsError> {
+        if desc.kind != BodyKind::Dynamic {
+            return Err(PhysicsError::InvalidArgument("cosmetic bodies must be dynamic"));
+        }
+        self.insert_body(desc, true)
+    }
+
+    /// Whether a live body has gone to sleep in the last physics step.
+    pub fn body_sleeping(&self, id: BodyId) -> bool {
+        self.bodies_by_id
+            .get(&id)
+            .is_some_and(|entry| self.bodies[entry.handle].is_sleeping())
+    }
+
+    fn insert_body(&mut self, desc: &BodyDesc, cosmetic: bool) -> Result<BodyId, PhysicsError> {
+        desc.validate()?;
+        // Validate the pose (including quaternion length) before building anything or
+        // touching the world sets.
+        let pose = checked_pose(Transform::new(desc.position, desc.rotation))?;
+        // Build the collider first: trimesh conversion may fail before any state is mutated.
+        let mut collider_builder = build_collider(desc)?;
+        if cosmetic {
+            collider_builder = collider_builder.collision_groups(COSMETIC_GROUPS);
+        } else if desc.kind != BodyKind::Static {
+            collider_builder = collider_builder.collision_groups(GAMEPLAY_GROUPS);
+        }
+
+        let mut rb = match desc.kind {
+            BodyKind::Static => RigidBodyBuilder::fixed(),
+            BodyKind::Kinematic => RigidBodyBuilder::kinematic_position_based(),
+            BodyKind::Dynamic => RigidBodyBuilder::dynamic()
+                .linear_damping(desc.linear_damping)
+                .angular_damping(desc.angular_damping)
+                .gravity_scale(desc.gravity_scale)
+                .ccd_enabled(desc.ccd),
+        };
+        rb = rb.pose(pose);
+        if desc.lock_rotations {
+            rb = rb.lock_rotations();
+        }
+        if desc.lock_translations {
+            rb = rb.lock_translations();
+        }
+
+        let handle = self.bodies.insert(rb);
+        let collider = self
+            .colliders
+            .insert_with_parent(collider_builder, handle, &mut self.bodies);
+
+        let id = BodyId(self.next_body_id);
+        self.next_body_id += 1;
+        self.bodies_by_id.insert(
+            id,
+            BodyEntry {
+                handle,
+                collider,
+                kind: desc.kind,
+            },
+        );
+        if !cosmetic {
+            self.invalidate_terrain();
+        }
+        self.body_id_by_handle.insert(handle, id);
+        self.collider_body.insert(collider, id);
+        Ok(id)
+    }
+
     /// Number of live constraints.
     pub fn joint_count(&self) -> usize {
         self.impulse_joints.len()
@@ -2747,7 +2824,7 @@ impl RapierPhysicsWorld {
         let shape = Capsule::new_y(half_height, radius);
         // Same masks as the Full controller: only the own capsule is excluded;
         // sensors are not obstacles.
-        let mut filter = QueryFilter::default();
+        let mut filter = QueryFilter::default().groups(GAMEPLAY_GROUPS);
         if let Some(id) = exclude_character {
             if let Some(ch) = self.character(id) {
                 filter = filter.exclude_rigid_body(ch.body);
@@ -2815,7 +2892,7 @@ impl RapierPhysicsWorld {
         }
         let solid = |_: ColliderHandle, collider: &Collider| !collider.is_sensor();
         let queries = self.query_pipeline(
-            QueryFilter::default()
+            QueryFilter::default().groups(GAMEPLAY_GROUPS)
                 .exclude_rigid_body(entry.handle)
                 .predicate(&solid),
         );
@@ -2868,7 +2945,7 @@ impl RapierPhysicsWorld {
             self.narrow_phase.query_dispatcher(),
             &self.bodies,
             &self.colliders,
-            QueryFilter::default().predicate(&world_only),
+            QueryFilter::default().groups(GAMEPLAY_GROUPS).predicate(&world_only),
         );
         let blocked = queries.intersect_shape(pose, &shape).next().is_some();
         blocked
@@ -3024,54 +3101,14 @@ impl PhysicsWorld for RapierPhysicsWorld {
     }
 
     fn add_body(&mut self, desc: &BodyDesc) -> Result<BodyId, PhysicsError> {
-        desc.validate()?;
-        // Validate the pose (including quaternion length) before building anything or
-        // touching the world sets.
-        let pose = checked_pose(Transform::new(desc.position, desc.rotation))?;
-        // Build the collider first: trimesh conversion may fail before any state is mutated.
-        let collider_builder = build_collider(desc)?;
-
-        let mut rb = match desc.kind {
-            BodyKind::Static => RigidBodyBuilder::fixed(),
-            BodyKind::Kinematic => RigidBodyBuilder::kinematic_position_based(),
-            BodyKind::Dynamic => RigidBodyBuilder::dynamic()
-                .linear_damping(desc.linear_damping)
-                .angular_damping(desc.angular_damping)
-                .gravity_scale(desc.gravity_scale)
-                .ccd_enabled(desc.ccd),
-        };
-        rb = rb.pose(pose);
-        if desc.lock_rotations {
-            rb = rb.lock_rotations();
-        }
-        if desc.lock_translations {
-            rb = rb.lock_translations();
-        }
-
-        let handle = self.bodies.insert(rb);
-        let collider = self
-            .colliders
-            .insert_with_parent(collider_builder, handle, &mut self.bodies);
-
-        let id = BodyId(self.next_body_id);
-        self.next_body_id += 1;
-        self.bodies_by_id.insert(
-            id,
-            BodyEntry {
-                handle,
-                collider,
-                kind: desc.kind,
-            },
-        );
-        self.invalidate_terrain();
-        self.body_id_by_handle.insert(handle, id);
-        self.collider_body.insert(collider, id);
-        Ok(id)
+        self.insert_body(desc, false)
     }
 
     fn remove_body(&mut self, id: BodyId) -> Result<(), PhysicsError> {
         let entry = self.bodies_by_id.remove(&id).ok_or(PhysicsError::InvalidBody(id))?;
-        self.invalidate_terrain();
+        if self.colliders[entry.collider].collision_groups() != COSMETIC_GROUPS {
+            self.invalidate_terrain();
+        }
         self.body_id_by_handle.remove(&entry.handle);
         self.triangle_surfaces.remove(&entry.collider);
         self.collider_body.remove(&entry.collider);
@@ -3349,7 +3386,9 @@ impl PhysicsWorld for RapierPhysicsWorld {
         .pose(Pose::from_translation(position));
         let body = self.bodies.insert(rb);
         let collider = self.colliders.insert_with_parent(
-            ColliderBuilder::capsule_y(desc.half_height, desc.radius).friction(0.0),
+            ColliderBuilder::capsule_y(desc.half_height, desc.radius)
+                .friction(0.0)
+                .collision_groups(GAMEPLAY_GROUPS),
             body,
             &mut self.bodies,
         );
@@ -3658,7 +3697,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             origin,
             direction,
             max_distance,
-            QueryFilter::default(),
+            QueryFilter::default().groups(GAMEPLAY_GROUPS),
         )
     }
 
@@ -3670,7 +3709,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         exclude_body: Option<BodyId>,
         exclude_character: Option<CharacterId>,
     ) -> RaycastResult {
-        let mut filter = QueryFilter::default();
+        let mut filter = QueryFilter::default().groups(GAMEPLAY_GROUPS);
         if let Some(body_id) = exclude_body {
             if let Some(entry) = self.bodies_by_id.get(&body_id) {
                 filter = filter.exclude_rigid_body(entry.handle);
@@ -3693,7 +3732,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
             origin,
             direction,
             max_distance,
-            QueryFilter::default().predicate(&skip_characters),
+            QueryFilter::default().groups(GAMEPLAY_GROUPS).predicate(&skip_characters),
         );
         // Repeated support rays benefit from reuse. Leave arbitrary
         // directions (in particular fire confirmation) on the direct path.
@@ -3723,7 +3762,7 @@ impl PhysicsWorld for RapierPhysicsWorld {
         let _zone = gwe_profiler::zone!("phys/overlap");
         let shape = Ball::new(radius);
         let pos = Pose::from_translation(to_vec(center));
-        let queries = self.query_pipeline(QueryFilter::default());
+        let queries = self.query_pipeline(QueryFilter::default().groups(GAMEPLAY_GROUPS));
         let mut out = Vec::new();
         for (handle, _collider) in queries.intersect_shape(pos, &shape) {
             if let Some(id) = self.collider_body.get(&handle) {
@@ -4354,7 +4393,7 @@ mod stage4_contacts {
         world.step(1. / 60.);
         assert!(world.movement_mesh().is_some());
         let check = |world: &RapierPhysicsWorld| {
-            let pipeline = world.query_pipeline(QueryFilter::default());
+            let pipeline = world.query_pipeline(QueryFilter::default().groups(GAMEPLAY_GROUPS));
             for hh in [0., 0.46, 0.55] {
                 let capsule = Capsule::new_y(hh, 0.35);
                 let touch = hh + 0.35;
@@ -4399,7 +4438,7 @@ mod stage4_contacts {
         );
         world.add_body(&BodyDesc::static_body(mesh)).unwrap();
         world.step(1. / 60.);
-        let q = world.query_pipeline(QueryFilter::default());
+        let q = world.query_pipeline(QueryFilter::default().groups(GAMEPLAY_GROUPS));
         let mut ctx = world.move_ctx();
         let indexed = ctx.mesh.take().expect("single static mesh");
         for (z, blocked) in [(0., true), (1., false), (2., true)] {
@@ -4430,7 +4469,7 @@ mod stage4_contacts {
                 .at(Vec3::new(x, 0., 0.))).unwrap();
         }
         world.step(1. / 60.);
-        let q = world.query_pipeline(QueryFilter::default());
+        let q = world.query_pipeline(QueryFilter::default().groups(GAMEPLAY_GROUPS));
         let cast = |range| {
             let mut n = 0;
             cast_ray_skipping(&q, Vector::ZERO, Vector::X, range, |_, _| {
