@@ -314,12 +314,17 @@ mod tests {
             .unwrap();
             world.combat.search.check = true;
             let mut total = 0;
-            for _ in 0..24 {
+            // Agents with a retained target or a pending ray skip acquisition.
+            // Check every live query for at least 24 ticks, then keep going
+            // until the original linear-oracle coverage is reached.
+            let mut ticks = 0;
+            while ticks < 24 || (total < agents && ticks < 240) {
                 world.tick();
+                ticks += 1;
                 total += world.combat.search.queries.len();
             }
-            assert!(total >= agents);
-            println!("search n={agents} verified={total}");
+            assert!(total >= agents, "search n={agents} ticks={ticks} verified={total}");
+            println!("search n={agents} ticks={ticks} verified={total}");
         }
     }
 }

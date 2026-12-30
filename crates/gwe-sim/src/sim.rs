@@ -24,6 +24,9 @@
 //! only owns the capsule controllers and the static level trimesh.
 
 use std::collections::HashMap;
+#[cfg(windows)]
+#[path = "mt_dispatch.rs"]
+mod mt_dispatch;
 #[path = "mt_overlap.rs"]
 mod mt_overlap;
 #[path = "movement_ecs.rs"]
@@ -1746,6 +1749,55 @@ fn explicit_order(agent: &AgentSim) -> bool {
     agent.order.active
         && !agent.order.paused
         && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life)
+}
+
+// The common route step has no queue, plan or other-agent writes. Keep
+// arrivals (including the world ray), blocked routes and Life slots ordered.
+fn within_arrival(pos: Vec3, point: Vec3, radius: f32) -> bool {
+    let dx = point.x - pos.x;
+    let dz = point.z - pos.z;
+    (dx * dx + dz * dz).sqrt() <= radius && (point.y - pos.y).abs() <= NAV_ARRIVAL_HEIGHT
+}
+
+// On a blocked step leave the slot untouched for ordered failure handling.
+fn commit_progress(agent: &mut AgentSim, translation: Vec3, dt: f32, now: u64) -> bool {
+    let speed = agent.cur_steps.min(max_plausible_steps(dt)) as f32 * speed_step(dt);
+    let expected = speed * dt;
+    if expected != 0.0 {
+        let moved = (translation.x * translation.x + translation.z * translation.z).sqrt();
+        if moved < 0.25 * expected {
+            return false;
+        }
+        agent.nav_progress_tick = now;
+        agent.nav_search_failures = 0;
+        agent.nav_exec_failures = 0;
+        agent.nav_attempts = 0;
+    }
+    // A wait for a route resets the stuck timer but keeps the retry budget.
+    agent.stuck_ticks = 0;
+    true
+}
+
+fn finish_walk(
+    agent: &mut AgentSim,
+    brain: Option<&AgentBrain>,
+    out: &CharacterMoveOutcome,
+    dt: f32,
+    now: u64,
+    counters: &mut TickCounters,
+) -> bool {
+    if !agent.moving || explicit_order(agent)
+        || !brain.is_some_and(|b| !b.dirty && b.current_action() == Some(npc::ACT_GO_TO_POINT))
+        || within_arrival(out.position, agent.point, ARRIVE_RADIUS)
+        || !commit_progress(agent, out.translation, dt, now)
+    {
+        return false;
+    }
+    agent.idle_ticks = 0;
+    counters.samples += 1;
+    counters.grounded += 1;
+    counters.collisions += out.collision_count as u64;
+    true
 }
 
 // Finish only stationary actions with no path, other-agent or physics
@@ -3734,6 +3786,8 @@ impl WorldSim {
     }
 
     fn tick_inner(&mut self, tick_t0: Instant) -> TickCounters {
+        #[cfg(windows)]
+        let profile = self.slow_ticks.profile();
         self.contacts.reset_dispatch();
         self.steer_times = None;
         self.fire_times = None;
@@ -3953,6 +4007,10 @@ impl WorldSim {
         // Plan 62 M2: whole tick wall time (external frame) against the sum of
         // every non-overlapping phase; the remainder is reported explicitly.
         let tick_ns = tick_t0.elapsed().as_nanos() as u64;
+        #[cfg(windows)]
+        if let Some(profile) = profile {
+            self.slow_ticks.dispatch.finish(profile, self.tick, tick_ns);
+        }
         let contact_ns = self.contact_frame_ns;
         let mut detail = PhaseDetail {
             combat_sensors_ms: combat_sensors_ns as f64 / 1e6,
@@ -4746,6 +4804,7 @@ impl WorldSim {
             let combat = self.combat.enabled;
             let requests = &self.requests;
             let brains = &self.brains;
+            let life = &self.life;
             let [moved, writes, samples, collisions] = self
                 .agents
                 .par_chunks_mut(CROWD_CHUNK)
@@ -4765,7 +4824,11 @@ impl WorldSim {
                             agent, requests.get(i), old, out, completed_tick, dt,
                             &mut moved, &mut local,
                         );
-                        if finish_stationary(agent, brains.brain(i), combat, out, &mut local) {
+                        let brain = brains.brain(i);
+                        if finish_stationary(agent, brain, combat, out, &mut local)
+                            || (agent.moving && !life.controls_slot(i)
+                                && finish_walk(agent, brain, out, dt, completed_tick - 1, &mut local))
+                        {
                             *row = MotionWrite::Finished(out.position);
                         }
                     }
@@ -4881,17 +4944,13 @@ impl WorldSim {
             let mut arrived = false;
             if self.agents[i].moving {
                 let point = self.agents[i].point;
-                let dx = point.x - pos.x;
-                let dz = point.z - pos.z;
-                let dist = (dx * dx + dz * dz).sqrt();
-                let dy = (point.y - pos.y).abs();
                 let explicit = self.order_is_explicit(i);
                 let arrive_radius = if explicit {
                     self.agents[i].order.tolerance.max(ARRIVE_RADIUS)
                 } else {
                     ARRIVE_RADIUS
                 };
-                if dist <= arrive_radius && dy <= NAV_ARRIVAL_HEIGHT
+                if within_arrival(pos, point, arrive_radius)
                     && clear_arrival(&self.physics, pos, point)
                 {
                     arrived = true;
@@ -4912,74 +4971,49 @@ impl WorldSim {
                     if self.scheme_rt[i].scheme != Scheme::Walker {
                         counters.scheme_arrivals += 1;
                     }
-                } else {
-                    let moved =
-                        (out.translation.x * out.translation.x + out.translation.z * out.translation.z)
-                            .sqrt();
-                    // Expected step of this agent: its current (ramped) speed,
-                    // clamped to the plausible acceleration-grid bound (plan
-                    // 63/W2), so the first accelerating ticks do not count as
-                    // blocked.
-                    let speed_now = self.agents[i].cur_steps.min(max_plausible_steps(self.dt)) as f32
-                        * speed_step(self.dt);
-                    let expected_step = speed_now * self.dt;
-                    if expected_step == 0.0 {
-                        // Waiting for a route is neither a blocked step nor progress.
-                        // Preserve the retry budget until the agent actually walks.
-                        self.agents[i].stuck_ticks = 0;
-                    } else if moved < 0.25 * expected_step {
-                        self.agents[i].stuck_ticks += 1;
-                        let blocked_ticks = self.agents[i].stuck_ticks;
-                        // A followed path blocked for a short window is usually a tight corner,
-                        // doorway or a capsule jammed against geometry: drop it and either
-                        // detour/requeue the explicit order or pick a fresh roam destination
-                        // (plan 58, D2: separate execution counter, bounded attempts).
-                        if !self.agents[i].path.is_empty()
-                            && blocked_ticks >= NAV_BLOCKED_TICKS
-                        {
-                            self.nav_path_blocked(i, now_tick, counters);
+                } else if !commit_progress(&mut self.agents[i], out.translation, self.dt, now_tick) {
+                    self.agents[i].stuck_ticks += 1;
+                    let blocked_ticks = self.agents[i].stuck_ticks;
+                    // A followed path blocked for a short window is usually a tight corner,
+                    // doorway or a capsule jammed against geometry: drop it and either
+                    // detour/requeue the explicit order or pick a fresh roam destination
+                    // (plan 58, D2: separate execution counter, bounded attempts).
+                    if !self.agents[i].path.is_empty()
+                        && blocked_ticks >= NAV_BLOCKED_TICKS
+                    {
+                        self.nav_path_blocked(i, now_tick, counters);
+                    }
+                    if self.agents[i].stuck_ticks >= stuck_limit {
+                        if !self.agents[i].path.is_empty() {
+                            counters.nav_stuck_path += 1;
+                        } else if self.agents[i].nav_pending {
+                            counters.nav_stuck_wait += 1;
+                        } else {
+                            counters.nav_stuck_plain += 1;
                         }
-                        if self.agents[i].stuck_ticks >= stuck_limit {
-                            if !self.agents[i].path.is_empty() {
-                                counters.nav_stuck_path += 1;
-                            } else if self.agents[i].nav_pending {
-                                counters.nav_stuck_wait += 1;
-                            } else {
-                                counters.nav_stuck_plain += 1;
+                        counters.stuck += 1;
+                        if self.order_is_explicit(i) {
+                            counters.nav_failed += 1;
+                            counters.nav_fail_blocked += 1;
+                            let ord = self.agents[i].order;
+                            self.fail_order_now(i, ord, NavFailReason::Blocked);
+                        } else {
+                            let agent = &mut self.agents[i];
+                            agent.stuck_ticks = 0;
+                            agent.moving = false;
+                            agent.path.clear();
+                            agent.path_cursor = 0;
+                            agent.dest_node = None;
+                            agent.nav_pending = false;
+                            agent.nav_ticket = 0;
+                            agent.heading = Vec3::ZERO;
+                            if let Some(brain) = self.brains.brain_mut(i) {
+                                brain.ws.clear_fact(npc::F_AT_POINT);
+                                brain.ws.clear_fact(npc::F_HAS_POINT);
+                                brain.mark_dirty();
                             }
-                            counters.stuck += 1;
-                            if self.order_is_explicit(i) {
-                                counters.nav_failed += 1;
-                                counters.nav_fail_blocked += 1;
-                                let ord = self.agents[i].order;
-                                self.fail_order_now(i, ord, NavFailReason::Blocked);
-                            } else {
-                                let agent = &mut self.agents[i];
-                                agent.stuck_ticks = 0;
-                                agent.moving = false;
-                                agent.path.clear();
-                                agent.path_cursor = 0;
-                                agent.dest_node = None;
-                                agent.nav_pending = false;
-                                agent.nav_ticket = 0;
-                                agent.heading = Vec3::ZERO;
-                                if let Some(brain) = self.brains.brain_mut(i) {
-                                    brain.ws.clear_fact(npc::F_AT_POINT);
-                                    brain.ws.clear_fact(npc::F_HAS_POINT);
-                                    brain.mark_dirty();
-                                }
-                            }
-                            continue;
                         }
-                    } else {
-                        // Real progress along the route: reset the stuck timer
-                        // and both failure counters (plan 58, D2).
-                        let agent = &mut self.agents[i];
-                        agent.stuck_ticks = 0;
-                        agent.nav_progress_tick = now_tick;
-                        agent.nav_search_failures = 0;
-                        agent.nav_exec_failures = 0;
-                        agent.nav_attempts = 0;
+                        continue;
                     }
                 }
             }
@@ -8871,6 +8905,43 @@ mod tests {
             assert!(err < 1e-3, "ECS/physics drift {err}");
         }
         assert_eq!(sim.counters.move_errors, 0);
+    }
+
+    #[test]
+    fn walk_commit_defers_arrivals_and_blocked_routes_without_side_effects() {
+        if !level_available() {
+            return;
+        }
+        let mut sim = WorldSim::new(&small_config(8, 8)).unwrap();
+        sim.brains.brain_mut(0).unwrap().apply_plan(npc::GOAL_PATROL, vec![npc::ACT_GO_TO_POINT]);
+        let brain = sim.brains.brain(0);
+        let a = &mut sim.agents[0];
+        let mut out = CharacterMoveOutcome::failed(
+            a.character, Vec3::ZERO, gwe_physics::PhysicsError::InvalidArgument("test"),
+        );
+        out.error = None;
+        out.grounded = true;
+        out.collision_count = 2;
+        a.moving = true;
+        a.stuck_ticks = 3;
+        a.nav_attempts = 2;
+        a.cur_steps = 1;
+        a.point = Vec3::X * ARRIVE_RADIUS;
+        let mut counters = TickCounters::default();
+        out.translation = Vec3::X;
+        assert!(!finish_walk(a, brain, &out, sim.dt, 11, &mut counters));
+        a.point = Vec3::X * 100.0;
+        out.translation = Vec3::ZERO;
+        assert!(!finish_walk(a, brain, &out, sim.dt, 12, &mut counters));
+        assert_eq!((a.stuck_ticks, a.nav_attempts, counters.samples), (3, 2, 0));
+        a.cur_steps = 0;
+        assert!(finish_walk(a, brain, &out, sim.dt, 13, &mut counters));
+        assert_eq!((a.stuck_ticks, a.nav_attempts), (0, 2));
+        a.cur_steps = 1;
+        out.translation = Vec3::X;
+        assert!(finish_walk(a, brain, &out, sim.dt, 14, &mut counters));
+        assert_eq!((a.nav_progress_tick, a.nav_attempts), (14, 0));
+        assert_eq!((counters.samples, counters.grounded, counters.collisions), (2, 2, 4));
     }
 
     #[test]

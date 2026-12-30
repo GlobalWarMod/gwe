@@ -177,6 +177,10 @@ pub(super) struct LifeState {
 }
 
 impl LifeState {
+    pub(super) fn controls_slot(&self, slot: usize) -> bool {
+        self.dogs.contains_key(&slot) || self.civilians.contains_key(&slot)
+    }
+
     pub(super) fn encode(&self) -> Result<Option<Vec<u8>>, String> {
         if !self.synthetic_stress
             && self.places.is_empty()
