@@ -1820,7 +1820,7 @@ fn gait_delta(a: &RemoteSample, b: &RemoteSample) -> Option<(u32, f64)> {
     }
     let from = a.state.gait_phase?;
     let units = b.state.gait_phase?.wrapping_sub(from);
-    let elapsed = b.tick.raw().saturating_sub(a.tick.raw()) as f64 / f64::from(PLAYER_TICK_HZ);
+    let elapsed = b.tick.raw().saturating_sub(a.tick.raw()) as f64 / f64::from(super::PLAYER_TICK_HZ);
     // The controller caps cadence at 1.75 cycles/s. Allow for quantization
     // and one phase tick at the boundary between the local/world clocks.
     let max_units = (elapsed + f64::from(PLAYER_DT)) * 1.75 * GAIT_PHASE_SCALE + 2.0;
@@ -2109,7 +2109,7 @@ impl RemotePlayers {
                         if let Some(prior) = samples.iter().rev().nth(1) {
                             if let Some((from, units)) = gait_delta(prior, newest) {
                                 let elapsed = (newest.tick.raw() - prior.tick.raw()) as f64
-                                    / f64::from(PLAYER_TICK_HZ);
+                                    / f64::from(super::PLAYER_TICK_HZ);
                                 let cadence = (units / elapsed).min(1.75 * GAIT_PHASE_SCALE);
                                 let future = f64::from(extrap_ms) / 1000.0;
                                 view.gait_phase = Some(phase_from_units(
