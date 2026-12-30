@@ -7391,13 +7391,14 @@ impl Renderer {
 
     /// Only upload visually meaningful changes to the existing environment buffer.
     pub fn set_snow_cover(&mut self, cm: f32, quality: u8, through: f32, leaves: f32) {
-        let next = if quality == 0 || !cm.is_finite() || cm < 0.005 {
+        let next = if quality == 0 && through == 0. && leaves == 0. {
             [0.; 2]
         } else {
             // Exact integer in a spare f32 lane. Two 8-bit gains and 2 bits of quality.
             let unorm = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
             let controls = quality.min(2) as u32 | (unorm(through) << 2) | (unorm(leaves) << 10);
-            [(cm.min(10.) * 100.).round() / 100., controls as f32]
+            let depth = if quality > 0 && cm.is_finite() { cm.clamp(0., 10.) } else { 0. };
+            [(depth * 100.).round() / 100., controls as f32]
         };
         if self.snow_cover != next {
             self.snow_cover = next;
@@ -18617,8 +18618,12 @@ pub(crate) mod tests {
     #[test]
     fn snow_cover_respects_normals_roofs_and_quality_in_both_paths() {
         let _gpu = gpu_test_lock();
-        let Some((device, mut r)) = test_renderer() else { return };
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
         let (mut mesh, textures, batches) = test_world();
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 1., 4.), Vec3::Y, 60.);
         // Keep one upright control wall. Give the left quad a floor normal.
         for vertex in mesh.vertices[..40].chunks_exact_mut(10) {
             vertex[5..8].copy_from_slice(&[0., 1., 0.]);
@@ -18640,8 +18645,10 @@ pub(crate) mod tests {
             r.set_snow_cover(8., 2, 0.7, 0.8);
             let high = render_bytes(&mut r, &device, 2);
             let pixels = changed_pixels(&dry, &low);
-            assert!(pixels > 200, "changed={pixels}, deferred={deferred}, dry={} low={}", mean_lum(&dry), mean_lum(&low));
-            assert!(changed_pixels(&low, &high) > 100);
+            let red = dry.chunks_exact(4).filter(|p| p[0] > p[2]).count();
+            assert!(red > 0, "floor must be visible");
+            assert_eq!(pixels, red, "the entire red floor must change, deferred={deferred}");
+            assert!(changed_pixels(&low, &high) > red / 2);
             let mut sides = [0usize; 2];
             for (a, b) in dry.chunks_exact(128 * 4).zip(high.chunks_exact(128 * 4)) {
                 sides[0] += changed_pixels(&a[..256], &b[..256]);
@@ -18653,6 +18660,19 @@ pub(crate) mod tests {
             r.set_world_batches(&mesh, &textures, &batches).unwrap();
             r.set_snow_cover(0., 2, 0.7, 0.8);
             assert!(render_bytes(&mut r, &device, 2) == dry);
+
+            let mut canopy = crate::rain_cover::RainCover::from_classified_triangles(
+                [-8., 0., -8., 8., 4., 8.], [([a, b, c], true), ([a, c, d], true)],
+            ).unwrap();
+            canopy.set_foliage_batches(vec![batches[1].index_start]);
+            r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&canopy)).unwrap();
+            r.set_snow_cover(8., 2, 0., 0.);
+            assert!(render_bytes(&mut r, &device, 2) == dry);
+            r.set_snow_cover(8., 2, 1., 0.);
+            let ground = render_bytes(&mut r, &device, 2);
+            assert_eq!(changed_pixels(&dry, &ground), red);
+            r.set_snow_cover(8., 2, 1., 1.);
+            assert!(changed_pixels(&ground, &render_bytes(&mut r, &device, 2)) > 0);
         }
         r.set_climate_day(Some(200.));
         r.set_sky_controls(crate::celestial::SkyControls { day: 88., ..Default::default() });
