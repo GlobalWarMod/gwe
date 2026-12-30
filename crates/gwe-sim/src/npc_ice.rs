@@ -89,7 +89,12 @@ impl WorldSim {
             if column < depth - if active { 0.06 } else { 0. } || column < submersion - 0.02 {
                 continue;
             }
-            let displacement = out.position - from;
+            // The walking controller can already be embedded in the liquid
+            // sheet. Its clipped movement is then zero even in open water.
+            // Re-sweep the steering request with the swimmer's filter.
+            let displacement = self.requests.get(index)
+                .filter(|r| r.character == out.character)
+                .map_or(out.position - from, |r| r.desired_velocity * dt);
             let mut dxz = Vec3::new(displacement.x, 0., displacement.z);
             let limit = max_speed * dt;
             if dxz.length_squared() > limit * limit {
