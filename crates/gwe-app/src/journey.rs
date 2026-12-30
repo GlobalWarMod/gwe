@@ -213,6 +213,7 @@ pub struct Local {
     props: Option<Props>,
     physics: StagedPhysics,
     network_props_staged: bool,
+    offline_deaths: Vec<(u32, u32)>,
     player: PlayerSystem,
     tracker: Tracker,
     items: ItemsApp,
@@ -345,6 +346,7 @@ impl Local {
             props,
             physics,
             network_props_staged: false,
+            offline_deaths: Vec::new(),
             player,
             tracker,
             items,
@@ -356,6 +358,7 @@ impl Local {
 }
 pub struct Active<'a> {
     pub net: Option<&'a mut crate::net_app::NetSession>,
+    pub dialogs: Option<gwe_lua_api::SharedDialogs>,
     pub player: &'a mut Option<PlayerSystem>,
     pub sim: &'a mut Option<SimRuntime>,
     pub props: &'a mut Option<Props>,
@@ -644,7 +647,7 @@ impl Journey {
                             }
                             let debt = rt.sim.offline_ticks_until(target)?;
                             let timer = Instant::now();
-                            rt.sim.advance_offline(debt)?;
+                            local.offline_deaths = rt.sim.advance_offline_with_deaths(debt)?;
                             rt.restore_clock_state(rt.sim.tick, 0.);
                             log::info!(
                                 "atlas offline {} elapsed_ticks={} work_ms={:.3}",
@@ -839,8 +842,20 @@ impl Journey {
         let source = a.store.level()?.to_owned();
         let install = Instant::now();
         let server = scene.local.as_mut().and_then(|l| l.server.take());
+        let deaths = scene.local.as_mut().map(|local| std::mem::take(&mut local.offline_deaths));
         let result = self.install(&source, &dest, &mut scene, &mut a, generation, packed);
         if let Ok(e) = result {
+            if let (false, Some(dialogs), Some(deaths)) = (client, a.dialogs.as_ref(), deaths) {
+                dialogs.advance_quest_clock(a.sim.as_ref().map(|rt| super::campaign_stamp(rt).1));
+                let mut by_home = BTreeMap::<_, Vec<_>>::new();
+                for death in deaths {
+                    let (home, identity) = self.traffic.quest_actor_origin(&dest.level, death);
+                    by_home.entry(home).or_default().push(identity);
+                }
+                for (home, identities) in by_home {
+                    dialogs.observe_quest_actor_deaths(home, &identities);
+                }
+            }
             if let Some(net) = a.net.as_mut() {
                 if let Err(e) = net.travel_finish(server) {
                     log::error!("network travel finish: {e}");

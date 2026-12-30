@@ -145,6 +145,17 @@ impl Traffic {
         (home == current && !self.aliases.contains_key(&home_slot)).then_some(identity)
     }
 
+    pub(super) fn quest_actor_origin<'a>(
+        &'a self,
+        level: &'a str,
+        (id, generation): (u32, u32),
+    ) -> (&'a str, (u32, u32)) {
+        match self.aliases.get(&Actor(level.to_owned(), id, generation)) {
+            Some(Actor(home, id, generation)) => (home, (*id, *generation)),
+            None => (level, (id, generation)),
+        }
+    }
+
     pub fn load(store: &SaveStore) -> Self {
         let mut result = store
             .atlas()
@@ -549,6 +560,8 @@ mod tests {
         assert_eq!(traffic.local_quest_actor("bunker", (7, 2), "bunker"), None);
         assert_eq!(traffic.quest_destination("factory", (1, 3)), Some("bunker"));
         assert_eq!(traffic.quest_destination("factory", (1, 4)), None);
+        assert_eq!(traffic.quest_actor_origin("bunker", (7, 2)), ("factory", (1, 3)));
+        assert_eq!(traffic.quest_actor_origin("bunker", (7, 3)), ("bunker", (7, 3)));
         assert_eq!(traffic.unbind(arrival), actor);
         assert_eq!(traffic.quest_destination("factory", (1, 3)), None);
         assert_eq!(traffic.local_quest_actor("factory", (1, 3), "bunker"), None);
