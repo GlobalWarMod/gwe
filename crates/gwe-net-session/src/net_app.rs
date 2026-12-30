@@ -4073,13 +4073,13 @@ mod tests {
     }
 
     /// Builds the `--connect` target of a host bound to an ephemeral port (`0.0.0.0:<port>`).
-    fn loopback_addr(host: &NetSession) -> String {
+    pub(super) fn loopback_addr(host: &NetSession) -> String {
         let addr = host.local_addr().expect("host local address");
         addr.replace("0.0.0.0", "127.0.0.1")
     }
 
     /// Polls both sessions until `done` returns `true` (or ~1 s timeout).
-    fn pump(
+    pub(super) fn pump(
         host: &mut NetSession,
         client: &mut NetSession,
         mut done: impl FnMut(&NetSession, &NetSession) -> bool,
@@ -4257,7 +4257,7 @@ mod tests {
 
     /// Minimal level tree for the map gate: the three identity files, the
     /// world profile files and `map2` as a second complete level.
-    fn map_root(tag: &str) -> std::path::PathBuf {
+    pub(super) fn map_root(tag: &str) -> std::path::PathBuf {
         let root = temp_root(tag);
         for level in ["map1", "map2"] {
             let level_dir = root.join("gamedata/levels").join(level);

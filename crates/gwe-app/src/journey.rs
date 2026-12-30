@@ -1,4 +1,4 @@
-//! Offline level travel. Only a fully prepared world can replace the active scene.
+//! Level travel. Only a fully prepared world can replace the active scene.
 use crate::moving_prop::{ragdolls::RagdollState, PhysicsState, Props};
 use super::transit::Traffic;
 use super::{
@@ -13,6 +13,7 @@ use super::{
     Config, Renderer, ViewFocus,
 };
 use gwe_save::{Reader, Writer};
+use gwe_physics::PhysicsWorld;
 use std::{collections::BTreeMap, sync::Arc};
 pub type Archive = BTreeMap<String, Arc<Vec<u8>>>;
 const MAGIC: u32 = u32::from_le_bytes(*b"LVL1");
@@ -86,6 +87,18 @@ pub(crate) fn validate_archive(name: &str, data: &[u8]) -> Result<(), String> {
         RagdollState::decode(ragdolls)?;
     }
     Ok(())
+}
+
+fn network_door_snapshot(store: &SaveStore, level: &str) -> Result<Vec<u8>, String> {
+    let record = store.atlas().get(level).map(|data| parts(level, data)).transpose()?;
+    let physics = match record {
+        Some(record) if !record.ragdolls.is_empty() => {
+            return Err("ragdolls cannot travel in a network door snapshot".into());
+        }
+        Some(record) if !record.physics.is_empty() => Some(record.physics),
+        _ => None,
+    };
+    PhysicsState::encode_travel_doors(physics)
 }
 
 struct PhysicsRecord {
@@ -193,6 +206,7 @@ pub struct Local {
     sim: Option<SimRuntime>,
     props: Option<Props>,
     physics: StagedPhysics,
+    network_doors_staged: bool,
     player: PlayerSystem,
     tracker: Tracker,
     items: ItemsApp,
@@ -322,6 +336,7 @@ impl Local {
             sim,
             props,
             physics,
+            network_doors_staged: false,
             player,
             tracker,
             items,
@@ -518,7 +533,16 @@ impl Journey {
                 }
                 self.networked = a.net.is_some();
                 if let Some(net) = a.net.as_mut().filter(|_| !client) {
-                    if let Err(e) = net.travel_begin(&dest.level, gate) {
+                    let result = match a.props.as_ref() {
+                        Some(props) if props.travel_doors_only() => {
+                            network_door_snapshot(a.store, &dest.level).and_then(|bytes| {
+                                net.travel_begin_with_physics(&dest.level, gate, bytes)
+                            })
+                        }
+                        Some(_) => Err("source contains unsupported network travel physics".into()),
+                        None => net.travel_begin(&dest.level, gate),
+                    };
+                    if let Err(e) = result {
                         log::warn!("travel start: {e}");
                         return None;
                     }
@@ -659,19 +683,39 @@ impl Journey {
                     .net_map
                     .take()
                     .ok_or("missing staged network profile")?;
-                local.player.arrive(
-                    local.sim.as_mut().map(|rt| &mut rt.sim.physics),
-                    dest.position,
-                    dest.angle,
-                )?;
-                if !client {
-                    let server = local.server.as_mut().ok_or("missing authoritative world")?;
-                    server.set_travel_focus(dest.position);
-                    for peer in net.joined_peers() {
-                        server.add_peer(peer)?;
+                let peers = net.joined_peers();
+                let has_props = local.props.is_some();
+                let mut prepare_arrival = |physics: Option<&[u8]>| {
+                    if let Some(bytes) = physics {
+                        let props = local.props.as_mut().ok_or("missing destination doors")?;
+                        let rt = local.sim.as_mut().ok_or("missing destination simulation")?;
+                        let state = PhysicsState::decode_travel_doors(bytes, props)?;
+                        props.restore_state(&mut rt.sim.physics, state, None)?;
+                        props.sync_passages(&mut rt.sim);
+                        // Publish new colliders to arrival queries in the staged world.
+                        rt.sim.physics.step(1. / 60.);
+                        local.network_doors_staged = true;
                     }
+                    local.player.arrive(
+                        local.sim.as_mut().map(|rt| &mut rt.sim.physics),
+                        dest.position,
+                        dest.angle,
+                    )?;
+                    if !client {
+                        let server = local.server.as_mut().ok_or("missing authoritative world")?;
+                        server.set_travel_focus(dest.position);
+                        for &peer in &peers {
+                            server.add_peer(peer)?;
+                        }
+                    }
+                    Ok(())
+                };
+                if has_props {
+                    net.travel_ready_with_physics(map, |bytes| prepare_arrival(Some(bytes)))
+                } else {
+                    prepare_arrival(None)?;
+                    net.travel_ready(map)
                 }
-                net.travel_ready(map)
             })();
             if let Err(e) = prepare {
                 log::warn!("network travel preparation: {e}");
@@ -692,10 +736,13 @@ impl Journey {
         let source = a.store.level()?.to_owned();
         let mut loot = Writer::new();
         a.items.as_ref()?.encode_state(&mut loot);
-        let physics = match (a.props.as_ref(), a.sim.as_ref()) {
+        let physics = match (a.props.as_ref().filter(|_| !client), a.sim.as_ref()) {
             (Some(props), Some(rt)) => match PhysicsRecord::capture(props, rt) {
                 Ok(record) => Some(record),
                 Err(e) => {
+                    if let Some(net) = a.net.as_mut() {
+                        net.travel_abort();
+                    }
                     self.pending = None;
                     log::warn!("travel physics capture failed: {e}");
                     return None;
@@ -841,7 +888,7 @@ impl Journey {
             if let (Some(source), Some(target)) = (a.sim.as_ref(), next.sim.as_mut()) {
                 target.sim.align_travel_clock(&source.sim)?;
             }
-            if let Some(props) = next.props.as_mut() {
+            if let (false, Some(props)) = (next.network_doors_staged, next.props.as_mut()) {
                 let rt = next.sim.as_mut().ok_or("missing staged simulation")?;
                 std::mem::take(&mut next.physics).restore(props, rt, &items.shared_actor())?;
             }
