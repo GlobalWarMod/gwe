@@ -6858,6 +6858,32 @@ jump_speed = 1\n";
     }
 
     #[test]
+    fn swimming_beneath_deep_ice_cannot_surface_through_it() {
+        let mut world = test_world();
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, character) = test_player(
+            &mut world, Vec3::Y * (cfg.capsule_center_offset() + 0.7),
+        );
+        let surface = 3.2;
+        let water = swim_test_water(surface);
+        let closed = |_: f32, z: f32| z < -1.0;
+        ctrl.player.yaw = 0.0;
+        ctrl.player.pitch = -0.5;
+        let dive = PlayerInput { forward: 1.0, ..Default::default() };
+        for _ in 0..65 {
+            assert!(swim_tick(&mut ctrl, &mut world, character, &water, closed, &dive, 1.2).is_some());
+        }
+        assert!(ctrl.player.position.z < -1.8);
+        let ascend = PlayerInput { jump_held: true, ..Default::default() };
+        for _ in 0..90 {
+            let out = swim_tick(&mut ctrl, &mut world, character, &water, closed, &ascend, 1.2)
+                .unwrap();
+            assert!(out.position.y + cfg.capsule_center_offset() <= surface);
+        }
+        assert!(ctrl.player.position.y > 1.2);
+    }
+
+    #[test]
     fn water_wading_slows_and_composes_with_foliage() {
         let cfg = PlayerConfig::default();
         let focus = ViewFocus {
