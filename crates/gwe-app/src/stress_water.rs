@@ -113,9 +113,14 @@ impl Route {
             }),
         };
         if let Some([x, y, z]) = pos {
+            let swimming = match self.target {
+                Target::Player => pl.swimming(),
+                Target::Npc => sim.as_deref().is_some_and(|rt| rt.sim.npc_swimming(0)),
+                Target::Prop => false,
+            };
             println!("water sample: frame={frame} {:?} x={x:.4} y={y:.4} z={z:.4} swimming={} closed={} damage={} climbing={}",
-                self.target, pl.swimming(), tracks.ice_closed(x, z), tracks.ice_damage().len(),
-                pl.climbing_ice());
+                self.target, swimming, tracks.ice_closed(x, z), tracks.ice_damage().len(),
+                self.target == Target::Player && pl.climbing_ice());
         }
     }
 }
