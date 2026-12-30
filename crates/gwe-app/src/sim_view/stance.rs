@@ -162,6 +162,11 @@ pub(super) struct Batch {
     pub(super) pending: Requests,
     pub(super) contacts: Contacts,
     locks: [Option<Lock>; LIMIT],
+    solved_feet: u64,
+    failed_feet: u64,
+    flat_samples: u64,
+    max_axis_error: f32,
+    invalid_feet: u64,
     corrected: [Vec<Mat4>; LIMIT],
     corrected_slots: [Option<usize>; LIMIT],
     scratch: LayeredScratch,
@@ -171,6 +176,11 @@ pub(super) struct Batch {
     hands: Option<[Option<usize>; 2]>,
 }
 impl Batch {
+    pub(super) fn report(&self) -> String {
+        format!("sim stance: solved={} failed={} flat={} max_flat_axis_delta={:.6} invalid={}",
+            self.solved_feet, self.failed_feet, self.flat_samples, self.max_axis_error.sqrt(), self.invalid_feet)
+    }
+
     pub(super) fn skin<'a>(&'a self, slot: usize, base: &'a [Mat4]) -> &'a [Mat4] {
         self.corrected_slots
             .iter()
@@ -466,7 +476,10 @@ impl Batch {
                         glam::Quat::IDENTITY
                     };
                     self.pose.bones[foot].rotation = (parent.inverse() * tilt * authored).normalize();
+                    self.solved_feet += 1;
                     solved = true;
+                } else {
+                    self.failed_feet += 1;
                 }
             }
             if solved {
@@ -475,6 +488,20 @@ impl Batch {
                 corrected += 1;
                 skin.resize(skeleton.bone_count(), Mat4::IDENTITY);
                 compute_skin_matrices(skeleton, &self.pose, skin);
+                // Compare actual skinning bases, including the cached source pose.
+                for (_, _, foot, _, _, normal, weight) in legs.into_iter().flatten() {
+                    if weight <= 0. {
+                        continue;
+                    }
+                    if !skin[foot].is_finite() {
+                        self.invalid_feet += 1;
+                    } else if normal.y >= 0.9999 {
+                        let delta = skin[foot] - skins[i][foot];
+                        self.flat_samples += 1;
+                        self.max_axis_error = self.max_axis_error.max(delta.x_axis.length_squared())
+                            .max(delta.y_axis.length_squared()).max(delta.z_axis.length_squared());
+                    }
+                }
                 if pelvis.y != 0. {
                     for bone in skin {
                         bone.w_axis += pelvis.extend(0.);

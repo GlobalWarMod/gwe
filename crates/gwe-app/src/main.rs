@@ -7177,7 +7177,8 @@ fn run_windowed(
                     // bounded local replay may drive synthetic commands there.
                     // Real device input stays blocked, as do modal layers.
                     let background_tape = cfg.net_auto_move && cfg.frames > 0
-                        && st.threaded && !st.input.focused && st.surface.is_some()
+                        && (st.threaded || (st.sim.is_some() && st.net.is_none()))
+                        && !st.input.focused && st.surface.is_some()
                         && st.cursor_capture_wanted && !st.input_layer_open();
                     #[cfg(test)]
                     let background_tape = background_tape || GPU_TRAVEL.load(std::sync::atomic::Ordering::Relaxed)

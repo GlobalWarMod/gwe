@@ -653,6 +653,12 @@ impl SimRuntime {
                 ph.commit_ms
             ),
             {
+                format!("sim contacts: residual_ticks={} deep_ticks={} max_before_mm={:.2} max_after_mm={:.2} wall_rejected={} ground_rejected={} last_pairs={}",
+                    pairs.residual_ticks, pairs.deep_ticks, pairs.max_pen_before * 1000.,
+                    pairs.max_pen_after * 1000., pairs.wall_rejected, pairs.ground_rejected,
+                    self.sim.last_contact_report().residual_pairs)
+            },
+            {
                 let [scheduled, pairs, rejected, flanks] = self.sim.zone_tactics_counts();
                 format!("sim tactics: scheduled={scheduled} pairs={pairs} rejected={rejected} flanks={flanks}")
             },

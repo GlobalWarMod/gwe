@@ -2016,7 +2016,7 @@ impl SimNpcView {
             self.avg_sample_ms(),
             self.avg_upload_ms(),
             self.updates
-        )]
+        ), self.stance.report()]
     }
 }
 
