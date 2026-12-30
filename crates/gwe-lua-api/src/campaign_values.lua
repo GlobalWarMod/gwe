@@ -235,10 +235,14 @@ function packet:r_angle16() return self:r_float_q16(0, full_turn) end
 function packet:w_float(value) self:w_u32(float_to_bits(value)) end
 function packet:r_float() return bits_to_float(self:r_u32()) end
 
-function packet:w_vec3(value)
-  append(self, encode_int(float_to_bits(value.x), 4)
+local function encode_vec3(value)
+  return encode_int(float_to_bits(value.x), 4)
     .. encode_int(float_to_bits(value.y), 4)
-    .. encode_int(float_to_bits(value.z), 4))
+    .. encode_int(float_to_bits(value.z), 4)
+end
+
+function packet:w_vec3(value)
+  append(self, encode_vec3(value))
 end
 
 function packet:r_vec3(target)
@@ -255,6 +259,51 @@ function packet:r_vec3(target)
   return target
 end
 
+local client_id = {}
+client_id.__index = client_id
+
+function ClientID()
+  return setmetatable({ id = 0 }, client_id)
+end
+
+function client_id:value() return self.id end
+function client_id:set(value) self.id = decode_int(encode_int(value, 4), false) end
+function client_id.__eq(a, b) return a.id == b.id end
+
+function packet:w_clientID(value)
+  assert(getmetatable(value) == client_id, "net_packet expects a ClientID")
+  self:w_u32(value:value())
+end
+
+function packet:r_clientID()
+  local value = ClientID()
+  value:set(self:r_u32())
+  return value
+end
+
+-- Packet matrices store three basis vectors and a translation.
+function matrix()
+  return {
+    i = gwe.vector(1, 0, 0), j = gwe.vector(0, 1, 0),
+    k = gwe.vector(0, 0, 1), c = gwe.vector(0, 0, 0),
+    _14_ = 0, _24_ = 0, _34_ = 0, _44_ = 1,
+  }
+end
+
+function packet:w_matrix(value)
+  append(self, encode_vec3(value.i) .. encode_vec3(value.j)
+    .. encode_vec3(value.k) .. encode_vec3(value.c))
+end
+
+function packet:r_matrix(target)
+  assert(self:r_elapsed() >= 48, "net_packet read past end")
+  target.i = self:r_vec3(target.i)
+  target.j = self:r_vec3(target.j)
+  target.k = self:r_vec3(target.k)
+  target.c = self:r_vec3(target.c)
+  target._14_, target._24_, target._34_, target._44_ = 0, 0, 0, 1
+end
+
 for _, size in ipairs({ 1, 2 }) do
   local suffix = tostring(size * 8)
   packet["w_chunk_open" .. suffix] = function(self)
@@ -268,14 +317,6 @@ for _, size in ipairs({ 1, 2 }) do
       "net_packet chunk size or offset is invalid")
     self.bytes = self.bytes:sub(1, offset) .. encode_int(length, size)
       .. self.bytes:sub(offset + size + 1)
-  end
-end
-
-for _, method in ipairs({
-  "r_clientID", "w_clientID", "r_dir", "w_dir", "r_sdir", "w_sdir", "r_matrix", "w_matrix",
-}) do
-  packet[method] = function()
-    error("net_packet:" .. method .. " is unavailable in campaign compatibility", 2)
   end
 end
 
