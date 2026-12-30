@@ -174,6 +174,18 @@ impl Props {
         }
     }
 
+    pub fn throw_remote_grenade(
+        &mut self,
+        world: &mut dyn PhysicsWorld,
+        aim: WeaponAim,
+        host: &mut crate::net_app::NetSession,
+        peer: gwe_net::PeerId,
+    ) {
+        if let Some(grenades) = &mut self.grenades {
+            grenades.launch_remote(world, aim, host, peer);
+        }
+    }
+
     pub fn apply_blasts(&mut self, world: &mut gwe_headless::sim::WorldSim) {
         if let Some(grenades) = &mut self.grenades {
             grenades.apply_blasts(world);
@@ -379,6 +391,9 @@ impl Props {
         renderer: &mut Renderer,
         world: &dyn PhysicsWorld,
     ) -> Result<(), String> {
+        if let Some(grenades) = &mut self.grenades {
+            grenades.render(renderer);
+        }
         self.render_poses(renderer, world, false)
     }
 

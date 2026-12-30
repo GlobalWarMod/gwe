@@ -335,6 +335,24 @@ impl ServerItems {
             .unwrap_or(&[])
     }
 
+    fn consume_peer_item(&mut self, peer: PeerId, section: &str) -> bool {
+        let Some(inventory) = self.inventories.get_mut(&peer) else {
+            return false;
+        };
+        let Some(index) = inventory.iter().position(|(name, count)| name == section && *count > 0)
+        else {
+            return false;
+        };
+        inventory[index].1 -= 1;
+        if inventory[index].1 == 0 {
+            inventory.remove(index);
+        }
+        if inventory.is_empty() {
+            self.inventories.remove(&peer);
+        }
+        true
+    }
+
     /// Removes a peer's inventory when it leaves the session.
     ///
     /// Plan 69 C1: items the departed peer picked up stay taken (out of the world) but
@@ -657,6 +675,14 @@ impl ServerAuthority {
     /// `true` when `peer` is a joined peer of the authority.
     pub fn has_peer(&self, peer: PeerId) -> bool {
         self.peers.contains_key(&peer)
+    }
+
+    pub(super) fn peer_can_act(&self, peer: PeerId) -> bool {
+        self.peers.get(&peer).is_some_and(|actions| actions.joined && actions.alive)
+    }
+
+    pub(super) fn consume_peer_item(&mut self, peer: PeerId, section: &str) -> bool {
+        self.peer_can_act(peer) && self.items.consume_peer_item(peer, section)
     }
 
     /// Test / demo hook: marks the peer dead or alive (`Fire`/`Reload`/`Pickup` are refused

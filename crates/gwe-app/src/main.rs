@@ -663,8 +663,8 @@ fn print_help() {
     println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
-    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it. G throws a grenade offline");
-    println!("  Network: both peers use --play --moving-prop interactive, host adds --sim. Host moves bodies, clients may operate doors.");
+    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it. G throws a grenade");
+    println!("  Network: both peers use --play --moving-prop interactive, host adds --sim. Host moves bodies and simulates grenade throws.");
     println!("  --moving-prop all     all physics props and doors, or inventory boxes on maps without either");
     println!("  --moving-prop boxes   test paper boxes at every inventory box spawn");
     println!("  --moving-prop auto|door|body|ID|box@ID|all|boxes  drive spawn bodies in offline --play or --sim (120-tick cycle)");
@@ -7325,10 +7325,14 @@ fn run_windowed(
                             }
                         }
                     }
-                    if st.net.is_none() && !paused && playing && !controls_blocked && props_available
+                    if !paused && playing && !controls_blocked && props_available
                         && st.input.just_pressed(ActionId::ThrowGrenade)
                     {
-                        if let (Some(props), Some(items)) = (&mut st.prop, &st.items) {
+                        if let Some(net) = st.net.as_mut().filter(|_| predicted) {
+                            if let Err(e) = net.send_grenade_throw() {
+                                log::warn!("grenade throw: {e}");
+                            }
+                        } else if let (Some(props), Some(items)) = (&mut st.prop, &st.items) {
                             props.queue_grenade(items.shared_actor());
                         }
                     }

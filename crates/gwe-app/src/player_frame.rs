@@ -115,6 +115,16 @@ impl WorldInput<'_> {
             }
             prop.before_tick(&mut world.physics, aim)?;
             if let Some(host) = self.host.as_mut() {
+                while let Some(peer) = host.take_grenade_throw() {
+                    if let Some((origin, direction)) = host.prop_peer_aim(peer) {
+                        prop.throw_remote_grenade(
+                            &mut world.physics,
+                            crate::weapon_app::WeaponAim { origin, direction },
+                            host,
+                            peer,
+                        );
+                    }
+                }
                 let target = host.prop_world_mut().ok_or("missing network player collision world")?;
                 prop.sync_server_colliders(&world.physics, target)?;
             }

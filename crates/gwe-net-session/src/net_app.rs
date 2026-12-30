@@ -776,7 +776,7 @@ impl SessionMap {
         }
         if self.props {
             let mut hash = Fnv1a64::new();
-            hash.update(b"gwe-network-props-v1");
+            hash.update(b"gwe-network-props-v2");
             hash.update(&identity.configs_hash.to_le_bytes());
             identity.configs_hash = hash.finish();
         }

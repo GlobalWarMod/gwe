@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 const SNAPSHOT: &[u8; 4] = b"GWP1";
 const INTERACT: &[u8; 4] = b"GWI2";
+const THROW_GRENADE: &[u8; 4] = b"GWG1";
 const RELEASE: &[u8; 4] = b"GWR1";
 const SNAPSHOT_HEADER: usize = SNAPSHOT.len() + size_of::<u64>();
 const SNAPSHOT_CHANNEL: Channel = Channel::ReliableUnordered;
@@ -24,6 +25,7 @@ pub(super) struct PropStream {
     latest: Option<Vec<u8>>,
     interactions: VecDeque<(PeerId, u32)>,
     releases: BTreeSet<PeerId>,
+    grenade_throws: VecDeque<PeerId>,
     reset_grabs: bool,
     client_may_hold: bool,
 }
@@ -33,6 +35,7 @@ impl PropStream {
         self.last_sent.clear();
         self.interactions.retain(|&(pending, _)| pending != peer);
         self.releases.insert(peer);
+        self.grenade_throws.retain(|pending| *pending != peer);
     }
 
     pub(super) fn clear_pending(&mut self) {
@@ -40,6 +43,7 @@ impl PropStream {
         self.latest = None;
         self.interactions.clear();
         self.releases.clear();
+        self.grenade_throws.clear();
         self.reset_grabs = true;
         self.client_may_hold = false;
     }
@@ -158,6 +162,29 @@ impl NetSession {
         self.props.interactions.pop_front()
     }
 
+    pub fn send_grenade_throw(&mut self) -> Result<(), String> {
+        self.send_prop_request(THROW_GRENADE.to_vec())
+    }
+
+    pub fn take_grenade_throw(&mut self) -> Option<PeerId> {
+        if self.role != NetRole::Host || !self.props_active() {
+            return None;
+        }
+        while let Some(peer) = self.props.grenade_throws.pop_front() {
+            if self.wave22c.authority.peer_can_act(peer) {
+                return Some(peer);
+            }
+        }
+        None
+    }
+
+    pub fn consume_prop_item(&mut self, peer: PeerId, section: &str) -> bool {
+        self.role == NetRole::Host
+            && self.props_active()
+            && self.clients.iter().any(|client| client.peer == peer)
+            && self.wave22c.authority.consume_peer_item(peer, section)
+    }
+
     /// Explicit releases and disconnects must clear any grip before new interactions.
     pub fn take_prop_release(&mut self) -> Option<PeerId> {
         self.props.releases.pop_first()
@@ -213,6 +240,19 @@ impl NetSession {
             }
             return true;
         }
+        if bytes.starts_with(THROW_GRENADE) {
+            if bytes == THROW_GRENADE
+                && self.role == NetRole::Host
+                && channel == INTERACT_CHANNEL
+                && self.props_active()
+                && self.clients.iter().any(|client| client.peer == peer)
+                && self.wave22c.authority.peer_can_act(peer)
+                && !self.props.grenade_throws.contains(&peer)
+            {
+                self.props.grenade_throws.push_back(peer);
+            }
+            return true;
+        }
         let interact = bytes.strip_prefix(INTERACT);
         if interact.is_some() || bytes.starts_with(RELEASE) {
             if self.role == NetRole::Host
@@ -243,6 +283,47 @@ mod tests {
         tests::{loopback_addr, map_root, pump},
         WorldMap,
     };
+
+    #[test]
+    fn grenade_request_is_world_bound_and_uses_owned_inventory() {
+        let root = map_root("grenade-stream");
+        let map = session_map(&root.to_string_lossy(), &WorldMap::ready("map1"))
+            .unwrap()
+            .with_props();
+        let mut host = NetSession::host_map(0, 4, "Host", map.clone()).unwrap();
+        let mut client = NetSession::client_map(&loopback_addr(&host), "Client", map).unwrap();
+        assert!(pump(&mut host, &mut client, |h, c| h.joined_count() == 1 && c.is_connected()));
+        let peer = client.assigned_peer().unwrap();
+        assert!(host.send_grenade_throw().is_err());
+        assert!(!host.consume_prop_item(peer, "grenade_f1"));
+        assert!(host.handle_prop_message(peer, Channel::ReliableUnordered, THROW_GRENADE));
+        assert_eq!(host.take_grenade_throw(), None);
+
+        let key = host.add_demo_item("grenade_f1", [0.; 3]).unwrap();
+        host.authority_mut().items_mut().pickup(key, peer).unwrap();
+        client.send_grenade_throw().unwrap();
+        client.send_grenade_throw().unwrap();
+        assert!(pump(&mut host, &mut client, |h, _| !h.props.grenade_throws.is_empty()));
+        assert_eq!(host.take_grenade_throw(), Some(peer));
+        assert_eq!(host.take_grenade_throw(), None);
+        assert!(!host.consume_prop_item(PeerId::new(peer.raw() + 1), "grenade_f1"));
+        host.authority_mut().set_peer_alive(peer, false);
+        assert!(!host.consume_prop_item(peer, "grenade_f1"));
+        assert!(host.handle_prop_message(peer, INTERACT_CHANNEL, THROW_GRENADE));
+        assert_eq!(host.take_grenade_throw(), None);
+        host.authority_mut().set_peer_alive(peer, true);
+        assert!(host.consume_prop_item(peer, "grenade_f1"));
+        assert!(!host.consume_prop_item(peer, "grenade_f1"));
+
+        assert!(host.handle_prop_message(peer, INTERACT_CHANNEL, THROW_GRENADE));
+        assert_eq!(host.props.grenade_throws.len(), 1);
+        host.travel_begin("map2", 1).unwrap();
+        assert!(host.props.grenade_throws.is_empty());
+        assert_eq!(host.take_grenade_throw(), None);
+        client.shutdown();
+        host.shutdown();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn prop_loopback_tracks_latest_snapshot_and_world() {
