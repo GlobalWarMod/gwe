@@ -7,6 +7,7 @@ use std::ops::Range;
 
 mod grenades;
 mod persistence;
+pub(crate) mod ragdolls;
 pub(crate) use persistence::PhysicsState;
 use grenades::Grenades;
 
@@ -53,6 +54,7 @@ pub(crate) struct Props {
     bodies: Vec<Prop>,
     held: Option<Grab>,
     grenades: Option<Grenades>,
+    pub(crate) ragdolls: ragdolls::Ragdolls,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,7 +76,7 @@ impl Props {
         let visible: std::collections::HashSet<_> =
             level.static_visuals.iter().map(|p| p.0).collect();
         let mut selected = Vec::new();
-        for (index, o) in level.spawn.as_ref()?.objects.iter().enumerate() {
+        for (index, o) in level.spawn.iter().flat_map(|spawn| &spawn.objects).enumerate() {
             if !visible.contains(&o.spawn_id) {
                 continue;
             }
@@ -95,7 +97,11 @@ impl Props {
             }
         }
         selected.sort_by_key(|v| v.0);
-        let first = selected.first()?.0;
+        let first = match selected.first() {
+            Some(&(rank, _)) => rank,
+            None if selector == "interactive" => 0,
+            None => return None,
+        };
         match selector {
             "interactive" => {
                 if selected.len() > MAX_INTERACTIVE_PROPS {
@@ -140,6 +146,7 @@ impl Props {
         Some(Self {
             bodies,
             held: None,
+            ragdolls: Default::default(),
             grenades: (selector == "interactive").then(Grenades::default),
         })
     }
@@ -157,6 +164,12 @@ impl Props {
     pub fn apply_blasts(&mut self, world: &mut gwe_headless::sim::WorldSim) {
         if let Some(grenades) = &mut self.grenades {
             grenades.apply_blasts(world);
+        }
+    }
+
+    pub fn after_tick(&mut self, world: &mut gwe_headless::sim::WorldSim) {
+        if self.grenades.is_some() {
+            self.ragdolls.after_tick(world);
         }
     }
 
@@ -600,6 +613,7 @@ mod tests {
         let mut props = Props {
             bodies: vec![door],
             held: None,
+            ragdolls: Default::default(),
             grenades: None,
         };
         let aim = |z| crate::weapon_app::WeaponAim {
@@ -652,6 +666,7 @@ mod tests {
         let mut props = Props {
             bodies: vec![door, crate_prop],
             held: None,
+            ragdolls: Default::default(),
             grenades: Some(Grenades::default()),
         };
         let inventory = gwe_lua_api::SharedInventory::empty();
@@ -714,6 +729,7 @@ mod tests {
         let mut props = Props {
             bodies: vec![door],
             held: None,
+            ragdolls: Default::default(),
             grenades: None,
         };
         props.advance_local(&mut world, 60, None).unwrap();
@@ -744,6 +760,7 @@ mod tests {
         let mut props = Props {
             bodies: vec![body],
             held: None,
+            ragdolls: Default::default(),
             grenades: None,
         };
         props.advance_local(&mut world, 2, None).unwrap();
@@ -776,6 +793,7 @@ mod tests {
         let mut props = Props {
             bodies: vec![body],
             held: None,
+            ragdolls: Default::default(),
             grenades: None,
         };
         props.advance_local(&mut world, 2, None).unwrap();
@@ -813,6 +831,7 @@ mod tests {
         let mut group = Props {
             bodies: vec![p.clone(), other],
             held: None,
+            ragdolls: Default::default(),
             grenades: None,
         };
         group.advance_local(&mut world, 1, None).unwrap();

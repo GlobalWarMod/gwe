@@ -62,7 +62,10 @@ impl WorldInput<'_> {
         Ok(())
     }
 
-    pub fn after(&mut self, world: &gwe_headless::sim::WorldSim) {
+    pub fn after(&mut self, world: &mut gwe_headless::sim::WorldSim) {
+        if let Some(prop) = &mut self.prop {
+            prop.after_tick(world);
+        }
         if let Some(host) = self.host.as_mut() {
             host.commit_world_tick(world);
         }

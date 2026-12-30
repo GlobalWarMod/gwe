@@ -1096,6 +1096,8 @@ pub struct SimNpcView {
     /// Skinning palettes, one reusable `Vec<Mat4>` per render slot.
     palettes: Vec<Vec<Mat4>>,
     stance: stance::Batch,
+    ragdoll_rig: Option<crate::moving_prop::ragdolls::Rig>,
+    ragdoll_palettes: Vec<(usize, Vec<Mat4>)>,
     /// Reusable model matrices of the selected agents.
     models: Vec<Mat4>,
     /// Last selection / cull result.
@@ -1160,6 +1162,7 @@ impl SimNpcView {
         let layer_profile = LayerProfile::UPPER_BODY;
         let mut mask_cache = LayerMaskCache::new();
         let layer_mask = layer_mask_for(&mut mask_cache, &model, layer_profile);
+        let ragdoll_rig = crate::moving_prop::ragdolls::Rig::new(&model.skeleton);
         Ok(Self {
             model,
             own_texture,
@@ -1172,6 +1175,8 @@ impl SimNpcView {
             selected: Vec::new(),
             palettes: Vec::new(),
             stance: Default::default(),
+            ragdoll_rig,
+            ragdoll_palettes: Vec::new(),
             models: Vec::new(),
             last_select: SelectStats::default(),
             last_distance: DEFAULT_CULL_DISTANCE,
@@ -1363,10 +1368,11 @@ impl SimNpcView {
         &mut self,
         dt: f32,
         sim: &WorldView,
+        ragdolls: Option<&crate::moving_prop::ragdolls::Ragdolls>,
         cull: SimCull,
         renderer: &mut Renderer,
     ) -> Result<SimNpcFrameStats, String> {
-        self.update_with_remote(dt, Some(sim), None, &[], cull, renderer)
+        self.update_with_remote(dt, Some(sim), None, ragdolls, &[], cull, renderer)
     }
 
     pub(crate) fn exchange_ground(&mut self, contacts: stance::Contacts) {
@@ -1391,6 +1397,7 @@ impl SimNpcView {
         dt: f32,
         sim: Option<&WorldView>,
         ground: Option<&dyn gwe_physics::PhysicsWorld>,
+        ragdolls: Option<&crate::moving_prop::ragdolls::Ragdolls>,
         remote: &[RemotePlayerView],
         cull: SimCull,
         renderer: &mut Renderer,
@@ -1764,6 +1771,27 @@ impl SimNpcView {
             &self.model.library,
             self.layer_mask.weights(),
         );
+        let mut ragdoll_count = 0;
+        if let (Some(sim), Some(ragdolls), Some(rig)) = (sim, ragdolls, &self.ragdoll_rig) {
+            for (i, &slot) in self.selected.iter().enumerate() {
+                let Some(agent) = sim.agent(slot).filter(|agent| !agent.alive) else {
+                    continue;
+                };
+                let Some(pose) = ragdolls.pose(slot, agent.identity, sim.header().tick, alpha) else {
+                    continue;
+                };
+                if self.ragdoll_palettes.len() == ragdoll_count {
+                    self.ragdoll_palettes.push((i, Vec::new()));
+                }
+                let (index, palette) = &mut self.ragdoll_palettes[ragdoll_count];
+                *index = i;
+                let model = self.models[i];
+                let displayed = pose.translate_model(model);
+                pose.skin(model, displayed, rig, &self.palettes[i], palette);
+                self.models[i] = displayed;
+                ragdoll_count += 1;
+            }
+        }
         self.last_sample_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
 
         // Upload poses once, regardless of the number of views or mesh variants.
@@ -1778,6 +1806,13 @@ impl SimNpcView {
                     u64::from(id) | (u64::from(generation) << 32)
                 })
             }));
+            let mut ragdoll_skins = self.ragdoll_palettes[..ragdoll_count].iter().peekable();
+            let mut skin_for = |i: usize| {
+                if ragdoll_skins.peek().is_some_and(|(slot, _)| *slot == i) {
+                    return ragdoll_skins.next().unwrap().1.as_slice();
+                }
+                self.stance.skin(i, &palettes[i])
+            };
             let template = SkinnedInstance {
                 model: Mat4::IDENTITY,
                 tint: [1.0; 4],
@@ -1790,7 +1825,7 @@ impl SimNpcView {
                     instances[i] = SkinnedInstance {
                         model: models[i],
                         tint: a.tint,
-                        skin: self.stance.skin(i, &palettes[i]),
+                        skin: skin_for(i),
                     };
                 }
                 renderer
@@ -1803,7 +1838,7 @@ impl SimNpcView {
                     instances.push(SkinnedInstance {
                         model: models[i],
                         tint: a.tint,
-                        skin: self.stance.skin(i, &palettes[i]),
+                        skin: skin_for(i),
                     });
                 }
                 renderer
