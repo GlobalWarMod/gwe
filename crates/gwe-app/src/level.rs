@@ -812,6 +812,7 @@ struct MaterialBuild {
 struct MaterialSpec {
     /// Base diffuse texture name (shader table first texture, no extension).
     base: String,
+    foliage: bool,
     /// Static lightmap name (`lmap#<sector>_1`) or terrain lightmap
     /// (`terrain/..._lm`); empty = unlightmapped material.
     lightmap: String,
@@ -842,6 +843,7 @@ impl MaterialSpec {
                 k.push_str("|lmuv");
             }
         }
+        if self.foliage { k.push_str("|leaf"); }
         if self.water {
             k.push_str("|water");
         }
@@ -925,6 +927,8 @@ fn visual_material_spec(level: &LevelFile, visual: &LevelVisual) -> Option<Mater
     }
     Some(MaterialSpec {
         base: tex.to_owned(),
+        foliage: shader.name.trim().rsplit(['/', '\\']).next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("leaf_wave")),
         lightmap,
         hemi,
         lightmap_base_uv,
@@ -2012,6 +2016,7 @@ fn load_inner(
     let mut indices: Vec<u32> = Vec::new();
     let mut textures: Vec<WorldTexture> = Vec::new();
     let mut batches: Vec<MaterialBatch> = Vec::new();
+    let mut foliage_batches = Vec::new();
     let mut batch_blend_counts: [u32; 4] = [0; 4];
     let mut lightmapped_batches = 0u32;
         let mut detail_batches = 0u32;
@@ -2055,6 +2060,7 @@ fn load_inner(
             specular: f32,
             gloss: f32,
             water: bool,
+            foliage: bool,
         }
         // Material identity -> material description; also the batch grouping
         // keys. `""` is the shared stub batch.
@@ -2285,6 +2291,7 @@ fn load_inner(
                                 identity.push_str("|bl=");
                                 identity.push_str(spec.blend.name());
                             }
+                            if spec.foliage { identity.push_str("|leaf"); }
                             if spec.water {
                                 identity.push_str("|water");
                             }
@@ -2304,6 +2311,7 @@ fn load_inner(
                                     specular,
                                     gloss,
                                     water: spec.water,
+                                    foliage: spec.foliage,
                                 });
             } else {
                 // Base texture not installed: draw the shared stub texture
@@ -2352,6 +2360,7 @@ fn load_inner(
                         specular: 0.0,
                         gloss: 8.0,
                         water: spec.water,
+                        foliage: spec.foliage,
                     });
             }
             key_identity.push(identity);
@@ -2546,6 +2555,7 @@ fn load_inner(
                 )
             } else {
                 let m = &identity_material[identity];
+                if m.foliage { foliage_batches.push(start); }
                 let base_i = resolve_tex(&m.base, &mut stub, &mut textures);
                 // Resolve an optional material slot: an unresolved/decode
                 // failed lmap, hemi, detail or bump stays disabled
@@ -2935,12 +2945,19 @@ fn load_inner(
                         if valid {
                             cform_aabb = Some(a);
                             let started = Instant::now();
+                            // Only authored foliage materials are permeable. Missing
+                            // data must not accidentally convert a concrete roof.
+                            let foliage = cancel.read(&root, "gamemtl.xr").ok()
+                                .and_then(|bytes| gwe_assets_xray::GameMaterials::parse(&bytes).ok())
+                                .map(|table| table.foliage_ids()).unwrap_or_default();
                             let triangles = cf.faces.iter().filter_map(|face| {
                                 let [a, b, c] = face.v.map(|i| cf.vertices.get(i as usize));
-                                Some([*a?, *b?, *c?])
+                                Some(([*a?, *b?, *c?], foliage.contains(&face.material)))
                             });
-                            rain_cover = gwe_render::rain_cover::RainCover::from_triangles(a, triangles);
-                            if let Some(cover) = &rain_cover {
+                            rain_cover = gwe_render::rain_cover::RainCover::from_classified_triangles(a, triangles);
+                            if let Some(cover) = &mut rain_cover {
+                                report.push(format!("  snow: {} leaf batches, foliage materials {foliage:?}", foliage_batches.len()));
+                                cover.set_foliage_batches(foliage_batches);
                                 let [x, z] = cover.dimensions();
                                 report.push(format!("rain cover: {x}x{z} cells, {:.1} ms bake",
                                     started.elapsed().as_secs_f64() * 1000.0));
@@ -4335,6 +4352,7 @@ mod tests {
             hemi: "lmap#1_2".to_string(),
             lightmap_base_uv: false,
             blend: WorldBlendMode::AlphaBlend,
+            foliage: false,
             water: false,
         };
         let suffix = stub_identity_suffix(&ab, "lmap#1_1", "lmap#1_2");

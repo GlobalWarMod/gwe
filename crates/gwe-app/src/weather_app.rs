@@ -172,6 +172,7 @@ impl Default for WeatherDynamicOpts {
 /// layer only when one of them changes (no per-frame registry lock).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WeatherRuntimeCvars {
+    pub climate: crate::climate::ClimateSettings,
     pub visual: WeatherVisualOpts,
     pub dynamic: WeatherDynamicOpts,
     pub cloud_weather_blend: bool,
@@ -198,6 +199,7 @@ impl WeatherRuntimeCvars {
             }
         };
         Self {
+            climate: crate::climate::ClimateSettings::read(registry),
             visual: WeatherVisualOpts {
                 enabled: b("r_weather_visual", false),
                 fog: b("r_weather_fog", false),
@@ -240,6 +242,7 @@ pub struct WeatherRuntimeStats {
 /// Per-run weather integration state: dynamic machine, baseline weather day
 /// cache, sampling buffers, texture/flare caches and renderer sync keys.
 pub struct WeatherRuntime {
+    pub climate: crate::climate::ClimateRuntime,
     effect: effect::Playback,
     root: String,
     cycle_secs: f32,
@@ -263,6 +266,7 @@ pub struct WeatherRuntime {
     cur_buf: Weather,
     tgt_buf: Weather,
     sample_valid: bool,
+    calendar_sample_hour: Option<f32>,
     surface_wetness: Option<f32>,
     want_sky: String,
     want_clouds: String,
@@ -319,6 +323,7 @@ impl WeatherRuntime {
         };
         let created_load_gen = LOAD_EVENT_GEN.load(Ordering::Acquire);
         let mut rt = Self {
+            climate: Default::default(),
             effect: Default::default(),
             root: cfg.root.clone(),
             cycle_secs,
@@ -339,6 +344,7 @@ impl WeatherRuntime {
             cur_buf: empty_weather(),
             tgt_buf: empty_weather(),
             sample_valid: false,
+            calendar_sample_hour: None,
             surface_wetness: None,
             want_sky: String::new(),
             want_clouds: String::new(),
@@ -419,7 +425,9 @@ impl WeatherRuntime {
     fn set_visuals(&mut self, renderer: &mut Renderer, opts: &WeatherVisualOpts, dt: f32) {
         let sample = self.sample_valid.then_some(&self.sample);
         let mut visual = visual_settings_from(opts, sample);
+        let liquid = self.climate.finish(renderer);
         if opts.enabled && opts.wet < 0.0 {
+            visual.wetness *= liquid;
             let previous = self.surface_wetness.unwrap_or(visual.wetness);
             let elapsed = if visual.wetness < previous {
                 dt * renderer.surface_drying_rate()
@@ -506,10 +514,20 @@ impl WeatherRuntime {
         generation: u64,
     ) -> bool {
         let _z = gwe_profiler::zone!("weather/frame");
-        if self.cycle_secs > 0.0 {
-            renderer.set_sky_hour(t / self.cycle_secs * 24.0);
-        } else if self.last_opts_rev != opts_rev || self.last_generation != generation {
-            renderer.set_sky_hour(opts.weather_hour as f32);
+        let leaving = self.climate.begin(renderer, opts, dt, self.cycle_secs);
+        let calendar_hour = self.climate.hour();
+        if leaving {
+            self.surface_wetness = None;
+            if !self.dynamic_active {
+                self.restore_weather(renderer, opts);
+            }
+        }
+        if calendar_hour.is_none() {
+            if self.cycle_secs > 0.0 {
+                renderer.set_sky_hour(t / self.cycle_secs * 24.0);
+            } else if leaving || self.last_opts_rev != opts_rev || self.last_generation != generation {
+                renderer.set_sky_hour(opts.weather_hour as f32);
+            }
         }
         if self.play_effect(renderer, opts, t, dt, generation) {
             return true;
@@ -517,6 +535,7 @@ impl WeatherRuntime {
         // Default off: visual off, dynamic off and no hourly cycle — a few
         // boolean checks, no file / cvar / renderer work at all.
         if !self.touched
+            && calendar_hour.is_none()
             && !opts.visual.enabled
             && !opts.dynamic.enabled
             && self.cycle_secs <= 0.0
@@ -533,10 +552,12 @@ impl WeatherRuntime {
         let generation_changed = generation != self.last_generation;
         self.last_opts_rev = opts_rev;
         self.last_generation = generation;
-        let active = opts.visual.enabled || opts.dynamic.enabled || self.cycle_secs > 0.0;
+        let active = calendar_hour.is_some() || opts.visual.enabled || opts.dynamic.enabled || self.cycle_secs > 0.0;
         // Hour of day: advanced by the animation clock in hourly-cycle mode
         // (same formula as the renderer's cycle), otherwise `--weather-hour`.
-        let hour = if self.cycle_secs > 0.0 {
+        let hour = if let Some(hour) = calendar_hour {
+            hour
+        } else if self.cycle_secs > 0.0 {
             let secs = if t.is_finite() && t > 0.0 { t } else { 0.0 };
             ((secs / self.cycle_secs) * 24.0).rem_euclid(24.0)
         } else {
@@ -596,7 +617,7 @@ impl WeatherRuntime {
                 opts_changed,
                 generation_changed,
             );
-        } else if self.cycle_secs > 0.0 {
+        } else if calendar_hour.is_some() || self.cycle_secs > 0.0 {
             self.frame_cycle(renderer, hour, hour_changed, force);
         } else {
             self.frame_static(opts, force);

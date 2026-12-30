@@ -398,6 +398,7 @@ pub fn register_save_cvars(registry: &mut CVars) {
 /// `Weather/Time` section). Defaults are neutral: visual off, dynamic off,
 /// so a default run is bit-identical to one without the integration.
 pub fn register_weather_cvars(registry: &mut CVars) {
+    crate::climate::register(registry);
     use gwe_core::{CVarDef, CVarFlags, CVarKind};
     // A one-shot event is never persisted in the settings archive.
     registry.register(CVarDef::new("r_weather_effect", "off", CVarKind::Str { max_len: 96 },
