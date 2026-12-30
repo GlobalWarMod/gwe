@@ -4348,7 +4348,11 @@ fn run_headless(
             if actor_views.epoch() != rt.world_epoch() {
                 actor_views.begin_epoch(rt.world_epoch());
             }
-            actor_views.publish_world(&rt.sim, 1.0)
+            actor_views.publish_world_with_listener(
+                &rt.sim,
+                1.0,
+                player.as_ref().map(audio_app::listener_position),
+            )
         });
         let after_publish = phase();
         let audio_epoch = published.map_or(audio_epoch, |view| view.header().epoch);
@@ -7422,7 +7426,11 @@ fn run_windowed(
                             // Plan 62 §4 T2: publish one immutable version of the
                             // committed world (epoch / tick / seq / alpha + the
                             // snapshot pair of every agent) for NPCs and details.
-                            let header = world_views.publish_world(&rt.sim, rt.alpha()).header();
+                            let header = world_views.publish_world_with_listener(
+                                &rt.sim,
+                                rt.alpha(),
+                                st.player.as_ref().map(audio_app::listener_position),
+                            ).header();
                             sim_snap = Some(stats_app::SimSnapshot {
                                 ticks: rt.ticks(),
                                 last_tick_ms: rt.last_tick_ms() as f32,
