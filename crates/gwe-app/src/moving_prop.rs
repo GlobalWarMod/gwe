@@ -4,7 +4,8 @@ use gwe_net::PeerId;
 use gwe_physics::{BodyDesc, BodyId, ColliderShape, PhysicsWorld, Transform, Vec3 as V};
 use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_render::WORLD_VERTEX_FLOATS as STRIDE;
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::{BTreeMap, HashSet}, ops::Range};
+use gwe_assets::{ltx::LtxDocument, AssetRoot};
 
 mod grenades;
 mod water;
@@ -29,6 +30,8 @@ pub(crate) struct Prop {
     interactive: bool,
     spawn: u64,
     opened: bool,
+    npc_openable: bool,
+    npc_opening: bool,
     passage: Option<bool>,
     center: Vec3,
     half: Vec3,
@@ -52,6 +55,36 @@ pub(crate) fn priority(section: &str, name: &str, class: Option<&str>) -> Option
     } else {
         None
     }
+}
+
+pub(crate) fn npc_openable_doors(
+    root: &AssetRoot,
+    spawn: Option<&gwe_alife::spawn::SpawnFile>,
+) -> HashSet<u32> {
+    spawn.into_iter().flat_map(|spawn| &spawn.objects).filter_map(|obj| {
+        let ini = obj.door_ini.as_deref()?;
+        let permitted = npc_can_open_door(ini, |cfg| {
+            LtxDocument::load(root, &format!("configs/{cfg}")).ok()
+        });
+        log::debug!("npc-door: spawn={} name={} npc_openable={permitted}", obj.spawn_id, obj.name);
+        permitted.then_some(obj.spawn_id)
+    }).collect()
+}
+
+fn npc_can_open_door(ini: &str, load: impl FnOnce(&str) -> Option<LtxDocument>) -> bool {
+    let mut doc = LtxDocument::parse(ini);
+    if let Some(cfg) = doc.get("logic", "cfg") {
+        let Some(external) = load(&cfg.replace('\\', "/")) else { return false; };
+        doc = external;
+    }
+    let Some(active) = doc.get("logic", "active") else { return false; };
+    let scheme = active.split('@').next();
+    scheme == Some("ph_door") && doc.section(active).is_some()
+        && ["locked", "not_for_npc", "slider"].iter().all(|key| {
+            doc.get(active, key).is_none_or(|value| {
+                ["false", "off", "no", "0"].iter().any(|v| value.eq_ignore_ascii_case(v))
+            })
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -349,6 +382,15 @@ impl Props {
         Ok(true)
     }
 
+    pub fn open_for_npcs(&mut self, world: &gwe_headless::sim::WorldSim) {
+        for (spawn, agent) in world.npc_door_requests() {
+            let Some(prop) = self.bodies.iter_mut().find(|p| p.spawn == spawn) else { continue; };
+            if prop.request_npc_open() {
+                log::info!("npc-door: request spawn={spawn} agent_slot={agent} tick={}", world.tick);
+            }
+        }
+    }
+
     pub fn sync_passages(&mut self, world: &mut gwe_headless::sim::WorldSim) {
         for p in &mut self.bodies {
             if !p.interactive || !p.door {
@@ -356,12 +398,17 @@ impl Props {
             }
             let clear = p.passage_clear(&world.physics);
             if p.passage != Some(clear) {
-                world.set_door_passage(
+                world.set_interactive_door_passage(
                     p.spawn,
                     (p.center - p.half).to_array(),
                     (p.center + p.half).to_array(),
                     clear,
+                    p.npc_openable,
                 );
+                if clear && p.npc_opening {
+                    log::info!("npc-door: passage clear spawn={} tick={}", p.spawn, world.tick);
+                    p.npc_opening = false;
+                }
                 p.passage = Some(clear);
             }
         }
@@ -534,6 +581,8 @@ impl Prop {
             visuals,
             spawn: obj.spawn_id as u64,
             opened: false,
+            npc_openable: level.npc_openable_doors.contains(&obj.spawn_id),
+            npc_opening: false,
             passage: None,
             center: (lo + hi) * 0.5,
             half: ((hi - lo) * 0.5).max(Vec3::splat(0.01)),
@@ -548,6 +597,15 @@ impl Prop {
             pivot,
             door,
         })
+    }
+
+    fn request_npc_open(&mut self) -> bool {
+        if !self.interactive || !self.door || !self.npc_openable || self.opened {
+            return false;
+        }
+        self.opened = true;
+        self.npc_opening = true;
+        true
     }
 
     fn passage_clear(&self, world: &dyn PhysicsWorld) -> bool {
@@ -724,6 +782,8 @@ mod tests {
             interactive: false,
             spawn: 42,
             opened: false,
+            npc_openable: false,
+            npc_opening: false,
             passage: None,
             body: None,
             server_body: None,
@@ -732,6 +792,38 @@ mod tests {
             tick: 0,
             previous: None,
         }
+    }
+
+    #[test]
+    fn p115_npc_door_uses_spawn_lock_and_opens_physical_passage() {
+        let inline = "[logic]\nactive = ph_door@closed\n[ph_door@closed]\nlocked = false";
+        let external = "[logic]\ncfg = scripts\\door.ltx";
+        assert!(npc_can_open_door(external, |path| {
+            assert_eq!(path, "scripts/door.ltx");
+            Some(LtxDocument::parse(inline))
+        }));
+        assert!(!npc_can_open_door(external, |_| None));
+        assert!(!npc_can_open_door(&inline.replace("locked = false", "locked = true"), |_| None));
+        assert!(!npc_can_open_door(&format!("{inline}\nnot_for_npc = true"), |_| None));
+
+        let mut door = sample_door();
+        door.interactive = true;
+        let mut world = RapierPhysicsWorld::new();
+        door.before_tick(&mut world).unwrap();
+        assert!(!door.request_npc_open());
+        assert!(!door.passage_clear(&world));
+        door.npc_openable = true;
+        assert!(door.request_npc_open());
+        assert!(!door.request_npc_open());
+        for _ in 0..59 {
+            door.before_tick(&mut world).unwrap();
+            world.step(1. / 60.);
+            assert!(!door.passage_clear(&world));
+        }
+        door.before_tick(&mut world).unwrap();
+        assert!(!door.passage_clear(&world));
+        world.step(1. / 60.);
+        assert!(door.passage_clear(&world));
     }
 
     #[test]
