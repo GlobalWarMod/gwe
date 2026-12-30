@@ -7,7 +7,7 @@ use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_save::{Reader, Writer};
 use std::collections::BTreeMap;
 
-const VERSION: &[u8] = b"PRP3";
+const VERSION: &[u8] = b"PRP4";
 const DOOR_OPENED: u8 = 0x80;
 
 #[derive(Clone, Copy)]
@@ -65,12 +65,25 @@ impl Props {
     }
 
     /// The caller orders snapshots and filters them to the active level.
+    #[cfg(test)]
     pub fn apply_network_state(
         &mut self,
         world: &mut RapierPhysicsWorld,
         bytes: &[u8],
     ) -> Result<(), String> {
+        self.apply_timed_network_state(world, bytes, None)
+    }
+
+    pub fn apply_timed_network_state(
+        &mut self,
+        world: &mut RapierPhysicsWorld,
+        bytes: &[u8],
+        audio_window: Option<(u64, u64)>,
+    ) -> Result<(), String> {
         let Snapshot { states, holders, grenades } = self.decode_network_state(bytes)?;
+        if let Some((_, now)) = audio_window {
+            grenades.validate_clock(now)?;
+        }
         for prop in &mut self.bodies {
             let (pose, opened, tick) = match states[&prop.spawn] {
                 State::Door { opened, tick } => {
@@ -85,7 +98,7 @@ impl Props {
         self.held = None;
         self.replica_holders = holders;
         if let Some(state) = &mut self.grenades {
-            state.apply_network(grenades);
+            state.apply_network(grenades, audio_window);
         }
         Ok(())
     }

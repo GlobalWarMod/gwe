@@ -65,7 +65,7 @@ pub fn receive_props(
     }
     let world = player.physics_world_mut(None).ok_or("missing client prediction world")?;
     if let Some(data) = net.take_props() {
-        props.apply_network_state(world, &data)?;
+        props.apply_timed_network_state(world, &data, net.prop_audio_window())?;
     }
     Ok(())
 }
@@ -148,7 +148,9 @@ impl WorldInput<'_> {
                     }
                 }
             }
-            prop.before_tick(&mut world.physics, aim, self.actor)?;
+            let world_ms = (u128::from(world.tick) * 1000 / u128::from(world.hz.max(1)))
+                .min(u128::from(u64::MAX)) as u64;
+            prop.before_timed_tick(&mut world.physics, aim, self.actor, world_ms)?;
             if let Some(host) = self.host.as_mut() {
                 let target = host.prop_world_mut().ok_or("missing network player collision world")?;
                 prop.sync_server_colliders(&world.physics, target)?;
@@ -189,7 +191,7 @@ impl WorldInput<'_> {
             // Complete poses at 20 Hz. A later update also repairs a missed frame.
             if let Some(prop) = self.prop.as_deref() {
                 if host.joined_count() != 0 && host.travel_target().is_none() && world.tick % world.hz.div_ceil(20).max(1) as u64 == 0 {
-                    if let Err(error) = prop.encode_network_state(&world.physics).and_then(|b| host.send_props(&b)) {
+                    if let Err(error) = prop.encode_network_state(&world.physics).and_then(|b| host.send_timed_props(&b)) {
                         log::warn!("network props: {error}");
                     }
                 }
