@@ -12,4 +12,5 @@
     <string id="gwe_dynamic_stash"><text>Забрать содержимое тайника.</text></string>
     <string id="gwe_dynamic_bounty"><text>Цель {item} · {reward} руб.</text></string>
     <string id="gwe_dynamic_goods"><text>Награда предметами</text></string>
+    <string id="gwe_dynamic_stash_title"><text>Тайник</text></string>
 </string_table>

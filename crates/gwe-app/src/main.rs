@@ -7495,7 +7495,31 @@ fn run_windowed(
                         // (plan 55 B5): a wall or closed door between the eye and the
                         // item rejects the pick; characters are ignored.
                         let shared = st.sim.as_ref().map(|rt| &rt.sim.physics);
-                        let used_prop = match (st.player.as_ref(), st.prop.as_mut()) {
+                        let used_stash = if st.net.is_none() {
+                            let store = save_store_for_handler.borrow();
+                            match (store.level(), st.player.as_ref(), st.ui_lua.as_ref()) {
+                                (Some(level), Some(player), Some(ui)) => {
+                                    match ui.lua_dialogs().collect_nearby_stash(
+                                        level,
+                                        player.controller.player.position.to_array(),
+                                    ) {
+                                        Ok(Some(spawn_id)) => {
+                                            log::info!("quest stash: collected {level}/{spawn_id}");
+                                            true
+                                        }
+                                        Ok(None) => false,
+                                        Err(error) => {
+                                            log::warn!("quest stash: {error}");
+                                            true
+                                        }
+                                    }
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        let used_prop = used_stash || match (st.player.as_ref(), st.prop.as_mut()) {
                             (Some(pl), Some(props)) if props_available => pl.physics_world(shared).is_some_and(|world| {
                                 let aim = weapon_app::aim_from_player(pl);
                                 if predicted {

@@ -118,6 +118,7 @@ impl SharedDialogs {
         if !valid_key(level) {
             return;
         }
+        stash::prepare(&mut inner, level);
         let target = format!("npc:{slot}:{generation}");
         if inner.supplies.is_none() {
             if let Some(root) = inner.root.as_deref() {
