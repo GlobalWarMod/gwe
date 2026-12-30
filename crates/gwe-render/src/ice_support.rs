@@ -176,7 +176,9 @@ impl IceSupport {
     }
 
     pub(crate) fn clear(&self) {
-        self.lock().marks.clear();
+        let mut state = self.lock();
+        state.marks.clear();
+        self.status.fetch_and(WATER, Ordering::Release);
     }
 
     pub(crate) fn snapshot(&self) -> String {
@@ -343,7 +345,7 @@ fn ice_layer([x, z]: [f32; 2], shore_m: f32, cm: [f32; 3]) -> (f32, f32) {
 }
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {
-    a * (1. - t) + b * t
+    a + (b - a) * t
 }
 
 fn smoothstep(a: f32, b: f32, v: f32) -> f32 {
@@ -369,4 +371,132 @@ fn ice_noise(x: f32, z: f32) -> f32 {
     let a = mix(hash(u, v), hash(u + 1., v), fx);
     let b = mix(hash(u, v + 1.), hash(u + 1., v + 1.), fx);
     mix(a, b, fz)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{rain_cover::RainCover, snow_tracks::SnowTracks};
+
+    const FEET: [f32; 3] = [0., 2., 0.];
+
+    fn lake(tracks: &SnowTracks, wet: bool) {
+        let a = [-10., 2., -10.];
+        let b = [10., 2., -10.];
+        let c = [-10., 2., 10.];
+        let d = [10., 2., 10.];
+        tracks.set_cover(RainCover::from_surface_triangles(
+            [-12., -3., -12., 12., 6., 12.],
+            [([a, b, c], false, wet), ([b, d, c], false, wet)],
+        ));
+    }
+
+    fn field(cm: f32) -> SnowTracks {
+        let tracks = SnowTracks::default();
+        tracks.set_level("lake");
+        lake(&tracks, true);
+        configure(&tracks, cm, 5., 80.);
+        tracks
+    }
+
+    fn configure(tracks: &SnowTracks, cm: f32, min_cm: f32, kg: f32) {
+        tracks.configure_ice([cm; 3], -10., 0., min_cm, kg, 1.15);
+    }
+
+    #[test]
+    fn support_requires_the_frozen_water_plane_and_resets_to_disabled() {
+        let tracks = field(12.);
+        assert!(tracks.ice_active());
+        assert_eq!(tracks.ice_surface(0., 0.), Some(2.));
+        for feet in [[0., 3., 0.], [0., 1., 0.], [11., 2., 0.]] {
+            assert_eq!(tracks.ice_contact(feet, 8., 0.02), None);
+        }
+        assert_eq!(tracks.ice_contact(FEET, -1., 0.02), None);
+        assert!(tracks.ice_damage().is_empty());
+        for _ in 0..120 {
+            assert_eq!(tracks.ice_contact(FEET, 0.2, 0.02), Some(2.));
+        }
+        assert!(tracks.ice_damage().is_empty());
+        configure(&tracks, 0.1, 5., 80.);
+        assert_eq!(tracks.ice_contact(FEET, 0., 0.02), None);
+        assert!(tracks.ice_damage().is_empty());
+        configure(&tracks, 0., 5., 80.);
+        assert!(tracks.ice_enabled());
+        assert!(!tracks.ice_active());
+        configure(&tracks, 12., 0., 80.);
+        assert!(!tracks.ice_enabled());
+        configure(&tracks, 12., 5., 80.);
+        tracks.reset_ice();
+        assert!(!tracks.ice_enabled());
+        assert!(!tracks.ice_active());
+        configure(&tracks, 12., 5., 80.);
+        assert!(tracks.ice_active());
+        lake(&tracks, false);
+        configure(&tracks, 12., 5., 80.);
+        assert!(!tracks.ice_enabled());
+        assert!(!tracks.ice_active());
+    }
+
+    #[test]
+    fn repeated_contacts_crack_then_break_marginal_ice() {
+        let tracks = field(5.2);
+        for _ in 0..20 {
+            assert_eq!(tracks.ice_contact(FEET, 0., 0.02), Some(2.));
+        }
+        let [crack] = tracks.ice_damage().try_into().unwrap();
+        assert!((0.2..0.5).contains(&crack[3]));
+        for _ in 0..50 {
+            tracks.ice_contact(FEET, 0., 0.02);
+        }
+        let [hole] = tracks.ice_damage().try_into().unwrap();
+        assert_eq!(hole, [0., 0., 1.15, 1.]);
+        assert_eq!(tracks.ice_contact([1.15, 2., 0.], 0., 0.02), None);
+        assert_eq!(tracks.ice_contact([1.16, 2., 0.], 0., 0.02), Some(2.));
+    }
+
+    #[test]
+    fn landing_and_mass_affect_breakage_and_cold_closes_the_hole() {
+        let tracks = field(5.2);
+        assert_eq!(tracks.ice_contact(FEET, 5.2, 0.02), None);
+        let hole = tracks.ice_damage()[0];
+        assert_eq!(hole[3], 1.);
+        tracks.configure_ice([12.; 3], 10., 1800., 5., 80., 1.15);
+        assert_eq!(tracks.ice_damage()[0], hole);
+        tracks.configure_ice([12.; 3], -10., 1800., 5., 80., 1.15);
+        let smaller = tracks.ice_damage()[0];
+        assert!(smaller[2] < hole[2]);
+        assert_eq!(smaller[3], 1.);
+        assert_eq!(tracks.ice_contact([1., 2., 0.], 0., 0.02), Some(2.));
+        assert_eq!(tracks.ice_contact(FEET, 0., 0.02), None);
+        tracks.configure_ice([12.; 3], -10., 7200., 5., 80., 1.15);
+        assert!(tracks.ice_damage().is_empty());
+        assert_eq!(tracks.ice_contact(FEET, 0., 0.02), Some(2.));
+
+        configure(&tracks, 5.2, 5., 150.);
+        assert_eq!(tracks.ice_contact(FEET, 0., 0.02), None);
+        assert_eq!(tracks.ice_damage()[0][3], 1.);
+    }
+
+    #[test]
+    fn damage_snapshot_round_trips_and_follows_the_original_level() {
+        let source = field(5.2);
+        assert_eq!(source.ice_contact(FEET, 5.2, 0.02), None);
+        let saved = source.ice_snapshot();
+        assert!(SnowTracks::valid_ice_snapshot(&saved));
+        let loaded = field(12.);
+        let other_level = field(12.);
+        other_level.set_level("other lake");
+        assert!(loaded.restore_ice(&saved));
+        assert_eq!(loaded.ice_snapshot(), saved);
+        assert!(!loaded.restore_ice("i1:0000"));
+        assert_eq!(loaded.ice_snapshot(), saved);
+        loaded.exchange_cover(&other_level);
+        configure(&loaded, 12., 5., 80.);
+        assert!(loaded.ice_damage().is_empty());
+        assert_eq!(loaded.ice_contact(FEET, 0., 0.02), Some(2.));
+        loaded.exchange_cover(&other_level);
+        configure(&loaded, 12., 5., 80.);
+        assert_eq!(loaded.ice_contact(FEET, 0., 0.02), None);
+        assert!(loaded.restore_ice(""));
+        assert_eq!(loaded.ice_contact(FEET, 0., 0.02), Some(2.));
+    }
 }
