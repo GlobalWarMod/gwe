@@ -8909,7 +8909,10 @@ impl Renderer {
         out[45] = controls.water_impacts.clamp(0., 1.);
         if self.water_rt_requested() {
             if let Some((_, _, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
-                out[46] = controls.water_rt.clamp(0., 1.);
+                // Keep the 256-byte uniform. Only the ray variant reads this
+                // component and its magnitude is the normal reflection weight.
+                let amount = controls.water_rt.clamp(0., 1.);
+                out[46] = if controls.water_rt_debug >= 0.5 { -amount } else { amount };
                 out[47] = (*range as f32).min(16.) * self.ray_budget.clamp(0., 1.);
             }
         }
