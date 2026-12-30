@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn ice_fracture_extents_match_the_rendered_facets() {
-        let mark = Mark { xz: [0., 0.], radius: 1., level: 0, damage: 1. };
+        let mark = super::Mark { xz: [0., 0.], radius: 1., level: 0, damage: 1. };
         assert!(mark.contains([1., 0.]));
         assert!(mark.contains([0., 0.85]));
         assert!(!mark.contains([0., 0.86]));
