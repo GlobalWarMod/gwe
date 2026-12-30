@@ -261,6 +261,11 @@ impl WaterField {
         }
     }
 
+    /// A step on a flooded support has no loose snow, including at the waterline.
+    pub fn blocks_snow(&self, p: [f32; 3]) -> bool {
+        self.surface_y(p[0], p[2]).is_some_and(|h| p[1] <= h + WATER_DETAIL_MARGIN)
+    }
+
     /// Number of horizontal water triangles rasterized.
     pub fn triangle_count(&self) -> u32 {
         self.triangles

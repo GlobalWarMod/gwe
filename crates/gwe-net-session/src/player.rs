@@ -3181,7 +3181,9 @@ impl PlayerSystem {
         }
         if self.on_snow() {
             if let Some(snow) = &self.snow {
-                scale *= snow.speed_scale(feet.to_array());
+                scale *= snow.speed_scale_moving(
+                    feet.to_array(), self.controller.player.horizontal_velocity.to_array(),
+                );
             }
         }
         scale

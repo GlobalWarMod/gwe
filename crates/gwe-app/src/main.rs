@@ -12545,6 +12545,11 @@ mod tests {
         }
         assert!(wet > 0, "no wet cells in factory");
         let (px, py, pz) = pond.expect("no pond below y=-1 in factory");
+        assert!(f.blocks_snow([px,py,pz]));
+        assert!(f.blocks_snow([px,py-0.1,pz]));
+        assert!(!f.blocks_snow([px,py+0.5,pz]));
+        let water_y = f.surface_y(225.9555, 75.5316);
+        println!("factory snow near the east bank: water {water_y:?}, support 0.15");
         assert!(
             (py - (-3.1)).abs() < 0.2,
             "pond surface y {py:.2} (expected ~ -3.1)"

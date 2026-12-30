@@ -74,7 +74,8 @@ impl LevelAssets {
     pub(crate) fn bind_snow_surface(&self, tracks: &gwe_render::snow_tracks::SnowTracks) {
         tracks.set_level(&self.level_name);
         let water = self.water.clone();
-        tracks.set_water_test(move |p| water.is_below_surface(p, 0.));
+        // Include the surface itself and the collision skin at the waterline.
+        tracks.set_water_test(move |p| water.blocks_snow(p));
     }
 
     /// Level buffers still live when startup imports a save, before GPU upload.

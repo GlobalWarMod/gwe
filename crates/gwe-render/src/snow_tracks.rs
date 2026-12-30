@@ -353,6 +353,12 @@ impl SnowTracks {
     /// The capsule strides over a pair of footprints. A previously packed
     /// path offers less resistance. Packed water counts as 1/12 loose depth.
     pub fn speed_scale(&self, p: [f32; 3]) -> f32 {
+        self.speed_scale_moving(p, [0.; 3])
+    }
+
+    /// Keep mass and shelter at the capsule. Test for a packed path ahead,
+    /// so the imprint just left behind cannot accelerate a shorter stride.
+    pub fn speed_scale_moving(&self, p: [f32; 3], velocity: [f32; 3]) -> f32 {
         if !self.active() {
             return 1.;
         }
@@ -364,8 +370,10 @@ impl SnowTracks {
         if depth <= 4. {
             return 1.;
         }
+        let ahead = glam::Vec3::new(velocity[0], 0., velocity[2]).normalize_or_zero();
+        let probe = glam::Vec3::from_array(p) + 0.42 * ahead;
         let packed = s
-            .nearby(p, 0.42, false)
+            .nearby(probe.to_array(), 0.42, false)
             .map_or(0., |i| s.stamps[i].packed.min(depth));
         let t = ((depth - packed * (11. / 12.) - 4.) / 20.).clamp(0., 1.);
         1. - s.drag * t * t * (3. - 2. * t)
@@ -770,6 +778,15 @@ mod tests {
         assert!(t.snapshot().is_empty());
         assert!(t.npc_footstep([-2., 0., -3.], 0., true).is_some());
         assert_eq!(t.stats().1, 1);
+    }
+
+    #[test]
+    fn drag_samples_existing_path_not_the_step_just_taken() {
+        let t = field(24., false);
+        t.footstep(FOOT, 0., true);
+        let here = [-4., 0., -3.1];
+        assert!((t.speed_scale_moving(here, [0., 0., -4.]) - 0.9).abs() < 1e-6);
+        assert!(t.speed_scale_moving(here, [0., 0., 4.]) > 0.9);
     }
 
     fn cfg(capacity: usize) -> TrackConfig {
