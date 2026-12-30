@@ -586,13 +586,50 @@ fn check_filter_order(n: usize) {
             assert_eq!(counts, ColliderCounts { moved: n, escapes, valid: true });
             crowd.modified.clear();
             let moved = CrowdStep::publish_staged(
-                &crowd.staged, &mut colliders, &mut crowd.modified, 0, counts,
+                &crowd.staged, &mut colliders, &mut crowd.modified, 0, Some(n), counts,
             );
             assert_eq!(moved, n);
-            let want = if n == 546 { &handles } else { &expected };
+            let want = if escapes == 0 {
+                &[][..]
+            } else if n == 546 {
+                &handles[..]
+            } else {
+                &expected[..]
+            };
             assert_eq!(&crowd.modified, want);
             for &h in &handles {
                 assert_eq!(colliders[h].position(), world.colliders[h].position());
+            }
+            // A stable sparse batch may omit contained leaves. At the
+            // threshold with escapes or during topology edits, forward all.
+            for (size, stable) in [(prefix - 1, Some(n)), (prefix, Some(n)), (prefix - 1, None)] {
+                for (&h, &p) in handles.iter().zip(&positions).take(size) {
+                    colliders[h].set_translation(p);
+                }
+                let mut updates = Vec::new();
+                let sparse = CrowdStep::stage_colliders(
+                    &mut updates, &ids[..size], &[], &world.characters,
+                    world.steps, tree, &colliders, params.prediction_distance() * 0.5,
+                );
+                let escaping: Vec<_> = updates.iter().flatten()
+                    .filter(|u| u.escaped == Some(true))
+                    .map(|u| u.handle)
+                    .collect();
+                crowd.modified.clear();
+                let moved = CrowdStep::publish_staged(
+                    &updates, &mut colliders, &mut crowd.modified, 0, stable,
+                    sparse,
+                );
+                assert_eq!(moved, size);
+                let want = if stable.is_some() && (escaping.is_empty() || size < prefix) {
+                    &escaping[..]
+                } else {
+                    &handles[..size]
+                };
+                assert_eq!(crowd.modified, want);
+                for &h in &handles[..size] {
+                    assert_eq!(colliders[h].position(), world.colliders[h].position());
+                }
             }
             // Shrink the same staging buffer and overwrite a previously
             // occupied slot with an unchanged collider.

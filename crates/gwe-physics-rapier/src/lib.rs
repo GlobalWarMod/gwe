@@ -1985,14 +1985,21 @@ impl CrowdStep {
         colliders: &mut ColliderSet,
         modified: &mut Vec<ColliderHandle>,
         required_prefix: usize,
+        stable_leaves: Option<usize>,
         counts: ColliderCounts,
     ) -> usize {
         let ColliderCounts { moved: count, escapes, valid } = counts;
         // Keep Rapier 0.36's insertion regime and encounter order. Pad
-        // bulk updates with the earliest contained leaves. As before, pass
-        // through small batches and invalid bounds without filtering.
+        // bulk updates with the earliest contained leaves. A sparse
+        // batch already below the reinsertion threshold cannot cross it
+        // by dropping contained leaves. Use the actual, unchanged tree
+        // size for that decision. If no leaf escapes, both paths would
+        // leave every leaf untouched, even above the threshold.
         let minimum = colliders.len().div_ceil(16);
-        let mut padding = if valid && count >= minimum + 512 {
+        let sparse = stable_leaves.is_some_and(|n| escapes == 0 || count < n.div_ceil(16));
+        let mut padding = if valid && sparse {
+            required_prefix
+        } else if valid && count >= minimum + 512 {
             // Always forward the initial direct edits (e.g. the player),
             // even if the crowd alone already fills the bulk update.
             minimum.saturating_sub(escapes).max(required_prefix)
@@ -2229,6 +2236,8 @@ impl RapierPhysicsWorld {
                         colliders,
                         params.prediction_distance() * 0.5,
                     );
+                    let stable_leaves = (!spawning && crowd.departed.is_empty())
+                        .then(|| view.bvh.leaf_count() as usize);
                     let moved = {
                         let _writes = gwe_profiler::zone!("phys/rapier/query_writes");
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_colliders");
@@ -2237,6 +2246,7 @@ impl RapierPhysicsWorld {
                             colliders,
                             modified,
                             if spawning { prefix.len() } else { 0 },
+                            stable_leaves,
                             counts,
                         )
                     };
