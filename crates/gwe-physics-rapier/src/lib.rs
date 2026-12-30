@@ -2565,7 +2565,7 @@ impl RapierPhysicsWorld {
         #[cfg(not(feature = "parallel"))]
         let split = false;
         // Interpolation typically outlasts collider publication. In this world
-        // the only bodies are one fixed level and position-controlled characters
+        // the only bodies are fixed level geometry and position-controlled characters
         // (index_terrain). With default collision types every possible pair is
         // rejected, even when Rapier treats a missing parent as fixed. There is
         // no soft CCD or motion margin on the capsules. Thus Rapier 0.36's BVH
@@ -3257,6 +3257,52 @@ impl RapierPhysicsWorld {
         let result = step(self);
         self.ignore_liquid = previous;
         result
+    }
+
+    /// Recompute vertical movement from the supplied pre-move height and corrected
+    /// horizontal position, letting this character pass through the liquid sheet.
+    pub fn replay_vertical_through_liquid(
+        &mut self,
+        id: CharacterId,
+        start: CharacterResumeState,
+        dt: f32,
+    ) -> Result<MoveResult, PhysicsError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(PhysicsError::InvalidArgument("dt must be finite and > 0"));
+        }
+        if !start.is_finite() {
+            return Err(PhysicsError::InvalidArgument("character state must be finite"));
+        }
+        if !self.crowd.pending || self.crowd.blocked || self.terrain.is_none() {
+            self.set_character_resume_state(id, &start)?;
+            return self.with_liquid_passthrough(|world| world.move_character(id, Vec3::ZERO, dt));
+        }
+
+        let entry = self.character(id).ok_or(PhysicsError::InvalidCharacter(id))?;
+        let computed = self.move_ctx_with_liquid_filter(self.liquid).compute_move(
+            &entry.setup(),
+            CharMoveState {
+                position: to_vec(start.position),
+                vertical_velocity: start.vertical_velocity,
+                grounded: start.grounded,
+                support_y: start.support_y,
+            },
+            Vector::ZERO,
+            dt,
+            true,
+        );
+        let entry = self.character_mut(id).unwrap();
+        entry.apply(&BatchMove::new(&computed, Some(entry.body)));
+        // Publish the correction just like a contact adjustment. The other
+        // deferred moves still use the query-only crowd step.
+        self.sync_character_pose(id);
+        Ok(MoveResult {
+            translation: from_vec(computed.translation),
+            velocity: from_vec(computed.translation) / dt,
+            grounded: computed.grounded,
+            sliding_down_slope: computed.sliding_down_slope,
+            collisions: computed.log.full.unwrap_or_default(),
+        })
     }
 
     fn cast_ray_with_filter(
@@ -5037,6 +5083,125 @@ mod stage4_contacts {
         world.step(1. / 60.);
         assert!(world.movement_mesh().is_none());
         check(&world);
+    }
+
+    fn split_liquid_fixture(world: &mut RapierPhysicsWorld) -> (BodyId, BodyId) {
+        let sheet = |y| ColliderShape::trimesh(
+            vec![
+                Vec3::new(-200., y, -200.),
+                Vec3::new(0., y, 200.),
+                Vec3::new(200., y, -200.),
+            ],
+            vec![[0, 1, 2]],
+        );
+        let bed = world.add_body(&BodyDesc::static_body(sheet(0.))).unwrap();
+        let liquid = world.add_body(&BodyDesc::static_body(sheet(2.))).unwrap();
+        world.mark_liquid_sheet(liquid).unwrap();
+        (bed, liquid)
+    }
+
+    #[test]
+    fn split_liquid_preserves_support_passthrough_and_material_hits() {
+        let mut world = RapierPhysicsWorld::new();
+        world.guard_npc_walks(true);
+        let (bed, liquid) = split_liquid_fixture(&mut world);
+        assert!(world.has_liquid_sheet());
+        assert!(world.is_liquid_sheet(liquid));
+        assert!(!world.is_liquid_sheet(bed));
+        world.set_triangle_materials(liquid, [0].into_iter(), [(0, "glass")].into_iter());
+        let dt = 1. / 60.;
+        world.step(dt);
+        assert!(world.terrain.is_none());
+        world.optimize_split_liquid(true);
+        assert!(world.move_ctx().mesh.unwrap().liquid.is_some());
+
+        let ray_origin = Vec3::new(0., 4., 0.);
+        let hit = world.cast_ray_world(ray_origin, -Vec3::Y, 8.);
+        assert_eq!(hit.body, Some(liquid));
+        assert_eq!(hit.surface, Some(gwe_physics::ImpactSurface::Glass));
+        assert_eq!(world.cast_ray(ray_origin, -Vec3::Y, 8.).body, Some(liquid));
+        assert!(world.capsule_blocked(Vec3::new(0., 2.2, 0.), 0.3, 0.15));
+        assert!(!world.capsule_blocked(Vec3::new(0., 1., 0.), 0.3, 0.15));
+
+        let desc = CharacterControllerDesc::human(ray_origin).with_mode(ControllerMode::Fast);
+        let npc = world.create_character(&desc).unwrap();
+        let start = world.character_resume_state(npc).unwrap();
+        let walk = |world: &mut RapierPhysicsWorld| {
+            for _ in 0..60 {
+                world.move_character(npc, Vec3::X, dt).unwrap();
+            }
+            world.character_resume_state(npc).unwrap()
+        };
+        let indexed = walk(&mut world);
+        assert!(indexed.grounded);
+        assert!(indexed.position.y > 2.5);
+        world.optimize_split_liquid(false);
+        world.set_character_resume_state(npc, &start).unwrap();
+        let reference = walk(&mut world);
+        assert_eq!(indexed.position, reference.position);
+        assert_eq!(indexed.support_y, reference.support_y);
+
+        world.optimize_split_liquid(true);
+        for mode in [ControllerMode::Fast, ControllerMode::Full] {
+            let swimmer = world.create_character(&desc.clone().with_mode(mode)).unwrap();
+            world.with_liquid_passthrough(|world| {
+                assert_eq!(world.cast_ray_world(ray_origin, -Vec3::Y, 8.).body, Some(bed));
+                for _ in 0..90 {
+                    world.move_character(swimmer, Vec3::ZERO, dt).unwrap();
+                }
+            });
+            assert!(world.character_grounded(swimmer).unwrap());
+            assert!(world.character_position(swimmer).unwrap().y < 1.1);
+            world.remove_character(swimmer).unwrap();
+        }
+        assert_eq!(world.cast_ray_world(ray_origin, -Vec3::Y, 8.).body, Some(liquid));
+
+        let prop = world.add_body(&BodyDesc::dynamic(ColliderShape::sphere(0.25))
+            .at(Vec3::new(20., 3., 0.))).unwrap();
+        world.step(dt);
+        assert!(world.terrain.is_none());
+        world.remove_body(prop).unwrap();
+        world.step(dt);
+        assert!(world.terrain.is_some());
+        world.remove_body(liquid).unwrap();
+        world.step(dt);
+        assert!(!world.has_liquid_sheet());
+        assert!(world.move_ctx().mesh.unwrap().liquid.is_none());
+    }
+
+    #[test]
+    fn split_liquid_replay_keeps_crowd_query_step_and_other_supports() {
+        let dt = 1. / 60.;
+        let mut world = RapierPhysicsWorld::new();
+        world.guard_npc_walks(true);
+        world.optimize_split_liquid(true);
+        split_liquid_fixture(&mut world);
+        world.step(dt);
+        let mut desc = CharacterControllerDesc::human(Vec3::ZERO).with_mode(ControllerMode::Fast);
+        let mut requests = Vec::new();
+        for index in 0..CROWD_STEP_MIN {
+            desc.position = Vec3::new((index % 96) as f32 - 48., 2.92, (index / 96) as f32 - 80.);
+            let id = world.create_character(&desc).unwrap();
+            requests.push(CharacterMoveRequest::new(id, Vec3::ZERO));
+        }
+        let first = requests[0].character;
+        let other = requests[1].character;
+        let start = world.character_resume_state(first).unwrap();
+        world.resolve_batch(&requests, dt, Vec::new()).unwrap();
+        assert!(world.crowd.pending);
+        assert!(world.character_grounded(first).unwrap());
+        assert!(world.character_grounded(other).unwrap());
+
+        let result = world.replay_vertical_through_liquid(first, start, dt).unwrap();
+        assert!(result.translation.y < 0.);
+        assert!(!result.grounded);
+        assert!(world.crowd.pending && !world.crowd.blocked);
+        world.step(dt);
+        assert!(world.crowd.was_query_only);
+        assert!(world.character_position(first).unwrap().y < start.position.y);
+        assert!(world.character_grounded(other).unwrap());
+        let first = world.character(first).unwrap();
+        assert_eq!(world.colliders[first.collider].translation(), first.position);
     }
 
     #[test]
