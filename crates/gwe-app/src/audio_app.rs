@@ -34,6 +34,7 @@ use gwe_sound::{
 };
 
 use crate::player::PlayerSystem;
+use crate::world_view::WorldView;
 
 /// Maximum number of simultaneous voices (matches the audio engine budget).
 pub const MAX_VOICES: usize = 32;
@@ -111,6 +112,65 @@ impl FootstepCursor {
     }
 }
 
+const NPC_STEP_RADIUS: f32 = 12.0;
+const NPC_STEPS_PER_FRAME: usize = 4;
+// Approximate the contact cadence from achieved path at every animation LOD.
+const NPC_STEP_METRES: f32 = 0.75;
+
+#[derive(Clone, Copy)]
+struct NpcStep {
+    position: [f32; 3],
+    distance_sq: f32,
+    speed: f32,
+}
+
+fn nearby_npc_steps(world: &WorldView, listener: [f32; 3]) -> [NpcStep; NPC_STEPS_PER_FRAME] {
+    let mut steps = [NpcStep {
+        position: [0.; 3],
+        distance_sq: f32::INFINITY,
+        speed: 0.,
+    }; NPC_STEPS_PER_FRAME];
+    let listener = glam::Vec3::from_array(listener);
+    let tick = world.header().tick;
+    for row in world.agents() {
+        let pair = &row.pair;
+        if !row.alive || !row.grounded || row.reload_window.is_some()
+            || !pair.actual_speed.is_finite() || pair.actual_speed < 0.25 || pair.curr.tick != tick
+            || pair.prev.tick.checked_add(1) != Some(tick)
+        {
+            continue;
+        }
+        let before = (pair.prev.path / NPC_STEP_METRES).floor();
+        let after = (pair.curr.path / NPC_STEP_METRES).floor();
+        if !before.is_finite() || !after.is_finite() || before >= after {
+            continue;
+        }
+        let pos = pair.curr.position;
+        let position = glam::Vec3::new(pos.x, pos.y, pos.z);
+        let distance_sq = listener.distance_squared(position);
+        if !distance_sq.is_finite() || distance_sq >= NPC_STEP_RADIUS * NPC_STEP_RADIUS {
+            continue;
+        }
+        let rank = steps.partition_point(|step| step.distance_sq <= distance_sq);
+        if rank < steps.len() {
+            steps.copy_within(rank..NPC_STEPS_PER_FRAME - 1, rank + 1);
+            steps[rank] = NpcStep { position: position.to_array(), distance_sq, speed: pair.actual_speed };
+        }
+    }
+    steps
+}
+
+fn new_npc_step_tick(cursor: &mut Option<(u64, u64)>, world: Option<&WorldView>) -> bool {
+    let stamp = world.map(|world| {
+        let header = world.header();
+        (header.epoch, header.tick)
+    });
+    let previous = std::mem::replace(cursor, stamp);
+    previous.zip(stamp).is_some_and(|((old_epoch, old_tick), (epoch, tick))| {
+        epoch == old_epoch && tick > old_tick
+    })
+}
+
 /// Parse and register once, after the base roles so they retain budget priority.
 /// Repeated paths in the material table map to one bank entry.
 fn register_steps(root: &Path, bank: &mut SoundBank) -> HashMap<u16, ActorSteps> {
@@ -154,6 +214,7 @@ pub struct AudioApp {
     director: SoundDirector,
     listener: ListenerPose,
     footstep_cursor: FootstepCursor,
+    npc_step_tick: Option<(u64, u64)>,
     detach_pending: bool,
     steps: HashMap<u16, ActorSteps>,
     previous_step: Option<SoundId>,
@@ -306,6 +367,7 @@ impl AudioApp {
             director,
             listener: ListenerPose::default(),
             footstep_cursor: FootstepCursor::default(),
+            npc_step_tick: None,
             detach_pending: false,
             steps,
             previous_step: None,
@@ -321,6 +383,7 @@ impl AudioApp {
 
     pub fn detach_sources(&mut self) {
         self.footstep_cursor = FootstepCursor::default();
+        self.npc_step_tick = None;
         self.previous_step = None;
         self.listener = ListenerPose::default();
         self.detach_pending = !self.director.detach_sources();
@@ -336,6 +399,7 @@ impl AudioApp {
         gait_cycles: Option<(u64, f64)>,
         materials: [Option<u16>; 2],
         sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
+        world: Option<&WorldView>,
     ) {
         let crossed = self.footstep_cursor.crossed(gait_cycles, paused);
         let footstep = if let (true, Some(p), Some((_, contact))) =
@@ -359,6 +423,14 @@ impl AudioApp {
             None
         };
         self.present(player, footstep, sim_shots);
+        let fresh = new_npc_step_tick(&mut self.npc_step_tick, world);
+        if let Some(world) = world.filter(|_| fresh && !paused && !self.detach_pending) {
+            for step in nearby_npc_steps(world, self.listener.position) {
+                if step.distance_sq.is_finite() {
+                    self.director.play_positional_footstep(step.speed, step.position, NPC_STEP_RADIUS);
+                }
+            }
+        }
     }
 
     /// Delivers a deferred shot batch without sampling the player contact clock.
@@ -459,6 +531,38 @@ impl AudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npc_steps_use_committed_path_without_visibility_and_obey_voice_budget() {
+        use crate::world_view::{AgentView, WorldViewStore};
+        let mut world = WorldViewStore::new(1);
+        let mut cursor = None;
+        let first = world.publish(9, 0., 0, |_| None);
+        assert!(!new_npc_step_tick(&mut cursor, Some(first)));
+        let positions = [9., -2., 4., 1., 5., 30., 0., 0., 0.];
+        let view = world.publish(10, 0., positions.len(), |i| {
+            let mut row = AgentView {
+                index: i as u32,
+                identity: (i as u32, 0),
+                alive: i != 6,
+                grounded: i != 7,
+                ..Default::default()
+            };
+            row.pair.actual_speed = 2.;
+            row.pair.prev.tick = if i == 8 { 10 } else { 9 };
+            row.pair.prev.path = 0.74;
+            row.pair.curr.tick = 10;
+            row.pair.curr.path = 0.76;
+            row.pair.curr.position.x = positions[i];
+            Some(row)
+        });
+        assert!(new_npc_step_tick(&mut cursor, Some(view)));
+        assert_eq!(nearby_npc_steps(view, [0.; 3]).map(|s| s.position[0]), [1., -2., 4., 5.]);
+        assert!(!new_npc_step_tick(&mut cursor, Some(view)));
+        world.begin_epoch(2);
+        let next = world.publish(11, 0., 0, |_| None);
+        assert!(!new_npc_step_tick(&mut cursor, Some(next)));
+    }
 
     #[test]
     fn footstep_samples_rotate_without_repeats_and_allow_missing_roles() {

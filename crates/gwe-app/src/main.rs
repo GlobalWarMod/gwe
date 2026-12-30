@@ -7741,7 +7741,7 @@ fn run_windowed(
                             st.sim_shots.as_mut().and_then(|shots| shots.take(st.world_views.epoch()))
                         };
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
-                        aud.frame(paused, pl_state, gait, materials, sim_shots);
+                        aud.frame(paused, pl_state, gait, materials, sim_shots, frame_world.as_deref());
                     }
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {
