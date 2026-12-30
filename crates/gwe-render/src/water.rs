@@ -450,6 +450,10 @@ mod tests {
             assert!(resolve.find(guard).unwrap() < fetch, "{guard}");
         }
         assert!(rt.contains("eye_distance < reach"));
+        assert!(rt.contains("var sun_factor = 1.0;"));
+        assert!(rt.contains("unpack4x8snorm(mat).xy"));
+        assert!(rt.contains("sun_factor = 2.0 * f32(masks & 15u) / 15.0;"));
+        assert!(!ssr.contains("PondHit"));
         assert!(rt.contains("hit.a < confidence_limit"));
         assert_eq!(ssr.matches("texture_2d<").count(), rt.matches("texture_2d<").count());
         let module = naga::front::wgsl::parse_str(&rt)

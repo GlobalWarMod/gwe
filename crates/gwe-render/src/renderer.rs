@@ -17371,6 +17371,76 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn water_rt_recovers_an_offscreen_sunlit_bank_and_respects_baked_shadow() {
+        let _gpu = gpu_test_lock();
+        let Ok(instance) = WgpuInstance::new() else { return };
+        let Ok(raw) = instance.open_device(None, &DeviceDesc {
+            rt_profile: Some(3),
+            ..Default::default()
+        }) else { return };
+        let device: Arc<dyn Device> = Arc::from(raw);
+        if !device.capabilities().rt || device.capabilities().max_bind_groups < 4 { return; }
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let (mut mesh, mut textures, mut batches) = water_test_world();
+        // Camera looks down. The entire red wall lies above the top frustum
+        // plane. It can only be seen through a reflection in the water.
+        for v in mesh.vertices.chunks_exact_mut(10).take(4) {
+            v[1] = if v[2] < 0.0 { 1.9 } else { 3.8 };
+            v[2] = -2.5;
+            v[6] = 0.0;
+            v[7] = 1.0;
+        }
+        textures[0] = solid_texture([255, 0, 0, 255]);
+        let eye = Vec3::new(0.0, 1.8, 3.0);
+        r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0., -0.5, -1.), 40.);
+        r.set_environment(Environment {
+            sun_dir: [0., 0.1, 1.],
+            sun_intensity: 1.,
+            sun_color: [1.; 3],
+            ambient: [0.; 3],
+            ..Default::default()
+        });
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_water(true);
+        r.set_deferred(true).unwrap();
+        r.set_water_mode(WaterMode::High).unwrap();
+        r.set_water_ssr(true);
+        let mut controls = r.sky_clock.controls;
+        controls.water_rt = 1.;
+        r.set_sky_controls(controls);
+        assert!(r.water_generation().water_rt);
+        let old = render_scene_bytes(&mut r, &device, 2);
+        controls.water_rt_resolve = 1.;
+        r.set_sky_controls(controls);
+        let lit = render_scene_bytes(&mut r, &device, 2);
+        let brighter = |a: &[u8], b: &[u8]| {
+            a.chunks_exact(4).zip(b.chunks_exact(4))
+                .filter(|(x, y)| x[0] > y[0].saturating_add(5) && x[1] <= y[1])
+                .count()
+        };
+        let red = brighter(&lit, &old);
+        eprintln!("offscreen water RT: {red} brighter red pixels");
+        assert!(red > 100);
+        controls.water_rt_debug = 1.;
+        r.set_sky_controls(controls);
+        let diagnostic = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&diagnostic, &lit) > 100);
+        controls.water_rt_debug = 0.;
+        r.set_sky_controls(controls);
+        assert_eq!(changed_pixels(&lit, &render_scene_bytes(&mut r, &device, 2)), 0);
+        // A black visibility map differs from an absent visibility map.
+        textures.push(solid_texture([0, 0, 0, 255]));
+        batches[0].lightmap = 2;
+        batches[0].hemi = 2;
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let shadow = render_scene_bytes(&mut r, &device, 2);
+        assert!(brighter(&lit, &shadow) > 100);
+        assert_eq!(brighter(&shadow, &old), 0);
+    }
+
+    #[test]
     fn water_ssr_reflects_visible_opaque_geometry_and_restores_sky() {
         let _gpu = gpu_test_lock();
         let Some((fault, device, mut r)) = fault_test_renderer() else {
