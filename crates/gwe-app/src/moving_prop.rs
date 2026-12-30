@@ -707,6 +707,17 @@ mod tests {
                 .cast_ray_world(V::from_array(aim.origin), V::from_array(aim.direction), 2.)
                 .body
         };
+        let walk = |world: &mut RapierPhysicsWorld, z| {
+            let desc = gwe_physics::CharacterControllerDesc::human(V::new(1.6, 0., z));
+            let id = world.create_character(&desc).unwrap();
+            let dz = world.move_character(id, V::Z * 12., 0.1).unwrap().translation.z;
+            world.remove_character(id).unwrap();
+            dz
+        };
+        for world in [&mut client_world, &mut server_world] {
+            assert!(walk(world, -1.) < 0.99);
+            assert!(walk(world, 4.) < 0.99);
+        }
         assert_eq!(hit(&server_world, door_aim), server_ids[0]);
         assert_eq!(hit(&client_world, door_aim), client_ids[0]);
         assert!(client.can_interact_door(&client_world, door_aim));
@@ -755,6 +766,10 @@ mod tests {
                         .abs()
                         < 1e-5
                 );
+            }
+            for world in [&mut client_world, &mut server_world] {
+                assert!(walk(world, -1.) > 1.15);
+                assert!(walk(world, 4.) > 1.15);
             }
             assert!(client.bodies[0].passage_clear(&client_world));
         }
