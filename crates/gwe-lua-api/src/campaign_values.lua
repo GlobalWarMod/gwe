@@ -172,6 +172,66 @@ local function bits_to_float(bits)
   return sign * math.ldexp(fraction + fraction_scale, exponent - 150)
 end
 
+local function float32(value)
+  return bits_to_float(float_to_bits(value))
+end
+
+local function quantize(value, minimum, maximum, levels)
+  value, minimum, maximum = float32(value), float32(minimum), float32(maximum)
+  assert(minimum > -math.huge and maximum < math.huge and minimum < maximum
+    and value >= minimum and value <= maximum, "net_packet quantization range is invalid")
+  local span = float32(maximum - minimum)
+  assert(span < math.huge, "net_packet quantization span is too large")
+  local fraction = float32(float32(value - minimum) / span)
+  return math.floor(float32(float32(fraction * levels) + 0.5))
+end
+
+function packet:w_float_q8(value, minimum, maximum)
+  self:w_u8(quantize(value, minimum, maximum, 255))
+end
+
+function packet:w_float_q16(value, minimum, maximum)
+  self:w_u16(quantize(value, minimum, maximum, 65535))
+end
+
+local function quantization_range(minimum, maximum)
+  minimum, maximum = float32(minimum), float32(maximum)
+  local span = float32(maximum - minimum)
+  assert(minimum <= maximum and span < math.huge, "net_packet quantization range is invalid")
+  return minimum, span
+end
+
+function packet:r_float_q8(minimum, maximum)
+  local base, span = quantization_range(minimum, maximum)
+  -- X-Ray uses 255.0001f to keep the result within the bounds.
+  local fraction = float32(self:r_u8() / float32(255.0001))
+  return float32(float32(fraction * span) + base)
+end
+
+function packet:r_float_q16(minimum, maximum)
+  local base, span = quantization_range(minimum, maximum)
+  local offset = float32(float32(self:r_u16() * span) / 65535)
+  return float32(offset + base)
+end
+
+local full_turn = float32(2 * math.pi)
+
+local function normalize_angle(value)
+  value = float32(value)
+  assert(math.abs(value) < math.huge, "net_packet angle must be finite")
+  if value >= 0 and value <= full_turn then return value end
+  local turns = float32(value / full_turn)
+  local whole_turns = turns > 0 and math.floor(turns) or math.ceil(turns)
+  local fraction = float32(turns - whole_turns)
+  if fraction < 0 then fraction = float32(fraction + 1) end
+  return float32(fraction * full_turn)
+end
+
+function packet:w_angle8(value) self:w_float_q8(normalize_angle(value), 0, full_turn) end
+function packet:w_angle16(value) self:w_float_q16(normalize_angle(value), 0, full_turn) end
+function packet:r_angle8() return self:r_float_q8(0, full_turn) end
+function packet:r_angle16() return self:r_float_q16(0, full_turn) end
+
 function packet:w_float(value) self:w_u32(float_to_bits(value)) end
 function packet:r_float() return bits_to_float(self:r_u32()) end
 
@@ -213,8 +273,6 @@ end
 
 for _, method in ipairs({
   "r_clientID", "w_clientID", "r_dir", "w_dir", "r_sdir", "w_sdir", "r_matrix", "w_matrix",
-  "r_angle8", "w_angle8", "r_angle16", "w_angle16",
-  "r_float_q8", "w_float_q8", "r_float_q16", "w_float_q16",
 }) do
   packet[method] = function()
     error("net_packet:" .. method .. " is unavailable in campaign compatibility", 2)
