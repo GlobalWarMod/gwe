@@ -55,7 +55,7 @@ struct MapCatalog {
 
 fn bounds(raw: &str) -> Option<[f32; 4]> {
     let mut parts = raw.split(',');
-    let mut result = [0.0; 4];
+    let mut result = [0.0_f32; 4];
     for coordinate in &mut result {
         *coordinate = parts.next()?.trim().trim_end_matches('f').parse().ok()?;
         if !coordinate.is_finite() {
