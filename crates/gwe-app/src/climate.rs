@@ -3,6 +3,7 @@
 use crate::climate_clock::{CalendarSample, ClimateClock};
 use crate::climate_temperature::{ClimateTemperature, ThermalConfig, ThermalSample};
 use crate::ice::Ice;
+mod breath;
 use gwe_core::{CVarDef, CVarFlags, CVarKind::*, CVars};
 use gwe_render::Renderer;
 
@@ -189,6 +190,12 @@ pub(crate) fn register(registry: &mut CVars) {
             "Snow geometry upload budget in KiB per frame, zero is unlimited, minimum active budget is 32",
         ),
         (
+            "r_cold_breath",
+            "1",
+            Float { min: 0., max: 2. },
+            "First-person visible exhalation below freezing, zero disables",
+        ),
+        (
             "r_ice_quality",
             "2",
             Int { min: 0, max: 2 },
@@ -234,6 +241,7 @@ pub(crate) struct ClimateSettings {
     heat_exchange: f32,
     water_initial_c: f32,
     ice_quality: u8,
+    breath_gain: f32,
     slowdown: f32,
     history: usize,
     npc_radius: f32,
@@ -273,6 +281,7 @@ impl ClimateSettings {
             freeze: reg.get_bool("g_water_freeze").unwrap_or(false),
             heat_exchange: f("g_ice_heat_exchange", 1.),
             water_initial_c: f("g_water_initial_c", 4.),
+            breath_gain: f("r_cold_breath", 1.),
             ice_quality: reg.get_i32("r_ice_quality").unwrap_or(2) as u8,
             slowdown: f("g_snow_slowdown", 0.1),
             history: reg.get_i32("g_snow_history").unwrap_or(512) as usize,
@@ -424,6 +433,7 @@ pub(crate) struct ClimateRuntime {
     thermal: Option<ThermalSample>,
     snow: Snowpack,
     water_heat: Option<WaterHeat>,
+    face: breath::FaceCover,
     settings: Option<ClimateSettings>,
     seed: u32,
     flux: f32,
@@ -787,6 +797,7 @@ mod tests {
             ("g_water_initial_c", "-0.01"),
             ("g_water_initial_c", "30.01"),
             ("g_water_initial_c", "inf"),
+            ("r_cold_breath", "2.1"),
             ("r_ice_quality", "3"),
             ("r_ice_quality", "1.5"),
             ("r_snow_mesh_budget_kib", "-1"),

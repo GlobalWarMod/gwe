@@ -5,6 +5,7 @@ mod cloud_history;
 mod submission;
 mod water_mesh;
 mod snow_mesh;
+mod breath;
 pub use submission::{PassGeometry, ResidentGeometry, SubmittedGeometry};
 
 use std::collections::HashMap;
@@ -1918,6 +1919,7 @@ pub struct Renderer {
     // --- bullet visual FX (tracers, muzzle flashes, impacts) ----------------
     /// CPU pools + settings of the bullet visual FX layer (`bullet_fx.rs`).
     /// Default = empty pools: nothing built, no draw call, frame unchanged.
+    breath: breath::Breath,
     bullet_fx: BulletFx,
     /// Additive bullet FX pipeline (`bullet_fx.wgsl`): tracer ribbons,
     /// muzzle flares, impact sparks (depth-tested, no depth write).
@@ -5056,6 +5058,7 @@ impl Renderer {
         fx_flash: None,
         fx_flash_intensity: 0.0,
         fx_env_flashed: false,
+        breath: Default::default(),
         bullet_fx: BulletFx::new(),
         bullet_fx_pipeline,
         bullet_dust_pipeline,
@@ -9497,7 +9500,7 @@ impl Renderer {
         let active = self.bullet_fx.settings().enabled && !self.bullet_fx.is_empty();
         self.bullet_fx_gpu.view_quads.fill(0);
         self.bullet_fx_gpu.dust_quads.fill(0);
-        if !active {
+        if !active && !self.breath.active() {
             return;
         }
         let (wind, smoke_light) = crate::bullet_fx::smoke_weather(
@@ -9537,6 +9540,12 @@ impl Renderer {
                     torch,
                 );
             }
+            let vapour = if vi == PRIMARY_VIEW_INDEX && self.breath.active() {
+                self.breath.append(&mut staging, quads, cam_pos, wind, smoke_light)
+            } else {
+                0
+            };
+            let (quads, dust) = (quads + vapour, dust + vapour);
             let marks = self.bullet_fx.insert_marks(&mut staging, cam_pos, dust);
             let (quads, dust) = (quads + marks, dust + marks);
             self.bullet_fx_gpu.view_quads[vi] = quads;

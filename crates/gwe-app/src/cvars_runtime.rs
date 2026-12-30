@@ -223,6 +223,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_snow_mesh_tracks",
     "r_snow_mesh_budget_kib",
     "r_ice_quality",
+    "r_cold_breath",
     "r_snow_particles",
     // Weather visual / dynamic
     "r_weather_visual",
@@ -306,7 +307,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
         | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
         | "r_snow_mesh_budget_kib" | "g_water_freeze" | "g_ice_heat_exchange"
-        | "g_water_initial_c" | "r_ice_quality"
+        | "g_water_initial_c" | "r_ice_quality" | "r_cold_breath"
         | "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
         | "r_weather_wet" | "r_weather_rain_layers" | "r_weather_gust"
@@ -852,6 +853,7 @@ mod tests {
             ("g_ice_heat_exchange", "20"),
             ("g_water_initial_c", "0"),
             ("r_ice_quality", "0"),
+            ("r_cold_breath", "0.5"),
         ] {
             assert_eq!(classify_change(name), ChangeKind::WeatherVisual);
             cvars_app::lock(&registry).set(name, value).unwrap();
