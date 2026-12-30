@@ -222,7 +222,7 @@ for _, method in ipairs({
 end
 
 -- Some scripts construct particle descriptors at module load time. Retain the
--- name and report attempts to use the renderer, which has no Lua binding here.
+-- name until the window attaches a bounded one-shot effect sink.
 local particles = {}
 particles.__index = particles
 local particle_warning = {}
@@ -239,7 +239,10 @@ for _, method in ipairs({
   "play", "play_at_pos", "move_to", "looped", "load_path", "start_path",
   "pause_path", "stop_path", "stop", "stop_deffered",
 }) do
-  particles[method] = function(self)
+  particles[method] = function(self, pos)
+    if method == "play_at_pos" and pos and __gwe_campaign_fx then
+      if __gwe_campaign_fx(self.name, pos.x, pos.y, pos.z) then return true end
+    end
     if not particle_warning[method] then
       particle_warning[method] = true
       report_particle_error("particles_object:" .. method .. " unavailable without a particle renderer: " .. self.name)

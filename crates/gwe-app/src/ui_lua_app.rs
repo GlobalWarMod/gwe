@@ -133,6 +133,7 @@ struct CollectedDraw {
 
 /// A Lua-UI screen (`--ui-lua`) ready to be presented by the renderer UI pass.
 pub struct LuaUiApp {
+    pub campaign_fx: crate::campaign_fx::CampaignFx,
     api: LuaApi,
     shaper: TextShaper,
     screen: String,
@@ -288,6 +289,7 @@ impl LuaUiApp {
         };
 
         Ok(Self {
+            campaign_fx: crate::campaign_fx::CampaignFx::new(),
             api,
             shaper,
             screen: screen_name,
@@ -375,6 +377,7 @@ impl LuaUiApp {
             ..LuaUiStats::default()
         };
         Ok(Self {
+            campaign_fx: crate::campaign_fx::CampaignFx::new(),
             api,
             shaper,
             screen: String::new(),

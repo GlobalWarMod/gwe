@@ -39,6 +39,7 @@ mod moving_prop;
 mod trample;
 mod ui_app;
 mod ui_lua_app;
+mod campaign_fx;
 mod ui_router;
 mod viewmodel_app;
 mod weapon_app;
@@ -4144,6 +4145,7 @@ fn run_headless(
                 &mut neighbors,
                 journey::Active {
                     net: net.as_mut(),
+                    campaign_fx: None,
                     dialogs: None,
                     player: &mut player,
                     sim: &mut sim,
@@ -7221,6 +7223,9 @@ fn run_windowed(
                             }
                         }
                     }
+                    if let Some(ui) = st.ui_lua.as_ref() {
+                        ui.campaign_fx.submit(&mut st.renderer);
+                    }
                     // Wave 22C: apply queued client intents to the authoritative world and
                     // broadcast the resulting gameplay events; hide picked item visuals.
                     if let Some(session) = st.net.as_mut().filter(|_| st.sim.is_none() && !journey.packing()) {
@@ -7364,6 +7369,7 @@ fn run_windowed(
                             &mut neighbors,
                             journey::Active {
                                 net: st.net.as_mut(),
+                                campaign_fx: st.ui_lua.as_ref().map(|ui| &ui.campaign_fx),
                                 dialogs: st.ui_lua.as_ref().map(|ui| ui.lua_dialogs()),
                                 player: &mut st.player,
                                 sim: &mut st.sim,
@@ -9676,10 +9682,12 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                 }
             }
             if let Some(app) = ui_lua.as_mut() {
+                if !cfg.headless {app.campaign_fx.attach(app.api());}
                 let dialogs = app.lua_dialogs();
                 app.enable_dialog(dialogs.clone());
                 if let Some(bridge) = sim.as_ref().and_then(|rt|rt.sim.lua()) {
                     if bridge.module == "gwe_campaign" {
+                        if !cfg.headless {app.campaign_fx.attach(&bridge.api);}
                         bridge.api.dialogs().bind_campaign_journal(&dialogs);
                     }
                     if let Ok(value)=bridge.api.eval("return gwe_campaign and gwe_campaign.task_labels") {

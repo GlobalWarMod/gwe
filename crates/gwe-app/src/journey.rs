@@ -361,6 +361,7 @@ impl Local {
 }
 pub struct Active<'a> {
     pub net: Option<&'a mut crate::net_app::NetSession>,
+    pub campaign_fx: Option<&'a crate::campaign_fx::CampaignFx>,
     pub dialogs: Option<gwe_lua_api::SharedDialogs>,
     pub player: &'a mut Option<PlayerSystem>,
     pub sim: &'a mut Option<SimRuntime>,
@@ -965,6 +966,10 @@ impl Journey {
             std::mem::swap(a.props, &mut next.props);
             if let Some(rt) = a.sim.as_mut() {
                 rt.enter_epoch(epoch);
+                if let Some(fx) = a.campaign_fx {
+                    fx.clear();
+                    if let Some(bridge) = rt.sim.lua() { fx.attach(&bridge.api); }
+                }
             }
             std::mem::swap(a.cull, &mut next.cull);
             std::mem::swap(tracker, &mut next.tracker);

@@ -4,6 +4,16 @@ use gwe_lua_api::{SharedDialogs, SharedInventory};
 #[test]
 #[ignore = "requires GWE_ORDER_TRAVEL_ROOT with the GW campaign overlay and both levels"]
 fn dedicated_private_order_survives_udp_rotation() {
+    order_rotation(false);
+}
+
+#[test]
+#[ignore = "requires GWE_ORDER_TRAVEL_ROOT with the GW campaign overlay and both levels"]
+fn dedicated_order_disconnect_during_travel_vote() {
+    order_rotation(true);
+}
+
+fn order_rotation(interrupt: bool) {
     let Ok(asset_root) = std::env::var("GWE_ORDER_TRAVEL_ROOT") else {
         eprintln!("skipping dedicated order rotation: GWE_ORDER_TRAVEL_ROOT is unset");
         return;
@@ -17,6 +27,7 @@ fn dedicated_private_order_survives_udp_rotation() {
     let mut options = dedicated_options(source);
     options.root = root.clone();
     options.demo_item = false;
+    options.cli.reconnect_grace_s = Some(60);
     options.sim.combat = false;
     options.save = Some(unique_slot("order-travel"));
     options.travel_route = vec![destination.into(), source.into()];
@@ -29,9 +40,11 @@ fn dedicated_private_order_survives_udp_rotation() {
     let addr = server.connect_addr().unwrap();
     let mut alice = resumable_client(&addr, "Alice", &source_map.network_identity());
     assert!(pump_until(&mut server, &mut [&mut alice], |_, clients| {
-        clients[0].is_connected()
+        clients[0].session_token().is_some()
     }));
 
+    let token = alice.session_token().unwrap();
+    let identity = source_map.network_identity();
     let peer = alice.assigned_peer().unwrap();
     let sim = server.sim();
     let pos = (0..sim.agent_count())
@@ -89,6 +102,47 @@ fn dedicated_private_order_survives_udp_rotation() {
             }),
             "both clients receive the travel offer"
         );
+        if interrupt {
+            // One client voted yes, the owner disappears before voting.
+            bob.travel_ready(destination_map.clone()).unwrap();
+            alice.shutdown();
+            assert!(pump_until(&mut server, &mut [&mut bob], |h, c| h
+                .joined_count()
+                == 1
+                && h.travel_target().is_none()
+                && c[0].travel_target().is_none()));
+            assert_eq!(server.level(), source);
+            assert!(bob.is_connected());
+            assert!(bob.request_order(12));
+            let other = SharedDialogs::from_root(&root, SharedInventory::empty());
+            assert!(pump_until(&mut server, &mut [&mut bob], |_, c| c[0]
+                .receive_order(&other)
+                == Some((false, true))));
+            assert!(other.quest_journal(None).is_empty());
+            let mut resumed = resumable_client(&addr, "Alice", &identity);
+            resumed.resume_with_token(token);
+            assert!(pump_until(
+                &mut server,
+                &mut [&mut resumed, &mut bob],
+                |_, c| c[0].session_token() == Some(token)
+            ));
+            let ui = SharedDialogs::from_root(&root, SharedInventory::empty());
+            assert!(resumed.request_order(12));
+            assert!(pump_until(
+                &mut server,
+                &mut [&mut resumed, &mut bob],
+                |_, c| c[0].receive_order(&ui) == Some((false, true))
+            ));
+            assert_eq!(ui.quest_journal(None), vec![job]);
+            assert_eq!(server.level(), source);
+            let saved = server.finish().save.unwrap();
+            assert!(saved.sections.iter().any(|s| s == "PlayerOrders"));
+            assert!(!saved
+                .sections
+                .iter()
+                .any(|s| s == &format!("Campaign/{source}")));
+            return;
+        }
         for client in [&mut alice, &mut bob] {
             client.travel_ready(destination_map.clone()).unwrap();
         }
