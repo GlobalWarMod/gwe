@@ -4552,11 +4552,13 @@ impl WorldSim {
                 let (ra, rb) = r.split_at_mut(cut);
                 let (pa, pb) = p.split_at_mut(cut);
                 ((lo, mid, ra, pa), Some((mid, hi, rb, pb)))
-            }).for_each(|(block, _, rows, poses)| {
+            }).for_each(|(lo, hi, rows, poses)| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/collect");
-                let start = block * BLOCK;
+                // Rayon may stop splitting before reaching a single block.
+                // Fill the entire source range owned by these output slices.
+                let start = lo * BLOCK;
                 let mut dst = 0;
-                for i in start..(start + BLOCK).min(n) {
+                for i in start..(hi * BLOCK).min(n) {
                     let row = sample(i);
                     if row.agent != usize::MAX {
                         rows[dst] = row;
