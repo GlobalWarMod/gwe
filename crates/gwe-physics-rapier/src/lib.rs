@@ -26,6 +26,8 @@
 //! rayon for [`PhysicsWorld::move_characters_batch`] — a batch resolves the same way with
 //! any number of threads (each character only reads the world and mutates its own state).
 
+#[cfg(all(windows, feature = "parallel"))]
+mod worker_dispatch;
 mod character_scene;
 pub use character_scene::CharacterScene;
 
@@ -1665,6 +1667,8 @@ struct CrowdStep {
     decisions: Vec<u8>,
     #[cfg(feature = "parallel")]
     motion_times: Vec<(u64, u64)>,
+    #[cfg(all(windows, feature = "parallel"))]
+    worker_dispatch: worker_dispatch::History,
     // Valid for reuse only if the previous batch reached step_crowd.
     #[cfg(feature = "parallel")]
     dense_range: Option<(CharacterId, usize)>,
@@ -4576,20 +4580,40 @@ impl RapierPhysicsWorld {
                             .zip(outcomes.chunks_mut(block))
                             .zip(self.crowd.decisions.chunks_mut(block));
                         let resolve = &resolve;
+                        #[cfg(windows)]
+                        let mut dispatch = self.crowd.worker_dispatch.prepare(samples.len());
                         rayon::in_place_scope(|scope| {
                             for (((((slots, reqs), chars), out), flags), time) in blocks.zip(samples.iter_mut()) {
+                                #[cfg(windows)]
+                                let probe = dispatch.next().unwrap();
                                 scope.spawn(move |_| {
                                     let begin = elapsed();
                                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense");
-                                    for i in 0..slots.len() {
-                                        (out[i], flags[i]) = resolve(&mut slots[i], &reqs[i], &mut chars[i]);
+                                    let len = slots.len();
+                                    let mut run = |range: std::ops::Range<usize>| {
+                                        for i in range {
+                                            (out[i], flags[i]) = resolve(&mut slots[i], &reqs[i], &mut chars[i]);
+                                        }
+                                    };
+                                    #[cfg(windows)]
+                                    if let Some(probe) = probe {
+                                        probe.measure(len, run);
+                                    } else {
+                                        run(0..len);
                                     }
+                                    #[cfg(not(windows))]
+                                    run(0..len);
                                     *time = (begin, elapsed());
                                 });
                             }
                         });
                         if start.is_some() {
                             let tail = CrowdStep::motion_tail(samples, elapsed());
+                            #[cfg(windows)]
+                            {
+                                drop(dispatch);
+                                self.crowd.worker_dispatch.record(self.steps, samples);
+                            }
                             let names = [
                                 "mt/capsules/longest_ms",
                                 "mt/capsules/join_tail_ms",

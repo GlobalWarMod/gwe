@@ -17,6 +17,14 @@ rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "
 # solver (the batch result is identical either way).
 rayon = "1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Performance_HardwareCounterProfiling",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
 [features]
 # Workspace-only buffer exchange with gwe-sim.
 sim-internal = []

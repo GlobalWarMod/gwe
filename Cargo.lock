@@ -1618,6 +1618,7 @@ dependencies = [
  "gwe-profiler",
  "rapier3d",
  "rayon",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
