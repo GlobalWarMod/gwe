@@ -22,6 +22,12 @@ fn exchange(
     panic!("no response to order action {action}");
 }
 
+fn sorted_stacks(stacks: &[(String, u32)]) -> Vec<(String, u32)> {
+    let mut stacks = stacks.to_vec();
+    stacks.sort_unstable();
+    stacks
+}
+
 #[test]
 #[ignore = "requires GW Factory, campaign XML and scripts"]
 fn order_loopback_private_delivery_stash_and_resume() {
@@ -81,7 +87,7 @@ fn order_loopback_private_delivery_stash_and_resume() {
     assert!(host.save_orders().unwrap().is_some());
     alice.shutdown();
     assert!(pump(&mut host, &mut alice, |h, _| h.joined_count() == 1));
-    let mut alice = NetSession::client(&addr, "Same", identity).unwrap();
+    let mut alice = NetSession::client(&addr, "Same", identity.clone()).unwrap();
     alice.resume_with_token(token);
     assert!(pump(&mut host, &mut alice, |_, c| c.session_token()
         == Some(token)));
@@ -97,21 +103,66 @@ fn order_loopback_private_delivery_stash_and_resume() {
         .set_peer_state(a, floor_state(a, feet));
     host.authority_mut()
         .items_mut()
-        .install_inventory(a, vec![(section.clone(), count)]);
+        .install_inventory(a, vec![(section.clone(), count + 1)]);
     assert!(exchange(&mut host, &mut alice, &sim, &ui, 10).0);
     let before = inv.money();
     let revision = alice.order_revision;
-    assert!(exchange(&mut host, &mut alice, &sim, &ui, 1).1);
-    assert_eq!(inv.money(), before + i64::from(reward));
+    let mut payout_stacks = std::collections::BTreeMap::from([(section.clone(), 1)]);
+    for prize in ui.live_prizes() {
+        *payout_stacks.entry(prize).or_default() += 1;
+    }
+    let payout_stacks: Vec<_> = payout_stacks.into_iter().collect();
+
+    // Let the server commit the UDP request without polling the client's reply.
+    assert!(alice.request_order(1));
+    for _ in 0..1000 {
+        host.poll();
+        host.tick_orders(&sim);
+        if host.order_revisions[&a] != revision {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let paid = before + i64::from(reward);
+    assert_eq!(host.order_inventories[&a].money(), paid);
+    assert_eq!(
+        sorted_stacks(host.authority().items().peer_inventory(a)),
+        payout_stacks
+    );
+    let book = &host.order_books[&a];
+    assert!(book
+        .quest_journal(None)
+        .iter()
+        .any(|q| q.id == id && q.stage == "completed"));
+    let boxes = book.pending_stashes("factory");
+    assert_eq!(boxes.len(), 1);
+    assert!(alice.order_inbox.is_none());
+    assert_eq!(inv.money(), before);
+    assert_eq!(inv.list(), vec![(section, count + 1)]);
+    assert!(ui.pending_stashes("factory").is_empty());
+
+    alice.shutdown();
+    assert!(pump(&mut host, &mut alice, |h, _| h.joined_count() == 1));
+    drop(alice);
+    let mut alice = NetSession::client(&addr, "Same", identity).unwrap();
+    alice.resume_with_token(token);
+    assert!(pump(&mut host, &mut alice, |_, c| c.session_token()
+        == Some(token)));
+    let a = alice.assigned_peer().unwrap();
+    let ui = SharedDialogs::from_root(&root, inv.clone());
+    alice.order_revision = revision;
+    assert!(!exchange(&mut host, &mut alice, &sim, &ui, 1).1);
+    assert_eq!(inv.money(), paid);
+    assert_eq!(sorted_stacks(&inv.list()), payout_stacks);
+    assert_eq!(
+        sorted_stacks(host.authority().items().peer_inventory(a)),
+        payout_stacks
+    );
     assert!(ui
         .quest_journal(None)
         .iter()
         .any(|q| q.id == id && q.stage == "completed"));
-    alice.order_revision = revision;
-    assert!(!exchange(&mut host, &mut alice, &sim, &ui, 1).1);
-    assert_eq!(inv.money(), before + i64::from(reward));
-    let boxes = ui.pending_stashes("factory");
-    eprintln!("order test tick={} boxes={boxes:?}", sim.tick);
+    assert_eq!(ui.pending_stashes("factory"), boxes);
     let (_, pos) = boxes[0];
     host.server_players_mut()
         .unwrap()
@@ -125,10 +176,14 @@ fn order_loopback_private_delivery_stash_and_resume() {
     assert!(bob.request_order(11));
     assert!(exchange(&mut host, &mut alice, &sim, &ui, 11).1);
     assert!(ui.pending_stashes("factory").is_empty());
+    let claimed_stacks = inv.list();
+    assert_ne!(sorted_stacks(&claimed_stacks), payout_stacks);
     assert!(!exchange(&mut host, &mut alice, &sim, &ui, 11).1);
+    assert_eq!(inv.list(), claimed_stacks);
+    assert_eq!(inv.money(), paid);
     assert!(pump(&mut host, &mut bob, |_, c| c.order_inbox.is_some()));
     assert_eq!(bob.receive_order(&other), Some((false, false)));
     assert!(host.authority().items().peer_inventory(b).is_empty());
-    assert!(!host.authority().items().peer_inventory(a).is_empty());
+    assert_eq!(host.authority().items().peer_inventory(a), claimed_stacks);
     assert!(other.quest_journal(None).is_empty());
 }
