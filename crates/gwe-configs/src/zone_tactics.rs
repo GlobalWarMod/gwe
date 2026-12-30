@@ -23,6 +23,10 @@ pub struct Policy {
     pub mode: Mode,
     /// Hold a shot while another friendly occupies the corridor.
     pub guard_allies: bool,
+    /// Share confirmed dog attacks with nearby available allies.
+    pub monster_help: bool,
+    /// Maximum distance from the attacked ally, in metres.
+    pub monster_help_dist: f32,
     /// Run scheduled pair selection instead of individual maneuver selection.
     pub coordinate: bool,
     /// Maximum scheduled groups per tick.
@@ -155,6 +159,12 @@ impl Policy {
         Ok(Self {
             mode,
             guard_allies: setting("guard_allies") != Some("false"),
+            monster_help: doc.get(SQUAD, "monster_help") != Some("false"),
+            monster_help_dist: if doc.get(SQUAD, "monster_help_dist").is_some() {
+                number("monster_help_dist", 500.)?
+            } else {
+                70.0
+            },
             coordinate: setting("coordinate") != Some("false"),
             squads: count("squads_per_tick", 64)?,
             members,

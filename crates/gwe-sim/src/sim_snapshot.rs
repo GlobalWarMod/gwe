@@ -3929,7 +3929,7 @@ impl WorldSim {
         // and validated here, before the commit touches anything.
         let shots =
             self.decode_shots_section(parsed.section(shots::SECTION_SHOTS), d.sim.tick)?;
-        let combat = self.decode_combat_section(parsed.section(combat::SECTION_COMBAT), d.sim.tick)?;
+        let combat = self.decode_combat_section(parsed.section(combat::SECTION_COMBAT), d.sim.tick, |slot| d.life.is_dog(slot))?;
         // Plan 67 T3: the combat alive flags must agree with the hit points of
         // the same snapshot (`alive` iff `hp > 0`, the explicit death state).
         if let Some(snapshot) = combat.as_ref() {
