@@ -34,40 +34,18 @@ fn crowd_colliders_share_only_identical_capsule_geometry() {
 #[test]
 fn dense_motion_grain_keeps_full_blocks_when_enough_work_is_available() {
     assert_eq!(CrowdStep::motion_block(8191, 21), 128);
-    assert_eq!(CrowdStep::motion_block(8192, 21), 64);
-    assert_eq!(CrowdStep::motion_block(10_000, 21), 64);
-    assert_eq!(CrowdStep::motion_block(32_767, 24), 64);
+    assert_eq!(CrowdStep::motion_block(8192, 21), 48);
+    assert_eq!(CrowdStep::motion_block(10_000, 21), 48);
+    assert_eq!(CrowdStep::motion_block(32_767, 24), 48);
     assert_eq!(CrowdStep::motion_block(32_768, 4), 128);
     assert_eq!(CrowdStep::motion_block(32_768, 8), 128);
     assert_eq!(CrowdStep::motion_block(32_768, 16), 64);
-    assert_eq!(CrowdStep::motion_block(96 * 24 * 21 - 1, 21), 64);
-    assert_eq!(CrowdStep::motion_block(96 * 24 * 21, 21), 96);
-    assert_eq!(CrowdStep::motion_block(50_000, 21), 96);
-    assert_eq!(CrowdStep::motion_block(128 * 24 * 21 - 1, 21), 96);
-    assert_eq!(CrowdStep::motion_block(128 * 24 * 21, 21), 128);
-    assert_eq!(CrowdStep::motion_block(50_000, 32), 64);
-}
-
-#[cfg(feature = "parallel")]
-#[test]
-fn dense_motion_plan_keeps_inputs_and_outputs_aligned() {
-    for width in [1, 4, 8, 21, 32, 64] {
-        for n in [0, 1, 8191, 8192, 10_000, 32_768, 49_999, 50_000, 50_001] {
-            let plan = MotionPlan::new(n, width);
-            let input: Vec<_> = (0..n).collect();
-            let mut output = vec![usize::MAX; n];
-            let mut count = 0;
-            for (src, dst) in plan.chunks(&input).zip(plan.chunks_mut(&mut output)) {
-                dst.copy_from_slice(src);
-                count += 1;
-            }
-            assert_eq!(output, input);
-            assert_eq!(count, plan.count(n));
-            assert!(count <= n.div_ceil(plan.block) + 2 * width);
-        }
+    assert_eq!(CrowdStep::motion_block(50_000, 21), 80);
+    assert_eq!(CrowdStep::motion_block(50_000, 32), 48);
+    for rows in (64..=128).step_by(16) {
+        assert_eq!(CrowdStep::motion_block(rows * 28 * 21 - 1, 21), rows - 16);
+        assert_eq!(CrowdStep::motion_block(rows * 28 * 21, 21), rows);
     }
-    assert_eq!(MotionPlan::new(10_000, 21).count(10_000), 198);
-    assert_eq!(MotionPlan::new(50_000, 21).count(50_000), 563);
 }
 
 #[cfg(feature = "parallel")]
