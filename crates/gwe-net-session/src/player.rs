@@ -6775,6 +6775,13 @@ jump_speed = 1\n";
         assert!(swim_tick(
             &mut ctrl, &mut world, character, &water, closed, &PlayerInput::default(), 1.2,
         ).is_none());
+        for _ in 0..30 {
+            assert!(swim_tick(
+                &mut ctrl, &mut world, character, &water, closed, &PlayerInput::default(), 0.8,
+            ).is_some());
+        }
+        assert!(approx(ctrl.player.position.y, 0.07, 0.01));
+        assert!(approx(ctrl.eye().y, 1.14, 0.01));
         let into_ice = PlayerInput { forward: 1.0, ..Default::default() };
         ctrl.player.pitch = -0.6;
         for _ in 0..90 {
@@ -6855,6 +6862,32 @@ jump_speed = 1\n";
             assert!(top <= 2.1 + 0.005);
         }
         assert!(ctrl.player.position.y > 0.20);
+    }
+
+    #[test]
+    fn swimming_beneath_deep_ice_cannot_surface_through_it() {
+        let mut world = test_world();
+        let cfg = PlayerConfig::default();
+        let (mut ctrl, character) = test_player(
+            &mut world, Vec3::Y * (cfg.capsule_center_offset() + 0.7),
+        );
+        let surface = 3.2;
+        let water = swim_test_water(surface);
+        let closed = |_: f32, z: f32| z < -1.0;
+        ctrl.player.yaw = 0.0;
+        ctrl.player.pitch = -0.5;
+        let dive = PlayerInput { forward: 1.0, ..Default::default() };
+        for _ in 0..65 {
+            assert!(swim_tick(&mut ctrl, &mut world, character, &water, closed, &dive, 1.2).is_some());
+        }
+        assert!(ctrl.player.position.z < -1.8);
+        let ascend = PlayerInput { jump_held: true, ..Default::default() };
+        for _ in 0..90 {
+            let out = swim_tick(&mut ctrl, &mut world, character, &water, closed, &ascend, 1.2)
+                .unwrap();
+            assert!(out.position.y + cfg.capsule_center_offset() <= surface);
+        }
+        assert!(ctrl.player.position.y > 1.2);
     }
 
     #[test]
