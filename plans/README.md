@@ -2,6 +2,8 @@
 
 **[111. Единый план оставшихся работ](111-remaining-work-roadmap.md)** · [Распределение по агентам](111-remaining-work-roadmap.md#schedule) · [Найти задачу по номеру плана](111-remaining-work-roadmap.md#lookup) · [Критерии приёмки](111-remaining-work-roadmap.md#acceptance)
 
+**[112. Zone Tactics для GWE](112-zone-tactics.md)** · Координация отрядов, динамические укрытия, опциональные правила кампании и игровые ресурсы.
+
 **30.12.2026 · [Визуальный этап 43](visual-controls-43.md)**. Облака при 30 FPS, дождь в нескольких видах и p95 на factory и labx8.
 
 **30.12.2026 · [Визуальный этап 42](visual-controls-42.md)**. Облака при переменном FPS и повороте ветра, кэш освещения NPC и p95 на labx8 и factory.
