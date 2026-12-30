@@ -386,6 +386,17 @@ impl ItemsApp {
         physics: Option<&dyn PhysicsWorld>,
         own_body: Option<BodyId>,
     ) -> Option<Pickup> {
+        let idx = self.pickup_candidate(eye, yaw, physics, own_body)?;
+        Some(self.take_pickup(idx))
+    }
+
+    pub fn pickup_candidate(
+        &self,
+        eye: [f32; 3],
+        yaw: f32,
+        physics: Option<&dyn PhysicsWorld>,
+        own_body: Option<BodyId>,
+    ) -> Option<usize> {
         let forward = [-yaw.sin(), -yaw.cos()];
         let min_dot = PICKUP_HALF_ANGLE_DEG.to_radians().cos();
         let mut candidates: Vec<(f32, usize)> = Vec::new();
@@ -418,7 +429,7 @@ impl ItemsApp {
         // Nearest first, spawn order breaks ties; reachability is checked in
         // this order so the closest *reachable* item wins.
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let idx = candidates.into_iter().find_map(|(_, idx)| {
+        candidates.into_iter().find_map(|(_, idx)| {
             let item = &self.world[idx];
             match physics {
                 Some(physics)
@@ -428,30 +439,46 @@ impl ItemsApp {
                 }
                 _ => Some(idx),
             }
-        })?;
-        let item = &mut self.world[idx];
+        })
+    }
+
+    pub fn hide_picked_grenade(&mut self, spawn: u32) -> Vec<u32> {
+        let Some(index) = self.world.iter().position(|item| {
+            item.spawn_id == spawn && !item.taken
+                && matches!(item.section.as_str(), "grenade_rgd5" | "grenade_f1")
+        }) else {
+            return Vec::new();
+        };
+        self.mark_taken(index)
+    }
+
+    fn mark_taken(&mut self, index: usize) -> Vec<u32> {
+        let item = &mut self.world[index];
         item.taken = true;
         let spawn_id = item.spawn_id;
-        let section = item.section.clone();
-        let count = item.count;
         self.taken += 1;
+        let visual_ids = self.visuals_for_spawn(spawn_id).to_vec();
+        self.hidden_spawns.insert(spawn_id);
+        self.hidden_visuals.extend(visual_ids.iter().copied());
+        visual_ids
+    }
+
+    pub fn take_pickup(&mut self, index: usize) -> Pickup {
+        let section = self.world[index].section.clone();
+        let count = self.world[index].count;
+        let visual_ids = self.mark_taken(index);
         let total = self.world.len();
 
         self.inventory.add(&section, count);
         let weight = self.inventory.weight(self.items.registry());
         let money = self.inventory.money();
 
-        let visual_ids = self.visuals_for_spawn(spawn_id).to_vec();
-        self.hidden_spawns.insert(spawn_id);
-        for visual in &visual_ids {
-            self.hidden_visuals.insert(*visual);
-        }
         let line = format!(
             "pickup: {} (+{}) | money {} | weight {:.2} kg | taken {}/{}",
             section, count, money, weight, self.taken, total
         );
         log::info!(target: "items", "{line}");
-        Some(Pickup {
+        Pickup {
             section,
             count,
             money,
@@ -459,7 +486,7 @@ impl ItemsApp {
             taken: self.taken,
             total,
             visual_ids,
-        })
+        }
     }
 
     /// Test constructor: synthetic world items over a real registry (no

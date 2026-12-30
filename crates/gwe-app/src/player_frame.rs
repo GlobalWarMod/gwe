@@ -124,6 +124,18 @@ impl WorldInput<'_> {
         if let Some(host) = self.host.as_mut() {
             let picked = host.begin_world_tick(self.player.as_deref(), world);
             crate::cull::CullContext::picked(self.cull.as_deref_mut(), &picked);
+            if let Some(prop) = &mut self.prop {
+                while let Some(peer) = host.take_grenade_throw() {
+                    if let Some((origin, direction)) = host.prop_peer_aim(peer) {
+                        prop.throw_remote_grenade(
+                            &mut world.physics,
+                            crate::weapon_app::WeaponAim { origin, direction },
+                            host,
+                            peer,
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }

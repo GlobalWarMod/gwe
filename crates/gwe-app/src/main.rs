@@ -663,8 +663,8 @@ fn print_help() {
     println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
-    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it. G throws a grenade offline");
-    println!("  Network: both peers use --play --moving-prop interactive, host adds --sim. Host moves bodies, clients may operate doors.");
+    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it. G throws a grenade");
+    println!("  Network: both peers use --play --moving-prop interactive, host adds --sim. Host moves bodies and simulates grenade throws.");
     println!("  --moving-prop all     all physics props and doors, or inventory boxes on maps without either");
     println!("  --moving-prop boxes   test paper boxes at every inventory box spawn");
     println!("  --moving-prop auto|door|body|ID|box@ID|all|boxes  drive spawn bodies in offline --play or --sim (120-tick cycle)");
@@ -7046,6 +7046,12 @@ fn run_windowed(
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
                     }
+                    if let (Some(session), Some(items)) = (st.net.as_mut(), st.items.as_mut()) {
+                        while let Some(spawn) = session.take_picked_grenade() {
+                            let visuals = items.hide_picked_grenade(spawn);
+                            cull::CullContext::picked(st.cull.as_mut(), &visuals);
+                        }
+                    }
                     // Wave 22C: apply queued client intents to the authoritative world and
                     // broadcast the resulting gameplay events; hide picked item visuals.
                     if let Some(session) = st.net.as_mut().filter(|_| st.sim.is_none() && !journey.packing()) {
@@ -7325,10 +7331,14 @@ fn run_windowed(
                             }
                         }
                     }
-                    if st.net.is_none() && !paused && playing && !controls_blocked && props_available
+                    if !paused && playing && !controls_blocked && props_available
                         && st.input.just_pressed(ActionId::ThrowGrenade)
                     {
-                        if let (Some(props), Some(items)) = (&mut st.prop, &st.items) {
+                        if let Some(net) = st.net.as_mut().filter(|_| predicted) {
+                            if let Err(e) = net.send_grenade_throw() {
+                                log::warn!("grenade throw: {e}");
+                            }
+                        } else if let (Some(props), Some(items)) = (&mut st.prop, &st.items) {
                             props.queue_grenade(items.shared_actor());
                         }
                     }
@@ -7369,12 +7379,31 @@ fn run_windowed(
                                 let physics = pl
                                     .physics_world(shared)
                                     .map(|world| world as &dyn gwe_physics::PhysicsWorld);
-                                app.try_pickup_in_world(
-                                    eye,
-                                    pl.controller.player.yaw,
-                                    physics,
-                                    None,
-                                )
+                                (|| {
+                                    let index = app.pickup_candidate(
+                                        eye,
+                                        pl.controller.player.yaw,
+                                        physics,
+                                        None,
+                                    )?;
+                                    let candidate = &app.world()[index];
+                                    if matches!(candidate.section.as_str(), "grenade_rgd5" | "grenade_f1")
+                                        && st.prop.is_some()
+                                    {
+                                        if let Some(net) = st.net.as_mut() {
+                                            if predicted {
+                                                if let Err(e) = net.send_grenade_pickup(candidate.spawn_id) {
+                                                    log::warn!("grenade pickup: {e}");
+                                                }
+                                                return None;
+                                            }
+                                            if !net.claim_local_grenade(candidate.spawn_id) {
+                                                return None;
+                                            }
+                                        }
+                                    }
+                                    Some(app.take_pickup(index))
+                                })()
                             }
                             _ => None,
                         };

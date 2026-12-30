@@ -335,6 +335,36 @@ impl ServerItems {
             .unwrap_or(&[])
     }
 
+    pub(super) fn claim_local_grenade(&mut self, spawn: u32) -> bool {
+        let key = ITEM_KEY_BASE + u64::from(spawn);
+        let Some(item) = self.items.iter_mut().find(|item| {
+            item.key == key && !item.taken
+                && matches!(item.section.as_str(), "grenade_rgd5" | "grenade_f1")
+        }) else {
+            return false;
+        };
+        item.taken = true;
+        true
+    }
+
+    fn consume_peer_item(&mut self, peer: PeerId, section: &str) -> bool {
+        let Some(inventory) = self.inventories.get_mut(&peer) else {
+            return false;
+        };
+        let Some(index) = inventory.iter().position(|(name, count)| name == section && *count > 0)
+        else {
+            return false;
+        };
+        inventory[index].1 -= 1;
+        if inventory[index].1 == 0 {
+            inventory.remove(index);
+        }
+        if inventory.is_empty() {
+            self.inventories.remove(&peer);
+        }
+        true
+    }
+
     /// Removes a peer's inventory when it leaves the session.
     ///
     /// Plan 69 C1: items the departed peer picked up stay taken (out of the world) but
@@ -657,6 +687,14 @@ impl ServerAuthority {
     /// `true` when `peer` is a joined peer of the authority.
     pub fn has_peer(&self, peer: PeerId) -> bool {
         self.peers.contains_key(&peer)
+    }
+
+    pub(super) fn peer_can_act(&self, peer: PeerId) -> bool {
+        self.peers.get(&peer).is_some_and(|actions| actions.joined && actions.alive)
+    }
+
+    pub(super) fn consume_peer_item(&mut self, peer: PeerId, section: &str) -> bool {
+        self.peer_can_act(peer) && self.items.consume_peer_item(peer, section)
     }
 
     /// Test / demo hook: marks the peer dead or alive (`Fire`/`Reload`/`Pickup` are refused
@@ -1284,6 +1322,24 @@ impl ServerAuthority {
                 format!("object {} is not an item", intent.target),
             ));
         };
+        let taken = self.pickup_item(peer, key, players)?;
+        Ok(AcceptedIntent {
+            kind: IntentKind::Pickup,
+            events: vec![GameEvent::ItemPicked {
+                item: intent.target,
+                peer,
+                section: taken.section.clone(),
+            }],
+            picked_visual_ids: taken.visual_ids,
+        })
+    }
+
+    pub(super) fn pickup_item(
+        &mut self,
+        peer: PeerId,
+        key: u64,
+        players: Option<&ServerPlayers>,
+    ) -> Result<ServerItem, IntentRejection> {
         let item = self.items.item(key).cloned().ok_or_else(|| {
             IntentRejection::new(
                 IntentRejectCode::UnknownTarget,
@@ -1343,20 +1399,11 @@ impl ServerAuthority {
                 ));
             }
         }
-        let Some(taken) = self.items.pickup(key, peer) else {
-            return Err(IntentRejection::new(
+        self.items.pickup(key, peer).ok_or_else(|| {
+            IntentRejection::new(
                 IntentRejectCode::Unavailable,
                 format!("item '{}' is no longer available", item.section),
-            ));
-        };
-        Ok(AcceptedIntent {
-            kind: IntentKind::Pickup,
-            events: vec![GameEvent::ItemPicked {
-                item: intent.target,
-                peer,
-                section: taken.section.clone(),
-            }],
-            picked_visual_ids: taken.visual_ids,
+            )
         })
     }
 }
