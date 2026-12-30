@@ -16,22 +16,36 @@ pub const MAX_PROP_SNAPSHOT_BYTES: usize = 16 * 1024;
 #[derive(Default)]
 pub(super) struct PropStream {
     serial: u64,
+    last_sent: Vec<u8>,
+    last_clients: usize,
+    idle: u8,
+    applied: u64,
+    bytes: u64,
     latest: Option<Vec<u8>>,
     interactions: VecDeque<PeerId>,
 }
 
 impl PropStream {
     pub(super) fn forget_peer(&mut self, peer: PeerId) {
+        self.last_sent.clear();
         self.interactions.retain(|&pending| pending != peer);
     }
 
     pub(super) fn clear_pending(&mut self) {
+        self.last_sent.clear();
         self.latest = None;
         self.interactions.clear();
     }
 }
 
 impl NetSession {
+    pub(super) fn report_props(&self) {
+        if self.props_enabled() {
+            log::info!("net props {:?}: serial={} consumed={} payload_bytes={}",
+                self.role, self.props.serial, self.props.applied, self.props.bytes);
+        }
+    }
+
     fn props_enabled(&self) -> bool {
         self.map.as_ref().is_some_and(|map| map.props)
     }
@@ -48,6 +62,14 @@ impl NetSession {
         }
         if data.is_empty() || data.len() > MAX_PROP_SNAPSHOT_BYTES {
             return Err("prop snapshot size is outside the supported range".into());
+        }
+        // Idle objects need only an occasional full refresh. A join or
+        // disconnect must force the next update even at equal peer counts.
+        if self.props.last_sent == data && self.props.last_clients == self.clients.len()
+            && self.props.idle < 19
+        {
+            self.props.idle += 1;
+            return Ok(());
         }
         let serial = self
             .props
@@ -70,7 +92,16 @@ impl NetSession {
                 });
             }
         }
-        first_error.map_or(Ok(()), Err)
+        if let Some(error) = first_error {
+            self.props.last_sent.clear();
+            return Err(error);
+        }
+        self.props.last_clients = self.clients.len();
+        self.props.last_sent.clear();
+        self.props.last_sent.extend_from_slice(data);
+        self.props.idle = 0;
+        self.props.bytes += (data.len() * self.clients.len()) as u64;
+        Ok(())
     }
 
     /// Take the newest full snapshot received since the last call.
@@ -78,7 +109,10 @@ impl NetSession {
         if !self.props_active() || self.role != NetRole::Client {
             return None;
         }
-        self.props.latest.take()
+        let bytes = self.props.latest.take()?;
+        self.props.applied += 1;
+        self.props.bytes += bytes.len() as u64;
+        Some(bytes)
     }
 
     /// Request a prop interaction from the host using its authoritative player state.
@@ -198,7 +232,10 @@ mod tests {
             .props
             .latest
             .is_some()));
-        assert_eq!(client.take_props(), Some(full));
+        assert_eq!(client.take_props().as_ref(), Some(&full));
+        let serial = host.props.serial;
+        host.send_props(&full).unwrap();
+        assert_eq!(host.props.serial, serial);
 
         host.send_props(b"new").unwrap();
         assert!(pump(&mut host, &mut client, |_, c| c

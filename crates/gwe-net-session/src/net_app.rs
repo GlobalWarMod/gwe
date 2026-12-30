@@ -2895,6 +2895,7 @@ impl NetSession {
         if self.closed {
             return;
         }
+        self.report_props();
         self.closed = true;
         let activity = self.activity;
         self.activity = 0;

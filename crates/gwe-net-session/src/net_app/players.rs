@@ -406,7 +406,7 @@ impl ServerPlayers {
         &self.world
     }
 
-    pub(super) fn world_mut(&mut self) -> &mut RapierPhysicsWorld {
+    pub fn world_mut(&mut self) -> &mut RapierPhysicsWorld {
         &mut self.world
     }
 
