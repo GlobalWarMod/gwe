@@ -974,6 +974,28 @@ mod tests {
     }
 
     #[test]
+    fn real_detector_obeys_radius_and_ignores_taken_targets() {
+        if !has_configs() { return; }
+        let root = Path::new(ROOT);
+        let mut app = ItemsApp::from_parts(
+            ItemRegistry::load(root),
+            vec![world_item(10, "af_cristall", [0., 0., -1.])],
+            &[],
+        );
+        let eye = [0.; 3];
+        assert_eq!(app.detector_signal(eye), None);
+        assert!(app.pickup_candidate(eye, 0., None, None).is_none());
+        let equipment = gwe_lua_api::SharedEquipment::load_configs(root);
+        app.inventory.add("detector_simple", 1);
+        equipment.equip(&app.inventory, "detector_simple").unwrap();
+        assert_eq!(app.detector_signal([0., 0., 29.]), Some(30.));
+        assert_eq!(app.detector_signal([0., 0., 29.1]), None);
+        assert_eq!(app.pickup_candidate(eye, 0., None, None), Some(0));
+        app.take_pickup(0);
+        assert_eq!(app.detector_signal(eye), None);
+    }
+
+    #[test]
     fn try_pickup_takes_nearest_item_in_front_within_range() {
         if !has_configs() {
             eprintln!("skip: no test root {ROOT}");
