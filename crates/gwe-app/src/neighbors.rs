@@ -109,6 +109,7 @@ impl Neighbors {
                 draw_colliders: cfg.draw_colliders,
                 pbr: cfg.pbr,
                 strict_geometry: cfg.strict_geom,
+                prop_doors: cfg.level_transitions && cfg.moving_prop.is_some(),
                 ..Default::default()
             },
         }
@@ -327,6 +328,12 @@ fn run(
                 return Err("resident payload budget exceeded".into());
             }
             stop.check()?;
+            if let Some(selector) = cfg.as_ref().and_then(|cfg| cfg.moving_prop.as_deref()) {
+                data.moving_prop = Some(super::moving_prop::Props::prepare(&mut data, selector)
+                    .ok_or("cannot prepare staged interactive physics")?);
+            }
+            let props = data.moving_prop.take();
+            let dynamic_ranges: Vec<_> = props.iter().flat_map(|p| p.vertex_ranges()).collect();
             let (mut renderer, local) = std::thread::scope(|scope| -> Result<_, String> {
                 // One CPU job per staged scene. Join it even on upload cancellation.
                 let worker = if let Some(cfg) = &cfg {
@@ -342,7 +349,7 @@ fn run(
                             .spawn_scoped(scope, move || {
                                 let started = std::time::Instant::now();
                                 let result = Local::prepare(
-                                    cfg, assets, registry, spawn, tracker, archive, preparation,
+                                    cfg, assets, registry, spawn, tracker, archive, preparation, props,
                                 );
                                 log::info!(
                                     "neighbors: local {} ms={:.1}",
@@ -367,6 +374,7 @@ fn run(
                         },
                     )
                     .map_err(|e| e.to_string())?;
+                    renderer.set_next_dynamic_ranges(dynamic_ranges);
                     let mut used = 0;
                     renderer
                         .upload_world_paced(

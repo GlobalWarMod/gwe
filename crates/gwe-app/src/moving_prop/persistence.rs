@@ -84,16 +84,24 @@ pub(crate) struct PhysicsState {
 
 impl PhysicsState {
     pub fn decode(bytes: &[u8], props: &Props, has_actor: bool) -> Result<Self, String> {
+        Self::read(bytes, Some(props), has_actor)
+    }
+
+    pub fn validate_archive(bytes: &[u8]) -> Result<(), String> {
+        Self::read(bytes, None, true).map(drop)
+    }
+
+    fn read(bytes: &[u8], props: Option<&Props>, has_actor: bool) -> Result<Self, String> {
         let mut r = Reader::new(bytes);
         let count = usize::from(r.u16().map_err(read_error)?);
-        if count > MAX_INTERACTIVE_PROPS || count != props.bodies.len() {
+        if count > MAX_INTERACTIVE_PROPS || props.is_some_and(|p| count != p.bodies.len()) {
             return Err("interactive physics prop count differs from the level".into());
         }
         let mut states = BTreeMap::new();
         for _ in 0..count {
             let id = r.u64().map_err(read_error)?;
             let door = r.bool().map_err(read_error)?;
-            if !props.bodies.iter().any(|p| p.spawn == id && p.door == door) {
+            if props.is_some_and(|p| !p.bodies.iter().any(|p| p.spawn == id && p.door == door)) {
                 return Err(format!(
                     "interactive physics spawn {id} differs from the level"
                 ));
@@ -127,6 +135,30 @@ impl PhysicsState {
 }
 
 impl Props {
+    // Doors keep their archived obstruction while the offline simulation catches up.
+    // Dynamic bodies and their timers resume when the destination becomes active.
+    pub fn stage_offline_doors(
+        &mut self,
+        world: &mut gwe_headless::sim::WorldSim,
+        state: &PhysicsState,
+    ) -> Result<(), String> {
+        for door in self.bodies.iter_mut().filter(|p| p.door) {
+            if let Some(PropState::Door { opened, tick }) = state.props.get(&door.spawn) {
+                door.opened = *opened;
+                door.tick = *tick;
+            }
+            let pose = door.hinge_pose(door.tick as f32);
+            door.body = Some(
+                world
+                    .physics
+                    .add_body(&door.descriptor().at(pose.position).with_rotation(pose.rotation))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        self.sync_passages(world);
+        Ok(())
+    }
+
     pub fn persistent(&self) -> bool {
         self.grenades.is_some()
     }
