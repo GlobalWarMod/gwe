@@ -762,7 +762,7 @@ impl WeaponApp {
         if dt > 0.0 {
             fx.advance(dt);
         }
-        self.step_schedule(plan, input, aim, physics, exclude_character);
+        self.step_schedule(plan, input, aim, physics, exclude_character, |_| {});
         if plan.steps > 0 {
             self.present_schedule(aim, physics, muzzle, fx, audio);
         }
@@ -776,6 +776,7 @@ impl WeaponApp {
         aim: WeaponAim,
         physics: &dyn PhysicsWorld,
         exclude_character: Option<CharacterId>,
+        mut on_segments: impl FnMut(&[gwe_headless::sim::FlightSegment]),
     ) {
         self.aiming = input.aiming;
         if let Some(suppressor) = self.suppressor.as_mut() {
@@ -791,6 +792,7 @@ impl WeaponApp {
         self.clock.restore(plan.last_tick, plan.remainder);
         for tick in plan.ticks() {
             self.step_tick(tick, aim, physics, exclude_character);
+            on_segments(self.manager.flight_segments());
         }
     }
 

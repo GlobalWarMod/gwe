@@ -241,6 +241,32 @@ impl NetSession {
         self.props.health == Some(0.)
     }
 
+    /// Apply terminal contacts from the host's local weapon tick against the
+    /// same collision world that produced them.
+    pub fn apply_host_weapon_contacts(
+        &mut self,
+        world: &gwe_physics_rapier::RapierPhysicsWorld,
+        segments: &[gwe_sim::sim::FlightSegment],
+    ) {
+        if self.role != NetRole::Host || self.closed || self.travel_target().is_some() {
+            return;
+        }
+        let Some(server) = self.server_players.as_mut() else { return };
+        for segment in segments.iter().filter(|segment| !segment.continues) {
+            let Some(victim) = segment.contact
+                .and_then(|character| world.network_character_owner(character))
+                .and_then(|owner| u16::try_from(owner).ok())
+                .map(PeerId::new)
+            else {
+                continue;
+            };
+            if self.wave22c.authority.damage_peer(victim, super::intents::NET_SHOT_DAMAGE) == Some(0.) {
+                server.set_peer_dead(victim);
+                self.props.releases.insert(victim);
+            }
+        }
+    }
+
     pub fn damage_prop_players(&mut self, mut damage_at: impl FnMut([f32; 3]) -> f32) {
         if self.role != NetRole::Host || !self.props_active() {
             return;
@@ -561,6 +587,61 @@ mod tests {
         tests::{flat_session_players, loopback_addr, map_root, pump},
         WorldMap,
     };
+
+    #[test]
+    fn host_weapon_contact_damages_remote_capsule_and_confirms_death() {
+        use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        use gwe_sim::sim::FlightSegment;
+
+        let root = map_root("host-weapon-contact");
+        let map = session_map(&root.to_string_lossy(), &WorldMap::ready("map1")).unwrap();
+        let mut host = NetSession::host_map(0, 4, "Host", map.clone()).unwrap();
+        host.install_server_players(flat_session_players()).unwrap();
+        let mut client = NetSession::client_map(&loopback_addr(&host), "Client", map).unwrap();
+        assert!(pump(&mut host, &mut client, |h, c| h.joined_count() == 1 && c.is_connected()));
+        let peer = client.assigned_peer().unwrap();
+
+        let mut world = RapierPhysicsWorld::with_gravity(Vec3::new(0., -9.81, 0.));
+        let origin = Vec3::new(0., 1., 0.);
+        let direction = Vec3::new(1., 0., 0.);
+        let wall = world.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.1, 1., 1.))
+                .at(Vec3::new(2., 1., 0.)),
+        ).unwrap();
+        world.sync_network_character_proxies(
+            &[(u32::from(peer.raw()), Vec3::new(4., 1., 0.))], 0.5, 0.3,
+        ).unwrap();
+        let wall_hit = world.cast_ray_excluding(origin, direction, 8., None, None);
+        assert_eq!(wall_hit.body, Some(wall));
+        host.apply_host_weapon_contacts(&world, &[FlightSegment {
+            bullet: 1, tick: 1, from: origin.to_array(), to: wall_hit.point.to_array(),
+            source: None, contact: wall_hit.character, continues: false,
+        }]);
+        assert_eq!(host.authority().peer_hp(peer), Some(100.));
+        world.remove_body(wall).unwrap();
+
+        let hit = world.cast_ray_excluding(origin, direction, 8., None, None);
+        assert!(hit.character.is_some());
+        for bullet in 2..=6 {
+            host.apply_host_weapon_contacts(&world, &[FlightSegment {
+                bullet, tick: bullet, from: origin.to_array(), to: hit.point.to_array(),
+                source: None, contact: hit.character, continues: false,
+            }]);
+            if bullet == 2 {
+                assert!(pump(&mut host, &mut client, |_, c| c.props.health == Some(80.)));
+            }
+        }
+        assert!(pump(&mut host, &mut client, |_, c| c.props.health == Some(0.)));
+        assert_eq!(client.take_player_health(), Some(0.));
+        let state = host.server_players().unwrap().state_of(peer).unwrap();
+        assert_eq!(state.flags & super::super::players::PLAYER_FLAG_ALIVE, 0);
+        assert!(!host.authority().peer_can_act(peer));
+        assert_eq!(host.take_prop_release(), Some(peer));
+        client.shutdown();
+        host.shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn grenade_damage_is_confirmed_by_host_and_blocks_dead_player_actions() {

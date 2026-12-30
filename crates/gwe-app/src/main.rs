@@ -4397,7 +4397,7 @@ fn run_headless(
                 weapon_app::aim_from_player(player)
             };
             let schedule = plan.unwrap_or_else(|| weapon.standalone_schedule(fixed_dt, false));
-            weapon.step_schedule(&schedule, weapon_app::WeaponInput { aiming: cfg.viewmodel_aim, ..Default::default() }, aim, physics, Some(player.character));
+            weapon.step_schedule(&schedule, weapon_app::WeaponInput { aiming: cfg.viewmodel_aim, ..Default::default() }, aim, physics, Some(player.character), |_| {});
             Some((schedule.steps, aim))
         });
         let visual = weapon.as_ref().map(weapon_app::WeaponApp::visual_frame);
@@ -7737,7 +7737,14 @@ fn run_windowed(
                         let physics = player.physics_world(st.sim.as_ref().map(|rt| &rt.sim.physics))?;
                         let plan = world_plan.unwrap_or_else(|| weapon.standalone_schedule(dt_raw, paused));
                         let previous_shot = weapon.visual_frame().shot_tick;
-                        weapon.step_schedule(&plan, weapon_input, weapon_app::aim_from_player(player), physics, Some(player.character));
+                        weapon.step_schedule(
+                            &plan, weapon_input, weapon_app::aim_from_player(player), physics, Some(player.character),
+                            |segments| {
+                                if let Some(net) = st.net.as_mut() {
+                                    net.apply_host_weapon_contacts(physics, segments);
+                                }
+                            },
+                        );
                         let shot = weapon.visual_frame().shot_tick;
                         if let Some(net) = st.net.as_mut() {
                             let pose = &player.controller.player;

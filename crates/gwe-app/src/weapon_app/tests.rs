@@ -889,7 +889,7 @@ fn stepping_before_presentation_preserves_confirmations_and_contacts() {
         let baseline_plan = baseline.update(dt, input, aim, &physics, None, None, &mut expected, None);
         let plan = split.standalone_schedule(dt, false);
         assert_eq!(plan, baseline_plan);
-        split.step_schedule(&plan, input, aim, &physics, None);
+        split.step_schedule(&plan, input, aim, &physics, None, |_| {});
         assert_eq!(split.visual_frame().shot_tick, baseline.visual_frame().shot_tick);
         if plan.steps > 0 {
             split.present_schedule(aim, &physics, None, &mut observed, None);

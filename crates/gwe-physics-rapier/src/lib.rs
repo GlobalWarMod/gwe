@@ -2256,6 +2256,12 @@ impl RapierPhysicsWorld {
         Ok(())
     }
 
+    /// Network owner key of a remote capsule, if this character is a proxy.
+    pub fn network_character_owner(&self, character: CharacterId) -> Option<u32> {
+        self.network_character_proxies.iter()
+            .find_map(|&(owner, id)| (id == character).then_some(owner))
+    }
+
     /// Release every remote capsule when the local world leaves a session.
     pub fn clear_network_character_proxies(&mut self) -> Result<(), PhysicsError> {
         while let Some(&(_, id)) = self.network_character_proxies.last() {
