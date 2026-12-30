@@ -1773,7 +1773,10 @@ impl WorldSim {
             .map_err(|e| e.to_string())?;
         if section.module != "gwe_campaign" { return Err("wrong campaign module".into()); }
         let progress = section.progress.ok_or("missing campaign progress")?;
-        self.lua.as_ref().unwrap().apply_staged_campaign(&progress)
+        let next = self.lua.as_ref().unwrap();
+        next.apply_staged_campaign(&progress)?;
+        next.api.dialogs().inherit_campaign_journal(source.lua.as_ref().unwrap().api.dialogs());
+        Ok(())
     }
 
     /// Warm only the immutable graph digest on the level construction worker.
@@ -4196,6 +4199,9 @@ impl WorldSim {
 
         // ---- Lua bridge (re-opened fresh: VM state is not serialisable) -----
         if let Some(fresh) = prepared_lua {
+            if let Some(old) = &self.lua {
+                fresh.api.dialogs().inherit_campaign_journal(old.api.dialogs());
+            }
             self.lua = Some(fresh);
         }
         self.life = std::mem::take(&mut d.life);

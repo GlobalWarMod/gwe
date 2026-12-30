@@ -45,6 +45,50 @@ local function install_tasks()
     end
 end
 
+-- A native order has already rolled its target, required items and payout.
+-- Keep GW's task object and manager, but do not roll it again in on_init.
+local function check_native(self)
+    self.stage = self.t.gwe_ready and 1 or 0
+end
+
+local function sync_orders()
+    local tm = task_manager.get_task_manager()
+    local seen = {}
+    for _, row in ipairs(gwe.quests.journal()) do
+        if row.giver and row.id:match("^simulation_task_%d+$") then
+            local id = row.id
+            local item = tm.task_info[id]
+            if row.stage == "active" then
+                if not item then
+                    item = task_objects.CGeneralTask(id)
+                    item.on_init = {}
+                    item:give_task()
+                    item.t.gwe_order = true
+                    tm.task_info[id] = item
+                end
+                if item.t and item.t.gwe_order then
+                    seen[id] = true
+                    item.task_giver_id = tonumber(row.giver:match("^npc:(%d+):"))
+                    item.t.gwe_ready = row.ready
+                    item.t.gwe_target = row.target
+                    item.check_task = check_native
+                    item.forced_status = "doing"
+                end
+            elseif item and item.t and item.t.gwe_order then
+                if row.stage == "completed" then tm:set_task_completed(id)
+                elseif row.stage == "cancelled" then tm:set_task_cancelled(id)
+                else tm:set_task_failed(id) end
+            end
+        end
+    end
+    for id, item in pairs(tm.task_info) do
+        if item.t and item.t.gwe_order and not seen[id] then
+            tasks[id], tm.task_info[id] = nil, nil
+            if active_id == id then active_id = nil end
+        end
+    end
+end
+
 local pending
 function campaign.apply_loaded()
     local state = assert(pending, "missing campaign state")
@@ -60,6 +104,7 @@ function campaign.apply_loaded()
     task_manager.load_state(state)
     for id, item in pairs(task_manager.get_task_manager().task_info) do
         item.t = tasks[id]
+        if item.t and item.t.gwe_order then item.check_task = check_native end
     end
     dispatch("load_state", state)
     campaign.restores = campaign.restores + 1
@@ -117,6 +162,7 @@ function campaign.on_load()
     install_tasks()
     gw_tasks.on_game_start()
     gwe.save.on_save(function(writer)
+        -- Strict save hooks cannot query the host. The first restored tick reconciles the journal.
         local state = { gwe_actor_tasks = {} }
         for id, item in pairs(task_manager.get_task_manager().task_info) do
             if item.t and tasks[id] == item.t then
@@ -136,6 +182,9 @@ function campaign.on_load()
     gwe.on("sim_tick", function(ev)
         if campaign.ticks == 0 then
             dispatch("actor_on_first_update", db.actor, __campaign_tick_ms)
+        end
+        if campaign.ticks % math.max(1, math.ceil(100 / __campaign_tick_ms)) == 0 then
+            sync_orders()
         end
         task_manager.get_task_manager():update()
         campaign.ticks = campaign.ticks + 1

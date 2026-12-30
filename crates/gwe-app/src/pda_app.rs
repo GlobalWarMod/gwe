@@ -694,6 +694,25 @@ impl PdaApp {
                     entry.description = Some(terms);
                 }
             }
+            let mut stash_markers = BTreeMap::new();
+            if let Some(world) = &world {
+                for (spawn_id, [x, _, z]) in self.dialogs.pending_stashes(world.level) {
+                    let id = format!("@gwe/stash/{}/{spawn_id}", world.level);
+                    stash_markers.insert(id.clone(), self.catalog.project(world.level, [x, z]));
+                    entries.push(QuestJournalEntry {
+                        id,
+                        stage: "active".into(),
+                        ready: false,
+                        deadline_ms: None,
+                        reward: 0,
+                        level: Some(world.level.into()),
+                        target: None,
+                        title: Some(self.localized("gwe_dynamic_stash_title", "Stash").into()),
+                        description: Some(self.localized("gwe_dynamic_stash", "Collect the stash.").into()),
+                        icon: None,
+                    });
+                }
+            }
             entries.sort_by_key(|entry| entry.stage != "active");
             let opening = self.last_poll.is_none();
             self.last_poll = Some(now);
@@ -718,7 +737,10 @@ impl PdaApp {
             let markers: Vec<_> = self
                 .entries
                 .iter()
-                .map(|entry| self.catalog.campaign_marker(&self.dialogs, entry, world.as_ref()))
+                .map(|entry| match stash_markers.remove(&entry.id) {
+                    Some(marker) => marker,
+                    None => self.catalog.campaign_marker(&self.dialogs, entry, world.as_ref()),
+                })
                 .collect();
             let destinations: Vec<_> = self.entries.iter().zip(&markers).map(|(entry, marker)| {
                 if marker.is_some() { return None; }

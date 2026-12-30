@@ -641,6 +641,25 @@ impl DedicatedServer {
             self.lua_events += report.events as u64;
         }
         self.sim.tick();
+        if let Some(lua) = self.sim.lua().filter(|lua| lua.module == "gwe_campaign") {
+            let dialogs = lua.api.dialogs();
+            dialogs.advance_quest_clock(self.sim.campaign_time().map(|t| {
+                u128::from(t.day) * 86_400_000 + u128::from(t.day_ms)
+            }));
+            dialogs.observe_quest_actors(&self.level, |id| {
+                let sim = &self.sim;
+                let matches = |i: usize| sim.agent_identity(i).is_some_and(|a| a.0 == id);
+                let idx = if matches(id as usize) {
+                    id as usize
+                } else {
+                    (0..sim.agent_count()).find(|&i| matches(i))?
+                };
+                if sim.agent_removed(idx) {
+                    return None;
+                }
+                Some((sim.agent_identity(idx)?.1, sim.agent_alive(idx)))
+            });
+        }
         self.session.commit_world_tick(&self.sim);
         self.tick_lan_beacon();
         self.ticks += 1;
