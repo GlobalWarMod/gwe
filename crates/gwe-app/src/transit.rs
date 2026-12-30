@@ -104,6 +104,7 @@ pub struct Traffic {
     politics: politics::Politics,
     dormant: BTreeMap<String, residents::Dormant>,
     aliases: BTreeMap<Actor, Actor>,
+    locations: BTreeMap<Actor, Actor>,
     waiting: VecDeque<Ticket>,
     pending: usize,
     previous: Vec<Option<(u32, Vec3, u64)>>,
@@ -111,6 +112,32 @@ pub struct Traffic {
     last: Option<u64>,
 }
 impl Traffic {
+    fn bind(&mut self, slot: Actor, identity: Actor) {
+        self.locations.insert(identity.clone(), slot.clone());
+        self.aliases.insert(slot, identity);
+    }
+
+    fn unbind(&mut self, slot: Actor) -> Actor {
+        if let Some(identity) = self.aliases.remove(&slot) {
+            self.locations.remove(&identity);
+            return identity;
+        }
+        slot
+    }
+
+    pub(crate) fn local_quest_actor(
+        &self,
+        home: &str,
+        identity: (u32, u32),
+        current: &str,
+    ) -> Option<(u32, u32)> {
+        let home_slot = Actor(home.to_owned(), identity.0, identity.1);
+        if let Some(slot) = self.locations.get(&home_slot) {
+            return (slot.0 == current).then_some((slot.1, slot.2));
+        }
+        (home == current && !self.aliases.contains_key(&home_slot)).then_some(identity)
+    }
+
     pub fn load(store: &SaveStore) -> Self {
         let mut result = store
             .atlas()
@@ -202,9 +229,10 @@ impl Traffic {
         for _ in 0..count {
             let slot = Actor::read(&mut r)?;
             let id = Actor::read(&mut r)?;
-            if !unique.insert(id.clone()) || out.aliases.insert(slot, id).is_some() {
+            if !unique.insert(id.clone()) || out.aliases.contains_key(&slot) {
                 return Err("duplicate migrated NPC".into());
             }
+            out.bind(slot, id);
         }
         let queued = r.u32().map_err(|e| e.to_string())? as usize;
         if queued > LIMIT - count {
@@ -345,7 +373,7 @@ impl Traffic {
             let (id, generation) = WorldSim::npc_packet_identity(packet).expect("fresh export");
             let slot = Actor(rt.level.clone(), id, generation);
             self.politics.remove(&slot);
-            identities.push(self.aliases.remove(&slot).unwrap_or(slot));
+            identities.push(self.unbind(slot));
         }
         self.pending += identities.len();
         log::info!("NPC departed {:?} {} -> {}", identities, rt.level, d.level);
@@ -430,8 +458,7 @@ impl Traffic {
                                 &msg.faction,
                                 msg.feet,
                             );
-                            self.aliases
-                                .insert(Actor(rt.level.clone(), id, generation), identity);
+                            self.bind(Actor(rt.level.clone(), id, generation), identity);
                             self.previous[i] =
                                 Some((generation, Vec3::ZERO, tick.saturating_add(180)));
                         }
@@ -500,6 +527,23 @@ impl Traffic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quest_actor_follows_destination_slot_and_restores_from_archive() {
+        let mut traffic = Traffic::default();
+        let actor = Actor("factory".into(), 1, 3);
+        assert_eq!(traffic.local_quest_actor("factory", (1, 3), "factory"), Some((1, 3)));
+        assert_eq!(traffic.local_quest_actor("factory", (1, 3), "bunker"), None);
+        let arrival = Actor("bunker".into(), 7, 2);
+        traffic.bind(arrival.clone(), actor.clone());
+        let mut traffic = Traffic::decode(&traffic.encode()).unwrap();
+        assert_eq!(traffic.local_quest_actor("factory", (1, 3), "factory"), None);
+        assert_eq!(traffic.local_quest_actor("factory", (1, 3), "bunker"), Some((7, 2)));
+        assert_eq!(traffic.local_quest_actor("bunker", (7, 2), "bunker"), None);
+        assert_eq!(traffic.unbind(arrival), actor);
+        assert_eq!(traffic.local_quest_actor("factory", (1, 3), "bunker"), None);
+    }
+
     #[test]
     fn migration_roundtrip_rejects_duplicate_and_truncated_identities() {
         let mut traffic = Traffic::default();

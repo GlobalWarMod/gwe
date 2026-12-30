@@ -889,7 +889,7 @@ fn quest_journal_survives_reload_and_turn_in_commits_once() {
     let d = api.dialogs();
     assert_eq!(eval_int(&api, r#"
         local q = gwe.quests
-        assert(q.accept("visit","factory","exit","info","visited",25))
+        assert(q.accept("visit","factory","npc:1:3","info","visited",25))
         assert(not q.accept("visit","other","exit","info","foo",500))
         assert(not q.turn_in("visit"))
         assert(q.accept("deliver","factory","trader","item","bread",11))
@@ -907,14 +907,14 @@ fn quest_journal_survives_reload_and_turn_in_commits_once() {
     d.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
     let marks = d.quest_journal(Some("factory"));
     assert_eq!(marks.len(), 2);
-    assert_eq!(marks[1].target.as_deref(), Some("exit"));
+    assert_eq!(marks[1].target.as_deref(), Some("npc:1:3"));
     assert!(d.quest_journal(Some("other")).is_empty());
     api.inventory().add("bread", 1);
     assert_eq!(eval_int(&api, r#"
         local q = gwe.quests
         local j = q.journal()
         assert(j[1].id == "deliver" and j[1].ready)
-        assert(j[2].level == "factory" and j[2].target == "exit")
+        assert(j[2].level == "factory" and j[2].target == "npc:1:3")
         assert(not j[2].ready)
         gwe.dialogs.set_info("visited", true)
         assert(q.journal()[2].ready)

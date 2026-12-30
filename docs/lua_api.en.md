@@ -876,6 +876,10 @@ return mod
 - The `events` list is a diagnostic line format (`started:`, `phrase:`, `info:`, `action:`, `builtin:`, `condition:`, `jump:`, `finished:`, `diag:`) and is not a public contract.
 - The dialog window in the application: `gwe.exe --root <game folder> --level factory --play --dialog bar_arena_man_job` (the dialog panel in the UI pass; with `--ui-lua` the UI pass runs in overlay mode) and `--dialog-profile <profile>` — additionally check that the dialog is offered to the NPC profile (requires `--dialog`); a foreign profile gives `profile_no_dialog:<id>`, an unknown one `profile_unknown:<id>`. The panel's own strings (`Choose`, `Close`, `[locked]`, `(final)`) are English: there is no localization for `gwe-ui` in the project. The headless demo run: `gwe-headless --root <game folder> --level factory --lua dialogs_demo --lua-events 200 --ticks 120 --agents 20`.
 
+## `gwe.quests` — quest markers
+
+Pass `npc:<id>:<generation>` as the `target` to `gwe.quests.accept` or `gwe.quests.accept_catalog` to track a live NPC on the PDA. Use the original simulation event's `entity_id` and `generation` and pass their level of origin as `level`. Keep that identity when the NPC travels. The PDA shows the position of a living target on the loaded level and hides the pin in transit or after the NPC dies. The reference is saved with the quest.
+
 ## `gwe.cvars` — engine settings (CVars)
 
 Engine cvar registry (`gwe-core::cvars`): typed values with ranges and flags (`archive` — saved to `appdata/gwe_settings.ltx`, `cheat`, `runtime`, `hidden`). Mods can read and change settings at runtime; subsystems apply changes by `revision()`.
