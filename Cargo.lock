@@ -1737,6 +1737,8 @@ dependencies = [
  "gwe-script",
  "gwe-world",
  "rayon",
+ "serde",
+ "serde_json",
  "wide",
 ]
 

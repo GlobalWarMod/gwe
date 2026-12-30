@@ -1554,13 +1554,35 @@ impl LevelAiHeader {
 // level.game (bonus: chunk list + patrol paths)
 // ---------------------------------------------------------------------------
 
+/// A waypoint in the X-Ray patrol graph. This file format has no orientation field.
+#[derive(Debug, Clone)]
+pub struct PatrolPoint {
+    pub name: String,
+    pub position: [f32; 3],
+    pub flags: u32,
+}
+
+/// Directed waypoint connection and its authored weight.
+#[derive(Debug, Clone)]
+pub struct PatrolLink {
+    pub to: u16,
+    pub weight: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PatrolPath {
+    pub name: String,
+    pub points: Vec<PatrolPoint>,
+    pub links: Vec<Vec<PatrolLink>>,
+}
+
 /// Parsed `level.game` (patrol paths / rpoints).
 #[derive(Debug, Clone, Default)]
 pub struct LevelGame {
     pub chunks: Vec<ChunkInfo>,
-    /// Patrol path names from `WAY_PATROLPATH_CHUNK` (chunk `0x1000`).
+    /// Names, including paths whose graph could not be decoded.
     pub patrol_paths: Vec<String>,
-    /// `RPOINT_CHUNK` (chunk `0x2000`) payload length.
+    pub patrol_graphs: Vec<PatrolPath>,
     pub rpoints_len: Option<usize>,
     pub warnings: Vec<String>,
 }
@@ -1577,31 +1599,34 @@ impl LevelGame {
         }
         for ch in &chunks {
             if ch.compressed {
+                out.warnings.push(format!("compressed level.game chunk {:#x}", ch.id));
                 continue;
             }
             let payload = &data[ch.offset..ch.end()];
             match ch.id {
                 game_def::WAY_PATROLPATH_CHUNK => {
-                    let (path_chunks, ptail) = read_chunks_lenient(payload);
-                    if let Some(e) = ptail {
+                    let (path_chunks, tail) = read_chunks_lenient(payload);
+                    if let Some(e) = tail {
                         out.warnings.push(format!("patrol paths stream: {e}"));
                     }
                     for pc in &path_chunks {
                         if pc.compressed {
+                            out.warnings.push(format!("compressed patrol path {}", pc.id));
                             continue;
                         }
                         let pdata = &payload[pc.offset..pc.end()];
-                        let (obj_chunks, _) = read_chunks_lenient(pdata);
-                        for oc in &obj_chunks {
-                            if oc.id == game_def::WAYOBJECT_CHUNK_NAME && !oc.compressed {
-                                let name_bytes = &pdata[oc.offset..oc.end()];
-                                let end = name_bytes
-                                    .iter()
-                                    .position(|&b| b == 0)
-                                    .unwrap_or(name_bytes.len());
-                                out.patrol_paths
-                                    .push(crate::chunk::bytes_to_string(&name_bytes[..end]));
-                            }
+                        let (chunks, _) = read_chunks_lenient(pdata);
+                        let name = chunks.iter()
+                            .find(|c| c.id == game_def::WAYOBJECT_CHUNK_NAME && !c.compressed)
+                            .and_then(|c| crate::chunk::Cursor::new(&pdata[c.offset..c.end()]).string_z().ok());
+                        let Some(name) = name.filter(|name| !name.is_empty()) else {
+                            out.warnings.push(format!("patrol path {} has no name", pc.id));
+                            continue;
+                        };
+                        out.patrol_paths.push(name.clone());
+                        match PatrolPath::parse(name.clone(), pdata) {
+                            Ok(path) => out.patrol_graphs.push(path),
+                            Err(e) => out.warnings.push(format!("patrol path {name}: {e}")),
                         }
                     }
                 }
@@ -1610,6 +1635,54 @@ impl LevelGame {
             }
         }
         Ok(out)
+    }
+}
+
+impl PatrolPath {
+    fn parse(name: String, data: &[u8]) -> XrayResult<Self> {
+        use game_def::*;
+
+        let chunks = crate::chunk::read_chunks(data)?;
+        let chunk = |id| {
+            let mut matching = chunks.iter().filter(|c| c.id == id);
+            let c = matching.next()
+                .filter(|c| !c.compressed && matching.next().is_none())
+                .ok_or_else(|| XrayError::invalid("patrol path", format!("missing, compressed or duplicate chunk {id}")))?;
+            Ok::<_, XrayError>(crate::chunk::Cursor::new(&data[c.offset..c.end()]))
+        };
+        let mut version = chunk(WAYOBJECT_CHUNK_VERSION)?;
+        if version.u16()? != WAYOBJECT_VERSION || version.remaining() != 0 {
+            return Err(XrayError::invalid("patrol path", "unsupported version"));
+        }
+        let mut input = chunk(WAYOBJECT_CHUNK_POINTS)?;
+        let count = usize::from(input.u16()?);
+        if count == 0 || count > input.remaining() / 17 {
+            return Err(XrayError::invalid("patrol points", "invalid point count"));
+        }
+        let mut points = Vec::with_capacity(count);
+        for _ in 0..count {
+            let position = input.vec3()?;
+            if !position.iter().all(|v| v.is_finite()) {
+                return Err(XrayError::invalid("patrol points", "non-finite coordinate"));
+            }
+            points.push(PatrolPoint { position, flags: input.u32()?, name: input.string_z()? });
+        }
+        let mut edges = chunk(WAYOBJECT_CHUNK_LINKS)?;
+        let edge_count = usize::from(edges.u16()?);
+        if input.remaining() != 0 || edges.remaining() != edge_count * 8 {
+            return Err(XrayError::invalid("patrol path", "unexpected payload size"));
+        }
+        let mut links = vec![Vec::new(); count];
+        for _ in 0..edge_count {
+            let from = usize::from(edges.u16()?);
+            let to = edges.u16()?;
+            let weight = edges.f32()?;
+            if from >= count || usize::from(to) >= count || !weight.is_finite() || weight < 0.0 {
+                return Err(XrayError::invalid("patrol links", "invalid endpoint or weight"));
+            }
+            links[from].push(PatrolLink { to, weight });
+        }
+        Ok(Self { name, points, links })
     }
 }
 
