@@ -59,10 +59,11 @@ pub fn receive_props(
     player: Option<&mut PlayerSystem>,
     actor: Option<&gwe_lua_api::SharedActor>,
 ) -> Result<(), String> {
-    let (Some(net), Some(props), Some(player)) = (net, props, player) else { return Ok(()) };
+    let Some(net) = net else { return Ok(()) };
     if let Some((hp, actor)) = net.take_player_health().zip(actor) {
         actor.set_hp(hp);
     }
+    let (Some(props), Some(player)) = (props, player) else { return Ok(()) };
     let world = player.physics_world_mut(None).ok_or("missing client prediction world")?;
     if let Some(data) = net.take_props() {
         props.apply_timed_network_state(world, &data, net.prop_audio_window())?;

@@ -165,12 +165,17 @@ impl MapCatalog {
                 return Err(format!("invalid, duplicate or stale resident {name}"));
             }
             if let Some(prey) = route.strip_prefix("dog:") {
+                if prey.trim() == "*" {
+                    dogs.push((slot, None));
+                    dog_slots.insert(slot);
+                    continue;
+                }
                 let target = self.story_actor(prey.trim()).ok_or_else(|| format!("unknown prey {prey}"))?;
                 let victim = target.identity.0 as usize;
                 if !target.home.eq_ignore_ascii_case(level) || sim.agent_identity(victim) != Some(target.identity) {
                     return Err(format!("invalid or stale prey {prey}"));
                 }
-                dogs.push((slot, victim));
+                dogs.push((slot, Some(victim)));
                 dog_slots.insert(slot);
                 continue;
             }
@@ -181,6 +186,10 @@ impl MapCatalog {
         if !dogs.is_empty() {
             let profile = gwe_headless::sim::DogProfile::load_dog_cute(root)?;
             for (slot, prey) in dogs {
+                let Some(prey) = prey else {
+                    sim.assign_hunting_dog(slot, profile.clone())?;
+                    continue;
+                };
                 if dog_slots.contains(&prey) { return Err("pack member cannot be prey".into()); }
                 sim.assign_dog(slot, profile.clone(), Some(prey))?;
             }
@@ -404,6 +413,23 @@ impl MapCatalog {
         self.story_actors.get(&target.to_ascii_lowercase())
     }
 
+    fn remote_destination(&self, dialogs: &SharedDialogs, entry: &QuestJournalEntry,
+        world: &MarkerWorld<'_>) -> Option<String> {
+        if entry.stage != "active" { return None; }
+        let name = entry.target.as_deref()?;
+        let (home, identity) = if let Some((home, id, generation)) = dialogs.story_actor(name) {
+            (home, (id, generation))
+        } else if let Some(reference) = name.strip_prefix("npc:") {
+            let (id, generation) = reference.split_once(':')?;
+            (entry.level.clone()?, (id.parse().ok()?, generation.parse().ok()?))
+        } else {
+            let actor = self.story_actor(name)?;
+            (actor.home.clone(), actor.identity)
+        };
+        let level = world.traffic.quest_destination(&home, identity)?;
+        (level != world.level && self.levels.contains_key(level)).then(|| level.to_owned())
+    }
+
     fn campaign_marker(
         &self, dialogs: &SharedDialogs, entry: &QuestJournalEntry, world: Option<&MarkerWorld<'_>>,
     ) -> Option<TargetPoint> {
@@ -465,6 +491,7 @@ pub(crate) struct PdaApp {
     strings: Arc<StringTable>,
     entries: Vec<QuestJournalEntry>,
     markers: Vec<Option<TargetPoint>>,
+    destinations: Vec<Option<String>>,
     world_epoch: Option<u64>,
     layer: Layer,
     selected: usize,
@@ -502,6 +529,7 @@ impl PdaApp {
             strings,
             entries: Vec::new(),
             markers: Vec::new(),
+            destinations: Vec::new(),
             world_epoch: None,
             layer: Layer::default(),
             selected: 0,
@@ -679,6 +707,14 @@ impl PdaApp {
                 .iter()
                 .map(|entry| self.catalog.campaign_marker(&self.dialogs, entry, world.as_ref()))
                 .collect();
+            let destinations: Vec<_> = self.entries.iter().zip(&markers).map(|(entry, marker)| {
+                if marker.is_some() { return None; }
+                self.catalog.remote_destination(&self.dialogs, entry, world.as_ref()?)
+            }).collect();
+            if self.destinations != destinations {
+                self.destinations = destinations;
+                self.dirty = true;
+            }
             if self.markers != markers {
                 self.markers = markers;
                 self.dirty = true;
@@ -856,6 +892,7 @@ impl PdaApp {
             .get(self.selected)
             .and_then(Option::as_ref)
             .map(|point| point.level.as_str())
+            .or_else(|| self.destinations.get(self.selected).and_then(Option::as_deref))
             .or_else(|| {
                 if entry.target.as_deref().is_some_and(|target| {
                     target.starts_with("npc:") || self.catalog.story_actor(target).is_some() || self.dialogs.story_actor(target).is_some()

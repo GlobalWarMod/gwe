@@ -37,6 +37,7 @@ fn load_registry() -> Option<ItemRegistry> {
 struct RecordingFx {
     advances: usize,
     flashes: Vec<MuzzleFlash>,
+    shot_modes: Vec<bool>,
     tracers: Vec<Tracer>,
     impacts: Vec<ImpactFx>,
 }
@@ -48,6 +49,11 @@ impl WeaponFxSink for RecordingFx {
 
     fn muzzle_flash(&mut self, _tick: u64, flash: MuzzleFlash) -> bool {
         self.flashes.push(flash);
+        true
+    }
+
+    fn defer_shot(&mut self, _tick: u64, _position: [f32; 3], _seed: u32, suppressed: bool) -> bool {
+        self.shot_modes.push(suppressed);
         true
     }
 
@@ -130,6 +136,28 @@ fn weapon_audio_uses_inherited_local_samples() {
     for path in ["../escape.wav", "/absolute.ogg", r"C:\sample.ogg", "unknown_alias"] {
         assert!(config::local_sample_path(path).is_none());
     }
+}
+
+#[test]
+fn detachable_suppressor_changes_feedback_during_play() {
+    let Some(registry) = load_registry() else { return };
+    let cvars = crate::cvars_app::new_registry();
+    let mut app = WeaponApp::from_section(&registry, "wpn_ak74_n", Some(ROOT), 0).unwrap();
+    assert!(app.configure_suppressor(ROOT, "wpn_sil_nato", cvars.clone()).is_err());
+    app.configure_suppressor(ROOT, "wpn_sil_atg", cvars.clone()).unwrap();
+    assert_ne!(app.shot_samples()[0], app.shot_samples()[1]);
+    let physics = RapierPhysicsWorld::new();
+    let mut fx = RecordingFx::default();
+    step_frames(&mut app, &physics, &mut fx, 20, Some(20), None);
+    crate::cvars_app::lock(&cvars).set("weapon_suppressor_attached", "0").unwrap();
+    step_frames(&mut app, &physics, &mut fx, 20, Some(20), None);
+    crate::cvars_app::lock(&cvars).set("weapon_suppressor_attached", "1").unwrap();
+    step_frames(&mut app, &physics, &mut fx, 20, Some(20), None);
+    assert_eq!(fx.shot_modes, [true, false, true]);
+    assert!(fx.flashes[0].size < fx.flashes[1].size);
+    assert!(fx.flashes[0].life < fx.flashes[1].life);
+    assert_eq!(fx.flashes[0].size, fx.flashes[2].size);
+    assert_eq!(fx.flashes[0].life, fx.flashes[2].life);
 }
 
 #[test]
@@ -416,7 +444,7 @@ impl WeaponFxSink for RefusingFx {
     fn impact(&mut self, _tick: u64, _i: ImpactFx) -> bool {
         false
     }
-    fn defer_shot(&mut self, _tick: u64, _o: [f32; 3], _seed: u32) -> bool {
+    fn defer_shot(&mut self, _tick: u64, _o: [f32; 3], _seed: u32, _suppressed: bool) -> bool {
         false
     }
     fn defer_click(&mut self, _tick: u64, _r: &'static str) -> bool {

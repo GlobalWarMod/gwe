@@ -351,6 +351,10 @@ pub fn new_registry() -> SharedCVars {
         );
     }
     registry.register(CVarDef::new(
+        "weapon_suppressor_attached", "1", CVarKind::Bool,
+        "Attach the suppressor selected with --weapon-suppressor",
+    ));
+    registry.register(CVarDef::new(
         "camera_shot_shake", "70", CVarKind::Int { min: 0, max: 100 },
         "First-person firing camera shake in percent",
     ).flags(CVarFlags::new().archive()));

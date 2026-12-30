@@ -32,7 +32,7 @@ impl WorldSim {
         let mut due = Vec::new();
         for (&(squad, _), &gunner) in support {
             let fresh = self.agents[gunner as usize].combat.supporting_until
-                == tick.saturating_add(self.combat.timing.cover_ticks);
+                == tick.saturating_add(self.combat.timing.cover_ticks.min(p.contact_ticks));
             if (fresh || u64::from(squad) % p.interval == tick % p.interval)
                 && due.last() != Some(&squad)
             {
@@ -143,17 +143,20 @@ impl WorldSim {
             if p.members < 2 {
                 continue;
             }
-            for _ in 0..p.pairs {
+            let mut committed = 0;
+            while committed < p.pairs {
                 if proposals >= MAX_MANEUVER_ATTEMPTS || reserved.len() >= MAX_MANEUVER_RESERVATIONS
                 {
                     break;
                 }
-                let Some((target, leader, i)) = take_pair(&mut candidates) else {
+                let Some((target, leader, i)) = best_pair(&candidates) else {
                     break;
                 };
                 proposals += 1;
                 self.combat.zone_stats[1] += 1;
                 if p.mode == Mode::Observe {
+                    consume_pair(&mut candidates, target, leader, i);
+                    committed += 1;
                     continue;
                 }
                 attempts += 1;
@@ -172,9 +175,14 @@ impl WorldSim {
                     reserved,
                     counters,
                 ) else {
+                    // A blocked route disqualifies this candidate only. Retry
+                    // another member under the same global attempt budget.
+                    candidates.retain(|row| row.5 != i);
                     self.combat.zone_stats[2] += 1;
                     continue;
                 };
+                consume_pair(&mut candidates, target, leader, i);
+                committed += 1;
                 reserved.insert(order.node);
                 flanks.insert((squad, target));
                 self.agents[i].combat.cover_until_tick = 0;
@@ -193,7 +201,7 @@ impl WorldSim {
 // Target, supporter, squared distance, stable id, generation, slot.
 type Candidate = (u32, u32, f32, u32, u32, usize);
 
-fn take_pair(rows: &mut Vec<Candidate>) -> Option<(u32, u32, usize)> {
+fn best_pair(rows: &[Candidate]) -> Option<(u32, u32, usize)> {
     let &(target, leader, _, _, _, slot) = rows.iter().min_by_key(|c| {
         (
             std::cmp::Reverse(rows.iter().filter(|x| x.0 == c.0).count()),
@@ -202,6 +210,10 @@ fn take_pair(rows: &mut Vec<Candidate>) -> Option<(u32, u32, usize)> {
             c.4,
         )
     })?;
+    Some((target, leader, slot))
+}
+
+fn consume_pair(rows: &mut Vec<Candidate>, target: u32, leader: u32, slot: usize) {
     // One order per enemy. Neither partner may be reassigned in this round.
     rows.retain(|c| {
         c.0 != target
@@ -210,7 +222,6 @@ fn take_pair(rows: &mut Vec<Candidate>) -> Option<(u32, u32, usize)> {
             && c.5 != leader as usize
             && c.5 != slot
     });
-    Some((target, leader, slot))
 }
 
 #[test]
@@ -221,7 +232,12 @@ fn independent_pairs_prefer_shared_contact_then_stable_id() {
         (5, 2, 9., 7, 1, 7),
         (6, 7, 16., 9, 1, 9),
     ];
-    assert_eq!(take_pair(&mut rows), Some((5, 2, 7)));
-    assert_eq!(take_pair(&mut rows), Some((3, 1, 4)));
-    assert_eq!(take_pair(&mut rows), None);
+    assert_eq!(best_pair(&rows), Some((5, 2, 7)));
+    let mut retry = rows.clone();
+    retry.retain(|c| c.5 != 7);
+    assert_eq!(best_pair(&retry), Some((3, 1, 4)));
+    consume_pair(&mut rows, 5, 2, 7);
+    assert_eq!(best_pair(&rows), Some((3, 1, 4)));
+    consume_pair(&mut rows, 3, 1, 4);
+    assert_eq!(best_pair(&rows), None);
 }

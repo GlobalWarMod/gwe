@@ -442,6 +442,7 @@ struct Config {
     /// disabled (zero cost, default).
     weapon: Option<String>,
     weapon_scope: Option<String>,
+    weapon_suppressor: Option<String>,
     weapon_laser: Option<String>,
     /// `--weapon-auto <ticks>`: synthetic firing every N weapon ticks (auto
     /// reload when empty; tests/benches; `0` = off, default).
@@ -601,6 +602,7 @@ impl Default for Config {
             body_shadow: false,
             weapon: None,
             weapon_scope: None,
+            weapon_suppressor: None,
             weapon_laser: None,
             weapon_auto: 0,
             projectile_speed: 0,
@@ -662,6 +664,7 @@ fn print_help() {
     println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); hands profile auto-attached from [actor] player_hud_section (configs/creatures/actor.ltx) unless --hud-suit/--hud-item* is given; off by default (zero cost)");
     println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
     println!("  --weapon <section>   local player weapon from the item registry (e.g. wpn_ak74_n): stats + HUD model from its visual when --viewmodel is absent; Action::Fire single shot, Action::Reload, bullet FX + shot sound; off by default (zero cost)");
+    println!("  --weapon-suppressor <section>  configure a compatible suppressor (--weapon); toggle with weapon_suppressor_attached");
     println!("  --weapon-laser <section>  mount a laser alongside the sight (--laser enables the beam)");
     println!("  --weapon-scope <section>  mount a compatible sight or laser module (--laser) on the HUD weapon (--play --weapon)");
     println!("  --weapon-camera-ray  fire synthetic shots from the headless --camera override");
@@ -1320,6 +1323,13 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.weapon = Some(
                     viewmodel_app::validate_section_name(&value)
                         .map_err(|e| format!("bad --weapon: {e}"))?,
+                );
+            }
+            "--weapon-suppressor" => {
+                let value = next("--weapon-suppressor")?;
+                cfg.weapon_suppressor = Some(
+                    viewmodel_app::validate_section_name(&value)
+                        .map_err(|e| format!("bad --weapon-suppressor: {e}"))?,
                 );
             }
             "--weapon-scope" => {
@@ -2126,6 +2136,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.laser && cfg.viewmodel.is_none() && cfg.hud_item.is_none() && cfg.weapon.is_none() {
         return Err("--laser requires --viewmodel".to_string());
+    }
+    if cfg.weapon_suppressor.is_some() && cfg.weapon.is_none() {
+        return Err("--weapon-suppressor requires --weapon".into());
     }
     if cfg.weapon_scope.is_some() || cfg.weapon_laser.is_some() {
         if cfg.weapon.is_none() || !cfg.play || cfg.demo_views {
@@ -4034,7 +4047,7 @@ fn run_headless(
     } else {
         None
     };
-    let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root, cfg.no_audio, weapon.as_ref().map_or(&[], |w| w.shot_samples()));
+    let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root, cfg.no_audio, weapon.as_ref().map(weapon_app::WeaponApp::shot_samples));
     let start = Instant::now();
     let mut frames_done = 0u64;
     let mut motion = camera_motion::Motion::default();
@@ -5747,7 +5760,7 @@ fn run_windowed(
     let net_slot: Rc<RefCell<Option<net_app::NetSession>>> = Rc::new(RefCell::new(net));
     let net_for_handler = net_slot.clone();
     let audio_for_handler: Rc<RefCell<Option<audio_app::AudioApp>>> = Rc::new(RefCell::new(
-        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume, weapon_slot.borrow().as_ref().map_or(&[], |w| w.shot_samples())),
+        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume, weapon_slot.borrow().as_ref().map(weapon_app::WeaponApp::shot_samples)),
     ));
     // World save store shared by the console host and the clean-exit `--save`.
     let save_store_for_handler = Rc::new(RefCell::new(save_store));
@@ -7432,11 +7445,12 @@ fn run_windowed(
                                     .physics_world(shared)
                                     .map(|world| world as &dyn gwe_physics::PhysicsWorld);
                                 (|| {
-                                    let index = app.pickup_candidate(
+                                    let index = app.pickup_candidate_with_detector(
                                         eye,
                                         pl.controller.player.yaw,
                                         physics,
                                         None,
+                                        st.net.is_none(),
                                     )?;
                                     let candidate = &app.world()[index];
                                     if matches!(candidate.section.as_str(), "grenade_rgd5" | "grenade_f1")
@@ -7459,6 +7473,16 @@ fn run_windowed(
                             }
                             _ => None,
                         };
+                        if picked.is_none() && !used_prop && st.net.is_none() {
+                            if let Some(distance) = st.player.as_ref().zip(st.items.as_ref())
+                                .and_then(|(player, items)| items.detector_signal(player.controller.eye().to_array()))
+                            {
+                                if let Some(hud) = st.ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
+                                    hud.detector_signal(distance);
+                                }
+                                log::info!(target: "items", "detector: {distance:.1} m");
+                            }
+                        }
                         if let Some(pickup) = picked {
                             cull::CullContext::picked(st.cull.as_mut(), &pickup.visual_ids);
                             let fields = [
@@ -7736,7 +7760,14 @@ fn run_windowed(
                     let local_steps = st.weapon.as_mut().zip(st.player.as_ref()).and_then(|(weapon, player)| {
                         let physics = player.physics_world(st.sim.as_ref().map(|rt| &rt.sim.physics))?;
                         let plan = world_plan.unwrap_or_else(|| weapon.standalone_schedule(dt_raw, paused));
+                        let previous_shot = weapon.visual_frame().shot_tick;
                         weapon.step_schedule(&plan, weapon_input, weapon_app::aim_from_player(player), physics, Some(player.character));
+                        let shot = weapon.visual_frame().shot_tick;
+                        if let Some(net) = st.net.as_mut() {
+                            let pose = &player.controller.player;
+                            net.send_weapon_actions(shot.is_some() && shot != previous_shot, weapon_input.reload,
+                                pose.yaw, pose.pitch);
+                        }
                         Some(plan.steps)
                     });
                     let weapon_visual = st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
@@ -7933,7 +7964,7 @@ fn run_windowed(
                         let materials = st.player.as_ref().map(player::PlayerSystem::step_materials)
                             .or_else(|| st.owner.as_ref().map(|o| o.frame.step_materials))
                             .unwrap_or_default();
-                        let flybys = if let Some(o) = st.owner.as_mut() {
+                        let mut flybys = if let Some(o) = st.owner.as_mut() {
                             std::mem::take(&mut o.flybys)
                         } else {
                             st.sim_shots.as_mut().map(|shots| shots.take_flybys(st.world_views.epoch()))
@@ -7946,6 +7977,15 @@ fn run_windowed(
                                 .unwrap_or_default(),
                             climate: &st.weather.climate,
                         };
+                        if let Some(net) = st.net.as_mut() {
+                            flybys.extend(net.take_shot_flybys().into_iter().map(|pass| sim_app::Flyby {
+                                bullet: pass.bullet,
+                                position: pass.position,
+                                tick: pass.tick,
+                                distance_sq: pass.distance_sq,
+                            }));
+                            flybys.sort_by(sim_app::Flyby::compare);
+                        }
                         let sim_shots = if let Some(o) = st.owner.as_mut() {
                             o.sounds()
                         } else {
@@ -9270,6 +9310,12 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             Ok(mut w) => {
                 if let Some(weapon) = w.as_mut() {
                     assert!(weapon.set_projectile_speed(cfg.projectile_speed));
+                    if let Some(section) = cfg.weapon_suppressor.as_deref() {
+                        if let Err(e) = weapon.configure_suppressor(&cfg.root, section, cvars.clone()) {
+                            eprintln!("error: --weapon-suppressor: {e}");
+                            std::process::exit(2);
+                        }
+                    }
                 }
                 if let (Some(weapon), Some(items)) = (w.as_mut(), items_app.as_ref()) {
                     weapon.bind_inventory(items.shared_inventory());
@@ -10446,6 +10492,12 @@ mod tests {
         assert_eq!(both.weapon_laser.as_deref(), Some("lsa_1"));
         assert!(both.laser);
         assert!(parse(&["--weapon-laser", "lsa_1"]).is_err());
+        assert!(parse(&["--weapon-suppressor", "wpn_sil_atg"]).is_err());
+        assert_eq!(
+            parse(&["--weapon", "wpn_ak74_n", "--weapon-suppressor", "wpn_sil_atg"])
+                .unwrap().weapon_suppressor.as_deref(),
+            Some("wpn_sil_atg"),
+        );
         assert!(parse(&["--play", "--weapon", "wpn_m4_ru556", "--weapon-laser", "../bad"]).is_err());
         assert!(parse(&scope[1..]).is_err());
         assert!(parse(&scope[3..]).is_err());

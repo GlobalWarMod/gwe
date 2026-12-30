@@ -72,6 +72,7 @@ pub struct ItemsApp {
     stamina_rates: crate::actor_environment::StaminaRates,
     load_cache: crate::actor_environment::LoadCache,
     world: Vec<WorldItem>,
+    detector_profiles: BTreeMap<String, DetectorProfile>,
     /// Static visual ids per `spawn_id` (one per model part).
     visuals_by_spawn: HashMap<u32, Vec<u32>>,
     /// Stable hidden keys (plan 101A/S2): `spawn_id` of every taken world
@@ -87,6 +88,36 @@ pub struct ItemsApp {
     spawn_items: usize,
     spawn_with_visuals: usize,
     spawn_warning: Option<String>,
+}
+
+
+#[derive(Debug)]
+struct DetectorProfile {
+    radius: f32,
+    reveal_radius: f32,
+    targets: BTreeSet<String>,
+}
+
+fn detector_profiles(registry: &ItemRegistry) -> BTreeMap<String, DetectorProfile> {
+    let Some(configs) = registry.configs() else {
+        return BTreeMap::new();
+    };
+    registry.defs().iter().filter_map(|item| {
+        if !matches!(item.class.trim(), "DET_SIMP" | "DET_ADVA" | "DET_ELIT" | "DET_SCIE") {
+            return None;
+        }
+        let read_radius = |key| {
+            configs.value(&item.section, key)?.trim().parse::<f32>().ok()
+                .filter(|radius| radius.is_finite() && *radius > 0.0)
+        };
+        let radius = read_radius("af_radius")?;
+        let reveal_radius = read_radius("af_vis_radius").unwrap_or(radius).min(radius);
+        let targets = configs.resolved_items(&item.section).into_iter()
+            .filter(|(key, _)| key.strip_prefix("af_class_").is_some_and(|id| id.parse::<u32>().is_ok()))
+            .map(|(_, value)| value.trim().trim_matches('"').to_ascii_lowercase())
+            .collect();
+        Some((item.section.clone(), DetectorProfile { radius, reveal_radius, targets }))
+    }).collect()
 }
 
 impl ItemsApp {
@@ -115,6 +146,7 @@ impl ItemsApp {
             crate::actor_environment::StaminaRates::default,
             |configs| crate::actor_environment::StaminaRates::from_configs(configs),
         );
+        let detector_profiles = detector_profiles(&registry);
         let items = SharedItems::new(registry);
         let inventory = SharedInventory::empty();
         let actor = SharedActor::new(
@@ -137,6 +169,7 @@ impl ItemsApp {
             stamina_rates,
             load_cache: Default::default(),
             world: Vec::new(),
+            detector_profiles,
             visuals_by_spawn: HashMap::new(),
             hidden_spawns: BTreeSet::new(),
             hidden_visuals: BTreeSet::new(),
@@ -421,6 +454,23 @@ impl ItemsApp {
         Some(self.take_pickup(idx))
     }
 
+    fn equipped_detector(&self) -> Option<&DetectorProfile> {
+        self.inventory.with_read(|inventory| {
+            let item = inventory.instances().find(|item| item.slot == Some(9))?;
+            (item.condition != 0).then(|| self.detector_profiles.get(&item.section)).flatten()
+        })
+    }
+
+    /// Nearest detectable, untaken artefact within the equipped device's range.
+    pub(crate) fn detector_signal(&self, eye: [f32; 3]) -> Option<f32> {
+        let detector = self.equipped_detector()?;
+        let eye = glam::Vec3::from_array(eye);
+        self.world.iter().filter(|item| !item.taken).filter_map(|item| {
+            let d2 = eye.distance_squared(glam::Vec3::from_array(item.position));
+            (d2 <= detector.radius * detector.radius && detector.targets.contains(&item.section)).then_some(d2)
+        }).min_by(f32::total_cmp).map(f32::sqrt)
+    }
+
     pub fn pickup_candidate(
         &self,
         eye: [f32; 3],
@@ -428,8 +478,20 @@ impl ItemsApp {
         physics: Option<&dyn PhysicsWorld>,
         own_body: Option<BodyId>,
     ) -> Option<usize> {
+        self.pickup_candidate_with_detector(eye, yaw, physics, own_body, true)
+    }
+
+    pub(crate) fn pickup_candidate_with_detector(
+        &self,
+        eye: [f32; 3],
+        yaw: f32,
+        physics: Option<&dyn PhysicsWorld>,
+        own_body: Option<BodyId>,
+        use_detector: bool,
+    ) -> Option<usize> {
         let forward = [-yaw.sin(), -yaw.cos()];
         let min_dot = PICKUP_HALF_ANGLE_DEG.to_radians().cos();
+        let detector = use_detector.then(|| self.equipped_detector()).flatten();
         let mut candidates: Vec<(f32, usize)> = Vec::new();
         for (idx, item) in self.world.iter().enumerate() {
             if item.taken {
@@ -454,6 +516,12 @@ impl ItemsApp {
                 if dot < min_dot {
                     continue;
                 }
+            }
+            if use_detector && self.detector_profiles.values().any(|profile| profile.targets.contains(&item.section))
+                && !detector.is_some_and(|profile| profile.targets.contains(&item.section)
+                    && dx * dx + dy * dy + dz * dz <= profile.reveal_radius.powi(2))
+            {
+                continue;
             }
             candidates.push((dist, idx));
         }
@@ -903,6 +971,28 @@ mod tests {
             visual_index: None,
             taken: false,
         }
+    }
+
+    #[test]
+    fn real_detector_obeys_radius_and_ignores_taken_targets() {
+        if !has_configs() { return; }
+        let root = Path::new(ROOT);
+        let mut app = ItemsApp::from_parts(
+            ItemRegistry::load(root),
+            vec![world_item(10, "af_cristall", [0., 0., -1.])],
+            &[],
+        );
+        let eye = [0.; 3];
+        assert_eq!(app.detector_signal(eye), None);
+        assert!(app.pickup_candidate(eye, 0., None, None).is_none());
+        let equipment = gwe_lua_api::SharedEquipment::load_configs(root);
+        app.inventory.add("detector_simple", 1);
+        equipment.equip(&app.inventory, "detector_simple").unwrap();
+        assert_eq!(app.detector_signal([0., 0., 29.]), Some(30.));
+        assert_eq!(app.detector_signal([0., 0., 29.1]), None);
+        assert_eq!(app.pickup_candidate(eye, 0., None, None), Some(0));
+        app.take_pickup(0);
+        assert_eq!(app.detector_signal(eye), None);
     }
 
     #[test]

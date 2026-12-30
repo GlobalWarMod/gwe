@@ -88,6 +88,10 @@ use gwe_core::fixed_clock::{FixedClock, FrameSchedule, PausePolicy};
 use gwe_headless::sim::{
     BulletKind, ShotCommand, ShotEvent, ShotManager, ShotReject, NO_TICK,
 };
+use gwe_items::attachment::{
+    silencer_node, AddonKind, AttachmentRegistries, Ort, SocketPath, WeaponAttachmentState,
+    MOUNT_LEGACY_SILENCER,
+};
 use gwe_items::ItemRegistry;
 use gwe_physics::{CharacterId, PhysicsWorld};
 use gwe_render::{
@@ -154,7 +158,7 @@ pub trait WeaponFxSink {
     /// Deferred playback for the local world owner. The normal renderer
     /// passes AudioApp directly and leaves these hooks inactive. Returns
     /// `true` when the deferred playback request was accepted.
-    fn defer_shot(&mut self, _tick: u64, _origin: [f32; 3], _seed: u32) -> bool {
+    fn defer_shot(&mut self, _tick: u64, _origin: [f32; 3], _seed: u32, _suppressed: bool) -> bool {
         false
     }
     /// Deferred click/reload playback request; `true` when accepted.
@@ -290,7 +294,8 @@ pub struct WeaponApp {
     feedback_profile: Profile,
     aiming: bool,
     suppressed: bool,
-    shot_samples: Vec<String>,
+    suppressor: Option<DetachableSuppressor>,
+    shot_samples: [Vec<String>; 2],
     feedback_shots: ShotWindow,
     visual_reload: Option<VisualReload>,
     reload_started_empty: bool,
@@ -308,6 +313,82 @@ pub struct WeaponApp {
     clicks_played: u64,
     clicks_skipped: u64,
     click_notes: [bool; 2],
+}
+
+struct DetachableSuppressor {
+    regs: AttachmentRegistries,
+    state: WeaponAttachmentState,
+    section: String,
+    cvars: gwe_core::SharedCVars,
+    requested_attached: bool,
+}
+
+impl DetachableSuppressor {
+    fn new(
+        regs: AttachmentRegistries,
+        state: WeaponAttachmentState,
+        section: &str,
+        cvars: gwe_core::SharedCVars,
+    ) -> Result<Self, String> {
+        let addon = regs.attachment(section)
+            .filter(|addon| addon.kind == AddonKind::Silencer)
+            .ok_or_else(|| format!("{section} is not a configured suppressor"))?;
+        if silencer_node(&regs, &state.tree).is_some_and(|id| {
+            state.find(section).map(|node| node.id) != Some(id)
+        }) {
+            return Err(format!("{} already has a suppressor", state.weapon));
+        }
+        if addon.mount == MOUNT_LEGACY_SILENCER {
+            let legacy = &regs.weapon(&state.weapon).ok_or("missing weapon sockets")?.legacy_weapon;
+            if legacy.silencer_status != Some(2) || legacy.silencer_name.as_deref() != Some(section) {
+                return Err(format!("{section} is not the detachable suppressor for {}", state.weapon));
+            }
+        }
+        let mut controller = Self {
+            regs,
+            state,
+            section: section.to_owned(),
+            cvars,
+            requested_attached: true,
+        };
+        controller.set_attached(true)?;
+        let mut initial = controller.state.clone();
+        let id = initial.find(section).ok_or("missing installed suppressor")?.id;
+        initial.detach(&controller.regs, id).map_err(|why| why.code().to_owned())?;
+        Ok(controller)
+    }
+
+    fn set_attached(&mut self, attach: bool) -> Result<(), String> {
+        let installed = self.state.find(&self.section).map(|node| node.id);
+        match (attach, installed) {
+            (false, Some(id)) => {
+                self.state.detach(&self.regs, id).map_err(|why| why.code().to_owned())?;
+            }
+            (true, None) => {
+                let addon = self.regs.attachment(&self.section).ok_or("missing suppressor")?;
+                if addon.mount == MOUNT_LEGACY_SILENCER {
+                    self.state.attach(&self.regs, &self.section, &SocketPath::root("silencer"), Ort::Left)
+                } else {
+                    self.state.attach_auto(&self.regs, &self.section, Ort::Left)
+                }.map_err(|why| why.code().to_owned())?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> bool {
+        let attach = crate::cvars_app::lock(&self.cvars)
+            .get_bool("weapon_suppressor_attached")
+            .unwrap_or(true);
+        if attach != self.requested_attached {
+            self.requested_attached = attach;
+            if let Err(why) = self.set_attached(attach) {
+                log::warn!("weapon: suppressor '{}' update failed: {why}", self.section);
+            }
+        }
+        self.state.find(&self.section).is_some()
+    }
 }
 
 impl WeaponApp {
@@ -398,7 +479,7 @@ impl WeaponApp {
             .unwrap_or_else(|| Profile::from_ammo(&setup.ammo_class));
         let suppressed = registry.configs()
             .and_then(|db| db.value(&setup.section, "silencer_status")) == Some("1");
-        let shot_samples = config::local_shot_samples(registry, &setup.section, suppressed);
+        let shot_samples = [false, true].map(|mode| config::local_shot_samples(registry, &setup.section, mode));
         let mut manager = ShotManager::new(WEAPON_HZ);
         // Deterministic seed (0 derives from id/peer/actor): the local player
         // shooter has no network peer and no agent body.
@@ -426,6 +507,7 @@ impl WeaponApp {
             feedback_profile,
             aiming: false,
             suppressed,
+            suppressor: None,
             shot_samples,
             feedback_shots: ShotWindow::default(),
             visual_reload: None,
@@ -446,7 +528,24 @@ impl WeaponApp {
         })
     }
 
-    pub(crate) fn shot_samples(&self) -> &[String] {
+    pub(crate) fn configure_suppressor(
+        &mut self,
+        root: &str,
+        section: &str,
+        cvars: gwe_core::SharedCVars,
+    ) -> Result<(), String> {
+        if self.suppressed {
+            return Err(format!("{} has a built-in suppressor", self.setup.section));
+        }
+        let regs = AttachmentRegistries::from_configs(std::path::Path::new(root));
+        let state = WeaponAttachmentState::with_defaults(&regs, &self.setup.section);
+        let mut suppressor = DetachableSuppressor::new(regs, state, section, cvars)?;
+        self.suppressed = suppressor.sync();
+        self.suppressor = Some(suppressor);
+        Ok(())
+    }
+
+    pub(crate) fn shot_samples(&self) -> &[Vec<String>; 2] {
         &self.shot_samples
     }
 
@@ -663,6 +762,9 @@ impl WeaponApp {
         exclude_character: Option<CharacterId>,
     ) {
         self.aiming = input.aiming;
+        if let Some(suppressor) = self.suppressor.as_mut() {
+            self.suppressed = suppressor.sync();
+        }
         // Queue the frame input once, before the first catch-up tick.
         if input.fire {
             self.queue_fire(aim);
@@ -947,10 +1049,10 @@ impl WeaponApp {
                     self.fx_refused += 1;
                 }
                 if let Some(a) = audio.as_deref_mut() {
-                    if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME, seed) {
+                    if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME, seed, self.suppressed) {
                         self.sounds_played += 1;
                     }
-                } else if !fx.defer_shot(tick, muzzle_pos, seed) {
+                } else if !fx.defer_shot(tick, muzzle_pos, seed, self.suppressed) {
                     self.fx_refused += 1;
                 }
                 if let Some((bullet, point)) = pair {

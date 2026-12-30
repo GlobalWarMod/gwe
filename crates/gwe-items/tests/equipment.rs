@@ -524,3 +524,27 @@ fn upgrade_instance_isolates_bag_copy_from_worn_and_rejects_stale_ids() {
     }
     assert_eq!(inv.money(), paid - receipt.cost);
 }
+
+#[test]
+fn belt_restore_preserves_sparse_slots_and_rejects_duplicate_assignments() {
+    if !have_root() {
+        return;
+    }
+    let db = EquipmentDb::load(Path::new(ROOT));
+    let mut inv = Inventory::new();
+    let mut state = EquipmentState::new();
+    inv.add("af_medusa", 2);
+    inv.add("af_blood", 1);
+    inv.add("stalker_outfit", 1);
+    assert!(matches!(state.equip(&mut inv, &db, "af_medusa"), Err(EquipError::BeltFull)));
+    state.restore_slot(&mut inv, &db, "af_medusa", 15).unwrap();
+    state.restore_slot(&mut inv, &db, "af_blood", 11).unwrap();
+    let before = inv.clone();
+    assert!(state.restore_slot(&mut inv, &db, "af_medusa", 11).is_err());
+    assert!(state.restore_slot(&mut inv, &db, "af_medusa", 29).is_err());
+    assert!(state.restore_slot(&mut inv, &db, "stalker_outfit", 14).is_err());
+    assert_eq!(inv, before);
+    assert_eq!(state.equipped(15), Some("af_medusa"));
+    assert_eq!(state.equipped(11), Some("af_blood"));
+    assert_eq!(state.equipped(14), None);
+}

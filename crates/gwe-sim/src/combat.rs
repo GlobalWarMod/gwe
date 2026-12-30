@@ -320,6 +320,8 @@ pub(crate) struct AgentCombat {
     pub panic_until_tick: u64,
     /// Legacy cover side preserved for decoding Combat section version 3.
     pub cover_side: i8,
+    // Tick-local steering hint. Never read past this tick, never serialized.
+    lane_step: Option<(u64, i8)>,
     /// Tick until which an agent holds its verified cover.
     pub cover_until_tick: u64,
     /// Tick when the pending LOS candidate was first seen (plan 58, C2: age
@@ -356,6 +358,7 @@ impl AgentCombat {
             panic: false,
             panic_until_tick: 0,
             cover_side: 0,
+            lane_step: None,
             cover_until_tick: 0,
             candidate_since_tick: 0,
             contact_checked_tick: 0,
@@ -590,6 +593,11 @@ pub(super) struct TacticsMetrics {
     first_contact: Vec<(Option<u64>, Option<(u64, usize)>)>,
     assigned: u64,
     completed: u64,
+    held_fire: u64,
+    blocked_since: std::collections::BTreeMap<usize, (usize, u64)>,
+    resumed_ticks: Vec<u64>,
+    switched: usize,
+    flank_arrivals: u64,
 }
 
 /// SplitMix64 finalizer.
@@ -1364,6 +1372,13 @@ impl WorldSim {
         if let Some(t32) = c.target {
             let t = t32 as usize;
             if t < n {
+                if let Some((stamp, side)) = c.lane_step {
+                    if stamp == tick && alive(t) && tick >= c.suppressed_until {
+                        let delta = position(t) - position(i);
+                        return Vec3::new(-delta.z, 0., delta.x).normalize_or_zero()
+                            * (side as f32 * WALK_SPEED);
+                    }
+                }
                 if let Some(brain) = brain {
                     if !brain.dirty && brain.current_action() == Some(npc::ACT_CLOSE_DISTANCE) {
                         let own = position(i);
@@ -2456,11 +2471,11 @@ impl WorldSim {
 
     // Query the same frozen positions used by the authoritative LOS ray.
     // NPCs hold fire without changing the damage rules for stray projectiles.
-    fn squad_fire_unsafe(&mut self, shooter: usize, target: usize) -> bool {
+    fn blocked_lane_side(&mut self, shooter: usize, target: usize) -> Option<i8> {
         let agents = &self.agents;
         if agents[shooter].squad.is_none() ||
             !self.combat.zone_policy.is_some_and(|p| p.guard_allies && p.mode == gwe_configs::zone_tactics::Mode::Combat) {
-            return false;
+            return None;
         }
         let positions = &self.combat.pos;
         let from = positions[shooter];
@@ -2468,13 +2483,13 @@ impl WorldSim {
         let line = to - from;
         let length_sq = line.length_squared();
         if length_sq < 1e-6 {
-            return true;
+            return Some(0);
         }
         let margin = Vec3::splat(0.45);
-        let mut blocked = false;
+        let mut blocked = None;
         self.combat.search.visit_box(positions, &self.combat.scan_alive,
             from.min(to) - margin, from.max(to) + margin, |i| {
-                if blocked || i == shooter || i == target || agents[i].removed
+                if blocked.is_some() || i == shooter || i == target || agents[i].removed
                     || !agents[i].combat.alive || Self::agents_hostile(agents, shooter, i) {
                     return;
                 }
@@ -2482,7 +2497,10 @@ impl WorldSim {
                 let t = offset.dot(line) / length_sq;
                 if t > 0.0 && t < 1.0 {
                     let d = offset - t * line;
-                    blocked = d.x * d.x + d.z * d.z <= 0.45 * 0.45 && (-1.2..=0.6).contains(&d.y);
+                    if d.x * d.x + d.z * d.z <= 0.45 * 0.45 && (-1.2..=0.6).contains(&d.y) {
+                        let cross = line.x * d.z - line.z * d.x;
+                        blocked = Some(if cross > 0. { -1 } else if cross < 0. { 1 } else { 0 });
+                    }
                 }
             });
         blocked
@@ -2574,7 +2592,17 @@ impl WorldSim {
             self.combat.replan_other += 1;
             return true;
         }
-        if self.squad_fire_unsafe(i, t) {
+        if let Some(side) = self.blocked_lane_side(i, t) {
+            #[cfg(test)]
+            if let Some(metrics) = &mut self.combat.tactics_metrics {
+                metrics.held_fire += 1;
+                let start = metrics.blocked_since.entry(i).or_insert((t, tick));
+                if start.0 != t {
+                    metrics.switched += 1;
+                    *start = (t, tick);
+                }
+            }
+            self.try_lane_step(i, t, tick, side, counters);
             // The LOS ray consumed quota, but the queued action can retry.
             return true;
         }
@@ -2592,6 +2620,16 @@ impl WorldSim {
         #[cfg(test)]
         if let Some(record) = self.combat.tactics_metrics.as_mut().and_then(|m| m.last_shot.get_mut(i)) {
             *record = Some((tick, t));
+        }
+        #[cfg(test)]
+        if let Some(metrics) = &mut self.combat.tactics_metrics {
+            if let Some((target, start)) = metrics.blocked_since.remove(&i) {
+                if target == t {
+                    metrics.resumed_ticks.push(tick.saturating_sub(start));
+                } else {
+                    metrics.switched += 1;
+                }
+            }
         }
         counters.shots += 1;
         // Plan 73 E0 / plan 98 E1: surface the shot on the shared event
@@ -3378,6 +3416,7 @@ impl WorldSim {
                 panic,
                 panic_until_tick,
                 cover_side: side,
+                lane_step: None,
                 cover_until_tick,
                 candidate_since_tick,
                 contact_checked_tick,
@@ -4522,6 +4561,7 @@ mod tests {
                     *count += 1;
                 }
             }
+            sim.combat.tactics_metrics = Some(TacticsMetrics::default());
             let mut elapsed = Vec::new();
             for _ in 0..240 {
                 let t = std::time::Instant::now();
@@ -4530,7 +4570,12 @@ mod tests {
             }
             elapsed.sort_unstable();
             let counts = sim.zone_tactics_counts();
-            println!("zone mode={mode:?} p50_us={} p95_us={} groups_pairs_rejected_committed={counts:?}",elapsed[119],elapsed[227]);
+            let m = sim.combat.tactics_metrics.as_ref().unwrap();
+            let mut delays = m.resumed_ticks.clone();
+            delays.sort_unstable();
+            let p95 = delays.get((delays.len() * 95).div_ceil(100).saturating_sub(1));
+            println!("zone resume={} p95_ticks={p95:?} switched={} pending={}", delays.len(), m.switched, m.blocked_since.len());
+            println!("zone mode={mode:?} p50_us={} p95_us={} groups_pairs_rejected_committed={counts:?} held_fire={} flank_arrivals={}",elapsed[119],elapsed[227],m.held_fire,m.flank_arrivals);
             let state = (sim.snapshot(),sim.agents.iter().map(|a| (a.combat.alive,a.combat.target,a.combat.ammo)).collect::<Vec<_>>());
             match mode {
                 Mode::Off => {assert_eq!(counts,[0;4]); reference=Some(state);}
@@ -4538,6 +4583,23 @@ mod tests {
                 Mode::Combat => {assert!(counts[1]>0); assert_eq!(counts[1],counts[2]+counts[3]);}
             }
         }
+    }
+
+    #[test]
+    fn lane_step_is_local_to_the_held_tick() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() { return; }
+        let mut sim = tactical_test_world(3, false);
+        let mut p = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap();
+        p.mode = Mode::Combat;
+        sim.combat.zone_policy = Some(p);
+        sim.agents[0].squad = Some(7);
+        sim.agents[0].combat.target = Some(1);
+        begin_combat_tick(&mut sim, 3);
+        sim.try_lane_step(0, 1, 3, 0, &mut TickCounters::default());
+        assert!(sim.combat_velocity(0, Vec3::ZERO).z > 0.);
+        sim.tick = 4;
+        assert_eq!(sim.combat_velocity(0, Vec3::ZERO).z, 0.);
     }
 
     #[test]
@@ -4549,14 +4611,18 @@ mod tests {
         sim.agents[0].squad = Some(7);
         sim.agents[2].combat.team = sim.agents[0].combat.team;
         let y = sim.nav_y_offset;
-        for (x, height, z, blocked) in [(4.,0.,0.,true),(4.,3.,0.,false),
+        for (x, height, z, blocked) in [(4.,0.,0.,true),(4.,0.,0.2,true),(4.,0.,-0.2,true),(4.,3.,0.,false),
             (9.,0.,0.,false),(4.,0.,0.6,false),(-1.,0.,0.,false)] {
             place_agent(&mut sim, 2, x, y + height, z);
             begin_combat_tick(&mut sim, 1);
             for mode in [Mode::Off, Mode::Observe, Mode::Combat] {
                 policy.mode = mode;
                 sim.combat.zone_policy = Some(policy);
-                assert_eq!(sim.squad_fire_unsafe(0, 1), blocked && mode == Mode::Combat);
+                let side = sim.blocked_lane_side(0, 1);
+                assert_eq!(side.is_some(), blocked && mode == Mode::Combat);
+                if blocked && z != 0. && mode == Mode::Combat {
+                    assert_eq!(side, Some(-z.signum() as i8));
+                }
             }
         }
     }

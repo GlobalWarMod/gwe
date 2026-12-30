@@ -31,6 +31,8 @@ pub struct Policy {
     pub members: usize,
     /// Minimum planning round length.
     pub interval: u64,
+    /// Maximum age of a confirmed covering shot in fixed ticks.
+    pub contact_ticks: u64,
     /// Maximum lifetime of a flank assignment in ticks.
     pub role_ttl: u64,
     /// Maximum independent targets per group.
@@ -157,6 +159,7 @@ impl Policy {
             squads: count("squads_per_tick", 64)?,
             members,
             pairs,
+            contact_ticks: (count("contact_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
             role_ttl: (count("role_ttl_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
             interval: (count("update_interval_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
             radius: number("squad_radius", 500.)?,
@@ -178,6 +181,8 @@ mod tests {
         let p = Policy::parse(PROFILE, 61).unwrap();
         assert_eq!((p.mode, p.interval), (Mode::Off, 92));
         assert_eq!((p.pairs, p.role_ttl), (1, 275));
+        assert_eq!(p.contact_ticks, 183);
+        assert!(Policy::parse(&PROFILE.replace("contact_ms = 3000", "contact_ms = 0"), 60).is_err());
         let multi = PROFILE.replace("[gwe_zt_squad]", "[gwe_zt_squad]\npairs_per_squad = 2");
         assert_eq!(Policy::parse(&multi, 60).unwrap().pairs, 2);
         assert!(
