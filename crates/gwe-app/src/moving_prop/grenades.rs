@@ -255,8 +255,17 @@ impl Grenades {
         })
     }
 
-    pub fn apply_blasts(&mut self, world: &mut gwe_headless::sim::WorldSim) {
+    pub fn apply_blasts(
+        &mut self,
+        world: &mut gwe_headless::sim::WorldSim,
+        mut host: Option<&mut crate::net_app::NetSession>,
+    ) {
         for blast in self.blasts.drain(..) {
+            if let Some(host) = host.as_deref_mut() {
+                host.damage_prop_players(|eye| {
+                    blast.strength(&world.physics, Vec3::from_array(eye), None) * 120.
+                });
+            }
             for index in 0..world.agent_count() {
                 if !world.net_agent_alive(index) {
                     continue;

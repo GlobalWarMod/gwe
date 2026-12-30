@@ -49,8 +49,12 @@ pub fn receive_props(
     net: Option<&mut NetSession>,
     props: Option<&mut crate::moving_prop::Props>,
     player: Option<&mut PlayerSystem>,
+    actor: Option<&gwe_lua_api::SharedActor>,
 ) -> Result<(), String> {
     let (Some(net), Some(props), Some(player)) = (net, props, player) else { return Ok(()) };
+    if let Some((hp, actor)) = net.take_player_health().zip(actor) {
+        actor.set_hp(hp);
+    }
     let world = player.physics_world_mut(None).ok_or("missing client prediction world")?;
     if let Some(data) = net.take_props() {
         props.apply_network_state(world, &data)?;
@@ -138,7 +142,7 @@ impl WorldInput<'_> {
                 prop.sync_server_colliders(&world.physics, target)?;
             }
             prop.sync_passages(world);
-            prop.apply_blasts(world);
+            prop.apply_blasts(world, self.host.as_deref_mut());
         }
         if let Some(host) = self.host.as_mut() {
             let picked = host.begin_world_tick(self.player.as_deref(), world);

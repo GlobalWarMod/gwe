@@ -3428,6 +3428,11 @@ impl NetSession {
                 );
                 server.set_host_state(Some(state));
             }
+            for client in &self.clients {
+                if self.wave22c.authority.peer_hp(client.peer) == Some(0.) {
+                    server.set_peer_dead(client.peer);
+                }
+            }
             for _ in 0..Self::player_steps_at(sim.tick, sim.hz) {
                 server.step();
                 self.player_ticks += 1;

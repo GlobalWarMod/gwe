@@ -205,9 +205,13 @@ impl Props {
         }
     }
 
-    pub fn apply_blasts(&mut self, world: &mut gwe_headless::sim::WorldSim) {
+    pub fn apply_blasts(
+        &mut self,
+        world: &mut gwe_headless::sim::WorldSim,
+        host: Option<&mut crate::net_app::NetSession>,
+    ) {
         if let Some(grenades) = &mut self.grenades {
-            grenades.apply_blasts(world);
+            grenades.apply_blasts(world, host);
         }
     }
 

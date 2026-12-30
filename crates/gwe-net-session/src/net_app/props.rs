@@ -8,6 +8,7 @@ const INTERACT: &[u8; 4] = b"GWI2";
 const PICKUP_GRENADE: &[u8; 4] = b"GWK1";
 const GRENADE_PICKED: &[u8; 4] = b"GWK2";
 const GRENADE_STOCK: &[u8; 4] = b"GWK3";
+const PLAYER_HEALTH: &[u8; 4] = b"GWH1";
 const MAX_PICKED_GRENADE_BATCH: usize = 64;
 const THROW_GRENADE: &[u8; 4] = b"GWG1";
 const RELEASE: &[u8; 4] = b"GWR1";
@@ -35,6 +36,8 @@ pub(super) struct PropStream {
     grenade_sync: BTreeMap<PeerId, usize>,
     sent_grenade_stock: BTreeMap<PeerId, [u32; 2]>,
     grenade_stock: Option<[u32; 2]>,
+    sent_health: BTreeMap<PeerId, u32>,
+    health: Option<f32>,
     reset_grabs: bool,
     client_may_hold: bool,
 }
@@ -48,6 +51,7 @@ impl PropStream {
         self.grenade_pickups.retain(|&(pending, _)| pending != peer);
         self.grenade_sync.remove(&peer);
         self.sent_grenade_stock.remove(&peer);
+        self.sent_health.remove(&peer);
     }
 
     pub(super) fn clear_pending(&mut self) {
@@ -61,6 +65,8 @@ impl PropStream {
         self.grenade_sync.clear();
         self.sent_grenade_stock.clear();
         self.grenade_stock = None;
+        self.sent_health.clear();
+        self.health = None;
         self.reset_grabs = true;
         self.client_may_hold = false;
     }
@@ -93,6 +99,7 @@ impl NetSession {
         }
         self.sync_picked_grenades();
         self.sync_grenade_stock();
+        self.sync_player_health();
         // Idle objects need only an occasional full refresh. A join or
         // disconnect must force the next update even at equal peer counts.
         if self.props.last_sent == data && self.props.last_clients == self.clients.len()
@@ -194,6 +201,42 @@ impl NetSession {
     /// The local client's confirmed RGD-5 and F-1 counts, in that order.
     pub fn grenade_stock(&self) -> Option<[u32; 2]> {
         self.props_active().then_some(self.props.grenade_stock).flatten()
+    }
+
+    pub fn take_player_health(&mut self) -> Option<f32> {
+        self.props.health.take()
+    }
+
+    pub fn damage_prop_players(&mut self, mut damage_at: impl FnMut([f32; 3]) -> f32) {
+        if self.role != NetRole::Host || !self.props_active() {
+            return;
+        }
+        let Some(server) = self.server_players.as_mut() else { return };
+        for client in &self.clients {
+            let peer = client.peer;
+            if let Some((eye, _)) = server.prop_aim(peer) {
+                if self.wave22c.authority.damage_peer(peer, damage_at(eye)) == Some(0.) {
+                    server.set_peer_dead(peer);
+                    self.props.releases.insert(peer);
+                }
+            }
+        }
+    }
+
+    fn sync_player_health(&mut self) {
+        for client in &self.clients {
+            let peer = client.peer;
+            let Some(hp) = self.wave22c.authority.peer_hp(peer) else { continue };
+            if self.props.sent_health.get(&peer) == Some(&hp.to_bits()) {
+                continue;
+            }
+            let mut bytes = PLAYER_HEALTH.to_vec();
+            bytes.extend_from_slice(&hp.to_le_bytes());
+            let bytes = self.travel_bytes(peer, bytes);
+            if self.transport.send(peer, INTERACT_CHANNEL, &bytes).is_ok() {
+                self.props.sent_health.insert(peer, hp.to_bits());
+            }
+        }
     }
 
     fn sync_grenade_stock(&mut self) {
@@ -336,6 +379,9 @@ impl NetSession {
         if !self.props_active() || !self.clients.iter().any(|client| client.peer == peer) {
             return None;
         }
+        if !self.wave22c.authority.peer_can_act(peer) {
+            return None;
+        }
         self.server_players.as_ref()?.prop_aim(peer)
     }
 
@@ -406,6 +452,21 @@ impl NetSession {
                 let (counts, remainder) = payload.as_chunks::<4>();
                 if let ([rgd5, f1], true) = (counts, remainder.is_empty()) {
                     self.props.grenade_stock = Some([u32::from_le_bytes(*rgd5), u32::from_le_bytes(*f1)]);
+                }
+            }
+            return true;
+        }
+        if let Some(payload) = bytes.strip_prefix(PLAYER_HEALTH) {
+            if self.role == NetRole::Client
+                && peer == PeerId::SERVER
+                && channel == INTERACT_CHANNEL
+                && self.props_active()
+            {
+                if let Ok(bytes) = payload.try_into() {
+                    let hp = f32::from_le_bytes(bytes);
+                    if (0. ..=100.).contains(&hp) {
+                        self.props.health = Some(hp);
+                    }
                 }
             }
             return true;
