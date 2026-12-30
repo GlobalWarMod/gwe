@@ -29,6 +29,8 @@ pub struct Policy {
     pub monster_help_dist: f32,
     /// Run scheduled pair selection instead of individual maneuver selection.
     pub coordinate: bool,
+    /// Consider threats near the player who issued the escort order.
+    pub escort_alert: bool,
     /// Maximum scheduled groups per tick.
     pub squads: usize,
     /// Maximum considered members per group.
@@ -166,6 +168,7 @@ impl Policy {
                 70.0
             },
             coordinate: setting("coordinate") != Some("false"),
+            escort_alert: doc.get(SQUAD, "escort_alert") != Some("false"),
             squads: count("squads_per_tick", 64)?,
             members,
             pairs,

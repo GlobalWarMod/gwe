@@ -546,7 +546,7 @@ impl WorldSim {
 
     fn foreign_life_order(&self, slot: usize) -> bool {
         let a = &self.agents[slot];
-        (a.order.active && a.order.source != OrderSource::Life)
+        self.escort_owns_movement(slot) || (a.order.active && a.order.source != OrderSource::Life)
             || a.pending_order
                 .is_some_and(|order| order.source != OrderSource::Life)
     }
