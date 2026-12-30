@@ -103,7 +103,7 @@ fn meta_payload_roundtrip_and_validation() {
     assert_eq!(decoded, meta);
     // Validate against the matching expectation, then every mismatch is reported clearly.
     assert!(validate_meta(&decoded, &expect_for()).is_ok());
-    for protocol_version in [7, 9] {
+    for protocol_version in [7, 9, 10] {
         let mut previous = sample_meta();
         previous.protocol_version = protocol_version;
         let previous = decode_meta(&encode_meta(&previous).unwrap()).unwrap();

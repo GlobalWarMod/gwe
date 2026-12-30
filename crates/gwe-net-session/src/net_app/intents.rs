@@ -465,6 +465,7 @@ impl ServerItems {
 struct PeerActions {
     joined: bool,
     alive: bool,
+    hp: f32,
     armed: bool,
     ammo: u32,
     reload_until_ms: u64,
@@ -479,6 +480,7 @@ impl PeerActions {
         Self {
             joined: true,
             alive: true,
+            hp: 100.,
             armed: true,
             ammo: MAX_AMMO,
             reload_until_ms: 0,
@@ -697,11 +699,27 @@ impl ServerAuthority {
         self.peer_can_act(peer) && self.items.consume_peer_item(peer, section)
     }
 
-    /// Test / demo hook: marks the peer dead or alive (`Fire`/`Reload`/`Pickup` are refused
-    /// while dead).
+    pub(super) fn peer_hp(&self, peer: PeerId) -> Option<f32> {
+        self.peers.get(&peer).map(|actions| actions.hp)
+    }
+
+    pub(super) fn damage_peer(&mut self, peer: PeerId, amount: f32) -> Option<f32> {
+        let actions = self.peers.get_mut(&peer)?;
+        if !actions.joined || !actions.alive || !amount.is_finite() || amount <= 0. {
+            return None;
+        }
+        actions.hp = (actions.hp - amount).max(0.);
+        actions.alive = actions.hp > 0.;
+        Some(actions.hp)
+    }
+
+    /// Marks the peer dead or respawns a dead peer at full health.
     pub fn set_peer_alive(&mut self, peer: PeerId, alive: bool) {
         if let Some(actions) = self.peers.get_mut(&peer) {
-            actions.alive = alive;
+            if actions.alive != alive {
+                actions.hp = if alive { 100. } else { 0. };
+                actions.alive = alive;
+            }
         }
     }
 
@@ -757,6 +775,7 @@ impl ServerAuthority {
                 peer,
                 joined: actions.joined,
                 alive: actions.alive,
+                hp: actions.hp,
                 armed: actions.armed,
                 ammo: actions.ammo,
                 reload_until_ms: actions.reload_until_ms,
@@ -801,6 +820,7 @@ impl ServerAuthority {
                 PeerActions {
                     joined: entry.joined,
                     alive: entry.alive,
+                    hp: entry.hp,
                     armed: entry.armed,
                     ammo: entry.ammo,
                     reload_until_ms,

@@ -195,6 +195,10 @@ impl WorldSim {
 
     /// Undrained shot events (in emission order).
     #[inline]
+    pub fn flight_segments(&self) -> &[FlightSegment] {
+        &self.shots.flight_segments
+    }
+
     pub fn shot_events(&self) -> &[ShotEvent] {
         self.shots.events()
     }
@@ -340,7 +344,17 @@ impl WorldSim {
             let end = if hit.hit { hit.point } else { from + direction * step };
             self.combat_near_miss(shooter, from, end, target_agent, tick, counters);
         }
-        if !hit.hit && step < remaining && traveled + step > traveled && traveled + step < range {
+        let continues = !hit.hit && step < remaining && traveled + step > traveled && traveled + step < range;
+        self.shots.push_flight_segment(FlightSegment {
+            bullet: bullet_id,
+            tick,
+            from: from.to_array(),
+            to: (if hit.hit { hit.point } else { from + direction * step }).to_array(),
+            source: exclude,
+            contact: hit.character,
+            continues,
+        });
+        if continues {
             f.traveled += step;
             return true;
         }

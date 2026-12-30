@@ -21,12 +21,20 @@ pub enum Mode {
 pub struct Policy {
     /// Server mode.
     pub mode: Mode,
+    /// Hold a shot while another friendly occupies the corridor.
+    pub guard_allies: bool,
+    /// Run scheduled pair selection instead of individual maneuver selection.
+    pub coordinate: bool,
     /// Maximum scheduled groups per tick.
     pub squads: usize,
     /// Maximum considered members per group.
     pub members: usize,
     /// Minimum planning round length.
     pub interval: u64,
+    /// Maximum lifetime of a flank assignment in ticks.
+    pub role_ttl: u64,
+    /// Maximum independent targets per group.
+    pub pairs: usize,
     /// Radius of cooperation in metres.
     pub radius: f32,
     /// Distance to a confirmed enemy in metres.
@@ -64,18 +72,29 @@ impl Policy {
         let mut keys = std::collections::BTreeSet::new();
         for section in doc.sections() {
             let allowed = match section.name.as_str() {
-                GENERAL => "schema enabled observe_only extra_enabled",
-                SQUAD => "monster_help monster_help_dist escort_alert update_interval_ms role_ttl_ms contact_ms close_combat_dist engage_dist squad_radius cover_radius flank_step min_spacing max_floor_delta stuck_ms retry_ms squads_per_tick members_per_squad temporary_covers cover_limit cover_interval_ms",
+                GENERAL => "schema enabled observe_only extra_enabled guard_allies coordinate",
+                "gwe_zt_server" => "enabled observe_only guard_allies coordinate",
+                SQUAD => {
+                    "pairs_per_squad monster_help monster_help_dist escort_alert update_interval_ms role_ttl_ms contact_ms close_combat_dist engage_dist squad_radius cover_radius flank_step min_spacing max_floor_delta stuck_ms retry_ms squads_per_tick members_per_squad temporary_covers cover_limit cover_interval_ms"
+                }
                 "gwe_zt_weapon_range" => "pistol shotgun primary sniper melee",
-                "gwe_zt_extra" => "wounds medkits zombied fx reports refill strategy campfires campfire_delay_s offline_zombification_probability",
-                "gwe_zt_wounds" => "health_threshold survive_lethal_probability finish_walk_m finish_march_m finish_combat_m attempt_timeout_s",
-                "gwe_zt_hunt" => "check_radius_m quiet_s enemy_garrison_limit_m other_limit_m timeout_s retry_s own_garrison_exit_m garrison_check_s garrison_overflow_s",
-                "gwe_zt_assault" => "assault_gather check_radius_m gather_radius_m gather_timeout_s cancel_distance_m crush_ratio strength_radius_m battle_turns phase_s",
+                "gwe_zt_extra" => {
+                    "wounds medkits zombied fx reports refill strategy campfires campfire_delay_s offline_zombification_probability"
+                }
+                "gwe_zt_wounds" => {
+                    "health_threshold survive_lethal_probability finish_walk_m finish_march_m finish_combat_m attempt_timeout_s"
+                }
+                "gwe_zt_hunt" => {
+                    "check_radius_m quiet_s enemy_garrison_limit_m other_limit_m timeout_s retry_s own_garrison_exit_m garrison_check_s garrison_overflow_s"
+                }
+                "gwe_zt_assault" => {
+                    "assault_gather check_radius_m gather_radius_m gather_timeout_s cancel_distance_m crush_ratio strength_radius_m battle_turns phase_s"
+                }
                 other => return Err(format!("unknown section {other}")),
             };
             for (key, value) in section.items() {
                 let valid = match key.as_str() {
-                    "enabled" | "observe_only" | "extra_enabled" | "monster_help"
+                    "guard_allies" | "coordinate" | "enabled" | "observe_only" | "extra_enabled" | "monster_help"
                     | "escort_alert" | "temporary_covers" | "wounds" | "medkits" | "zombied"
                     | "fx" | "reports" | "refill" | "strategy" | "campfires" | "assault_gather"
                     | "battle_turns" => value.parse::<bool>().is_ok(),
@@ -99,9 +118,14 @@ impl Policy {
         if doc.get(GENERAL, "extra_enabled") == Some("true") {
             return Err("Extra is unsupported".into());
         }
-        let mode = match doc.get(GENERAL, "enabled") {
+        // The optional authority layer is in the manifest on every peer.
+        if doc.get(GENERAL, "enabled").is_none() {
+            return Err("missing enabled".into());
+        }
+        let setting = |key| doc.get("gwe_zt_server", key).or_else(|| doc.get(GENERAL, key));
+        let mode = match setting("enabled") {
             Some("false") => Mode::Off,
-            Some("true") if doc.get(GENERAL, "observe_only") == Some("true") => Mode::Observe,
+            Some("true") if setting("observe_only") == Some("true") => Mode::Observe,
             Some("true") => Mode::Combat,
             _ => return Err("missing enabled".into()),
         };
@@ -117,10 +141,23 @@ impl Policy {
                 .filter(|&v| v > 0 && v <= max)
                 .ok_or_else(|| format!("invalid {key}"))
         };
+        let members = count("members_per_squad", 64)?;
+        let pairs = if doc.get(SQUAD, "pairs_per_squad").is_some() {
+            count("pairs_per_squad", (members / 2).min(8))?
+        } else {
+            1
+        };
+        if members < 2 {
+            return Err("squad coordination needs at least two members".into());
+        }
         Ok(Self {
             mode,
+            guard_allies: setting("guard_allies") != Some("false"),
+            coordinate: setting("coordinate") != Some("false"),
             squads: count("squads_per_tick", 64)?,
-            members: count("members_per_squad", 64)?,
+            members,
+            pairs,
+            role_ttl: (count("role_ttl_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
             interval: (count("update_interval_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
             radius: number("squad_radius", 500.)?,
             engage: number("engage_dist", 500.)?,
@@ -140,6 +177,28 @@ mod tests {
     fn profile_modes_and_invalid_budgets() {
         let p = Policy::parse(PROFILE, 61).unwrap();
         assert_eq!((p.mode, p.interval), (Mode::Off, 92));
+        assert_eq!((p.pairs, p.role_ttl), (1, 275));
+        let multi = PROFILE.replace("[gwe_zt_squad]", "[gwe_zt_squad]\npairs_per_squad = 2");
+        assert_eq!(Policy::parse(&multi, 60).unwrap().pairs, 2);
+        assert!(
+            Policy::parse(
+                &multi.replace("members_per_squad = 12", "members_per_squad = 3"),
+                60
+            )
+            .is_err()
+        );
+        assert!(
+            Policy::parse(
+                &PROFILE.replace("role_ttl_ms = 4500", "role_ttl_ms = 0"),
+                60
+            )
+            .is_err()
+        );
+        let layered = format!("{PROFILE}\n[gwe_zt_server]\nenabled = true\ncoordinate = false\n");
+        let p = Policy::parse(&layered, 60).unwrap();
+        assert_eq!(p.mode, Mode::Combat);
+        assert!(p.guard_allies && !p.coordinate);
+        assert!(Policy::parse(&format!("{layered}guard_allies = 2"), 60).is_err());
         let active = PROFILE.replacen("enabled = false", "enabled = true", 1);
         assert_eq!(Policy::parse(&active, 60).unwrap().mode, Mode::Combat);
         assert_eq!(
@@ -152,11 +211,13 @@ mod tests {
             Mode::Observe
         );
         for bad in ["0", "-1", "1.5", "65", "NaN"] {
-            assert!(Policy::parse(
-                &active.replace("squads_per_tick = 2", &format!("squads_per_tick = {bad}")),
-                60
-            )
-            .is_err());
+            assert!(
+                Policy::parse(
+                    &active.replace("squads_per_tick = 2", &format!("squads_per_tick = {bad}")),
+                    60
+                )
+                .is_err()
+            );
         }
         assert!(Policy::parse(&format!("{active}\nunknown = 2"), 60).is_err());
     }

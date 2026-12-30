@@ -1096,6 +1096,8 @@ mod tests {
             fraction: 0.25,
             tick_seconds: 1.0 / 60.0,
             epoch: 0,
+            instance: None,
+            shots: Default::default(),
             shot_tick: Some(20),
             reload: None,
         };
@@ -1170,6 +1172,8 @@ mod tests {
                     fraction: 0.0,
                     tick_seconds: 1.0 / 60.0,
                     epoch: 0,
+                    instance: None,
+                    shots: Default::default(),
                     shot_tick: None,
                     reload: Some(crate::weapon_app::VisualReload {
                         started: 0,
@@ -1273,6 +1277,8 @@ mod tests {
             tick_seconds: 1.0 / 60.0,
             fraction: 0.0,
             epoch: 0,
+            instance: None,
+            shots: Default::default(),
             shot_tick: None,
             reload: Some(crate::weapon_app::VisualReload {
                 started: 0,

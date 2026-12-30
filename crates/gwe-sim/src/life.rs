@@ -559,11 +559,21 @@ impl WorldSim {
             self.life.civilians = civilians;
         }
         if !self.life.dogs.is_empty() {
-            let slots: Vec<_> = self.life.dogs.keys().copied().collect();
+            // Reserve ongoing contacts before iterating so a lower slot cannot
+            // steal a bite already in progress, including after snapshot restore.
+            let mut occupied = BTreeSet::new();
+            for (_, dog) in self.life.dogs.values() {
+                if let (Some(t), Some(_)) = (dog.target, dog.bite) {
+                    occupied.insert((t.slot, t.generation));
+                }
+            }
+            let mut slots: Vec<_> = self.life.dogs.keys().copied().collect();
+            let start = (self.tick % slots.len() as u64) as usize;
+            slots.rotate_left(start);
             for slot in slots {
                 let (g, mut dog) = self.life.dogs[&slot].clone();
                 if self.live_resident(slot).is_some_and(|r| r.generation == g) {
-                    self.step_dog(slot, &mut dog, counters);
+                    self.step_dog(slot, &mut dog, counters, &mut occupied);
                     self.life.dogs.insert(slot, (g, dog));
                 } else {
                     self.life.dogs.remove(&slot);
@@ -623,7 +633,8 @@ impl WorldSim {
         ok
     }
 
-    fn step_dog(&mut self, slot: usize, dog: &mut Dog, counters: &mut TickCounters) {
+    fn step_dog(&mut self, slot: usize, dog: &mut Dog, counters: &mut TickCounters,
+        occupied: &mut BTreeSet<(usize, u32)>) {
         let Some(target) = dog
             .target
             .filter(|t| self.live_resident(t.slot) == Some(*t))
@@ -676,6 +687,9 @@ impl WorldSim {
             dog.bite = Some(bite);
         } else if can_contact() {
             self.stop_life_order(slot);
+            if !occupied.insert((target.slot, target.generation)) {
+                return;
+            }
             let duration = (dog.profile.seconds * self.hz as f32).ceil().max(2.0) as u64;
             let contact =
                 (dog.profile.seconds * self.hz as f32 * dog.profile.contact_phase).ceil() as u64;
@@ -832,6 +846,26 @@ mod tests {
         assert_eq!(sim.life.civilians[&0].1.cursor, 1);
         assert_eq!(sim.life.civilians[&0].1.place, Some(0));
         assert_eq!(sim.agent_goal(0).unwrap().x, 0.0);
+    }
+
+    #[test]
+    fn pack_shares_one_contact_window_across_save() {
+        let room = Room::new("pack");
+        let mut sim = room.world(3);
+        for (i, x) in [-1.1, 0.0, 1.1].into_iter().enumerate() {
+            relocate(&mut sim, i, [x, 0.92, 0.0]);
+        }
+        sim.assign_civilian(1, None).unwrap();
+        for i in [0, 2] { sim.assign_dog(i, dog(), Some(1)).unwrap(); }
+        sim.tick();
+        let data = sim.save_snapshot().unwrap();
+        let mut restored = room.world(3);
+        restored.load_snapshot(&data).unwrap();
+        for _ in 0..15 {
+            restored.tick();
+            assert_ne!(restored.dog_pose(0).is_some(), restored.dog_pose(2).is_some());
+        }
+        assert_eq!(restored.agent_hp(1), 85.0);
     }
 
     #[test]

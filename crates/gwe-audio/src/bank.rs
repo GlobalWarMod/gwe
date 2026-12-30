@@ -47,6 +47,7 @@ impl VoiceBank {
                 self.mixer.stop(voice);
             }
             AudioCommand::StopAll => self.mixer.stop_all(),
+            AudioCommand::BlastMuffle(exposure) => self.mixer.blast_muffle(exposure),
             AudioCommand::SetListener(pose) => self.mixer.set_listener(pose),
             AudioCommand::SetMasterVolume(volume) => self.mixer.set_master_volume(volume),
         }

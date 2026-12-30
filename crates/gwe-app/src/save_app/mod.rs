@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | `World/Sim` | 1 | `SimRuntime`: level, agents, hz, dt, tick counter, accumulator + the deterministic `WorldSim` snapshot (`GWESNAP\0` v2 container: agents/ECS/physics, nav, ALife, Lua metadata, combat, logic, counters) |
 //! | `Player` | 2 | `--play` player: config tuning (19 floats), feet/velocity/horizontal velocity/spawn/previous position, yaw, pitch, grounded, jump buffer, post-edge jump grace (`edge_grace`, plan 93/S2), pending jump, interpolation alpha, fixed clock. Version 1 (no `edge_grace`) is rejected by the section version check instead of loading a controller with a reset timer |
-//! | `Actor` | 2 | conditions and actor vitals (`hp`, `max_hp`, `stamina`, `max_stamina`, `ammo`, `max_ammo`) |
+//! | `Actor` | 4 | actor vitals, conditions, treatment courses and movement exhaustion |
 //! | `Inventory` | 1 | item stacks (insertion order) + money wallet |
 //! | `Equipment` | 1 | equipped slots + installed upgrade nodes (rebuilt against the level's equipment database) |
 //! | `Trade` | 1 | carry-limit override, market carry limit, every trader definition + current stock |
@@ -138,7 +138,7 @@ pub const VERSION_PLAYER: u32 = 2;
 /// Actor vitals section.
 pub const SECTION_ACTOR: &str = "Actor";
 /// Section payload version of [`SECTION_ACTOR`].
-pub const VERSION_ACTOR: u32 = 3;
+pub const VERSION_ACTOR: u32 = 4;
 /// Inventory + wallet section.
 pub const SECTION_INVENTORY: &str = "Inventory";
 /// Section payload version of [`SECTION_INVENTORY`].

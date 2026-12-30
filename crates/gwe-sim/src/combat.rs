@@ -2454,6 +2454,40 @@ impl WorldSim {
             );
     }
 
+    // Query the same frozen positions used by the authoritative LOS ray.
+    // NPCs hold fire without changing the damage rules for stray projectiles.
+    fn squad_fire_unsafe(&mut self, shooter: usize, target: usize) -> bool {
+        let agents = &self.agents;
+        if agents[shooter].squad.is_none() ||
+            !self.combat.zone_policy.is_some_and(|p| p.guard_allies && p.mode == gwe_configs::zone_tactics::Mode::Combat) {
+            return false;
+        }
+        let positions = &self.combat.pos;
+        let from = positions[shooter];
+        let to = positions[target];
+        let line = to - from;
+        let length_sq = line.length_squared();
+        if length_sq < 1e-6 {
+            return true;
+        }
+        let margin = Vec3::splat(0.45);
+        let mut blocked = false;
+        self.combat.search.visit_box(positions, &self.combat.scan_alive,
+            from.min(to) - margin, from.max(to) + margin, |i| {
+                if blocked || i == shooter || i == target || agents[i].removed
+                    || !agents[i].combat.alive || Self::agents_hostile(agents, shooter, i) {
+                    return;
+                }
+                let offset = positions[i] - from;
+                let t = offset.dot(line) / length_sq;
+                if t > 0.0 && t < 1.0 {
+                    let d = offset - t * line;
+                    blocked = d.x * d.x + d.z * d.z <= 0.45 * 0.45 && (-1.2..=0.6).contains(&d.y);
+                }
+            });
+        blocked
+    }
+
     /// Attempts one queued ready shot (fire-confirmation queue, plan 58 C1/C2).
     ///
     /// Returns `true` when an authoritative LOS ray was consumed. Damage is
@@ -2540,6 +2574,10 @@ impl WorldSim {
             self.combat.replan_other += 1;
             return true;
         }
+        if self.squad_fire_unsafe(i, t) {
+            // The LOS ray consumed quota, but the queued action can retry.
+            return true;
+        }
         // Do not spend ammunition or advance RNG without a valid shot ID.
         if self.shots.bullet_ids_exhausted() || !self.combat_flight_available() {
             return false;
@@ -2617,9 +2655,19 @@ impl WorldSim {
             let hp_before = if hit { self.combat_hp(t) } else { 0.0 };
             let hp_after = (hp_before - wpn.damage).max(0.0);
             // Record actual HP loss, including overkill, as for world hitscan.
-            self.shots.push_combat_shot(
+            if self.shots.push_combat_shot(
                 tick, i as u32, origin, dir, seed, ammo, kind, end, target, hp_before - hp_after,
-            );
+            ) {
+                self.shots.push_flight_segment(super::shots::FlightSegment {
+                    bullet: self.shots.last_issued_bullet_id(),
+                    tick,
+                    from: origin,
+                    to: (to + Vec3::Y * COMBAT_EYE_HEIGHT).to_array(),
+                    source: Some(self.agents[i].character),
+                    contact: hit.then_some(self.agents[t].character),
+                    continues: false,
+                });
+            }
             if hit {
                 counters.hits += 1;
                 counters.damage_total += wpn.damage as f64;
@@ -4488,6 +4536,27 @@ mod tests {
                 Mode::Off => {assert_eq!(counts,[0;4]); reference=Some(state);}
                 Mode::Observe => {assert_eq!(Some(state),reference); assert_eq!(counts[3],0); assert!(counts[0]>0);}
                 Mode::Combat => {assert!(counts[1]>0); assert_eq!(counts[1],counts[2]+counts[3]);}
+            }
+        }
+    }
+
+    #[test]
+    fn zone_fire_checks_allies_only_on_the_actual_segment() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() { return; }
+        let mut sim = tactical_test_world(3, false);
+        let mut policy = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap();
+        sim.agents[0].squad = Some(7);
+        sim.agents[2].combat.team = sim.agents[0].combat.team;
+        let y = sim.nav_y_offset;
+        for (x, height, z, blocked) in [(4.,0.,0.,true),(4.,3.,0.,false),
+            (9.,0.,0.,false),(4.,0.,0.6,false),(-1.,0.,0.,false)] {
+            place_agent(&mut sim, 2, x, y + height, z);
+            begin_combat_tick(&mut sim, 1);
+            for mode in [Mode::Off, Mode::Observe, Mode::Combat] {
+                policy.mode = mode;
+                sim.combat.zone_policy = Some(policy);
+                assert_eq!(sim.squad_fire_unsafe(0, 1), blocked && mode == Mode::Combat);
             }
         }
     }

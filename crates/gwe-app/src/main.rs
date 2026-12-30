@@ -29,6 +29,7 @@ mod level;
 mod npc;
 mod player_frame;
 mod camera_motion;
+mod fire_feedback;
 mod shader_report;
 mod sim_app;
 mod sim_view;
@@ -4026,10 +4027,11 @@ fn run_headless(
     } else {
         None
     };
-    let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root);
+    let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root, cfg.no_audio, weapon.as_ref().map_or(&[], |w| w.shot_samples()));
     let start = Instant::now();
     let mut frames_done = 0u64;
     let mut motion = camera_motion::Motion::default();
+    let mut fire_camera = fire_feedback::Feedback::default();
     let mut actor_views = world_view::WorldViewStore::new(1);
     let mut stress = stress::Replay::open(cfg)?;
     let mut last_frame = Instant::now();
@@ -4068,6 +4070,12 @@ fn run_headless(
                 return Err(err);
             }
         }
+        if let (Some(session), Some(items)) = (net.as_mut(), items.as_mut()) {
+            while let Some(spawn) = session.take_picked_grenade() {
+                let visuals = items.hide_picked_grenade(spawn);
+                cull::CullContext::picked(cull.as_mut(), &visuals);
+            }
+        }
         if let Some(session) = net.as_mut().filter(|_| sim.is_none() && !journey.packing()) {
             let picked = session.service_world(None);
             cull::CullContext::picked(cull.as_mut(), &picked);
@@ -4075,6 +4083,7 @@ fn run_headless(
         if let Some(lua_ui) = ui_lua.as_mut() {
             if let Some(hud) = lua_ui.hud_mut() {
                 hud.set_net_indicator(net.as_ref().and_then(|session| session.net_indicator()));
+                hud.set_grenade_stock(net.as_ref().and_then(|session| session.grenade_stock()));
             }
             lua_ui.pump_net();
         }
@@ -4163,7 +4172,7 @@ fn run_headless(
         let automatic = (cfg.net_auto_move && stress.is_none()).then_some(cfg.charged_jump);
         let predicted = net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
         if predicted {
-            player_frame::receive_props(net.as_mut(), prop.as_mut(), player.as_mut())?;
+            player_frame::receive_props(net.as_mut(), prop.as_mut(), player.as_mut(), items.as_ref().map(items_app::ItemsApp::actor))?;
         }
         let environment = items.as_ref().filter(|_| net.is_none()).map(items_app::ItemsApp::environment);
         if let Some(pl) = player.as_mut().filter(|_| sim.is_none() || predicted) {
@@ -4193,6 +4202,7 @@ fn run_headless(
             let input = player_frame::WorldInput {
                 prop: prop.as_mut(),
                 player: player.as_mut().filter(|_| !predicted),
+                actor: items.as_ref().map(items_app::ItemsApp::actor),
                 host: net.as_mut().filter(|_| !predicted),
                 cull: cull.as_mut(),
                 environment: environment.as_ref(),
@@ -4332,6 +4342,7 @@ fn run_headless(
             (start, _) => start,
         };
         apply_camera_override(renderer.views_mut(), pose);
+        let mut optic_visible = false;
         if let Some(vm) = viewmodel.as_mut() {
             let pip = optic_runtime.as_mut().is_some_and(|rt| {
                 rt.apply(&cvars, &mut renderer, details.as_mut(), cfg);
@@ -4343,7 +4354,7 @@ fn run_headless(
                 renderer.views(), false, aim_visual.is_some_and(|v| v.reload.is_some()), fixed_dt,
                 viewmodel_app::near_wall::Source::Local(world.as_ref().map(|world| world.world)),
             );
-            let optic_visible = vm.prepare_optic(
+            optic_visible = vm.prepare_optic(
                 &mut renderer, pip, player.is_some(),
                 aim_visual,
             );
@@ -4355,6 +4366,39 @@ fn run_headless(
             for v in renderer.views_mut() {
                 v.camera.far = far;
             }
+        }
+        let local_shoot = weapon.as_mut().zip(player.as_ref()).and_then(|(weapon, player)| {
+            let physics = player.physics_world(sim.as_ref().map(|rt| &rt.sim.physics))?;
+            // Explicit camera probes use the original camera ray.
+            let aim = if cfg.weapon_camera_ray {
+                let cam = &renderer.views()[0].camera;
+                weapon_app::WeaponAim {
+                    origin: cam.position.to_array(),
+                    direction: (cam.target - cam.position).normalize().to_array(),
+                }
+            } else {
+                weapon_app::aim_from_player(player)
+            };
+            let schedule = plan.unwrap_or_else(|| weapon.standalone_schedule(fixed_dt, false));
+            weapon.step_schedule(&schedule, weapon_app::WeaponInput { aiming: cfg.viewmodel_aim, ..Default::default() }, aim, physics, Some(player.character));
+            Some((schedule.steps, aim))
+        });
+        let visual = weapon.as_ref().map(weapon_app::WeaponApp::visual_frame);
+        let strength = if visual.is_some() && pose.is_none() && !cfg.weapon_camera_ray
+            && !cfg.viewmodel_aim && !optic_visible
+            && !viewmodel.as_ref().is_some_and(|vm| vm.suppresses_fire_camera())
+        {
+            fire_feedback::strength(&cvars)
+        } else {
+            0.0
+        };
+        let viewport = renderer.primary_size();
+        let world_epoch = sim.as_ref().map_or(0, |rt| rt.world_epoch());
+        let (base_camera, crosshair_offset) = fire_camera.apply(
+            renderer.views_mut(), viewport, visual, world_epoch, strength,
+        );
+        if let Some(hud) = ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
+            hud.set_crosshair_offset(crosshair_offset);
         }
         drop(camera_zone);
         let before_publish = phase();
@@ -4513,6 +4557,8 @@ fn run_headless(
         // flag `laser_enabled()` is false — no ray, no `set_laser_dot`.
         drop(hud_zone);
         let equip_zone = gwe_profiler::zone!("frame/equipment");
+        let rendered_camera = base_camera.zip(fire_feedback::primary_mut(renderer.views_mut()))
+            .map(|(base, primary)| std::mem::replace(primary, base));
         let framing = viewmodel_app::Framing::apply(&mut renderer, &cvars);
         if let Some(vm) = viewmodel.as_mut() {
             let world = laser_world(sim.as_ref(), player.as_ref());
@@ -4521,58 +4567,22 @@ fn run_headless(
                 vm.update_laser(&mut renderer, world);
             }
         }
-        // Local player weapon (`--weapon <section>`): 60 Hz ticks + hitscan
-        // against the player's physics world; headless has no keyboard
-        // (`--weapon-auto` synthetic fire only) and no audio device (sound
-        // skipped, `None`). NPC flashes use the shared world FX clock.
-        if let Some(w) = weapon.as_mut() {
-            if let Some(pl) = player.as_ref() {
-                let shared = sim.as_ref().map(|rt| &rt.sim.physics);
-                if let Some(physics) = pl.physics_world(shared) {
-                    let muzzle = viewmodel
-                        .as_ref()
-                        .and_then(weapon_app::muzzle_from_viewmodel);
-                    // Explicit camera probes leave normal replay and player aim unchanged.
-                    let (aim, muzzle) = if cfg.weapon_camera_ray {
-                        let cam = &renderer.views()[0].camera;
-                        (weapon_app::WeaponAim {
-                            origin: cam.position.to_array(),
-                            direction: (cam.target - cam.position).normalize().to_array(),
-                        }, None)
-                    } else {
-                        (weapon_app::aim_from_player(pl), muzzle)
-                    };
-                    let mut fx = weapon_app::RendererFx::new(&mut renderer);
-                    match plan {
-                        // With a world: the weapon runs the world clock's ticks
-                        // (one owner, same tick numbers and remainder).
-                        Some(plan) => {
-                            w.apply_schedule(
-                                &plan,
-                                0.0, // shared FX advanced before the world ticks
-                                weapon_app::WeaponInput::default(),
-                                aim,
-                                physics,
-                                Some(pl.character),
-                                muzzle,
-                                &mut fx,
-                                None,
-                            );
-                        }
-                        // Standalone (`--weapon` without `--sim`).
-                        None => {
-                            w.update(
-                                fixed_dt,
-                                weapon_app::WeaponInput::default(),
-                                aim,
-                                physics,
-                                Some(pl.character),
-                                muzzle,
-                                &mut fx,
-                                None,
-                            );
-                        }
+        if let (Some(weapon), Some(player), Some((steps, aim))) =
+            (weapon.as_mut(), player.as_ref(), local_shoot)
+        {
+            if let Some(physics) = player.physics_world(sim.as_ref().map(|rt| &rt.sim.physics)) {
+                let muzzle = if cfg.weapon_camera_ray { None } else {
+                    viewmodel.as_ref().and_then(weapon_app::muzzle_from_viewmodel)
+                };
+                let mut fx = weapon_app::RendererFx::new(&mut renderer);
+                if plan.is_none() && fixed_dt.is_finite() {
+                    let visual_dt = fixed_dt.clamp(0.0, 0.25);
+                    if visual_dt > 0.0 {
+                        weapon_app::WeaponFxSink::advance(&mut fx, visual_dt);
                     }
+                }
+                if steps > 0 {
+                    weapon.present_schedule(aim, physics, muzzle, &mut fx, trace_audio.as_mut());
                 }
             }
         }
@@ -4598,6 +4608,11 @@ fn run_headless(
                 viewmodel_app::ViewModelApp::offhand_placement,
             );
             oh.update(&mut renderer, placement, framing);
+        }
+        if let Some((rendered, primary)) =
+            rendered_camera.zip(fire_feedback::primary_mut(renderer.views_mut()))
+        {
+            *primary = rendered;
         }
         // First-person body rig (plan 48, wave 2C): the legs of the worn suit
         // at the player's feet, after the camera/player are final and before
@@ -5144,6 +5159,7 @@ struct WindowedState {
     /// Camera override pose (`--camera` / console `cam`), applied to every view.
     camera_override: Option<[f32; 5]>,
     motion: camera_motion::Motion,
+    fire_camera: fire_feedback::Feedback,
     /// Statistics overlay sampler + the summary shared with the console.
     stats_sampler: stats_app::StatsSampler,
     stats_summary: stats_app::SharedStatsSummary,
@@ -5232,6 +5248,7 @@ fn frame_weapon_input(
     weapon_app::WeaponInput {
         fire: playing && !paused && !blocked && input.just_pressed(ActionId::Fire),
         reload: playing && !paused && !blocked && input.just_pressed(ActionId::Reload),
+        aiming: playing && !paused && !blocked && input.held(ActionId::Aim),
     }
 }
 
@@ -5713,7 +5730,7 @@ fn run_windowed(
     let net_slot: Rc<RefCell<Option<net_app::NetSession>>> = Rc::new(RefCell::new(net));
     let net_for_handler = net_slot.clone();
     let audio_for_handler: Rc<RefCell<Option<audio_app::AudioApp>>> = Rc::new(RefCell::new(
-        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume),
+        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume, weapon_slot.borrow().as_ref().map_or(&[], |w| w.shot_samples())),
     ));
     // World save store shared by the console host and the clean-exit `--save`.
     let save_store_for_handler = Rc::new(RefCell::new(save_store));
@@ -6313,6 +6330,7 @@ fn run_windowed(
                             runtime: cvars_runtime::RuntimeCvars::new(&cvars_for_handler),
                             camera_override: cfg.camera,
                             motion: Default::default(),
+                            fire_camera: Default::default(),
                             stats_sampler: stats_app::StatsSampler::new(),
                             stats_summary: stats_for_handler.clone(),
                             frame_stats,
@@ -7071,6 +7089,9 @@ fn run_windowed(
                         if let Some(lua_ui) = st.ui_lua.as_mut() {
                             if let Some(hud) = lua_ui.hud_mut() {
                                 hud.set_net_indicator(indicator);
+                                hud.set_grenade_stock(
+                                    st.net.as_ref().and_then(|session| session.grenade_stock()),
+                                );
                             }
                             lua_ui.pump_net();
                         }
@@ -7294,7 +7315,7 @@ fn run_windowed(
                     let player_zone = gwe_profiler::zone!("frame/player");
                     let predicted = st.net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
                     if predicted {
-                        if let Err(e) = player_frame::receive_props(st.net.as_mut(), st.prop.as_mut(), st.player.as_mut()) {
+                        if let Err(e) = player_frame::receive_props(st.net.as_mut(), st.prop.as_mut(), st.player.as_mut(), st.items.as_ref().map(items_app::ItemsApp::actor)) {
                             record_first_error(&error, e);
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
@@ -7461,7 +7482,7 @@ fn run_windowed(
                     // Plan 75 M3: `frame_weapon_input` keeps `fire` / `reload`
                     // false while an open host panel (HUD inventory / dialogue)
                     // blocks gameplay input: the weapon never sees the edge.
-                    let weapon_input = frame_weapon_input(&st.input, playing, paused, controls_blocked);
+                    let mut weapon_input = frame_weapon_input(&st.input, playing, paused, controls_blocked);
                     // Consume this frame's edge flags (jump / UI keys).
                     st.input.end_frame();
                     drop(player_zone);
@@ -7485,6 +7506,7 @@ fn run_windowed(
                             let input = player_frame::WorldInput {
                                 prop: st.prop.as_mut(),
                                 player: st.player.as_mut().filter(|_| !predicted),
+                                actor: st.items.as_ref().map(items_app::ItemsApp::actor),
                                 host: net.as_mut().filter(|_| !predicted),
                                 cull: st.cull.as_mut(),
                                 environment: environment.as_ref(),
@@ -7653,6 +7675,7 @@ fn run_windowed(
                         }
                         apply_camera_override(st.renderer.views_mut(), st.camera_override);
                     }
+                    let mut optic_visible = false;
                     if let Some(vm) = st.viewmodel.as_mut() {
                         let player_view = st.player.is_some()
                             || st.owner.as_ref().is_some_and(|o| o.look.is_some());
@@ -7671,7 +7694,7 @@ fn run_windowed(
                             st.renderer.views(), aiming, aim_visual.is_some_and(|v| v.reload.is_some()),
                             if paused { 0.0 } else { dt }, wall_source,
                         );
-                        let optic_visible = vm.prepare_optic(
+                        optic_visible = vm.prepare_optic(
                             &mut st.renderer, st.runtime.scopes_3d,
                             player_view && st.free_cam.is_none() && !paused && !controls_blocked,
                             aim_visual,
@@ -7684,6 +7707,34 @@ fn run_windowed(
                         for v in st.renderer.views_mut() {
                             v.camera.far = far;
                         }
+                    }
+                    weapon_input.aiming |= !paused && !controls_blocked
+                        && st.viewmodel.as_ref().is_some_and(|vm| vm.aim_active());
+                    let local_steps = st.weapon.as_mut().zip(st.player.as_ref()).and_then(|(weapon, player)| {
+                        let physics = player.physics_world(st.sim.as_ref().map(|rt| &rt.sim.physics))?;
+                        let plan = world_plan.unwrap_or_else(|| weapon.standalone_schedule(dt_raw, paused));
+                        weapon.step_schedule(&plan, weapon_input, weapon_app::aim_from_player(player), physics, Some(player.character));
+                        Some(plan.steps)
+                    });
+                    let weapon_visual = st.weapon.as_ref().map(weapon_app::WeaponApp::visual_frame)
+                        .or_else(|| st.owner.as_ref().and_then(|owner| owner.frame.weapon_visual));
+                    let strength = if weapon_visual.is_some()
+                        && playing && !paused && !controls_blocked && st.input.focused
+                        && st.free_cam.is_none() && st.camera_override.is_none()
+                        && !optic_visible && !cfg.viewmodel_aim && !st.input.held(ActionId::Aim)
+                        && !st.viewmodel.as_ref().is_some_and(|vm| vm.suppresses_fire_camera())
+                        && st.ui_lua.as_ref().is_none_or(|ui| ui.api().actor().snapshot().hp > 0.0)
+                    {
+                        fire_feedback::strength(&cvars_for_handler)
+                    } else {
+                        0.0
+                    };
+                    let viewport = st.renderer.primary_size();
+                    let (base_camera, crosshair_offset) = st.fire_camera.apply(
+                        st.renderer.views_mut(), viewport, weapon_visual, st.world_views.epoch(), strength,
+                    );
+                    if let Some(hud) = st.ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
+                        hud.set_crosshair_offset(crosshair_offset);
                     }
                     drop(camera_zone);
                     // 2b) per-view world culling (frustum + far distance).
@@ -7859,6 +7910,12 @@ fn run_windowed(
                         let materials = st.player.as_ref().map(player::PlayerSystem::step_materials)
                             .or_else(|| st.owner.as_ref().map(|o| o.frame.step_materials))
                             .unwrap_or_default();
+                        let flybys = if let Some(o) = st.owner.as_mut() {
+                            std::mem::take(&mut o.flybys)
+                        } else {
+                            st.sim_shots.as_mut().map(|shots| shots.take_flybys(st.world_views.epoch()))
+                                .unwrap_or_default()
+                        };
                         let sim_shots = if let Some(o) = st.owner.as_mut() {
                             o.sounds()
                         } else {
@@ -7866,6 +7923,19 @@ fn run_windowed(
                         };
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
                         aud.frame(paused, pl_state, gait, materials, sim_shots, frame_world.as_deref());
+                        let alive = st.items.as_ref().is_none_or(|app| app.actor().snapshot().hp > 0.);
+                        aud.apply_combat_settings(&cvars_for_handler);
+                        aud.update_blast_listener(alive);
+                        if let Some(props) = st.prop.as_mut() {
+                            let listener = st.player.as_ref().and_then(|player| {
+                                let world = player.physics_world(st.sim.as_ref().map(|rt| &rt.sim.physics))?;
+                                Some((world as &dyn gwe_physics::PhysicsWorld, audio_app::listener_position(player)))
+                            });
+                            props.play_blast_audio(aud, listener, alive, paused);
+                        }
+                        if !paused && alive {
+                            aud.play_flybys(&flybys);
+                        }
                     }
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {
@@ -7916,6 +7986,9 @@ fn run_windowed(
                     // Laser sight (plan 48 §4.1, `--laser`): one ray from the
                     // camera through the `dot` bone + additive glow at the hit;
                     // without the flag `laser_enabled()` is false (zero work).
+                    // Place the HUD weapon and resolve its muzzle in the original camera.
+                    let rendered_camera = base_camera.zip(fire_feedback::primary_mut(st.renderer.views_mut()))
+                        .map(|(base, primary)| std::mem::replace(primary, base));
                     let framing = viewmodel_app::Framing::apply(&mut st.renderer, &cvars_for_handler);
                     if let Some(vm) = st.viewmodel.as_mut() {
                         vm.update(&mut st.renderer, if paused { 0.0 } else { dt }, framing);
@@ -7965,38 +8038,14 @@ fn run_windowed(
                         {
                             let mut fx = weapon_app::RendererFx::new(renderer);
                             let mut audio_slot = audio_for_handler.borrow_mut();
-                            match world_plan {
-                                // A world exists: the weapon runs the world
-                                // clock's ticks (one owner, same tick numbers
-                                // and remainder) in the same frame.
-                                Some(plan) => {
-                                    w.apply_schedule(
-                                        &plan,
-                                        0.0, // shared FX advanced before the world ticks
-                                        weapon_input,
-                                        aim,
-                                        physics,
-                                        Some(character),
-                                        muzzle,
-                                        &mut fx,
-                                        audio_slot.as_mut(),
-                                    );
+                            if world_plan.is_none() && !paused && dt_raw.is_finite() {
+                                let visual_dt = dt_raw.clamp(0.0, 0.25);
+                                if visual_dt > 0.0 {
+                                    weapon_app::WeaponFxSink::advance(&mut fx, visual_dt);
                                 }
-                                // Standalone (`--weapon` without `--sim`): the
-                                // same driver with its own clock, no world phases.
-                                None => {
-                                    w.update_paused(
-                                        dt_raw,
-                                        paused,
-                                        weapon_input,
-                                        aim,
-                                        physics,
-                                        Some(character),
-                                        muzzle,
-                                        &mut fx,
-                                        audio_slot.as_mut(),
-                                    );
-                                }
+                            }
+                            if local_steps.is_some_and(|steps| steps > 0) {
+                                w.present_schedule(aim, physics, muzzle, &mut fx, audio_slot.as_mut());
                             }
                         }
                     }
@@ -8034,6 +8083,11 @@ fn run_windowed(
                             viewmodel_app::ViewModelApp::offhand_placement,
                         );
                         oh.update(&mut st.renderer, placement, framing);
+                    }
+                    if let Some((rendered, primary)) =
+                        rendered_camera.zip(fire_feedback::primary_mut(st.renderer.views_mut()))
+                    {
+                        *primary = rendered;
                     }
                     // First-person body rig (plan 48, wave 2C): the legs of the
                     // worn suit at the player's feet, after the camera/player

@@ -96,6 +96,7 @@ use gwe_render::{
 use crate::audio_app::AudioApp;
 
 use config::{resolve_setup, WeaponSetup, WEAPON_HZ};
+use crate::fire_feedback::{Profile, ShotWindow};
 pub use config::WeaponError;
 pub use muzzle::{camera_muzzle_fallback, muzzle_from_viewmodel};
 
@@ -116,6 +117,8 @@ pub struct WeaponInput {
     pub fire: bool,
     /// `Action::Reload` just pressed.
     pub reload: bool,
+    /// Aiming presentation state for this update.
+    pub aiming: bool,
 }
 
 /// Aim/fire ray of the local player: eye position and look direction.
@@ -151,7 +154,7 @@ pub trait WeaponFxSink {
     /// Deferred playback for the local world owner. The normal renderer
     /// passes AudioApp directly and leaves these hooks inactive. Returns
     /// `true` when the deferred playback request was accepted.
-    fn defer_shot(&mut self, _tick: u64, _origin: [f32; 3]) -> bool {
+    fn defer_shot(&mut self, _tick: u64, _origin: [f32; 3], _seed: u32) -> bool {
         false
     }
     /// Deferred click/reload playback request; `true` when accepted.
@@ -202,6 +205,24 @@ impl WeaponFxSink for RendererFx<'_> {
 
 // Standalone hitscan emits adjacent events in one drain. Do not retain
 // muzzle data across drains or borrow another shooter's hit on overflow.
+fn shot_flash(
+    muzzle: [f32; 3],
+    direction: [f32; 3],
+    aiming: bool,
+    suppressed: bool,
+) -> MuzzleFlash {
+    let mut flash = MuzzleFlash::new(muzzle, direction);
+    if aiming {
+        flash.size *= 0.60;
+        flash.life *= 0.75;
+    }
+    if suppressed {
+        flash.size *= 0.40;
+        flash.life *= 0.65;
+    }
+    flash
+}
+
 fn paired_contact(next: Option<&ShotEvent>, tick: u64, shooter: u32, id: u64) -> Option<(u64, [f32; 3])> {
     match next {
         Some(ShotEvent::BulletImpact { tick: t, shooter: s, bullet, point, .. })
@@ -218,6 +239,8 @@ pub(crate) struct WeaponVisualFrame {
     pub tick_seconds: f32,
     pub epoch: u64,
     pub shot_tick: Option<u64>,
+    pub instance: Option<u64>,
+    pub shots: ShotWindow,
     pub reload: Option<VisualReload>,
 }
 
@@ -264,6 +287,11 @@ pub struct WeaponApp {
     events: Vec<ShotEvent>,
     visual_epoch: u64,
     visual_shot_tick: Option<u64>,
+    feedback_profile: Profile,
+    aiming: bool,
+    suppressed: bool,
+    shot_samples: Vec<String>,
+    feedback_shots: ShotWindow,
     visual_reload: Option<VisualReload>,
     reload_started_empty: bool,
     shots_fired: u64,
@@ -313,6 +341,7 @@ impl WeaponApp {
         self.events.clear();
         self.visual_epoch = self.visual_epoch.wrapping_add(1);
         self.visual_shot_tick = None;
+        self.feedback_shots.clear();
         self.visual_reload = None;
         self.tick = tick;
         self.clock.restore(tick, remainder);
@@ -360,6 +389,16 @@ impl WeaponApp {
     ) -> Result<Self, WeaponError> {
         let setup = resolve_setup(registry, section, root)?;
         let config = config::config_from_registry(registry, &setup.section, WEAPON_HZ)?;
+        let feedback_profile = registry.configs()
+            .and_then(|db| db.value(&setup.section, "gwe_shot_camera"))
+            .and_then(|value| Profile::parse(value).or_else(|| {
+                log::warn!("weapon: [{}] invalid gwe_shot_camera value {:?}", setup.section, value);
+                None
+            }))
+            .unwrap_or_else(|| Profile::from_ammo(&setup.ammo_class));
+        let suppressed = registry.configs()
+            .and_then(|db| db.value(&setup.section, "silencer_status")) == Some("1");
+        let shot_samples = config::local_shot_samples(registry, &setup.section, suppressed);
         let mut manager = ShotManager::new(WEAPON_HZ);
         // Deterministic seed (0 derives from id/peer/actor): the local player
         // shooter has no network peer and no agent body.
@@ -384,6 +423,11 @@ impl WeaponApp {
             events: Vec::with_capacity(16),
             visual_epoch: 0,
             visual_shot_tick: None,
+            feedback_profile,
+            aiming: false,
+            suppressed,
+            shot_samples,
+            feedback_shots: ShotWindow::default(),
             visual_reload: None,
             reload_started_empty: false,
             shots_fired: 0,
@@ -400,6 +444,10 @@ impl WeaponApp {
             clicks_skipped: 0,
             click_notes: [false; 2],
         })
+    }
+
+    pub(crate) fn shot_samples(&self) -> &[String] {
+        &self.shot_samples
     }
 
     /// Resolved setup (section, mapped stats, model + source).
@@ -449,6 +497,8 @@ impl WeaponApp {
             tick_seconds: step as f32,
             epoch: self.visual_epoch,
             shot_tick: self.visual_shot_tick,
+            instance: self.equipped,
+            shots: self.feedback_shots,
             reload: self.visual_reload,
         }
     }
@@ -456,7 +506,7 @@ impl WeaponApp {
     pub fn stats_line(&self) -> String {
         let (magazine, reserve) = self.ammo();
         format!(
-            "weapon: {} shot(s), {} event(s) | tracers {}, flashes {}, impacts {}, shot sound(s) {} | reloads {} | dry fires {} | rejected {} | click sounds {} played / {} skipped | magazine {}/{} reserve {}",
+            "weapon: {} shot(s), {} event(s) | tracers {}, flashes {}, impacts {}, shot sound(s) {} | reloads {} | dry fires {} | rejected {} | click sounds {} played / {} skipped | magazine {}/{} reserve {} | feedback overwrites {}",
             self.shots_fired,
             self.events_drained,
             self.tracers_spawned,
@@ -470,7 +520,8 @@ impl WeaponApp {
             self.clicks_skipped,
             magazine,
             self.setup.magazine,
-            reserve
+            reserve,
+            self.feedback_shots.overwritten
         )
     }
 
@@ -585,7 +636,7 @@ impl WeaponApp {
         exclude_character: Option<CharacterId>,
         muzzle: Option<[f32; 3]>,
         fx: &mut dyn WeaponFxSink,
-        mut audio: Option<&mut AudioApp>,
+        audio: Option<&mut AudioApp>,
     ) -> u32 {
         let _z = gwe_profiler::zone!("weapon/update");
         let dt = if visual_dt.is_finite() {
@@ -596,25 +647,49 @@ impl WeaponApp {
         if dt > 0.0 {
             fx.advance(dt);
         }
-        // The frame's one-shot input batch closes here, once, before any tick.
+        self.step_schedule(plan, input, aim, physics, exclude_character);
+        if plan.steps > 0 {
+            self.present_schedule(aim, physics, muzzle, fx, audio);
+        }
+        plan.steps
+    }
+
+    pub(crate) fn step_schedule(
+        &mut self,
+        plan: &FrameSchedule,
+        input: WeaponInput,
+        aim: WeaponAim,
+        physics: &dyn PhysicsWorld,
+        exclude_character: Option<CharacterId>,
+    ) {
+        self.aiming = input.aiming;
+        // Queue the frame input once, before the first catch-up tick.
         if input.fire {
             self.queue_fire(aim);
         }
         if input.reload {
             self.queue_reload();
         }
-        // Follow the owning clock's numbering (tick numbers and remainder).
         self.clock.restore(plan.last_tick, plan.remainder);
-        // Camera-offset muzzle fallback from the aim ray (not the jittered
-        // shot direction) when the viewmodel has no muzzle bone this frame.
-        let muzzle = muzzle.or_else(|| Some(camera_muzzle_fallback(aim.origin, aim.direction)));
         for tick in plan.ticks() {
             self.step_tick(tick, aim, physics, exclude_character);
         }
-        if plan.steps > 0 {
-            self.drain_events(physics, muzzle, fx, audio.as_deref_mut());
-        }
-        plan.steps
+    }
+
+    pub(crate) fn standalone_schedule(&mut self, dt: f32, paused: bool) -> FrameSchedule {
+        self.clock.schedule(dt, PausePolicy::from_paused(paused))
+    }
+
+    pub(crate) fn present_schedule(
+        &mut self,
+        aim: WeaponAim,
+        physics: &dyn PhysicsWorld,
+        muzzle: Option<[f32; 3]>,
+        fx: &mut dyn WeaponFxSink,
+        audio: Option<&mut AudioApp>,
+    ) {
+        let muzzle = muzzle.or_else(|| Some(camera_muzzle_fallback(aim.origin, aim.direction)));
+        self.drain_events(physics, muzzle, fx, audio);
     }
 
     /// Schedules one frame under an explicit pause policy (standalone driver
@@ -633,9 +708,7 @@ impl WeaponApp {
         fx: &mut dyn WeaponFxSink,
         audio: Option<&mut AudioApp>,
     ) -> FrameSchedule {
-        let plan = self
-            .clock
-            .schedule(raw_dt, PausePolicy::from_paused(paused));
+        let plan = self.standalone_schedule(raw_dt, paused);
         let visual_dt = if paused || !raw_dt.is_finite() {
             0.0
         } else {
@@ -711,6 +784,9 @@ impl WeaponApp {
                         shooter.reload_clear_jam = false;
                         shooter.misfire = false;
                         self.visual_reload = None;
+                        self.visual_shot_tick = None;
+                        self.feedback_shots.clear();
+                        self.visual_epoch = self.visual_epoch.wrapping_add(1);
                     }
                     self.equipped = Some(id);
                     shooter.magazine = u32::from(rounds);
@@ -724,6 +800,7 @@ impl WeaponApp {
                     return;
                 }
                 if self.equipped.is_some() {
+                    self.feedback_shots.clear();
                     let shooter = &mut self.manager.shooters[self.shooter as usize];
                     shooter.magazine = 0;
                     shooter.reserve = 0;
@@ -752,7 +829,10 @@ impl WeaponApp {
         let shooter = &self.manager.shooters[self.shooter as usize];
         for &event in &self.manager.events()[first_event..] {
             match event {
-                ShotEvent::ShotFired { tick, .. } => self.visual_shot_tick = Some(tick),
+                ShotEvent::ShotFired { tick, bullet, shooter, .. } if shooter == self.shooter => {
+                    self.visual_shot_tick = Some(tick);
+                    self.feedback_shots.push(bullet, tick, self.feedback_profile, self.clock.step() as f32);
+                }
                 ShotEvent::ReloadStarted { tick, .. } => {
                     self.visual_shot_tick = None;
                     self.reload_started_empty = shooter.magazine == 0;
@@ -860,17 +940,17 @@ impl WeaponApp {
                     muzzle.unwrap_or_else(|| camera_muzzle_fallback(origin, direction)),
                     contact,
                 );
-                let flash = MuzzleFlash::new(muzzle_pos, direction);
+                let flash = shot_flash(muzzle_pos, direction, self.aiming, self.suppressed);
                 if fx.muzzle_flash(tick, flash) {
                     self.flashes_spawned += 1;
                 } else {
                     self.fx_refused += 1;
                 }
                 if let Some(a) = audio.as_deref_mut() {
-                    if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME) {
+                    if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME, seed) {
                         self.sounds_played += 1;
                     }
-                } else if !fx.defer_shot(tick, muzzle_pos) {
+                } else if !fx.defer_shot(tick, muzzle_pos, seed) {
                     self.fx_refused += 1;
                 }
                 if let Some((bullet, point)) = pair {

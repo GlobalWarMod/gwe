@@ -140,6 +140,13 @@ fn hash_key(key: &str, normalized_value: &str) -> u64 {
 }
 
 /// Hash and per-key hashes of one normalized, resolved section.
+pub(super) fn campaign_digest(bytes: &[u8]) -> u64 {
+    let mut hasher = Fnv1a64::new();
+    hasher.update(b"campaign-csv");
+    hasher.update(bytes);
+    hasher.finish()
+}
+
 fn hash_section(items: &[(String, String)]) -> (u64, BTreeMap<String, u64>) {
     let mut hasher = Fnv1a64::new();
     hasher.update(b"section");
@@ -517,6 +524,12 @@ impl GameManifest {
                     source: db.section_source(name).unwrap_or("").to_owned(),
                 },
             );
+        }
+        for (file, &hash) in &db.campaign_files {
+            sections.insert(format!("@campaign/{file}"), SectionDigest {
+                hash, keys: BTreeMap::from([("content".into(), hash)]),
+                class: None, source: file.clone(),
+            });
         }
         let diagnostics = ManifestDiagnostics {
             files_scanned: db.stats().files_scanned,

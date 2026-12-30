@@ -108,6 +108,8 @@ pub struct SavedPeerActions {
     pub joined: bool,
     /// Peer is alive (dead peers cannot fire/reload/pick up).
     pub alive: bool,
+    /// Authoritative health, including partial damage before disconnect.
+    pub hp: f32,
     /// Peer carries a weapon.
     pub armed: bool,
     /// Magazine ammo (`<= MAX_AMMO`).
@@ -325,6 +327,9 @@ pub fn validate_peer_actions(actions: &[SavedPeerActions]) -> Result<(), String>
     }
     for (index, entry) in actions.iter().enumerate() {
         let what = format!("intents[{index}]");
+        if !(0.0..=100.0).contains(&entry.hp) || entry.alive != (entry.hp > 0.0) {
+            return Err(format!("{what}: inconsistent health"));
+        }
         if !entry.peer.is_client() {
             return Err(format!(
                 "{what}: peer {} is not a client peer id",

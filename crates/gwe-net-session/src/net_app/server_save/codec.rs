@@ -353,13 +353,16 @@ pub fn decode_items_section(bytes: &[u8]) -> Result<SavedItems, String> {
 pub fn encode_intents_section(authority: &SavedAuthority) -> Result<Vec<u8>, String> {
     validate_peer_actions(&authority.peers)?;
     let mut w = Writer::new();
-    w.u32(SERVER_SECTION_VERSION);
+    // Keep v1 byte-for-byte when no partial health would be lost.
+    let wounded = authority.peers.iter().any(|p| p.alive && p.hp < 100.);
+    w.u32(if wounded { 2 } else { SERVER_SECTION_VERSION });
     w.u64(authority.now_ms);
     w.u32(authority.peers.len() as u32);
     for entry in &authority.peers {
         w.u16(entry.peer.raw());
         w.bool(entry.joined);
         w.bool(entry.alive);
+        if wounded { w.f32(entry.hp); }
         w.bool(entry.armed);
         w.u32(entry.ammo);
         w.u64(entry.reload_until_ms);
@@ -387,7 +390,7 @@ pub fn encode_intents_section(authority: &SavedAuthority) -> Result<Vec<u8>, Str
 pub fn decode_intents_section(bytes: &[u8]) -> Result<SavedAuthority, String> {
     let mut r = Reader::new(bytes);
     let version = r.u32().map_err(|e| format!("intents: {e}"))?;
-    check_version(version, "intents")?;
+    if version != 2 { check_version(version, "intents")?; }
     let now_ms = r.u64().map_err(|e| format!("intents: {e}"))?;
     let peer_count = r.u32().map_err(|e| format!("intents: {e}"))? as usize;
     if peer_count > MAX_SAVED_PEERS {
@@ -401,6 +404,9 @@ pub fn decode_intents_section(bytes: &[u8]) -> Result<SavedAuthority, String> {
         let peer = PeerId::new(r.u16().map_err(|e| format!("{what}: {e}"))?);
         let joined = r.bool().map_err(|e| format!("{what}: {e}"))?;
         let alive = r.bool().map_err(|e| format!("{what}: {e}"))?;
+        let hp = if version == 2 {
+            r.f32().map_err(|e| format!("{what}: {e}"))?
+        } else if alive { 100. } else { 0. };
         let armed = r.bool().map_err(|e| format!("{what}: {e}"))?;
         let ammo = r.u32().map_err(|e| format!("{what}: {e}"))?;
         let reload_until_ms = r.u64().map_err(|e| format!("{what}: {e}"))?;
@@ -420,6 +426,7 @@ pub fn decode_intents_section(bytes: &[u8]) -> Result<SavedAuthority, String> {
             peer,
             joined,
             alive,
+            hp,
             armed,
             ammo,
             reload_until_ms,

@@ -8,7 +8,7 @@ impl WorldSim {
     }
 
     pub(super) fn zone_combat(&self) -> Option<Policy> {
-        self.combat.zone_policy.filter(|p| p.mode == Mode::Combat)
+        self.combat.zone_policy.filter(|p| p.coordinate && p.mode == Mode::Combat)
     }
 
     // No persistent slot references. A proposal is consumed on this thread
@@ -21,7 +21,7 @@ impl WorldSim {
         flanks: &mut BTreeSet<(u32, u32)>,
         counters: &mut TickCounters,
     ) -> usize {
-        let Some(p) = self.combat.zone_policy.filter(|p| p.mode != Mode::Off) else {
+        let Some(p) = self.combat.zone_policy.filter(|p| p.coordinate && p.mode != Mode::Off) else {
             return 0;
         };
         if support.is_empty() {
@@ -46,6 +46,7 @@ impl WorldSim {
         due.rotate_left(start);
         due.truncate(p.squads.min(MAX_MANEUVER_ATTEMPTS));
         let mut attempts = 0;
+        let mut proposals = 0;
         // Detached squads have no ALife roster. Gather all due slots in one pass.
         let mut detached: BTreeMap<u32, Vec<usize>> = due
             .iter()
@@ -63,7 +64,7 @@ impl WorldSim {
             }
         }
         for squad in due {
-            if reserved.len() >= MAX_MANEUVER_RESERVATIONS {
+            if reserved.len() >= MAX_MANEUVER_RESERVATIONS || proposals >= MAX_MANEUVER_ATTEMPTS {
                 break;
             }
             self.combat.zone_stats[0] += 1;
@@ -142,44 +143,85 @@ impl WorldSim {
             if p.members < 2 {
                 continue;
             }
-            // Most shared target, then distance and stable actor identity.
-            let Some(&(target, leader, _, _, _, i)) = candidates.iter().min_by_key(|c| {
-                (
-                    std::cmp::Reverse(candidates.iter().filter(|x| x.0 == c.0).count()),
-                    c.2.to_bits(),
-                    c.3,
-                    c.4,
-                )
-            }) else {
-                continue;
-            };
-            self.combat.zone_stats[1] += 1;
-            if p.mode == Mode::Observe {
-                continue;
-            }
-            attempts += 1;
-            let deadline = tick.saturating_add(
-                self.combat
-                    .timing
-                    .cover_ticks
-                    .saturating_mul(MANEUVER_DEADLINE_FACTOR),
-            );
-            let Some(order) =
-                self.combat_pick_maneuver(i, target, Some(leader), deadline, reserved, counters)
-            else {
-                self.combat.zone_stats[2] += 1;
-                continue;
-            };
-            reserved.insert(order.node);
-            flanks.insert((squad, target));
-            self.agents[i].combat.cover_until_tick = 0;
-            self.agents[i].combat.maneuver = Some(order);
-            self.combat.zone_stats[3] += 1;
-            #[cfg(test)]
-            if let Some(metrics) = &mut self.combat.tactics_metrics {
-                metrics.assigned += 1;
+            for _ in 0..p.pairs {
+                if proposals >= MAX_MANEUVER_ATTEMPTS || reserved.len() >= MAX_MANEUVER_RESERVATIONS
+                {
+                    break;
+                }
+                let Some((target, leader, i)) = take_pair(&mut candidates) else {
+                    break;
+                };
+                proposals += 1;
+                self.combat.zone_stats[1] += 1;
+                if p.mode == Mode::Observe {
+                    continue;
+                }
+                attempts += 1;
+                let deadline = tick.saturating_add(
+                    self.combat
+                        .timing
+                        .cover_ticks
+                        .saturating_mul(MANEUVER_DEADLINE_FACTOR)
+                        .min(p.role_ttl),
+                );
+                let Some(order) = self.combat_pick_maneuver(
+                    i,
+                    target,
+                    Some(leader),
+                    deadline,
+                    reserved,
+                    counters,
+                ) else {
+                    self.combat.zone_stats[2] += 1;
+                    continue;
+                };
+                reserved.insert(order.node);
+                flanks.insert((squad, target));
+                self.agents[i].combat.cover_until_tick = 0;
+                self.agents[i].combat.maneuver = Some(order);
+                self.combat.zone_stats[3] += 1;
+                #[cfg(test)]
+                if let Some(metrics) = &mut self.combat.tactics_metrics {
+                    metrics.assigned += 1;
+                }
             }
         }
         attempts
     }
+}
+
+// Target, supporter, squared distance, stable id, generation, slot.
+type Candidate = (u32, u32, f32, u32, u32, usize);
+
+fn take_pair(rows: &mut Vec<Candidate>) -> Option<(u32, u32, usize)> {
+    let &(target, leader, _, _, _, slot) = rows.iter().min_by_key(|c| {
+        (
+            std::cmp::Reverse(rows.iter().filter(|x| x.0 == c.0).count()),
+            c.2.to_bits(),
+            c.3,
+            c.4,
+        )
+    })?;
+    // One order per enemy. Neither partner may be reassigned in this round.
+    rows.retain(|c| {
+        c.0 != target
+            && c.1 != leader
+            && c.1 as usize != slot
+            && c.5 != leader as usize
+            && c.5 != slot
+    });
+    Some((target, leader, slot))
+}
+
+#[test]
+fn independent_pairs_prefer_shared_contact_then_stable_id() {
+    let mut rows = vec![
+        (3, 1, 1., 4, 1, 4),
+        (5, 2, 9., 8, 1, 8),
+        (5, 2, 9., 7, 1, 7),
+        (6, 7, 16., 9, 1, 9),
+    ];
+    assert_eq!(take_pair(&mut rows), Some((5, 2, 7)));
+    assert_eq!(take_pair(&mut rows), Some((3, 1, 4)));
+    assert_eq!(take_pair(&mut rows), None);
 }

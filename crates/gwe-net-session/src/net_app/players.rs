@@ -546,6 +546,9 @@ impl ServerPlayers {
         let Some(peer_state) = self.peers.get_mut(&peer) else {
             return 0;
         };
+        if peer_state.last_state.flags & PLAYER_FLAG_ALIVE == 0 {
+            return 0;
+        }
         let accepted_tick = self.tick;
         let mut accepted = 0usize;
         for raw in &packet.commands {
@@ -593,8 +596,20 @@ impl ServerPlayers {
         self.step_with_batch(self.peers.len() >= 4);
     }
 
+    pub(super) fn set_peer_dead(&mut self, peer: PeerId) {
+        if let Some(entry) = self.peers.get_mut(&peer) {
+            if entry.last_state.flags & PLAYER_FLAG_ALIVE != 0 {
+                entry.last_state.flags &= !PLAYER_FLAG_ALIVE;
+                let _ = clear_control(entry);
+                self.world.publish_character_collision(entry.system.character, false);
+                entry.collision_active = false;
+            }
+        }
+    }
+
     pub(super) fn set_peer_collision(&mut self, peer: PeerId, active: bool) {
         if let Some(entry) = self.peers.get_mut(&peer) {
+            let active = active && entry.last_state.flags & PLAYER_FLAG_ALIVE != 0;
             entry.collision_active = active;
             self.world.publish_character_collision(entry.system.character, active);
         }
@@ -630,6 +645,9 @@ impl ServerPlayers {
         let prepare = gwe_profiler::zone!("net/players/prepare");
         requests.clear();
         for (&peer, state) in peers.iter_mut() {
+            if state.last_state.flags & PLAYER_FLAG_ALIVE == 0 {
+                continue;
+            }
             let Some((input, seq)) = next_peer_input(state, self.tick, config, stats) else {
                 continue;
             };

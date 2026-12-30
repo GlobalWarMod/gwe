@@ -174,6 +174,7 @@ pub struct SoundStats {
 }
 
 struct ActiveVoice {
+    flyby: bool,
     priority: i32,
     seq: u64,
 }
@@ -466,18 +467,31 @@ impl SoundDirector {
     /// from [`DirectorConfig::max_shot_distance`]. There is no non-spatial
     /// variant: a shot without a known shooter position is never played.
     pub fn play_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
-        self.play_shot_with_priority(position, volume, PRIORITY_SHOT)
+        self.play_shot_with_priority(position, volume, PRIORITY_SHOT, None)
     }
 
     /// Starts the local player's own weapon shot: same positional shot, but
     /// with [`PRIORITY_PLAYER_SHOT`] so a full table of NPC shots (priority 6)
     /// cannot reject it (plan 73 A3: the oldest NPC shot is stolen instead).
     pub fn play_player_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
-        self.play_shot_with_priority(position, volume, PRIORITY_PLAYER_SHOT)
+        self.play_shot_with_priority(position, volume, PRIORITY_PLAYER_SHOT, None)
     }
 
-    fn play_shot_with_priority(&mut self, position: [f32; 3], volume: f32, priority: i32) -> bool {
-        let Some(sound) = self.bank.sound(&self.cfg.shot_name) else {
+    /// Starts a local weapon-specific sample, falling back to the shared shot.
+    pub fn play_player_shot_role(&mut self, position: [f32; 3], volume: f32, role: &str) -> bool {
+        self.play_shot_with_priority(position, volume, PRIORITY_PLAYER_SHOT, Some(role))
+    }
+
+    fn play_shot_with_priority(
+        &mut self,
+        position: [f32; 3],
+        volume: f32,
+        priority: i32,
+        role: Option<&str>,
+    ) -> bool {
+        let sound = role.and_then(|role| self.bank.sound(role))
+            .or_else(|| self.bank.sound(&self.cfg.shot_name));
+        let Some(sound) = sound else {
             self.stats.missing_sounds += 1;
             return false;
         };
@@ -563,15 +577,49 @@ impl SoundDirector {
         }
     }
 
+    pub fn play_flyby(&mut self, position: [f32; 3], variant: u64, volume: f32) -> bool {
+        const PRIORITY_FLYBY: i32 = 7;
+        self.poll_events();
+        if self.active.values().filter(|voice| voice.flyby).count() >= 2 {
+            return false;
+        }
+        let role = if variant % 2 == 0 { "flyby_a" } else { "flyby_b" };
+        let Some(sound) = self.bank.sound(role) else { return false };
+        let desc = VoiceDesc::new(VoiceId(0), sound)
+            .with_volume(0.65 * volume.clamp(0., 1.))
+            .with_spatial(position, Attenuation { min_distance: 0.65, max_distance: 3., rolloff: 1. })
+            .with_priority(PRIORITY_FLYBY);
+        if let Some(voice) = self.start_voice(desc) {
+            self.active.get_mut(&voice).expect("started voice").flyby = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn play_blast(&mut self, position: [f32; 3], blocked: bool) -> bool {
+        let Some(sound) = self.bank.sound("blast") else { return false };
+        let mut desc = VoiceDesc::new(VoiceId(0), sound)
+            .with_volume(if blocked { 0.25 } else { 0.85 })
+            .with_spatial(position, Attenuation { min_distance: 3., max_distance: 70., rolloff: 1. })
+            .with_priority(8);
+        desc.bypass_muffle = true;
+        self.start_voice(desc).is_some()
+    }
+
+    pub fn blast_muffle(&self, exposure: f32) {
+        let _ = self.engine.send_command(gwe_audio::AudioCommand::BlastMuffle(exposure));
+    }
+
     /// Starts a non-spatial UI one-shot.
     pub fn play_ui(&mut self, name: &str) -> bool {
         let Some(sound) = self.bank.sound(name) else {
             self.stats.missing_sounds += 1;
             return false;
         };
-        let desc = VoiceDesc::new(VoiceId(0), sound)
+        let mut desc = VoiceDesc::new(VoiceId(0), sound)
             .with_volume(self.cfg.ui_volume)
             .with_priority(PRIORITY_UI);
+        desc.bypass_muffle = true;
         if self.start_voice(desc).is_some() {
             self.stats.ui_started += 1;
             true
@@ -628,6 +676,7 @@ impl SoundDirector {
                 self.active.insert(
                     voice,
                     ActiveVoice {
+                        flyby: false,
                         priority: desc.priority,
                         seq: self.seq,
                     },
