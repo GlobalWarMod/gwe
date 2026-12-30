@@ -160,6 +160,11 @@ pub(crate) fn register(registry: &mut CVars) {
             Float { min: 0.3, max: 4.0 },
             "Vertical NPC swimming speed in metres per second",
         ),
+        ("g_ice_npc_exit", "1", Bool, "Allow swimming NPCs to climb onto stable ice"),
+        ("g_ice_npc_exit_time", "0.8", Float { min: 0.3, max: 3.0 }, "NPC climb time in seconds"),
+        ("g_ice_npc_exit_reach", "1.5", Float { min: 0.7, max: 3.0 }, "Horizontal reach of NPC ice exit in metres"),
+        ("g_water_current_x", "0", Float { min: -4.0, max: 4.0 }, "Water velocity along world X in metres per second"),
+        ("g_water_current_z", "0", Float { min: -4.0, max: 4.0 }, "Water velocity along world Z in metres per second"),
         (
             "g_ice_exit",
             "1",
@@ -461,6 +466,11 @@ impl ClimateSettings {
                 swim: reg.get_bool("g_swim").unwrap_or(false).then(|| [
                     f("g_swim_depth", 1.2), f("g_swim_speed", 2.1), f("g_swim_vertical", 1.4),
                 ]),
+                current: [f("g_water_current_x", 0.), f("g_water_current_z", 0.)],
+                npc_exit: (reg.get_bool("g_swim_npc").unwrap_or(false)
+                    && reg.get_bool("g_ice_npc_exit").unwrap_or(true)).then(|| [
+                    f("g_ice_npc_exit_time", 0.8), f("g_ice_npc_exit_reach", 1.5),
+                ]),
                 npc_swim: reg.get_bool("g_swim_npc").unwrap_or(false).then(|| [
                     f("g_swim_npc_depth", 1.2), f("g_swim_npc_speed", 1.6), f("g_swim_npc_vertical", 1.4),
                 ]),
@@ -684,6 +694,7 @@ impl ClimateRuntime {
             motion.npc_kg = 0.;
             motion.prop_scale = 0.;
             motion.ice_exit = None;
+            motion.npc_exit = None;
             if motion.npc_swim.is_none() {
                 motion.npc_budget = 0;
             }
@@ -1091,6 +1102,11 @@ mod tests {
             ("g_swim_npc_depth", "0.59"),
             ("g_swim_npc_speed", "5.1"),
             ("g_swim_npc_vertical", "0.2"),
+            ("g_ice_npc_exit", "2"),
+            ("g_ice_npc_exit_time", "0.1"),
+            ("g_ice_npc_exit_reach", "4"),
+            ("g_water_current_x", "5"),
+            ("g_water_current_z", "5"),
             ("g_ice_exit", "-1"),
             ("g_ice_exit_time", "0.29"),
             ("g_ice_exit_reach", "1.9"),
@@ -1188,14 +1204,17 @@ mod tests {
         assert_eq!((npc.npc_budget, npc.npc_kg), (13, 0.));
         reg.set("g_buoyancy", "1").unwrap();
         reg.set("g_swim", "1").unwrap();
+        reg.set("g_water_current_z", "-1").unwrap();
         let warm = configure(&reg, false);
         assert_eq!(warm.buoyancy, Some([1., 3., 2.]));
-        assert!(warm.ice_exit.is_none());
+        assert!(warm.ice_exit.is_none() && warm.npc_exit.is_none());
+        assert_eq!(warm.current, [0., -1.]);
         for key in ["g_seasons", "g_water_freeze", "g_ice_support"] {
             reg.set(key, "1").unwrap();
         }
         let cold = configure(&reg, false);
         assert_eq!(cold.ice_exit, Some([0.65, 1.15]));
+        assert_eq!(cold.npc_exit, Some([0.8, 1.5]));
         assert_eq!(cold.npc_kg, 80.);
         assert_eq!(configure(&reg, true), Default::default());
         assert_eq!(configure(&reg, false), cold);
