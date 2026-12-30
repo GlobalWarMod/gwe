@@ -10,6 +10,7 @@ const MAX_ACTIVE: usize = 8;
 const FUSE_TICKS: u16 = 150;
 const RADIUS: f32 = 0.065;
 const BLAST_HISTORY_TICKS: u16 = 30;
+const MAX_BLAST_AGE_MS: u64 = 250;
 const THROW_ITEMS: &[(&str, f32)] = &[("grenade_rgd5", 4.), ("grenade_f1", 5.)];
 
 #[derive(Clone, Debug, Default)]
@@ -21,7 +22,7 @@ pub(super) struct Grenades {
     effects: Vec<Vec3>,
     audio_effects: Vec<([f32; 3], Option<(f32, bool)>)>,
     received_snapshot: bool,
-    recent_blasts: VecDeque<(u16, u64, Vec3)>,
+    recent_blasts: VecDeque<(u16, u64, u64, Vec3)>,
     serial: u64,
     last_blast: u64,
     replicas: Vec<Vec3>,
@@ -128,18 +129,29 @@ impl Grenades {
         *self = Self::default();
     }
 
+    #[cfg(test)]
     pub fn tick(
         &mut self,
         world: &mut dyn PhysicsWorld,
         aim: Option<WeaponAim>,
         local_actor: Option<&SharedActor>,
     ) {
+        self.tick_at(world, aim, local_actor, 0);
+    }
+
+    pub fn tick_at(
+        &mut self,
+        world: &mut dyn PhysicsWorld,
+        aim: Option<WeaponAim>,
+        local_actor: Option<&SharedActor>,
+        world_ms: u64,
+    ) {
         self.blasts.clear();
         let local_actor = local_actor.or(self.local_actor.as_ref());
-        for (remaining, _, _) in &mut self.recent_blasts {
+        for (remaining, _, _, _) in &mut self.recent_blasts {
             *remaining -= 1;
         }
-        self.recent_blasts.retain(|(remaining, _, _)| *remaining > 0);
+        self.recent_blasts.retain(|(remaining, _, _, _)| *remaining > 0);
         self.active.retain_mut(|grenade| {
             grenade.remaining -= 1;
             if grenade.remaining != 0 {
@@ -168,7 +180,7 @@ impl Grenades {
                 if self.recent_blasts.len() == MAX_ACTIVE {
                     self.recent_blasts.pop_front();
                 }
-                self.recent_blasts.push_back((BLAST_HISTORY_TICKS, self.serial, blast.center));
+                self.recent_blasts.push_back((BLAST_HISTORY_TICKS, self.serial, world_ms, blast.center));
                 if self.effects.len() < MAX_ACTIVE {
                     self.effects.push(blast.center);
                 }
@@ -290,8 +302,9 @@ impl Grenades {
             }
         }
         w.u8(self.recent_blasts.len() as u8);
-        for &(_, id, center) in &self.recent_blasts {
+        for &(_, id, world_ms, center) in &self.recent_blasts {
             w.u64(id);
+            w.u64(world_ms);
             for value in center.to_array() {
                 w.f32(value);
             }
@@ -299,16 +312,19 @@ impl Grenades {
         Ok(())
     }
 
-    pub fn apply_network(&mut self, snapshot: GrenadeSnapshot) {
+    pub fn apply_network(&mut self, snapshot: GrenadeSnapshot, audio_window: Option<(u64, u64)>) {
         self.replicas = snapshot.positions;
         let had_snapshot = std::mem::replace(&mut self.received_snapshot, true);
-        for (id, center) in snapshot.blasts {
+        for (id, world_ms, center) in snapshot.blasts {
             if id > self.last_blast {
                 self.last_blast = id;
-                if had_snapshot && self.audio_effects.len() < MAX_ACTIVE {
+                let fresh = audio_window.map_or(had_snapshot, |(start, now)| {
+                    world_ms >= start && now.checked_sub(world_ms).is_some_and(|age| age <= MAX_BLAST_AGE_MS)
+                });
+                if fresh && self.audio_effects.len() < MAX_ACTIVE {
                     self.audio_effects.push((center.to_array(), None));
                 }
-                if self.effects.len() < MAX_ACTIVE {
+                if (audio_window.is_none() || fresh) && self.effects.len() < MAX_ACTIVE {
                     self.effects.push(center);
                 }
             }
@@ -342,10 +358,17 @@ impl Grenades {
 #[derive(Default)]
 pub(super) struct GrenadeSnapshot {
     positions: Vec<Vec3>,
-    blasts: Vec<(u64, Vec3)>,
+    blasts: Vec<(u64, u64, Vec3)>,
 }
 
 impl GrenadeSnapshot {
+    pub fn validate_clock(&self, now: u64) -> Result<(), String> {
+        if self.blasts.last().is_some_and(|&(_, time, _)| time > now) {
+            return Err("network grenade blast is newer than its snapshot".into());
+        }
+        Ok(())
+    }
+
     pub fn decode(reader: &mut Reader<'_>) -> Result<Self, String> {
         let count = usize::from(reader.u8().map_err(read_error)?);
         if count > MAX_ACTIVE {
@@ -361,13 +384,16 @@ impl GrenadeSnapshot {
         }
         let mut blasts = Vec::with_capacity(count);
         let mut previous = 0;
+        let mut previous_ms = 0;
         for _ in 0..count {
             let id = reader.u64().map_err(read_error)?;
-            if id <= previous {
+            let world_ms = reader.u64().map_err(read_error)?;
+            if id <= previous || world_ms < previous_ms {
                 return Err("invalid network grenade blast sequence".into());
             }
-            blasts.push((id, Self::read_position(reader)?));
+            blasts.push((id, world_ms, Self::read_position(reader)?));
             previous = id;
+            previous_ms = world_ms;
         }
         Ok(Self { positions, blasts })
     }
@@ -534,6 +560,29 @@ mod tests {
     }
 
     #[test]
+    fn first_timed_snapshot_plays_only_fresh_blasts_since_join() {
+        let old = Vec3::X;
+        let before_join = Vec3::Y;
+        let fresh = Vec3::Z;
+        let snapshot = || GrenadeSnapshot {
+            positions: Vec::new(),
+            blasts: vec![(1, 200, old), (2, 400, before_join), (3, 500, fresh)],
+        };
+        assert!(snapshot().validate_clock(499).is_err());
+        let mut client = Grenades::default();
+        client.apply_network(snapshot(), Some((450, 600)));
+        assert_eq!(client.effects, [fresh]);
+        assert_eq!(client.drain_audio().collect::<Vec<_>>(), [(fresh.to_array(), None)]);
+        client.apply_network(snapshot(), Some((450, 610)));
+        assert_eq!(client.drain_audio().count(), 0);
+
+        let mut delayed = Grenades::default();
+        delayed.apply_network(snapshot(), Some((0, 800)));
+        assert!(delayed.effects.is_empty());
+        assert_eq!(delayed.drain_audio().count(), 0);
+    }
+
+    #[test]
     fn network_grenade_snapshots_are_visual_only_and_do_not_repeat_blasts() {
         fn sync(host: &Grenades, world: &dyn PhysicsWorld, client: &mut Grenades) {
             let mut writer = Writer::from_vec(Vec::new());
@@ -542,7 +591,7 @@ mod tests {
             let mut reader = Reader::new(&bytes);
             let snapshot = GrenadeSnapshot::decode(&mut reader).unwrap();
             assert!(reader.is_empty());
-            client.apply_network(snapshot);
+            client.apply_network(snapshot, None);
         }
 
         let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);

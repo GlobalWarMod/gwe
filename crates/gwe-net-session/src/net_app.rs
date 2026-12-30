@@ -2561,6 +2561,7 @@ impl NetSession {
     }
 
     fn send_welcome(&mut self, peer: PeerId) {
+        self.note_prop_join(peer);
         let welcome = NetMessage::ServerWelcome(ServerWelcome {
             protocol: PROTOCOL_VERSION,
             peer,

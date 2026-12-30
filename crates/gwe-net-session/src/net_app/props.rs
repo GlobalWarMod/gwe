@@ -4,6 +4,7 @@ use gwe_physics_rapier::RapierPhysicsWorld;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const SNAPSHOT: &[u8; 4] = b"GWP1";
+const TIMED_SNAPSHOT: &[u8; 4] = b"GWP2";
 const INTERACT: &[u8; 4] = b"GWI2";
 const PICKUP_GRENADE: &[u8; 4] = b"GWK1";
 const GRENADE_PICKED: &[u8; 4] = b"GWK2";
@@ -28,6 +29,8 @@ pub(super) struct PropStream {
     applied: u64,
     bytes: u64,
     latest: Option<Vec<u8>>,
+    audio_window: Option<(u64, u64)>,
+    audio_start: BTreeMap<PeerId, u64>,
     interactions: VecDeque<(PeerId, u32)>,
     releases: BTreeSet<PeerId>,
     grenade_throws: VecDeque<PeerId>,
@@ -52,11 +55,14 @@ impl PropStream {
         self.grenade_sync.remove(&peer);
         self.sent_grenade_stock.remove(&peer);
         self.sent_health.remove(&peer);
+        self.audio_start.remove(&peer);
     }
 
     pub(super) fn clear_pending(&mut self) {
         self.last_sent.clear();
         self.latest = None;
+        self.audio_window = None;
+        self.audio_start.clear();
         self.interactions.clear();
         self.releases.clear();
         self.grenade_throws.clear();
@@ -90,7 +96,25 @@ impl NetSession {
 
     /// Broadcast a complete prop snapshot to each joined client. Reliable delivery handles
     /// datagram loss and the per-world serial allows the receiver to skip older snapshots.
+    pub(super) fn note_prop_join(&mut self, peer: PeerId) {
+        if self.props_enabled() {
+            self.props.audio_start.insert(peer, self.world_ms.unwrap_or(0));
+        }
+    }
+
+    pub fn prop_audio_window(&self) -> Option<(u64, u64)> {
+        self.props.audio_window
+    }
+
     pub fn send_props(&mut self, data: &[u8]) -> Result<(), String> {
+        self.send_prop_snapshot(data, None)
+    }
+
+    pub fn send_timed_props(&mut self, data: &[u8]) -> Result<(), String> {
+        self.send_prop_snapshot(data, self.world_ms)
+    }
+
+    fn send_prop_snapshot(&mut self, data: &[u8], world_ms: Option<u64>) -> Result<(), String> {
         if self.role != NetRole::Host || !self.props_active() {
             return Err("prop replication requires an active opted-in host".into());
         }
@@ -114,15 +138,19 @@ impl NetSession {
             .checked_add(1)
             .ok_or("prop snapshot serial exhausted")?;
         self.props.serial = serial;
-        let mut bytes = Vec::with_capacity(SNAPSHOT_HEADER + data.len());
-        bytes.extend_from_slice(SNAPSHOT);
-        bytes.extend_from_slice(&serial.to_le_bytes());
-        bytes.extend_from_slice(data);
-
         let mut first_error = None;
         for client in &self.clients {
             let peer = client.peer;
-            let framed = self.travel_bytes(peer, bytes.clone());
+            let mut bytes = Vec::with_capacity(SNAPSHOT_HEADER + 16 + data.len());
+            bytes.extend_from_slice(if world_ms.is_some() { TIMED_SNAPSHOT } else { SNAPSHOT });
+            bytes.extend_from_slice(&serial.to_le_bytes());
+            if let Some(now) = world_ms {
+                let start = self.props.audio_start.get(&peer).copied().unwrap_or(0).min(now);
+                bytes.extend_from_slice(&start.to_le_bytes());
+                bytes.extend_from_slice(&now.to_le_bytes());
+            }
+            bytes.extend_from_slice(data);
+            let framed = self.travel_bytes(peer, bytes);
             if let Err(error) = self.transport.send(peer, SNAPSHOT_CHANNEL, &framed) {
                 first_error.get_or_insert_with(|| {
                     format!("prop snapshot to peer {}: {error}", peer.raw())
@@ -391,7 +419,8 @@ impl NetSession {
         channel: Channel,
         bytes: &[u8],
     ) -> bool {
-        if let Some(payload) = bytes.strip_prefix(SNAPSHOT) {
+        let timed = bytes.starts_with(TIMED_SNAPSHOT);
+        if let Some(payload) = bytes.strip_prefix(if timed { TIMED_SNAPSHOT } else { SNAPSHOT }) {
             // Unordered snapshots can arrive just before the reliable ordered welcome.
             if self.role == NetRole::Client
                 && peer == PeerId::SERVER
@@ -406,11 +435,21 @@ impl NetSession {
             {
                 if let Some((serial, body)) = payload.split_first_chunk::<8>() {
                     let serial = u64::from_le_bytes(*serial);
+                    let (window, body) = if timed {
+                        let Some((start, body)) = body.split_first_chunk::<8>() else { return true };
+                        let Some((now, body)) = body.split_first_chunk::<8>() else { return true };
+                        let (start, now) = (u64::from_le_bytes(*start), u64::from_le_bytes(*now));
+                        if start > now { return true }
+                        (Some((start, now)), body)
+                    } else {
+                        (None, body)
+                    };
                     if serial > self.props.serial
                         && (1..=MAX_PROP_SNAPSHOT_BYTES).contains(&body.len())
                     {
                         self.props.serial = serial;
                         self.props.latest = Some(body.to_vec());
+                        self.props.audio_window = window;
                     }
                 }
             }
@@ -543,8 +582,25 @@ mod tests {
         assert!(host.prop_peer_aim(peer).is_none());
         let state = host.server_players().unwrap().state_of(peer).unwrap();
         assert_eq!(state.flags & super::super::players::PLAYER_FLAG_ALIVE, 0);
-        client.send_grenade_throw().unwrap();
-        assert!(host.take_grenade_throw().is_none());
+        assert!(!host.authority().peer_can_act(peer));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn first_timed_prop_snapshot_reports_join_floor_and_current_world_clock() {
+        let root = map_root("timed-props");
+        let map = session_map(&root.to_string_lossy(), &WorldMap::ready("map1"))
+            .unwrap()
+            .with_props();
+        let mut host = NetSession::host_map(0, 4, "Host", map.clone()).unwrap();
+        host.sync_world_clock(60, 60);
+        let mut client = NetSession::client_map(&loopback_addr(&host), "Client", map).unwrap();
+        assert!(pump(&mut host, &mut client, |h, c| h.joined_count() == 1 && c.is_connected()));
+        host.sync_world_clock(66, 60);
+        host.send_timed_props(b"timed").unwrap();
+        assert!(pump(&mut host, &mut client, |_, c| c.prop_audio_window().is_some()));
+        assert_eq!(client.prop_audio_window(), Some((1000, 1100)));
+        assert_eq!(client.take_props().as_deref(), Some(&b"timed"[..]));
         let _ = std::fs::remove_dir_all(root);
     }
 
