@@ -206,6 +206,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_weather_rain_layers",
     "r_weather_gust",
     "r_weather_gust_period",
+    "r_cloud_weather_blend",
     "r_weather_dynamic",
     "r_weather_dynamic_seed",
     "r_weather_dynamic_hold",
@@ -269,7 +270,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
         | "r_weather_wet" | "r_weather_rain_layers" | "r_weather_gust"
-        | "r_weather_gust_period" => ChangeKind::WeatherVisual,
+        | "r_weather_gust_period" | "r_cloud_weather_blend" => ChangeKind::WeatherVisual,
         "r_weather_dynamic" | "r_weather_dynamic_seed" | "r_weather_dynamic_hold"
         | "r_weather_dynamic_blend" | "r_weather_dynamic_state" => ChangeKind::WeatherDynamic,
         "r_water" | "r_water_ssr" => ChangeKind::Water,
