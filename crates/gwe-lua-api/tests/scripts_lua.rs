@@ -818,3 +818,40 @@ fn real_d_migrated_scripts_load_with_the_layout_manifest() {
     let errors = api.script_errors().expect("script errors");
     assert!(errors.is_empty(), "loader errors after the smoke: {errors:?}");
 }
+#[test]
+fn campaign_bus_and_values_stay_local_to_the_vm() {
+    let root = temp_root("campaign-bus");
+    for _ in 0..2 {
+        let api = LuaApi::open(
+            &root,
+            LuaApiConfig::new().with_xray_compat(XrayCompat {
+                shim: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        api.eval(r#"
+            assert(event_bus.schema("probe") == nil)
+            assert(event_bus.declare("probe", "I"))
+            assert(event_bus.declare("probe", "I"))
+            assert(not event_bus.declare("probe", "s"))
+            assert(not event_bus.has_subscribers("probe"))
+            local n = 0
+            local function on_probe(v) n = n + v end
+            axr_main.callback_set("probe", on_probe)
+            event_bus.subscribe("probe", on_probe)
+            event_bus.emit("probe", 3)
+            assert(n == 3)
+            event_bus.unsubscribe("probe", on_probe)
+            assert(not event_bus.has_subscribers("probe"))
+            local v = vector():set(1,2,3)
+            local w = vector():set(v)
+            assert(rawequal(v:set(v),v))
+            v:set(4,5,6)
+            assert(w.z == 3 and v.x == 4)
+            assert(not pcall(function() v:set(1,2) end))
+            assert(GetARGB(255,1,2,3) == 0xff010203)
+        "#).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
