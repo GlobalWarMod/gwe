@@ -19,6 +19,8 @@
 use crate::shader_files::{load_shader, VARS_NONE};
 
 pub(crate) const VARS_WATER_RT: &[(&str, &str)] = &[("water_ssr", "1"), ("ray_query", "1")];
+pub(crate) const VARS_WATER_RT_DEBUG: &[(&str, &str)] =
+    &[("water_ssr", "1"), ("ray_query", "1"), ("water_rt_debug", "1")];
 pub(crate) const VARS_WATER_SSR: &[(&str, &str)] = &[("water_ssr", "1")];
 
 /// Water shader mode (`--water xray|high`).
@@ -450,6 +452,15 @@ mod tests {
             assert!(resolve.find(guard).unwrap() < fetch, "{guard}");
         }
         assert!(rt.contains("eye_distance < reach"));
+        assert!(rt.contains("var sun_factor = 1.0;"));
+        assert!(rt.contains("unpack4x8snorm(mat).xy"));
+        assert!(rt.contains("sun_factor = 2.0 * f32(masks & 15u) / 15.0;"));
+        assert!(!ssr.contains("PondHit"));
+        let debug = load_shader("water_high.wgsl", true, VARS_WATER_RT_DEBUG);
+        assert!(debug.contains("return vec4<f32>(source, 1.0);"));
+        assert!(!rt.contains("return vec4<f32>(source, 1.0);"));
+        assert_eq!(debug.matches("rayQueryInitialize").count(), 1);
+        assert!(naga::front::wgsl::parse_str(&debug).is_ok());
         assert!(rt.contains("hit.a < confidence_limit"));
         assert_eq!(ssr.matches("texture_2d<").count(), rt.matches("texture_2d<").count());
         let module = naga::front::wgsl::parse_str(&rt)

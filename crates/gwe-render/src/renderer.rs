@@ -1335,6 +1335,7 @@ struct WaterGeneration {
     /// Optional primary-view HDR snapshot and SSR pipeline pair.
     ssr: bool,
     water_rt: bool,
+    water_rt_debug: bool,
     /// Shared binding counter (sky, water normal and G-buffer depth).
     bindings: u64,
 }
@@ -7528,6 +7529,10 @@ impl Renderer {
             && self.world.as_ref().is_some_and(|world| world.rays.is_some())
     }
 
+    fn water_rt_debug_requested(&self) -> bool {
+        self.sky_clock.controls.water_rt_debug >= 0.5 && self.water_rt_requested()
+    }
+
     fn water_ssr_for_view(&self, vi: usize) -> Option<&WaterSsrGpu> {
         if vi != PRIMARY_VIEW_INDEX {
             return None;
@@ -7639,6 +7644,7 @@ impl Renderer {
             deferred: self.deferred,
             ssr: self.water_ssr_requested(),
             water_rt: self.water_rt_requested(),
+            water_rt_debug: self.water_rt_debug_requested(),
             bindings: self.water_bindings_gen,
         }
     }
@@ -7649,6 +7655,7 @@ impl Renderer {
         generation.deferred == self.deferred
             && generation.ssr == self.water_ssr_requested()
             && generation.water_rt == self.water_rt_requested()
+            && generation.water_rt_debug == self.water_rt_debug_requested()
             && generation.bindings == self.water_bindings_gen
             && generation.sizes.len() == self.view_targets.len()
             && generation
@@ -7794,8 +7801,15 @@ impl Renderer {
             label: "water_high.wgsl".to_string(),
             // As in lighting_variant, use native WGSL for ray queries.
             source: if ray {
+                // Keep source classification out of the hot shader: even
+                // a uniform branch here increases register pressure.
+                let variant = if self.water_rt_debug_requested() {
+                    crate::water::VARS_WATER_RT_DEBUG
+                } else {
+                    crate::water::VARS_WATER_RT
+                };
                 let src = crate::shader_files::active_resolver()
-                    .load("water_high.wgsl", self.hdr, crate::water::VARS_WATER_RT)
+                    .load("water_high.wgsl", self.hdr, variant)
                     .map_err(RhiError::Backend)?;
                 rhi::ShaderSource::Wgsl(src)
             } else {
@@ -17365,6 +17379,76 @@ pub(crate) mod tests {
         r.anim_time = 0.;
         r.set_water_contact(None);
         assert!(r.water_contacts.iter().all(|p| p[3] < 0.));
+    }
+
+    #[test]
+    fn water_rt_recovers_an_offscreen_sunlit_bank_and_respects_baked_shadow() {
+        let _gpu = gpu_test_lock();
+        let Ok(instance) = WgpuInstance::new() else { return };
+        let Ok(raw) = instance.open_device(None, &DeviceDesc {
+            rt_profile: Some(3),
+            ..Default::default()
+        }) else { return };
+        let device: Arc<dyn Device> = Arc::from(raw);
+        if !device.capabilities().rt || device.capabilities().max_bind_groups < 4 { return; }
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128, height: 72, surface_format: None, hdr: true,
+        }).unwrap();
+        let (mut mesh, mut textures, mut batches) = water_test_world();
+        // Camera looks down. The entire red wall lies above the top frustum
+        // plane. It can only be seen through a reflection in the water.
+        for v in mesh.vertices.chunks_exact_mut(10).take(4) {
+            v[1] = if v[2] < 0.0 { 1.9 } else { 3.8 };
+            v[2] = -2.5;
+            v[6] = 0.0;
+            v[7] = 1.0;
+        }
+        textures[0] = solid_texture([255, 0, 0, 255]);
+        let eye = Vec3::new(0.0, 1.8, 3.0);
+        r.views_mut()[0].camera = crate::Camera::look_at(eye, eye + Vec3::new(0., -0.5, -1.), 40.);
+        r.set_environment(Environment {
+            sun_dir: [0., 0.1, 1.],
+            sun_intensity: 1.,
+            sun_color: [1.; 3],
+            ambient: [0.; 3],
+            ..Default::default()
+        });
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_water(true);
+        r.set_deferred(true).unwrap();
+        r.set_water_mode(WaterMode::High).unwrap();
+        r.set_water_ssr(true);
+        let mut controls = r.sky_clock.controls;
+        controls.water_rt = 1.;
+        r.set_sky_controls(controls);
+        assert!(r.water_generation().water_rt);
+        let old = render_scene_bytes(&mut r, &device, 2);
+        controls.water_rt_resolve = 1.;
+        r.set_sky_controls(controls);
+        let lit = render_scene_bytes(&mut r, &device, 2);
+        let brighter = |a: &[u8], b: &[u8]| {
+            a.chunks_exact(4).zip(b.chunks_exact(4))
+                .filter(|(x, y)| x[0] > y[0].saturating_add(5) && x[1] <= y[1])
+                .count()
+        };
+        let red = brighter(&lit, &old);
+        eprintln!("offscreen water RT: {red} brighter red pixels");
+        assert!(red > 100);
+        controls.water_rt_debug = 1.;
+        r.set_sky_controls(controls);
+        let diagnostic = render_scene_bytes(&mut r, &device, 2);
+        assert!(changed_pixels(&diagnostic, &lit) > 100);
+        controls.water_rt_debug = 0.;
+        r.set_sky_controls(controls);
+        assert_eq!(changed_pixels(&lit, &render_scene_bytes(&mut r, &device, 2)), 0);
+        // A black visibility map differs from an absent visibility map.
+        textures.push(solid_texture([0, 0, 0, 255]));
+        batches[0].lightmap = 2;
+        batches[0].hemi = 2;
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        let shadow = render_scene_bytes(&mut r, &device, 2);
+        assert!(brighter(&lit, &shadow) > 100);
+        assert_eq!(brighter(&shadow, &old), 0);
     }
 
     #[test]
