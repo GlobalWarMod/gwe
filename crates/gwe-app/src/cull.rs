@@ -767,7 +767,9 @@ impl CullContext {
                 };
                 (Some(outcome), t0.elapsed().as_secs_f64() * 1000.0)
             };
-            if outcome.is_some() {
+            // The lens can switch cascade sources while its own camera stays put.
+            // Reinstall cached ranges if another pass replaced the view lists.
+            if outcome.is_some() || !cache.applied {
                 cache.key = key;
                 cache.view_hidden_revision = hidden_revision;
                 cache.view_forbidden_revision = forbidden_revision;
