@@ -684,14 +684,43 @@ fn real_d_migrated_scripts_load_with_the_layout_manifest() {
         .map(|line| line.split('#').next().unwrap_or("").trim())
         .filter(|line| !line.is_empty())
         .collect();
-    assert_eq!(entries.len(), 569, "the D manifest must list 569 GW scripts");
-    assert!(entries.contains(&"global _g"), "`_g` must be classified global");
-    assert!(
-        entries.contains(&"namespace utils") && entries.contains(&"namespace db"),
-        "utils/db must be classified namespaces"
-    );
-    assert!(!entries.iter().any(|line| line.ends_with(" gwe_demo")));
-    assert!(!entries.iter().any(|line| line.ends_with(" hud_demo")));
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    fn collect(root: &Path, dir: &Path, files: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                collect(root, &path, files);
+            } else if entry.file_name() == "main.lua" {
+                let name = dir.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
+                files.insert(name);
+            }
+        }
+    }
+    let mut files = BTreeSet::new();
+    let scripts = manifest.parent().unwrap();
+    collect(scripts, scripts, &mut files);
+    for demo in [
+        "classes_demo", "controls_demo", "dialogs_demo", "events_demo", "gwe_demo",
+        "hud_demo", "inventory_demo", "logic_demo", "mp_demo", "mp_demo/mp_demo",
+        "trade_demo", "ui_demo",
+    ] {
+        files.remove(demo);
+    }
+    let mut declared = BTreeSet::new();
+    for entry in entries {
+        let mut words = entry.split_whitespace();
+        let kind = words.next().unwrap();
+        let name = words.next().expect("missing script name");
+        assert!(words.next().is_none(), "{entry}");
+        assert_eq!(kind, if name == "_g" { "global" } else { "namespace" }, "{entry}");
+        assert!(declared.insert(name.to_owned()), "duplicate: {name}");
+    }
+    for required in ["_g", "utils", "db", "axr_main", "modules", "bind_stalker", "task_manager"] {
+        assert!(declared.contains(required), "missing {required}");
+    }
+    assert_eq!(declared, files, "manifest and campaign main.lua files drifted");
 
     let api = LuaApi::open(
         &root,
