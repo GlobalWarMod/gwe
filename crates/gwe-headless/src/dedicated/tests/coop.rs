@@ -133,6 +133,7 @@ fn dedicated_coop_factory_scenario_consistency() {
         .set_peer_state(
             bob_peer,
             gwe_net::PlayerState {
+                gait_phase: None,
                 peer: bob_peer,
                 acked_seq: 0,
                 position: [shot_from[0], shot_from[1] - 0.9, shot_from[2]],
@@ -435,6 +436,7 @@ fn dedicated_factory_reconnect_resumes_then_fresh_after_grace() {
         .set_peer_state(
             old_peer,
             gwe_net::PlayerState {
+                gait_phase: None,
                 peer: old_peer,
                 acked_seq: 0,
                 position: moved,

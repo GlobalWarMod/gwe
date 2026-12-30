@@ -191,7 +191,7 @@ pub(crate) const SECTION_COMBAT: u32 = 6;
 /// [`validate_combat_states`]: the reader enforces it on load, the writer gate
 /// ([`WorldSim::validate_combat_save_state`]) before a snapshot is encoded, so
 /// a payload the reader would reject is never written (plan 72 S1, 70 B2).
-const COMBAT_SECTION_VERSION: u32 = 5;
+const COMBAT_SECTION_VERSION: u32 = 6;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
 
@@ -212,13 +212,13 @@ pub(crate) const COMBAT_LOS_ACQUIRE_QUOTA: usize = COMBAT_LOS_BUDGET - COMBAT_LO
 pub(crate) const COMBAT_STALE_CHECK_QUOTA: usize = 512;
 /// Ready fire requests processed per tick (under overload detailed combat is
 /// bounded; the oldest ready shot is served first).
-pub(crate) const COMBAT_FIRE_DETAIL_LIMIT: usize = 256;
+pub(crate) const COMBAT_FIRE_DETAIL_LIMIT: usize = 512;
 // Scale the two queues independently, keeping a hard cap even for stress
 // populations. Slot count is deterministic across save/load and worker counts.
 const MAX_SEARCH: usize = 1024;
 pub(super) fn ray_limits(n: usize) -> (usize, usize) {
     (n.div_ceil(COMBAT_SENSE_STRIDE).clamp(COMBAT_LOS_ACQUIRE_QUOTA, MAX_SEARCH),
-     n.div_ceil(32).clamp(COMBAT_LOS_FIRE_RESERVE, 256))
+     n.div_ceil(20).clamp(COMBAT_LOS_FIRE_RESERVE, COMBAT_FIRE_DETAIL_LIMIT))
 }
 /// Magazine size (rounds).
 pub(crate) const COMBAT_MAGAZINE: u32 = 30;
@@ -299,6 +299,7 @@ pub(crate) struct AgentCombat {
     pub los_candidate: Option<u32>,
     /// Tick of the last shot (the first shot after acquisition waits one interval).
     pub last_shot_tick: u64,
+    aim_since: u64,
     /// Rounds left in the magazine.
     pub ammo: u32,
     /// Tick the agent last took damage.
@@ -345,6 +346,7 @@ impl AgentCombat {
             target: None,
             los_candidate: None,
             last_shot_tick: 0,
+            aim_since: 0,
             ammo: COMBAT_MAGAZINE,
             last_damaged_tick: 0,
             last_attacker: None,
@@ -390,6 +392,7 @@ pub(crate) struct CombatSnapshot {
 
 /// Timeline constants of the combat executor in ticks (derived from `hz`).
 struct CombatTiming {
+    aim_ticks: u64,
     reload_ticks: u64,
     heal_safe_ticks: u64,
     approach_timeout_ticks: u64,
@@ -577,6 +580,7 @@ pub(super) struct TacticsMetrics {
     pub(super) nav_wait: Vec<u64>,
     acquire_wait: Vec<u64>,
     fire_wait: Vec<u64>,
+    first_contact: Vec<(Option<u64>, Option<(u64, usize)>)>,
     assigned: u64,
     completed: u64,
 }
@@ -665,6 +669,7 @@ impl CombatCtx {
             .collect();
         let secs_to_ticks = |s: f32| ((s * hz.max(1) as f32).round() as u64).max(1);
         let timing = CombatTiming {
+            aim_ticks: secs_to_ticks(0.1),
             reload_ticks: secs_to_ticks(COMBAT_RELOAD_SECS),
             heal_safe_ticks: secs_to_ticks(COMBAT_HEAL_SAFE_SECS),
             approach_timeout_ticks: secs_to_ticks(COMBAT_APPROACH_TIMEOUT_SECS),
@@ -1678,9 +1683,14 @@ impl WorldSim {
         if !self.combat_hostile(i, t) {
             return;
         }
+        #[cfg(test)]
+        if let Some(record) = self.combat.tactics_metrics.as_mut().and_then(|m| m.first_contact.get_mut(i)) {
+            record.0.get_or_insert(tick);
+        }
         self.agents[i].combat.target = Some(t as u32);
         self.agents[i].combat.los_candidate = None;
-        self.agents[i].combat.last_shot_tick = tick;
+        // Never restart weapon cooldown on enemy acquisition.
+        self.agents[i].combat.aim_since = tick;
         let wpn = self.combat.weapons[i];
         let dist = self.combat_pos_dist(i, t);
         let out = dist > wpn.range;
@@ -2178,7 +2188,13 @@ impl WorldSim {
                 // No state change for an ongoing action that is still waiting.
                 // New actions must always run their entry code, even on cooldown.
                 if action == npc::ACT_FIRE {
-                    step.ready_tick = c.last_shot_tick.saturating_add(weapon.interval_ticks);
+                    let cooldown = if c.last_shot_tick == 0 { 0 } else {
+                        c.last_shot_tick.saturating_add(weapon.interval_ticks)
+                    };
+                    let aim = c.aim_since.saturating_add(
+                        weapon.interval_ticks.min(combat.timing.aim_ticks)
+                    );
+                    step.ready_tick = cooldown.max(aim);
                     if !entering
                         && distance <= weapon.range
                         && c.ammo != 0
@@ -2369,6 +2385,10 @@ impl WorldSim {
         self.agents[i].combat.last_shot_tick = tick;
         let ammo = self.agents[i].combat.ammo.saturating_sub(1);
         self.agents[i].combat.ammo = ammo;
+        #[cfg(test)]
+        if let Some(record) = self.combat.tactics_metrics.as_mut().and_then(|m| m.first_contact.get_mut(i)) {
+            record.1.get_or_insert((tick, t));
+        }
         counters.shots += 1;
         // Plan 73 E0 / plan 98 E1: surface the shot on the shared event
         // stream (shooter eye position, direction to the target's eye) so
@@ -2992,6 +3012,7 @@ impl WorldSim {
             w.u64(c.candidate_since_tick);
             w.u64(c.contact_checked_tick);
             tactics::encode(&mut w, c);
+            w.u64(c.aim_since);
         }
         w.u64(self.counters.shots);
         w.u64(self.counters.hits);
@@ -3113,7 +3134,12 @@ impl WorldSim {
             } else {
                 (None, 0, 0, None)
             };
+            let aim_since = if version >= 6 { r.u64().map_err(err)? } else { 0 };
+            if aim_since > tick {
+                return Err("cannot restore combat state: aim starts in the future".into());
+            }
             states.push(AgentCombat {
+                aim_since,
                 alive,
                 death_tick: u64::MAX,
                 team,
@@ -4237,6 +4263,90 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires real Factory level"]
+    fn real_factory_first_contact() {
+        let root = std::env::var("GWE_ROOT").unwrap();
+        for agents in [1000, 5000, 10000] {
+            let mut sim = WorldSim::new(&SimConfig {
+                root: root.clone(),
+                level: "factory".into(),
+                agents,
+                combat: true,
+                hz: 60,
+                nav_budget_us: 0,
+                plan_budget_us: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            sim.combat_prepare_scan();
+            // Independent oracle before any brain update. Test all closer
+            // hostiles, not just the candidate selected by the AI.
+            let mut visible = Vec::new();
+            let mut candidates = Vec::new();
+            for i in 0..agents {
+                if !sim.agents[i].combat.alive || sim.agents[i].removed {
+                    continue;
+                }
+                let pos = sim.combat.pos[i];
+                let range = COMBAT_SENSE_RANGE.min(sim.combat.weapons[i].range);
+                candidates.clear();
+                for j in 0..agents {
+                    let d = (pos - sim.combat.pos[j]).length_squared();
+                    if d <= range * range
+                        && j != i
+                        && !sim.agents[j].removed
+                        && sim.agents[j].combat.alive
+                        && sim.combat_hostile(i, j)
+                    {
+                        candidates.push((d, j));
+                    }
+                }
+                candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                if let Some(&(_, j)) = candidates
+                    .iter()
+                    .find(|&&(_, j)| !combat_ray(&sim.physics, pos, sim.combat.pos[j]).1)
+                {
+                    visible.push((i, j));
+                }
+            }
+            assert!(!visible.is_empty());
+            sim.combat.tactics_metrics = Some(TacticsMetrics {
+                first_contact: vec![(None, None); agents],
+                ..Default::default()
+            });
+            let start = sim.tick;
+            for _ in 0..600 {
+                sim.tick();
+            }
+            let m = sim.combat.tactics_metrics.take().unwrap();
+            let mut acquire = Vec::new();
+            let mut fire = Vec::new();
+            let (mut dead, mut same) = (0, 0);
+            for &(i, target) in &visible {
+                let (seen, shot) = m.first_contact[i];
+                if let Some(t) = seen {
+                    acquire.push(t - start);
+                }
+                if let Some((t, j)) = shot {
+                    fire.push(t - start);
+                    same += usize::from(j == target);
+                    assert!(seen.is_some_and(|s| s <= t));
+                } else if !sim.agents[i].combat.alive {
+                    dead += 1;
+                }
+            }
+            let stats = |v: &mut Vec<u64>| {
+                v.sort_unstable();
+                [50, 95, 99, 100].map(|p| v[(v.len() * p).div_ceil(100) - 1])
+            };
+            assert!(fire.len() * 10 >= visible.len() * 9);
+            assert!(stats(&mut fire)[0] <= 30);
+            println!("contact n={agents} visible={} acquired={} shot={} same={same} dead_no_shot={dead} alive_no_shot={} acquire={:?} fire={:?}",
+                visible.len(),acquire.len(),fire.len(),visible.len()-dead-fire.len(),stats(&mut acquire),stats(&mut fire));
+        }
+    }
+
+    #[test]
     #[ignore = "requires GWE_ROOT and the real Factory level"]
     fn real_factory_mass_combat_tactics() {
         fn p95(values: &mut [u64]) -> u64 {
@@ -5109,7 +5219,10 @@ mod tests {
             place_agent(&mut a, 2 * k, 500.0, TEST_Y, z);
             place_agent(&mut a, 2 * k + 1, 520.0, TEST_Y, z);
         }
-        for tick in 0..30u64 {
+        // Save the saturated queue before the first volley can kill or
+        // alert its members. Previously this relied on a 36-tick cold gun.
+        const SAVE_TICK: u64 = 5;
+        for tick in 0..SAVE_TICK {
             plan67_seed_candidates(&mut a, tick, 48);
             a.tick();
         }
@@ -5123,7 +5236,7 @@ mod tests {
             .filter(|c| c.los_candidate.is_some())
             .enumerate()
         {
-            c.candidate_since_tick = 29 - (rank % 4) as u64;
+            c.candidate_since_tick = SAVE_TICK - 1 - (rank % 4) as u64;
         }
         let pending: Vec<(usize, u64)> = (0..48)
             .map(|k| 2 * k)
@@ -5152,7 +5265,7 @@ mod tests {
                 "agent {i}: restored contact age"
             );
         }
-        for tick in 30..70u64 {
+        for tick in SAVE_TICK..70u64 {
             plan67_seed_candidates(&mut a, tick, 48);
             plan67_seed_candidates(&mut b, tick, 48);
             a.tick();

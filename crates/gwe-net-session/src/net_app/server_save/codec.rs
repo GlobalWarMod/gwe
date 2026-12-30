@@ -28,6 +28,7 @@ fn write_player_state(w: &mut Writer, state: &PlayerState) {
 
 fn read_player_state(r: &mut Reader) -> Result<PlayerState, SaveError> {
     Ok(PlayerState {
+        gait_phase: None,
         peer: PeerId::new(r.u16()?),
         acked_seq: r.u32()?,
         position: [r.f32()?, r.f32()?, r.f32()?],

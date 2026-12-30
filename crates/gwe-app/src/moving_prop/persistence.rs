@@ -198,6 +198,7 @@ impl Props {
             }
         };
         self.held = None;
+        self.ragdolls.clear(world);
         self.grenades
             .as_mut()
             .expect("interactive props")

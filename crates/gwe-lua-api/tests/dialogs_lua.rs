@@ -905,6 +905,10 @@ fn quest_journal_survives_reload_and_turn_in_commits_once() {
     d.reset_state();
     assert_eq!(eval_int(&api, "return #gwe.quests.journal()"), 0);
     d.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+    let marks = d.quest_journal(Some("factory"));
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marks[1].target.as_deref(), Some("exit"));
+    assert!(d.quest_journal(Some("other")).is_empty());
     api.inventory().add("bread", 1);
     assert_eq!(eval_int(&api, r#"
         local q = gwe.quests
@@ -933,6 +937,10 @@ fn quest_journal_survives_reload_and_turn_in_commits_once() {
         return #gwe.quests.journal()
     "#), 3);
     assert_eq!(api.inventory().money(), 43);
+    assert!(d.quest_journal(Some("factory")).is_empty());
+    let journal = d.quest_journal(None);
+    assert_eq!(journal.len(), 3);
+    assert!(journal.iter().all(|entry| entry.target.is_none()));
     std::fs::remove_dir_all(root).unwrap();
 }
 
