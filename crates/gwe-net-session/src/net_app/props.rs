@@ -257,7 +257,7 @@ impl NetSession {
         }
     }
 
-    fn sync_player_health(&mut self) {
+    pub(super) fn sync_player_health(&mut self) {
         for client in &self.clients {
             let peer = client.peer;
             let Some(hp) = self.wave22c.authority.peer_hp(peer) else { continue };
@@ -505,7 +505,8 @@ impl NetSession {
             if self.role == NetRole::Client
                 && peer == PeerId::SERVER
                 && channel == INTERACT_CHANNEL
-                && self.props_active()
+                && self.is_connected()
+                && self.travel_target().is_none()
             {
                 if let Ok(bytes) = payload.try_into() {
                     let hp = f32::from_le_bytes(bytes);

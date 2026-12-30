@@ -426,6 +426,7 @@ impl NetSession {
         self.wave22c.pending_intents.clear();
         self.wave22c.pending_game_events.clear();
         self.props = super::props::PropStream::default();
+        self.shot_audio.reset();
         self.wave22c.authority.configure_items(&[], |_| Vec::new());
         Ok(())
     }
