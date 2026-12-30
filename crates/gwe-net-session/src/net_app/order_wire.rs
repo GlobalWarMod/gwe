@@ -1,0 +1,217 @@
+//! Reliable point-to-point snapshots. A client submits an action, never a
+//! player ID, position, item, price or journal.
+use super::*;
+
+const REQUEST: &str = "gwe_order_req_v1";
+const VIEW: &str = "gwe_order_view_v1";
+
+impl NetSession {
+    pub(super) fn prepare_order_books(&mut self, root: &str, level: &str) {
+        self.order_root = root.to_owned();
+        self.order_template =
+            gwe_lua_api::SharedDialogs::from_root(root, gwe_lua_api::SharedInventory::empty());
+        if std::path::Path::new(root)
+            .join("gamedata/configs/gameplay/dialogs_gwe_dynamic.xml")
+            .is_file()
+        {
+            self.order_template.warm_order_catalog(level);
+        }
+    }
+
+    pub(super) fn discard_orders(&mut self, peer: PeerId) {
+        self.order_books.remove(&peer);
+        self.order_revisions.remove(&peer);
+        self.order_inventories.remove(&peer);
+        self.order_requests.retain(|(p, _, _)| *p != peer);
+    }
+
+    pub(super) fn move_orders(&mut self, old: PeerId, new: PeerId) {
+        if old == new {
+            return;
+        }
+        self.discard_orders(new);
+        if let Some(book) = self.order_books.remove(&old) {
+            self.order_books.insert(new, book);
+        }
+        if let Some(inv) = self.order_inventories.remove(&old) {
+            self.order_inventories.insert(new, inv);
+        }
+        if let Some(rev) = self.order_revisions.remove(&old) {
+            self.order_revisions.insert(new, rev);
+        }
+    }
+
+    fn enqueue_order(&mut self, peer: PeerId, revision: u32, action: u8) -> bool {
+        if !matches!(action, 0..=4 | 10..=12)
+            || self.order_requests.len() >= 256
+            || self
+                .order_requests
+                .iter()
+                .filter(|(p, _, _)| *p == peer)
+                .count()
+                >= 4
+        {
+            return false;
+        }
+        self.order_requests.push_back((peer, revision, action));
+        true
+    }
+
+    /// Select a displayed reply (0–4), talk (10), collect (11), or refresh (12).
+    pub fn request_order(&mut self, action: u8) -> bool {
+        if self.closed {
+            return false;
+        }
+        if self.role == NetRole::Host {
+            return self.enqueue_order(PeerId::SERVER, self.order_revision, action);
+        }
+        if !self.is_connected() {
+            return false;
+        }
+        let mut args = self.order_revision.to_le_bytes().to_vec();
+        args.push(action);
+        let msg = NetMessage::Rpc(RpcCall {
+            name: REQUEST.into(),
+            args,
+        });
+        self.send(PeerId::SERVER, Channel::ReliableOrdered, &msg)
+            .is_ok()
+    }
+
+    pub(super) fn handle_order_rpc(&mut self, sender: PeerId, call: &RpcCall) -> bool {
+        match call.name.as_str() {
+            REQUEST => {
+                if self.role == NetRole::Host && call.args.len() == 5 {
+                    let revision = u32::from_le_bytes(call.args[..4].try_into().unwrap());
+                    self.enqueue_order(sender, revision, call.args[4]);
+                }
+            }
+            VIEW => {
+                if self.role == NetRole::Client
+                    && sender == PeerId::SERVER
+                    && self.is_connected()
+                    && (6..=32768).contains(&call.args.len())
+                    && call.args[4] <= 1
+                    && call.args[5] <= 1
+                {
+                    self.order_inbox = Some(call.args.clone());
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn send_order_view(&mut self, peer: PeerId, open: bool, success: bool) {
+        let rev = self.order_revisions.get(&peer).copied().unwrap_or_default();
+        let mut args = rev.to_le_bytes().to_vec();
+        args.extend([open as u8, success as u8]);
+        if let Some(book) = self.order_books.get(&peer) {
+            match book.encode_order_view() {
+                Ok(data) if data.len() <= 32762 => args.extend(data),
+                _ => {
+                    log::warn!("order snapshot rejected for peer {}", peer.raw());
+                    return;
+                }
+            }
+        }
+        if peer == PeerId::SERVER {
+            self.order_inbox = Some(args);
+        } else if self.clients.iter().any(|c| c.peer == peer) {
+            let msg = NetMessage::Rpc(RpcCall {
+                name: VIEW.into(),
+                args,
+            });
+            if let Err(e) = self.send(peer, Channel::ReliableOrdered, &msg) {
+                log::warn!("order snapshot failed: {e}");
+            }
+        }
+    }
+
+    /// Install the newest authoritative view before opening the dialogue.
+    pub fn receive_order(&mut self, dialogs: &gwe_lua_api::SharedDialogs) -> Option<(bool, bool)> {
+        let bytes = self.order_inbox.take()?;
+        if bytes.len() > 6 {
+            if let Err(e) = dialogs.apply_order_view(&bytes[6..]) {
+                log::warn!("invalid order snapshot: {e}");
+                return Some((false, false));
+            }
+        }
+        self.order_revision = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+        Some((bytes[4] != 0 && bytes.len() > 6, bytes[5] != 0))
+    }
+}
+
+impl NetSession {
+    /// Only resumable sessions own durable orders. Use the same token and slot
+    /// as the players section, never the display name or a reused UDP ID.
+    pub fn save_orders(&self) -> Result<Option<Vec<u8>>, String> {
+        let mut entries = self.save_grace_snapshot(Instant::now());
+        entries.retain(|e| self.order_books.contains_key(&e.peer));
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        entries.sort_by_key(|e| e.peer.raw());
+        let mut w = gwe_save::Writer::new();
+        w.u32(entries.len() as u32);
+        for e in entries {
+            w.u16(e.peer.raw());
+            w.u64(e.token);
+            w.bytes(&self.order_books[&e.peer].encode_order_view()?);
+        }
+        Ok(Some(w.into_vec()))
+    }
+
+    /// Restore after installing the validated player section. A disabled or
+    /// expired resume window must not expose the old player's book.
+    pub fn restore_orders(&mut self, data: &[u8]) -> Result<(), String> {
+        let grace = self.save_grace_snapshot(Instant::now());
+        let mut r = gwe_save::Reader::new(data);
+        let count = r.u32().map_err(|e| e.to_string())?;
+        if count > 64 {
+            return Err("too many player journals".into());
+        }
+        let mut loaded = HashMap::new();
+        for _ in 0..count {
+            let peer = PeerId::new(r.u16().map_err(|e| e.to_string())?);
+            let token = r.u64().map_err(|e| e.to_string())?;
+            let payload = r
+                .bytes_limited(32762, "player journal")
+                .map_err(|e| e.to_string())?;
+            if !grace.iter().any(|e| e.peer == peer && e.token == token) {
+                continue;
+            }
+            let inv = gwe_lua_api::SharedInventory::empty();
+            let book = self.order_template.fork_order_book(inv.clone());
+            book.apply_order_view(payload)?;
+            book.set_live_speaker(None);
+            if loaded.insert(peer, (book, inv)).is_some() {
+                return Err("duplicate player journal".into());
+            }
+        }
+        if r.remaining() != 0 {
+            return Err("trailing player journal data".into());
+        }
+        for (peer, (book, inv)) in loaded {
+            self.order_books.insert(peer, book);
+            self.order_inventories.insert(peer, inv);
+        }
+        Ok(())
+    }
+
+    /// Drop all old conversations after the travel barrier. The facts travel
+    /// with the session, while a live speaker belongs only to its level.
+    pub fn travel_orders(&mut self, level: &str, deaths: &[(u32, u32)], now: Option<u128>) {
+        self.order_requests.clear();
+        let peers: Vec<_> = self.order_books.keys().copied().collect();
+        for peer in peers {
+            let book = &self.order_books[&peer];
+            book.set_live_speaker(None);
+            book.advance_quest_clock(now);
+            book.observe_quest_actor_deaths(level, deaths);
+            let rev = self.order_revisions.entry(peer).or_default();
+            *rev = rev.wrapping_add(1);
+            self.send_order_view(peer, false, true);
+        }
+    }
+}

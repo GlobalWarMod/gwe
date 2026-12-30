@@ -32,16 +32,55 @@ fn crowd_colliders_share_only_identical_capsule_geometry() {
 
 #[cfg(feature = "parallel")]
 #[test]
-fn dense_motion_tail_distinguishes_queue_gaps_ties_and_block_time() {
-    assert_eq!(CrowdStep::motion_block(32_767, 24), 128);
+fn dense_motion_grain_keeps_full_blocks_when_enough_work_is_available() {
+    assert_eq!(CrowdStep::motion_block(8191, 21), 128);
+    assert_eq!(CrowdStep::motion_block(8192, 21), 64);
+    assert_eq!(CrowdStep::motion_block(10_000, 21), 64);
+    assert_eq!(CrowdStep::motion_block(32_767, 24), 64);
     assert_eq!(CrowdStep::motion_block(32_768, 4), 128);
-    assert_eq!(CrowdStep::motion_block(32_768, 8), 64);
+    assert_eq!(CrowdStep::motion_block(32_768, 8), 128);
+    assert_eq!(CrowdStep::motion_block(32_768, 16), 64);
+    assert_eq!(CrowdStep::motion_block(96 * 24 * 21 - 1, 21), 64);
+    assert_eq!(CrowdStep::motion_block(96 * 24 * 21, 21), 96);
+    assert_eq!(CrowdStep::motion_block(50_000, 21), 96);
+    assert_eq!(CrowdStep::motion_block(128 * 24 * 21 - 1, 21), 96);
+    assert_eq!(CrowdStep::motion_block(128 * 24 * 21, 21), 128);
+    assert_eq!(CrowdStep::motion_block(50_000, 32), 64);
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn dense_motion_tail_distinguishes_queue_gaps_ties_and_block_time() {
     // Last start need not be the last finish. A gap before a late
     // block starts must not count towards time alone on the pool.
     assert_eq!(CrowdStep::motion_tail(&[(2, 20), (10, 15)], 24), [18, 4, 10, 2, 18, 5]);
     assert_eq!(CrowdStep::motion_tail(&[(1, 8), (17, 20)], 21), [7, 1, 17, 17, 3, 3]);
     for samples in [[(3, 8), (4, 8)], [(4, 8), (3, 8)]] {
         assert_eq!(CrowdStep::motion_tail(&samples, 8), [5, 0, 4, 3, 5, 0]);
+    }
+}
+
+#[test]
+fn velocity_updates_do_not_cancel_previous_movers_or_pre_batch_edits() {
+    let mut pending = Vec::new();
+    for (count, corrected) in [(4097, 512), (8321, 512), (1089, 511), (1025, 512), (4097, 1024)] {
+        let targets: Vec<_> = (0..count).rev().step_by(2).map(CharacterId).collect();
+        let edits: Vec<_> = [0, 1, count - 1].into_iter()
+            .chain(2..2 + corrected).map(CharacterId).collect();
+        let mut active = vec![0u64; (count as usize).div_ceil(64)];
+        // Slots 63/64 straddle a mask boundary and both received a correction.
+        active[0] = 1 << 63;
+        active[1] = 1;
+        let mut expected = active.clone();
+        let filtered = corrected >= 512 && corrected as usize >= targets.len() / 8;
+        for id in edits[..3].iter().chain(targets.iter().filter(|id| {
+            !filtered || !edits.contains(id)
+        })) {
+            let i = id.0 as usize;
+            expected[i / 64] |= 1 << (i % 64);
+        }
+        CrowdStep::mark_velocity_updates(&mut active, &mut pending, &targets, &edits, 3);
+        assert_eq!(active, expected, "size {count}, corrections {corrected}");
     }
 }
 

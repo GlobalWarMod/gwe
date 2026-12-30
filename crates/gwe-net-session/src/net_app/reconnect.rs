@@ -645,6 +645,7 @@ impl NetSession {
                 new.raw()
             ));
         }
+        self.move_orders(old, new);
         if let Some(rtt) = self.rtt_ms.remove(&old) {
             self.rtt_ms.insert(new, rtt);
         }
@@ -1061,6 +1062,7 @@ impl NetSession {
         }
         self.reconnect.stats.expired += 1;
         self.leave_count += 1;
+        self.discard_orders(entry.peer);
         self.wave22c.authority.peer_left(entry.peer);
         self.wave22c.pending_intents.retain(|(p, _)| *p != entry.peer);
         self.wave22c.rtt_last_ms.remove(&entry.peer);

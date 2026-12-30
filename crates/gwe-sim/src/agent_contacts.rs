@@ -927,6 +927,9 @@ struct ShiftProbes {
     // Two exact targets per set. Keep the same total storage as the
     // direct-mapped cache when two wall or support probes hash alike.
     entries: Vec<[Option<([u32; 3], ShiftCheck)>; 2]>,
+    // Most lanes visit only a fraction of their sets. Invalidate all
+    // old probes by clearing 128 bytes, then replace both ways on first use.
+    valid: [u64; 16],
     hits: u64,
     shift: u32,
 }
@@ -937,8 +940,8 @@ impl ShiftProbes {
         // repeated queries across sweeps without clearing 32 KiB per small group.
         let sets: usize = if edges >= 512 { 1024 } else { 256 };
         self.shift = 32 - sets.ilog2();
-        self.entries.clear();
         self.entries.resize(sets, [None; 2]);
+        self.valid.fill(0);
         self.hits = 0;
     }
 
@@ -947,6 +950,14 @@ impl ShiftProbes {
         let hash = key[0] ^ key[1].rotate_left(11) ^ key[2].rotate_left(21);
         let slot = (hash.wrapping_mul(0x9e37_79b9) >> self.shift) as usize;
         let set = &mut self.entries[slot];
+        let word = &mut self.valid[slot / 64];
+        let bit = 1u64 << (slot % 64);
+        if *word & bit == 0 {
+            let result = query();
+            *set = [Some((key, result)), None];
+            *word |= bit;
+            return result;
+        }
         for way in 0..2 {
             if let Some((old, result)) = set[way] {
                 if old == key {
@@ -1931,6 +1942,14 @@ mod tests {
         assert_eq!(probes.get(p, || panic!("recent repeat")), ShiftCheck::Clear);
         assert_eq!(probes.get(q, || ShiftCheck::Blocked), ShiftCheck::Blocked);
         assert_eq!(probes.hits, 4);
+        // Both ways must expire, even when reusing an identical set index.
+        for edges in [1, 512, 512, 1, 1] {
+            probes.reset(edges);
+            assert_eq!(probes.get(p, || ShiftCheck::Blocked), ShiftCheck::Blocked);
+            assert_eq!(probes.get(q, || ShiftCheck::Clear), ShiftCheck::Clear);
+            assert_eq!(probes.hits, 0);
+            assert_eq!(probes.get(p, || panic!("lost first way")), ShiftCheck::Blocked);
+        }
         // Same position after a world edit may have lost its floor.
         probes.reset(512);
         assert_eq!(probes.entries.len(), 1024);

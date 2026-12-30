@@ -47,7 +47,9 @@ impl Group {
     const WORKER_EDGES: usize = 1024;
 
     fn remap(&mut self) {
-        if self.pairs.len() <= 256 {
+        if self.pairs.len() <= 64 {
+            self.remap_in::<256>();
+        } else if self.pairs.len() <= 256 {
             self.remap_in::<1024>();
         } else {
             self.remap_in::<{ Group::WORKER_EDGES * 4 }>();
@@ -242,8 +244,6 @@ impl Components {
         };
         // Fixed pairs only contribute to the residual. Classify them on
         // workers before the ordered union, without changing edge order.
-        self.moving_masks.clear();
-        self.fixed_totals.clear();
         if split && edges.len() >= 32_768 && width >= 4 {
             let _z = gwe_profiler::tracy_zone!("contacts/components/classify");
             const WORDS: usize = 32;
@@ -256,16 +256,20 @@ impl Components {
                 {
                     scope.spawn(move |_| {
                         let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/classify");
-                        for (chunk, word) in pairs.chunks(64).zip(words.iter_mut()) {
+                        let mut report = ContactReport::default();
+                        for (chunk, word) in pairs.chunks(64).zip(words) {
+                            // Accumulate fixed residuals in encounter order as we
+                            // classify. Every word is replaced, even a partial tail.
                             let mut masks = [0u64; 2];
-                            for (b, &(i, j)) in chunk.iter().enumerate() {
-                                masks[0] |= u64::from(writable(i)) << b;
-                                masks[1] |= u64::from(writable(j)) << b;
-                            }
+                            let fixed = chunk.iter().enumerate().filter_map(|(b, &(i, j))| {
+                                let (left, right) = (writable(i), writable(j));
+                                masks[0] |= u64::from(left) << b;
+                                masks[1] |= u64::from(right) << b;
+                                (!(left | right)).then_some((i, j))
+                            });
+                            Pass::residual_pairs(fixed, positions, &mut report);
                             *word = masks;
                         }
-                        let mut report = ContactReport::default();
-                        Pass::residual_pairs(fixed_from_masks(pairs, words), positions, &mut report);
                         *total = (report.residual_pairs, report.max_pen_after);
                     });
                 }
@@ -281,6 +285,8 @@ impl Components {
                 }
             }
         } else {
+            self.moving_masks.clear();
+            self.fixed_totals.clear();
             for &(i, j) in edges {
                 visit((i, j), writable(i), writable(j));
             }
@@ -405,27 +411,6 @@ fn fixed_pairs<'a>(
     moved: &'a [bool],
 ) -> impl Iterator<Item = (u32, u32)> + 'a {
     edges.iter().copied().filter(|&(i, j)| !(moved[i as usize] | moved[j as usize]))
-}
-
-// One chunk per classifier, including the final partial word.
-fn fixed_from_masks<'a>(
-    edges: &'a [(u32, u32)],
-    masks: &'a [[u64; 2]],
-) -> impl Iterator<Item = (u32, u32)> + 'a {
-    debug_assert_eq!(masks.len(), edges.len().div_ceil(64));
-    (0..masks.len()).flat_map(move |word| {
-        let start = 64 * word;
-        let [left, right] = masks[word];
-        let mut fixed = !(left | right) & (u64::MAX >> (64 - (edges.len() - start).min(64)));
-        std::iter::from_fn(move || {
-            if fixed == 0 {
-                return None;
-            }
-            let index = start + fixed.trailing_zeros() as usize;
-            fixed &= fixed - 1;
-            Some(edges[index])
-        })
-    })
 }
 
 fn proposals_clear(watch: &[(u32, u32)], positions: &[Vec3]) -> bool {
@@ -848,8 +833,10 @@ mod tests {
                     let bit = 1u64 << (idx % 64);
                     assert_eq!((left & bit != 0, right & bit != 0), (moved[i as usize], moved[j as usize]));
                 }
-                let actual = fixed_from_masks(&edges[..len], &scratch.moving_masks);
-                assert!(actual.eq(fixed_pairs(&edges[..len], &moved)));
+                if len % 64 != 0 {
+                    let [left, right] = *scratch.moving_masks.last().unwrap();
+                    assert_eq!((left | right) >> (len % 64), 0);
+                }
             }
         }
         moved.fill(false);

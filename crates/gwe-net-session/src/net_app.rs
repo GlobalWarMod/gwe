@@ -64,6 +64,8 @@ pub mod intents;
 pub mod players;
 mod props;
 mod shot_audio;
+mod orders;
+mod order_wire;
 pub use shot_audio::ShotFlyby;
 pub use props::MAX_PROP_SNAPSHOT_BYTES;
 mod travel;
@@ -1083,6 +1085,14 @@ struct PendingClient {
 
 /// Active host/client session driven by the frame loop (`poll` every frame).
 pub struct NetSession {
+    order_root: String,
+    order_template: gwe_lua_api::SharedDialogs,
+    order_requests: std::collections::VecDeque<(PeerId, u32, u8)>,
+    order_books: HashMap<PeerId, gwe_lua_api::SharedDialogs>,
+    order_revisions: HashMap<PeerId, u32>,
+    order_inventories: HashMap<PeerId, gwe_lua_api::SharedInventory>,
+    order_inbox: Option<Vec<u8>>,
+    order_revision: u32,
     travel: travel::Travel,
     props: props::PropStream,
     shot_audio: shot_audio::ShotAudio,
@@ -1243,6 +1253,14 @@ impl NetSession {
                     travel: travel::Travel::default(),
                     props: props::PropStream::default(),
                     shot_audio: shot_audio::ShotAudio::default(),
+                    order_root: Default::default(),
+                    order_template: Default::default(),
+                    order_requests: Default::default(),
+                    order_books: Default::default(),
+                    order_revisions: Default::default(),
+                    order_inventories: Default::default(),
+                    order_inbox: Default::default(),
+                    order_revision: Default::default(),
                     role: NetRole::Host,
                     name: name.clone(),
                     identity: cfg.identity,
@@ -1314,6 +1332,14 @@ impl NetSession {
                     travel: travel::Travel::default(),
                     props: props::PropStream::default(),
                     shot_audio: shot_audio::ShotAudio::default(),
+                    order_root: Default::default(),
+                    order_template: Default::default(),
+                    order_requests: Default::default(),
+                    order_books: Default::default(),
+                    order_revisions: Default::default(),
+                    order_inventories: Default::default(),
+                    order_inbox: Default::default(),
+                    order_revision: Default::default(),
                     role: NetRole::Client,
                     name: name.clone(),
                     identity: cfg.identity,
@@ -1803,6 +1829,7 @@ impl NetSession {
         match self.role {
             NetRole::Host => {
                 let server = players::ServerPlayers::load(root, level, config, focus, water)?;
+                self.prepare_order_books(root, level);
                 self.server_players = Some(server);
                 Ok(())
             }
@@ -2313,6 +2340,7 @@ impl NetSession {
                 self.shot_audio.forget_peer(peer);
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    self.order_requests.retain(|(p, _, _)| *p != peer);
                     // Wave 23C: hold the player/authority state for a reconnect within grace.
                     if self.host_enter_grace(peer, &client.name, &reason, now) {
                         self.host_rep.client_left(peer);
@@ -2323,6 +2351,7 @@ impl NetSession {
                     }
                     self.leave_count += 1;
                     self.host_rep.client_left(peer);
+                    self.discard_orders(peer);
                     self.wave22c.authority.peer_left(peer);
                     self.wave22c.pending_intents.retain(|(p, _)| *p != peer);
                     self.wave22c.rtt_last_ms.remove(&peer);
@@ -2493,6 +2522,7 @@ impl NetSession {
             NetMessage::Disconnect(disconnect) => {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    self.order_requests.retain(|(p, _, _)| *p != peer);
                     self.props.forget_peer(peer);
                     self.shot_audio.forget_peer(peer);
                     if self.host_enter_grace(peer, &client.name, &disconnect.reason, now) {
@@ -2505,6 +2535,7 @@ impl NetSession {
                     }
                     self.leave_count += 1;
                     self.host_rep.client_left(peer);
+                    self.discard_orders(peer);
                     self.wave22c.authority.peer_left(peer);
                     self.wave22c.pending_intents.retain(|(p, _)| *p != peer);
                     self.wave22c.rtt_last_ms.remove(&peer);
@@ -3425,6 +3456,7 @@ impl NetSession {
         let mut sim = sim;
         let picked = self.apply_intents(sim.as_deref_mut());
         if let Some(sim) = sim {
+            if self.role == NetRole::Host { self.tick_orders(sim); }
             self.send_shot_audio(sim);
         }
         self.host_flush_game_events();
@@ -3500,6 +3532,7 @@ impl NetSession {
             return;
         }
         self.sync_world_clock(sim.tick, sim.hz);
+        self.tick_orders(sim);
         self.send_shot_audio(sim);
         self.host_flush_game_events();
         if self.player_ticks_since_broadcast >= (PLAYER_TICK_HZ / PLAYER_STATE_HZ.max(1)).max(1) {
@@ -3824,6 +3857,7 @@ impl NetSession {
             );
             return;
         }
+        if self.handle_order_rpc(sender, &call) { return; }
         if let Err(error) = validate_rpc_name(&call.name) {
             log::warn!(
                 "net: rpc with invalid name from peer {} dropped: {error}",
@@ -4239,6 +4273,7 @@ impl Drop for NetSession {
 
 #[cfg(test)]
 mod tests {
+    mod order_loopback;
     use super::*;
 
     fn test_identity(name: &str) -> LevelIdentity {
