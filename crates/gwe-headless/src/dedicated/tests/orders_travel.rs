@@ -8,6 +8,8 @@ fn dedicated_private_order_survives_udp_rotation() {
         eprintln!("skipping dedicated order rotation: GWE_ORDER_TRAVEL_ROOT is unset");
         return;
     };
+    #[cfg(windows)]
+    let asset_root = asset_root.replace('/', r"\");
     let source = "l01_escape";
     let destination = "l02_garbage";
     let profile = TempProfile::from_assets("order-travel", Path::new(&asset_root));
@@ -17,7 +19,7 @@ fn dedicated_private_order_survives_udp_rotation() {
     options.demo_item = false;
     options.sim.combat = false;
     options.save = Some(unique_slot("order-travel"));
-    options.travel_route = vec![destination.into()];
+    options.travel_route = vec![destination.into(), source.into()];
     options.travel_wait_peers = 2;
 
     let source_map = net_app::session_map(&root, &net_app::WorldMap::ready(source)).unwrap();
@@ -76,45 +78,49 @@ fn dedicated_private_order_survives_udp_rotation() {
         .expect("accepted order on the source level");
 
     let mut bob = resumable_client(&addr, "Bob", &source_map.network_identity());
-    assert!(
-        pump_until(&mut server, &mut [&mut alice, &mut bob], |_, clients| {
-            clients.iter().all(|client| {
-                client
-                    .travel_target()
-                    .is_some_and(|(level, _)| level == destination)
-            })
-        }),
-        "both clients receive the travel offer"
-    );
-    for client in [&mut alice, &mut bob] {
-        client.travel_ready(destination_map.clone()).unwrap();
-    }
-    assert!(
-        pump_until(&mut server, &mut [&mut alice, &mut bob], |_, clients| {
-            clients.iter().all(|client| client.travel_committed())
-        }),
-        "both clients receive the destination commit"
-    );
-    assert_eq!(server.level(), destination);
-    for client in [&mut alice, &mut bob] {
-        client.travel_finish(None).unwrap();
-    }
-    assert_eq!(alice.assigned_peer(), Some(peer));
+    for (destination, destination_map) in [(destination, destination_map), (source, source_map)] {
+        assert!(
+            pump_until(&mut server, &mut [&mut alice, &mut bob], |_, clients| {
+                clients.iter().all(|client| {
+                    client
+                        .travel_target()
+                        .is_some_and(|(level, _)| level == destination)
+                })
+            }),
+            "both clients receive the travel offer"
+        );
+        for client in [&mut alice, &mut bob] {
+            client.travel_ready(destination_map.clone()).unwrap();
+        }
+        assert!(
+            pump_until(&mut server, &mut [&mut alice, &mut bob], |_, clients| {
+                clients.iter().all(|client| client.travel_committed())
+            }),
+            "both clients receive the destination commit"
+        );
+        assert_eq!(server.level(), destination);
+        for client in [&mut alice, &mut bob] {
+            client.travel_finish(None).unwrap();
+        }
+        assert_eq!(alice.assigned_peer(), Some(peer));
 
-    let arrived_ui = SharedDialogs::from_root(&root, SharedInventory::empty());
-    let bob_ui = SharedDialogs::from_root(&root, SharedInventory::empty());
-    assert!(alice.request_order(12));
-    assert!(bob.request_order(12));
-    let mut alice_received = false;
-    let mut bob_received = false;
-    assert!(
-        pump_until(&mut server, &mut [&mut alice, &mut bob], |_, clients| {
-            alice_received |= clients[0].receive_order(&arrived_ui).is_some();
-            bob_received |= clients[1].receive_order(&bob_ui).is_some();
-            alice_received && bob_received
-        }),
-        "both clients receive their destination journals"
-    );
-    assert_eq!(arrived_ui.quest_journal(None), vec![job]);
-    assert!(bob_ui.quest_journal(None).is_empty());
+        let arrived_ui = SharedDialogs::from_root(&root, SharedInventory::empty());
+        let bob_ui = SharedDialogs::from_root(&root, SharedInventory::empty());
+        if destination != source {
+            assert!(bob.request_order(12));
+        }
+        let mut alice_received = false;
+        let mut bob_received = false;
+        assert!(
+            pump_until(&mut server, &mut [&mut alice, &mut bob], |_, clients| {
+                alice_received |= clients[0].receive_order(&arrived_ui).is_some();
+                bob_received |= clients[1].receive_order(&bob_ui).is_some();
+                alice_received && bob_received
+            }),
+            "both clients receive their destination journals"
+        );
+        assert_eq!(arrived_ui.quest_journal(None), vec![job.clone()]);
+        assert!(bob_ui.quest_journal(None).is_empty());
+    }
+    server.finish();
 }
