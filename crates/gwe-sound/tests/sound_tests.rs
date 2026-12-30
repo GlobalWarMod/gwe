@@ -303,6 +303,22 @@ fn material_footsteps_keep_priority_and_fall_back_once() {
 }
 
 #[test]
+fn positional_footsteps_use_the_surface_sample_and_keep_spatial_fallback() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["footstep_a", "wood"]);
+    let wood = bank.sound("wood").unwrap();
+    let fallback = bank.sound("footstep_a").unwrap();
+    let mut director = SoundDirector::new(engine.clone(), bank, DirectorConfig::default());
+    let position = [1., 2., 3.];
+    assert!(director.play_positional_step_sound(3., position, 12., Some(wood)));
+    assert!(director.play_positional_step_sound(3., position, 12., Some(SoundId(u64::MAX))));
+    let voices = engine.voices();
+    assert_eq!(voices.iter().map(|voice| voice.sound).collect::<Vec<_>>(), [wood, fallback]);
+    assert!(voices.iter().all(|voice| voice.spatial && voice.priority == PRIORITY_STEP));
+    assert_eq!(director.stats().footsteps, 2);
+}
+
+#[test]
 fn footsteps_follow_player_speed_and_ground() {
     let engine = MockEngine::new();
     let bank = bank_with(&["footstep_a", "footstep_b"]);

@@ -415,7 +415,18 @@ impl SoundDirector {
 
     /// Plays an NPC contact using the default footstep rotation and positional attenuation.
     pub fn play_positional_footstep(&mut self, speed: f32, position: [f32; 3], radius: f32) -> bool {
-        self.play_step(speed, None, Some((position, radius)))
+        self.play_positional_step_sound(speed, position, radius, None)
+    }
+
+    /// Plays an NPC contact using the chosen sample, or the default steps when unavailable.
+    pub fn play_positional_step_sound(
+        &mut self,
+        speed: f32,
+        position: [f32; 3],
+        radius: f32,
+        sample: Option<SoundId>,
+    ) -> bool {
+        self.play_step(speed, sample, Some((position, radius)))
     }
 
     fn play_step(&mut self, speed: f32, sample: Option<SoundId>, spatial: Option<([f32; 3], f32)>) -> bool {

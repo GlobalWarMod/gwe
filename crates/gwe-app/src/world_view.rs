@@ -73,9 +73,14 @@ pub(crate) struct NpcContact {
     pub tick: u64,
     pub position: [f32; 3],
     pub speed: f32,
+    pub material: Option<u16>,
 }
 
-fn collect_npc_contacts(view: &mut WorldView, previous: Option<&WorldView>) {
+fn collect_npc_contacts(
+    view: &mut WorldView,
+    previous: Option<&WorldView>,
+    material_at_contact: impl Fn(usize) -> Option<u16>,
+) {
     let _zone = gwe_profiler::zone!("world_view/npc_contacts");
     let tick = view.header.tick;
     let previous = previous.filter(|old| {
@@ -136,6 +141,7 @@ fn collect_npc_contacts(view: &mut WorldView, previous: Option<&WorldView>) {
                 tick,
                 position: pos.to_array(),
                 speed: pair.actual_speed,
+                material: material_at_contact(row.index as usize),
             });
         } else if let Some(contact) = retained.filter(|_| old.is_some()) {
             view.npc_contacts.push(*contact);
@@ -476,7 +482,7 @@ impl WorldViewStore {
     where
         F: FnMut(usize) -> Option<AgentView>,
     {
-        self.publish_version(tick, alpha, count, 0.0, false, |dst, keys, reset| {
+        self.publish_version(tick, alpha, count, None, |dst, keys, reset| {
             gather_serial(dst, keys, reset, agent)
         })
     }
@@ -486,8 +492,7 @@ impl WorldViewStore {
         tick: u64,
         alpha: f32,
         count: usize,
-        dt: f32,
-        combat: bool,
+        sim: Option<&WorldSim>,
         fill: F,
     ) -> &WorldView
     where
@@ -537,12 +542,14 @@ impl WorldViewStore {
             tick,
             seq,
             alpha,
-            dt,
-            combat,
+            dt: sim.map_or(0.0, |sim| sim.dt),
+            combat: sim.is_some_and(WorldSim::combat_enabled),
             slots: count,
             discontinuity,
         };
-        collect_npc_contacts(slot, previous.as_deref());
+        collect_npc_contacts(slot, previous.as_deref(), |index| {
+            sim.and_then(|sim| sim.character_step_material(index))
+        });
         gwe_profiler::plot(
             "world_view/payload_bytes",
             (std::mem::size_of::<WorldHeader>()
@@ -560,7 +567,7 @@ impl WorldViewStore {
         let tick = sim.tick;
         let count = sim.agent_count();
         let combat = sim.combat_enabled();
-        self.publish_version(tick, alpha, count, sim.dt, combat, |dst, keys, reset| {
+        self.publish_version(tick, alpha, count, Some(sim), |dst, keys, reset| {
             let read = |index| {
                 // A removed slot has no snapshot pair.
                 let pair = sim.agent_snapshot_pair(index)?;
@@ -610,6 +617,31 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn retained_npc_contact_keeps_the_material_sampled_at_its_crossing() {
+        let mut store = WorldViewStore::new(1);
+        let row = |tick, before, after| {
+            let mut agent = agent_view(tick - 1, tick, 0.0, 0);
+            agent.alive = true;
+            agent.grounded = true;
+            agent.pair.actual_speed = 2.0;
+            agent.pair.prev.path = before;
+            agent.pair.curr.path = after;
+            Some(agent)
+        };
+        let first = store.publish(10, 0.0, 1, |_| row(10, 0.74, 0.76));
+        let mut contact = first.clone();
+        collect_npc_contacts(&mut contact, None, |index| {
+            assert_eq!(index, 0);
+            Some(17)
+        });
+        assert_eq!(contact.npc_contacts()[0].material, Some(17));
+        let mut next = store.publish(11, 0.0, 1, |_| row(11, 0.76, 0.78)).clone();
+        collect_npc_contacts(&mut next, Some(&contact), |_| panic!("no new contact"));
+        assert_eq!(next.npc_contacts()[0].material, Some(17));
+        assert_eq!(next.npc_contacts()[0].tick, 10);
     }
 
     #[test]
