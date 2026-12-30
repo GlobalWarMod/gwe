@@ -6780,7 +6780,13 @@ jump_speed = 1\n";
                 &mut ctrl, &mut world, character, &water, closed, &PlayerInput::default(), 0.8,
             ).is_some());
         }
-        assert!(approx(ctrl.player.position.y, 0.07, 0.01));
+        // Walking snap must not pull the swimmer back down every few ticks.
+        for _ in 0..15 {
+            assert!(swim_tick(
+                &mut ctrl, &mut world, character, &water, closed, &PlayerInput::default(), 0.8,
+            ).is_some());
+            assert!(approx(ctrl.player.position.y, 0.07, 0.005), "{:?}", ctrl.player.position);
+        }
         assert!(approx(ctrl.eye().y, 1.14, 0.01));
         let into_ice = PlayerInput { forward: 1.0, ..Default::default() };
         ctrl.player.pitch = -0.6;

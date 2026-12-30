@@ -3119,7 +3119,10 @@ impl RapierPhysicsWorld {
                     && (collider.position() != &Pose::IDENTITY
                         || collider.shape().as_trimesh().is_none()
                         || collider.is_sensor()
-                        || collider.collision_groups() != GAMEPLAY_GROUPS))
+                        // Level colliders also support cosmetic bodies. Test query
+                        // compatibility instead of requiring an exclusive group.
+                        || !QueryFilter::default().groups(GAMEPLAY_GROUPS)
+                            .test(&self.bodies, handle, collider)))
             {
                 return;
             }
@@ -3290,6 +3293,37 @@ impl RapierPhysicsWorld {
         let result = step(self);
         self.ignore_liquid = previous;
         result
+    }
+
+    /// Sweep a swimming capsule without walking gravity, steps or ground snap.
+    /// The caller can test the result against the local ice edge before committing
+    /// a pose. Rejected directions never move a body or invalidate a crowd batch.
+    pub fn swim_translation(
+        &self,
+        id: CharacterId,
+        velocity: Vec3,
+        dt: f32,
+    ) -> Result<Vec3, PhysicsError> {
+        if !dt.is_finite() || dt <= 0.0 || !velocity.is_finite() {
+            return Err(PhysicsError::InvalidArgument("invalid swimming motion"));
+        }
+        let ch = self.character(id).ok_or(PhysicsError::InvalidCharacter(id))?;
+        let ctx = self.move_ctx_with_liquid_filter(self.liquid);
+        let queries = ctx.pipeline(ch.body);
+        let controller = KinematicCharacterController {
+            snap_to_ground: None,
+            autostep: None,
+            ..ch.controller
+        };
+        let movement = controller.move_shape(
+            dt,
+            &queries,
+            &ch.shape,
+            &Pose::from_translation(ch.position),
+            to_vec(velocity) * dt,
+            |_| {},
+        );
+        Ok(from_vec(movement.translation))
     }
 
     /// Recompute vertical movement from the supplied pre-move height and corrected

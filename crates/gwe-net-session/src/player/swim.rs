@@ -143,59 +143,25 @@ pub(super) fn step(
 
     // Let Rapier sweep the normal capsule against bridges, terrain and props.
     // The local water/ice surface is separate from Rapier's solid geometry.
-    let before = physics
-        .world
-        .character_resume_state(physics.character)
-        .ok_or("missing swimming capsule")?;
-    let offset = Vec3::Y * cfg.capsule_center_offset();
-    let mut outcome = MoveOutcome {
-        position: from_p(before.position),
-        velocity: Vec3::ZERO,
-        grounded: false,
-    };
-    for desired in [horizontal + vertical, vertical, horizontal] {
-        let mut state = before;
-        let world_gravity = physics.world.gravity().y;
-        let gravity = if world_gravity < -1.0e-3 {
-            cfg.gravity
-        } else {
-            world_gravity
-        };
-        // The KCC integrates gravity after reading the vertical velocity.
-        state.vertical_velocity = desired.y - gravity * dt;
-        state.grounded = false;
-        state.support_y = None;
-        physics
-            .world
-            .set_character_resume_state(physics.character, &state)
-            .map_err(|e| format!("prepare swim move: {e}"))?;
-        let result = physics.move_character(horizontal_part(desired), dt);
-        match result {
-            Ok(next) if ice_path_clear(feet, next.position - offset, &cfg, water, &closed) => {
-                outcome = next;
-                break;
-            }
-            Ok(_) => {
-                physics
-                    .world
-                    .set_character_resume_state(physics.character, &before)
-                    .map_err(|e| format!("restore blocked swim move: {e}"))?;
-            }
-            Err(error) => {
-                physics
-                    .world
-                    .set_character_resume_state(physics.character, &before)
-                    .map_err(|e| format!("restore failed swim move: {e}"))?;
-                return Err(error);
-            }
-        }
-    }
-    let position = outcome.position - offset;
-    let velocity = (position - feet) / dt;
     let mut state = physics
         .world
         .character_resume_state(physics.character)
         .ok_or("missing swimming capsule")?;
+    let offset = Vec3::Y * cfg.capsule_center_offset();
+    let center = from_p(state.position);
+    let mut translation = Vec3::ZERO;
+    for desired in [horizontal + vertical, vertical, horizontal] {
+        let delta = physics.world.swim_translation(physics.character, to_p(desired), dt)
+            .map_err(|e| format!("swim sweep: {e}"))?;
+        let next = center + from_p(delta) - offset;
+        if ice_path_clear(feet, next, &cfg, water, &closed) {
+            translation = from_p(delta);
+            break;
+        }
+    }
+    let position = center + translation - offset;
+    let velocity = translation / dt;
+    state.position = to_p(center + translation);
     state.grounded = false;
     state.support_y = None;
     state.vertical_velocity = velocity.y;
@@ -203,8 +169,7 @@ pub(super) fn step(
         .world
         .set_character_resume_state(physics.character, &state)
         .map_err(|e| format!("finish swim move: {e}"))?;
-    outcome.grounded = false;
-    outcome.velocity = velocity;
+    let outcome = MoveOutcome { position: center + translation, velocity, grounded: false };
     controller.prev_position = feet;
     controller.player.position = position;
     controller.player.velocity = velocity;
