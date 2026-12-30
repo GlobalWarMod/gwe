@@ -231,7 +231,7 @@ impl Props {
             return false;
         }
         if prop.door {
-            prop.opened = !prop.opened;
+            prop.toggle_door();
             return true;
         }
         if let Some(grab) = self.try_grab(world, hit, index) {

@@ -181,6 +181,7 @@ impl Props {
         for door in self.bodies.iter_mut().filter(|p| p.door) {
             if let Some(PropState::Door { opened, tick }) = state.props.get(&door.spawn) {
                 door.opened = *opened;
+                door.npc_opening_since = None;
                 door.tick = *tick;
             }
             let pose = door.hinge_pose(door.tick as f32);
@@ -279,6 +280,7 @@ impl Props {
                 let _ = world.remove_body(old);
             }
             p.opened = opened;
+            p.npc_opening_since = None;
             p.tick = tick;
             p.passage = None;
             p.previous = None;

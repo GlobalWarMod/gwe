@@ -16,6 +16,7 @@ pub(crate) use persistence::PhysicsState;
 use grenades::Grenades;
 
 const MAX_INTERACTIVE_PROPS: usize = 256;
+const NPC_DOOR_WAIT_SECONDS: u64 = 3;
 
 /// One opt-in spawn body in the local gameplay world.
 #[derive(Clone, Debug)]
@@ -31,8 +32,8 @@ pub(crate) struct Prop {
     spawn: u64,
     opened: bool,
     npc_openable: bool,
-    npc_opening: bool,
-    passage: Option<bool>,
+    npc_opening_since: Option<u64>,
+    passage: Option<(bool, bool)>,
     center: Vec3,
     half: Vec3,
     body: Option<BodyId>,
@@ -272,7 +273,7 @@ impl Props {
             return false;
         };
         if self.bodies[index].door {
-            self.bodies[index].opened = !self.bodies[index].opened;
+            self.bodies[index].toggle_door();
             return true;
         }
         self.held = self.try_grab(world, hit, index);
@@ -385,7 +386,7 @@ impl Props {
     pub fn open_for_npcs(&mut self, world: &gwe_headless::sim::WorldSim) {
         for (spawn, agent) in world.npc_door_requests() {
             let Some(prop) = self.bodies.iter_mut().find(|p| p.spawn == spawn) else { continue; };
-            if prop.request_npc_open() {
+            if prop.request_npc_open(world.tick) {
                 log::info!("npc-door: request spawn={spawn} agent_slot={agent} tick={}", world.tick);
             }
         }
@@ -397,19 +398,25 @@ impl Props {
                 continue;
             }
             let clear = p.passage_clear(&world.physics);
-            if p.passage != Some(clear) {
+            let max_wait = (NPC_DOOR_WAIT_SECONDS * u64::from(world.hz)).max(120);
+            let expired = p.npc_opening_since.is_some_and(|start| {
+                world.tick.saturating_sub(start) >= max_wait
+            });
+            let npc_openable = p.npc_openable && !expired;
+            if p.passage != Some((clear, npc_openable)) {
                 world.set_interactive_door_passage(
                     p.spawn,
                     (p.center - p.half).to_array(),
                     (p.center + p.half).to_array(),
                     clear,
-                    p.npc_openable,
+                    npc_openable,
                 );
-                if clear && p.npc_opening {
+                if clear && p.npc_opening_since.take().is_some() {
                     log::info!("npc-door: passage clear spawn={} tick={}", p.spawn, world.tick);
-                    p.npc_opening = false;
+                } else if expired && !clear {
+                    log::info!("npc-door: passage blocked spawn={} tick={}", p.spawn, world.tick);
                 }
-                p.passage = Some(clear);
+                p.passage = Some((clear, npc_openable));
             }
         }
     }
@@ -582,7 +589,7 @@ impl Prop {
             spawn: obj.spawn_id as u64,
             opened: false,
             npc_openable: level.npc_openable_doors.contains(&obj.spawn_id),
-            npc_opening: false,
+            npc_opening_since: None,
             passage: None,
             center: (lo + hi) * 0.5,
             half: ((hi - lo) * 0.5).max(Vec3::splat(0.01)),
@@ -599,12 +606,17 @@ impl Prop {
         })
     }
 
-    fn request_npc_open(&mut self) -> bool {
+    fn toggle_door(&mut self) {
+        self.opened = !self.opened;
+        self.npc_opening_since = None;
+    }
+
+    fn request_npc_open(&mut self, tick: u64) -> bool {
         if !self.interactive || !self.door || !self.npc_openable || self.opened {
             return false;
         }
         self.opened = true;
-        self.npc_opening = true;
+        self.npc_opening_since = Some(tick);
         true
     }
 
@@ -783,7 +795,7 @@ mod tests {
             spawn: 42,
             opened: false,
             npc_openable: false,
-            npc_opening: false,
+            npc_opening_since: None,
             passage: None,
             body: None,
             server_body: None,
@@ -810,11 +822,11 @@ mod tests {
         door.interactive = true;
         let mut world = RapierPhysicsWorld::new();
         door.before_tick(&mut world).unwrap();
-        assert!(!door.request_npc_open());
+        assert!(!door.request_npc_open(0));
         assert!(!door.passage_clear(&world));
         door.npc_openable = true;
-        assert!(door.request_npc_open());
-        assert!(!door.request_npc_open());
+        assert!(door.request_npc_open(1));
+        assert!(!door.request_npc_open(2));
         for _ in 0..59 {
             door.before_tick(&mut world).unwrap();
             world.step(1. / 60.);

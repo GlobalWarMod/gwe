@@ -1979,6 +1979,7 @@ pub struct WorldSim {
     /// in-flight queries when the graph changes; plan 58, D3).
     nav_graph_revision: u64,
     closed_doors: std::collections::BTreeMap<u64, DoorPassage>,
+    npc_openable_doors: std::collections::BTreeMap<u64, DoorPassage>,
     /// Cheap destination picker (`--nav-pick-cheap`).
     nav_pick_cheap: bool,
     /// Offline ALife bridge (`--alife`).
@@ -2206,13 +2207,10 @@ struct DoorPassage {
 impl DoorPassage {
     fn approaching(self, pos: Vec3, target: Vec3, y_offset: f32) -> bool {
         const REACH: f32 = 1.7;
-        let min = Vec3::from_array(self.min);
-        let max = Vec3::from_array(self.max);
-        let nearest = pos.clamp(min, max);
-        let dx = pos.x - nearest.x;
-        let dz = pos.z - nearest.z;
+        let dx = pos.x - pos.x.clamp(self.min[0], self.max[0]);
+        let dz = pos.z - pos.z.clamp(self.min[2], self.max[2]);
         self.npc_openable
-            && (pos.y - y_offset - min.y).abs() <= 1.5
+            && (pos.y - y_offset - self.min[1]).abs() <= 1.5
             && dx * dx + dz * dz <= REACH * REACH
             && self.intersects(pos.to_array(), target.to_array(), 0.0)
     }
@@ -2738,6 +2736,7 @@ impl WorldSim {
             nav_ticket_next: 1,
             nav_graph_revision: 0,
             closed_doors: Default::default(),
+            npc_openable_doors: Default::default(),
             nav_pick_cheap: config.nav_pick_cheap,
             alife,
             alife_rate: config.alife_rate.max(1),
@@ -3150,16 +3149,27 @@ impl WorldSim {
         &mut self, id: u64, min: [f32; 3], max: [f32; 3], passable: bool, npc_openable: bool,
     ) -> bool {
         let door = DoorPassage { min, max, npc_openable };
-        if passable {
-            if self.closed_doors.remove(&id).is_none() { return false; }
+        let previous = if passable {
+            let Some(previous) = self.closed_doors.remove(&id) else { return false; };
+            Some(previous)
         } else {
             if !(0..3).all(|i| min[i].is_finite() && max[i].is_finite() && min[i] <= max[i]) {
                 return false;
             }
-            if self.closed_doors.insert(id, door) == Some(door) { return false; }
+            let previous = self.closed_doors.insert(id, door);
+            if previous == Some(door) { return false; }
+            previous
+        };
+        if !passable && npc_openable {
+            self.npc_openable_doors.insert(id, door);
+        } else {
+            self.npc_openable_doors.remove(&id);
         }
+        let blocked_before = previous.is_some_and(|door| !door.npc_openable);
+        let blocked_now = !passable && !npc_openable;
+        if !blocked_before && !blocked_now { return true; }
         self.nav_graph_revision = self.nav_graph_revision.wrapping_add(1);
-        if passable || npc_openable { return true; }
+        if !blocked_now { return true; }
         let Some(graph) = self.nav.as_ref() else { return true; };
         let mut requeue = Vec::new();
         for (index, agent) in self.agents.iter_mut().enumerate() {
@@ -3182,9 +3192,11 @@ impl WorldSim {
 
     /// Closed doors along the next segment of a live NPC route, in agent order.
     pub fn npc_door_requests(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
-        self.agents.iter().enumerate().filter_map(|(slot, agent)| {
+        let count = if self.npc_openable_doors.is_empty() { 0 } else { self.agents.len() };
+        self.agents[..count].iter().enumerate().filter_map(move |(slot, agent)| {
             if agent.moving && agent.combat.alive && !agent.removed && !agent.path.is_empty() {
-                agent.waiting_for_door.map(|door| (door, slot))
+                agent.waiting_for_door.filter(|door| self.npc_openable_doors.contains_key(door))
+                    .map(|door| (door, slot))
             } else {
                 None
             }
@@ -4409,7 +4421,7 @@ impl WorldSim {
         // update the separate steering mask, never perception's snapshot.
         let world = &self.world;
         let graph = follow.as_ref().and_then(|_| self.nav.as_ref());
-        let doors = &self.closed_doors;
+        let doors = &self.npc_openable_doors;
         let y_offset = self.nav_y_offset;
         let positions = &self.combat.pos;
         let alive = &self.combat.steering_alive;
@@ -6995,7 +7007,7 @@ impl WorldSim {
             agent.path_cursor = cursor;
             let node = graph.node_position(agent.path[cursor]);
             agent.steer_target = Vec3::new(node[0], node[1] + y_offset, node[2]);
-            if cursor > 0 && valid[i] != 0 && agent.combat.alive && !agent.removed {
+            if !doors.is_empty() && cursor > 0 && valid[i] != 0 && agent.combat.alive && !agent.removed {
                 let position = Vec3::new(pos.x, pos.y, pos.z);
                 agent.waiting_for_door = doors.iter().find_map(|(&id, door)| {
                     door.approaching(position, agent.steer_target, y_offset).then_some(id)
@@ -7053,7 +7065,7 @@ impl WorldSim {
         let positions = &self.pos_buf;
         let valid = &self.pos_valid;
         let follow = |base: usize, agents: &mut [AgentSim]| {
-            Self::follow_chunk(graph, &self.closed_doors, y_offset, positions, valid, base, agents)
+            Self::follow_chunk(graph, &self.npc_openable_doors, y_offset, positions, valid, base, agents)
         };
         let paths = if crowd_parallel(self.agents.len()) {
             self.agents
@@ -12768,6 +12780,15 @@ return mod
         assert_eq!(sim.npc_door_requests().next(), None);
         assert_eq!(sim.agents[0].steer_target, across);
         assert_eq!(sim.agents[0].path, vec![0, 1, 2]);
+
+        // The app withdraws permission when a blocked leaf has not opened.
+        assert!(sim.set_interactive_door_passage(8, min, max, false, true));
+        sim.nav_follow(&mut counters);
+        assert_eq!(sim.npc_door_requests().next(), Some((8, 0)));
+        assert!(sim.set_interactive_door_passage(8, min, max, false, false));
+        assert_eq!(sim.npc_door_requests().next(), None);
+        assert!(sim.agent_nav_pending(0));
+        assert!(sim.agents[0].path.is_empty());
     }
 
     /// Line of three nodes `0 <-> 1 <-> 2` on one floor, 2.5 m apart.
