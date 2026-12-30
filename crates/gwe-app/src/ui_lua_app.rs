@@ -700,7 +700,12 @@ impl LuaUiApp {
 
     /// Per-frame entry point: `advance(dt)` + cached build/upload. Call once
     /// per frame before `Renderer::frame`.
-    pub fn frame(&mut self, dt: f32, renderer: &mut Renderer) -> Result<FrameOutcome, String> {
+    pub fn frame(
+        &mut self,
+        dt: f32,
+        renderer: &mut Renderer,
+        marker_world: Option<crate::pda_app::MarkerWorld<'_>>,
+    ) -> Result<FrameOutcome, String> {
         let _z = gwe_profiler::zone!("ui_lua/frame");
         let dt = if dt.is_finite() {
             dt.clamp(0.0, 0.25)
@@ -715,12 +720,17 @@ impl LuaUiApp {
                 Err(e) => log::warn!(target: "ui_lua", "advance failed: {e}"),
             }
         }
-        let out = self.update(dt, renderer);
+        let out = self.update(dt, renderer, marker_world);
         self.drain_lua_commands();
         out
     }
 
-    fn update(&mut self, dt: f32, renderer: &mut Renderer) -> Result<FrameOutcome, String> {
+    fn update(
+        &mut self,
+        dt: f32,
+        renderer: &mut Renderer,
+        marker_world: Option<crate::pda_app::MarkerWorld<'_>>,
+    ) -> Result<FrameOutcome, String> {
         let _z = gwe_profiler::zone!("ui_lua/update");
         let t0 = Instant::now();
         let (w, h) = renderer.primary_size();
@@ -744,7 +754,7 @@ impl LuaUiApp {
         };
 
         let pda_rev = self.pda.as_mut().map_or(0, |pda| {
-            pda.sync(viewport, self.user_scale, &mut self.shaper);
+            pda.sync(viewport, self.user_scale, &mut self.shaper, marker_world);
             pda.revision()
         });
         let save_menu_rev = match self.save_menu.as_mut() {

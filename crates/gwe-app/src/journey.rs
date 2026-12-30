@@ -1,4 +1,5 @@
 //! Offline level travel. Only a fully prepared world can replace the active scene.
+use crate::moving_prop::{ragdolls::RagdollState, PhysicsState, Props};
 use super::transit::Traffic;
 use super::{
     cull::CullContext,
@@ -15,25 +16,55 @@ use gwe_save::{Reader, Writer};
 use std::{collections::BTreeMap, sync::Arc};
 pub type Archive = BTreeMap<String, Arc<Vec<u8>>>;
 const MAGIC: u32 = u32::from_le_bytes(*b"LVL1");
-fn parts<'a>(name: &str, data: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), String> {
+const PHYSICS_MAGIC: u32 = u32::from_le_bytes(*b"LVL2");
+
+struct LevelRecord<'a> {
+    sim: &'a [u8],
+    items: &'a [u8],
+    physics: &'a [u8],
+    ragdolls: &'a [u8],
+}
+
+fn parts<'a>(name: &str, data: &'a [u8]) -> Result<LevelRecord<'a>, String> {
     let mut r = Reader::new(data);
-    if r.u32().map_err(|e| e.to_string())? != MAGIC
+    let version = r.u32().map_err(|e| e.to_string())?;
+    if !matches!(version, MAGIC | PHYSICS_MAGIC)
         || r.str_limited(128, "name").map_err(|e| e.to_string())? != name
     {
         return Err("archive identity mismatch".into());
     }
     let sim = r.bytes().map_err(|e| e.to_string())?;
     let items = r.bytes().map_err(|e| e.to_string())?;
+    let (physics, ragdolls) = if version == PHYSICS_MAGIC {
+        let physics = r.bytes().map_err(|e| e.to_string())?;
+        let ragdolls = r.bytes().map_err(|e| e.to_string())?;
+        if sim.is_empty() || physics.is_empty() {
+            return Err("interactive level record requires simulation and physics".into());
+        }
+        (physics, ragdolls)
+    } else {
+        (&[][..], &[][..])
+    };
     if !r.is_empty() {
         return Err("trailing level archive data".into());
     }
-    Ok((sim, items))
+    Ok(LevelRecord {
+        sim,
+        items,
+        physics,
+        ragdolls,
+    })
 }
 pub(crate) fn validate_archive(name: &str, data: &[u8]) -> Result<(), String> {
     if name == super::transit::KEY {
         return Traffic::decode(data).map(drop);
     }
-    let (sim, items) = parts(name, data)?;
+    let LevelRecord {
+        sim,
+        items,
+        physics,
+        ragdolls,
+    } = parts(name, data)?;
     if !sim.is_empty() {
         let parsed = gwe_world::snapshot::parse_container(sim).map_err(|e| e.to_string())?;
         if parsed.header.level != name
@@ -48,33 +79,103 @@ pub(crate) fn validate_archive(name: &str, data: &[u8]) -> Result<(), String> {
     if !r.is_empty() {
         return Err("trailing loot".into());
     }
+    if !physics.is_empty() {
+        PhysicsState::validate_archive(physics)?;
+    }
+    if !ragdolls.is_empty() {
+        RagdollState::decode(ragdolls)?;
+    }
     Ok(())
 }
+
+struct PhysicsRecord {
+    props: Vec<u8>,
+    ragdolls: Vec<u8>,
+}
+
+#[derive(Default)]
+struct StagedPhysics {
+    props: PhysicsState,
+    ragdolls: RagdollState,
+    tick: u64,
+}
+
+impl StagedPhysics {
+    fn decode(record: &LevelRecord<'_>, props: &Props, tick: u64) -> Result<Self, String> {
+        Ok(Self {
+            props: PhysicsState::decode(record.physics, props, true)?,
+            ragdolls: if record.ragdolls.is_empty() {
+                RagdollState::default()
+            } else {
+                RagdollState::decode(record.ragdolls)?
+            },
+            tick,
+        })
+    }
+
+    fn restore(
+        mut self,
+        props: &mut Props,
+        rt: &mut SimRuntime,
+        actor: &gwe_lua_api::SharedActor,
+    ) -> Result<(), String> {
+        props.restore_state(&mut rt.sim.physics, self.props, Some(actor))?;
+        props.sync_passages(&mut rt.sim);
+        self.ragdolls.rebase(self.tick, rt.sim.tick);
+        props.ragdolls.restore_state(&mut rt.sim, self.ragdolls);
+        Ok(())
+    }
+}
+
+impl PhysicsRecord {
+    fn capture(props: &Props, rt: &SimRuntime) -> Result<Self, String> {
+        Ok(Self {
+            props: props.encode_state(&rt.sim.physics)?,
+            ragdolls: props.ragdolls.encode_state(&rt.sim)?.unwrap_or_default(),
+        })
+    }
+}
+
 fn pack(
     name: &str,
     sim: Option<&SimRuntime>,
     loot: Writer,
     check: Option<gwe_headless::sim::RouteFileCheck>,
+    physics: Option<PhysicsRecord>,
 ) -> Result<Arc<Vec<u8>>, String> {
     let mut header = Writer::new();
-    header.u32(MAGIC);
+    header.u32(if physics.is_some() {
+        PHYSICS_MAGIC
+    } else {
+        MAGIC
+    });
     header.str(name);
     let size_at = header.len();
     header.u32(0);
     let start = header.len();
+    let tail = 4 + loot.len()
+        + physics
+            .as_ref()
+            .map_or(0, |p| 8 + p.props.len() + p.ragdolls.len());
     let mut bytes = match sim {
         Some(rt) => rt
             .sim
-            .append_travel_snapshot(check, header.into_vec(), 4 + loot.len())?,
+            .append_travel_snapshot(check, header.into_vec(), tail)?,
         None => header.into_vec(),
     };
-    if bytes.len() + 4 + loot.len() + name.len() + 8 > gwe_save::MAX_SECTION_BYTES {
+    if bytes.len() + tail + name.len() + 8 > gwe_save::MAX_SECTION_BYTES {
         return Err("level exceeds archive record limit".into());
     }
     let size = (bytes.len() - start) as u32;
     bytes[size_at..start].copy_from_slice(&size.to_le_bytes());
     bytes.extend_from_slice(&(loot.len() as u32).to_le_bytes());
     bytes.extend_from_slice(loot.as_slice());
+    if let Some(physics) = physics {
+        for field in [physics.props, physics.ragdolls] {
+            bytes.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&field);
+        }
+    }
     Ok(Arc::new(bytes))
 }
 
@@ -90,6 +191,8 @@ pub struct Local {
     server: Option<crate::net_app::players::ServerPlayers>,
     pub(super) identity: Option<(String, super::save_app::SaveIdentity)>,
     sim: Option<SimRuntime>,
+    props: Option<Props>,
+    physics: StagedPhysics,
     player: PlayerSystem,
     tracker: Tracker,
     items: ItemsApp,
@@ -110,12 +213,16 @@ impl Local {
         tracker: Tracker,
         archive: Option<&[u8]>,
         preparation: Option<&rayon::ThreadPool>,
+        props: Option<Props>,
     ) -> Result<Box<Self>, String> {
         let name = &a.level_name;
         let root = &cfg.root;
         let bytes = a.payload_bytes();
         let saved = archive.map(|data| parts(name, data)).transpose()?;
-        if saved.is_some_and(|(sim, _)| sim.is_empty() == cfg.sim) {
+        if saved
+            .as_ref()
+            .is_some_and(|record| record.sim.is_empty() == cfg.sim)
+        {
             return Err("level simulation mode mismatch".into());
         }
         let mut sim = if cfg.sim {
@@ -139,8 +246,8 @@ impl Local {
             if cfg.projectile_speed != 0 && !rt.sim.set_shot_speed(cfg.projectile_speed) {
                 return Err("invalid projectile speed".into());
             }
-            if let Some((world, _)) = saved {
-                rt.sim.load_snapshot(world)?;
+            if let Some(record) = &saved {
+                rt.sim.load_snapshot(record.sim)?;
                 rt.restore_clock_state(rt.sim.tick, 0.);
             } else {
                 rt.sim
@@ -172,8 +279,16 @@ impl Local {
             )?,
         };
         let mut items = ItemsApp::install(root, Some(name), &a.static_visuals, registry, spawn);
-        if let Some((_, loot)) = saved {
-            items.decode_state(&mut Reader::new(loot))?;
+        let mut physics = StagedPhysics::default();
+        if let Some(record) = saved {
+            items.decode_state(&mut Reader::new(record.items))?;
+            if !record.physics.is_empty() {
+                let props = props
+                    .as_ref()
+                    .ok_or("archived level requires interactive physics")?;
+                let sim = sim.as_ref().ok_or("archived physics requires simulation")?;
+                physics = StagedPhysics::decode(&record, props, sim.sim.tick)?;
+            }
             log::info!(
                 "atlas restored {name} taken={} sim={}",
                 items.taken(),
@@ -205,6 +320,8 @@ impl Local {
             server,
             identity: None,
             sim,
+            props,
+            physics,
             player,
             tracker,
             items,
@@ -218,6 +335,7 @@ pub struct Active<'a> {
     pub net: Option<&'a mut crate::net_app::NetSession>,
     pub player: &'a mut Option<PlayerSystem>,
     pub sim: &'a mut Option<SimRuntime>,
+    pub props: &'a mut Option<Props>,
     pub items: &'a mut Option<ItemsApp>,
     pub cull: &'a mut Option<CullContext>,
     pub focus: &'a mut Option<ViewFocus>,
@@ -479,11 +597,11 @@ impl Journey {
                     let work = std::thread::Builder::new()
                         .name("gwe-offline".into())
                         .spawn(move || {
-                            let rt = scene
-                                .local
-                                .as_mut()
-                                .and_then(|l| l.sim.as_mut())
-                                .ok_or("missing offline sim")?;
+                            let local = scene.local.as_mut().ok_or("missing offline world")?;
+                            let rt = local.sim.as_mut().ok_or("missing offline sim")?;
+                            if let Some(props) = local.props.as_mut() {
+                                props.stage_offline_doors(&mut rt.sim, &local.physics.props)?;
+                            }
                             rt.sim.remove_departed(&gone)?;
                             if !gone.is_empty() {
                                 log::info!(
@@ -574,6 +692,17 @@ impl Journey {
         let source = a.store.level()?.to_owned();
         let mut loot = Writer::new();
         a.items.as_ref()?.encode_state(&mut loot);
+        let physics = match (a.props.as_ref(), a.sim.as_ref()) {
+            (Some(props), Some(rt)) => match PhysicsRecord::capture(props, rt) {
+                Ok(record) => Some(record),
+                Err(e) => {
+                    self.pending = None;
+                    log::warn!("travel physics capture failed: {e}");
+                    return None;
+                }
+            },
+            _ => None,
+        };
         if a.sim.is_some() {
             // Spawn before taking ownership so an OS thread limit cannot lose the live world.
             let (tx, rx) = std::sync::mpsc::channel::<SimRuntime>();
@@ -583,7 +712,7 @@ impl Journey {
                     let rt = rx.recv().expect("travel sender");
                     let t = Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let data = pack(&source, Some(&rt), loot, check)?;
+                        let data = pack(&source, Some(&rt), loot, check, physics)?;
                         let archive = t.elapsed();
                         let residents = Some(Traffic::prepare_residents(&rt));
                         log::info!(
@@ -612,7 +741,7 @@ impl Journey {
             }
             return None;
         }
-        let data = match pack(&source, None, loot, check) {
+        let data = match pack(&source, None, loot, check, None) {
             Ok(data) => data,
             Err(e) => {
                 log::warn!("travel archive failed: {e}");
@@ -706,11 +835,15 @@ impl Journey {
         } = packed;
         let mut next = scene.local.take().ok_or("missing staged world")?;
         let result = guard.commit(|| -> Result<(), String> {
-            if next.sim.is_some() != a.sim.is_some() {
+            if next.sim.is_some() != a.sim.is_some() || next.props.is_some() != a.props.is_some() {
                 return Err("incompatible simulation".into());
             }
             if let (Some(source), Some(target)) = (a.sim.as_ref(), next.sim.as_mut()) {
                 target.sim.align_travel_clock(&source.sim)?;
+            }
+            if let Some(props) = next.props.as_mut() {
+                let rt = next.sim.as_mut().ok_or("missing staged simulation")?;
+                std::mem::take(&mut next.physics).restore(props, rt, &items.shared_actor())?;
             }
             if a.net.is_none() {
                 next.player.arrive(
@@ -727,6 +860,7 @@ impl Journey {
             std::mem::swap(a.details, &mut scene.details);
             std::mem::swap(player, &mut next.player);
             std::mem::swap(a.sim, &mut next.sim);
+            std::mem::swap(a.props, &mut next.props);
             if let Some(rt) = a.sim.as_mut() {
                 rt.enter_epoch(epoch);
             }
@@ -751,5 +885,95 @@ impl Journey {
         });
         scene.local = Some(next); // retire the previous physics world off the main thread
         result.map_err(|e| format!("{e:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gwe_physics::PhysicsWorld;
+
+    fn empty_loot() -> Writer {
+        let mut loot = Writer::new();
+        for _ in 0..3 {
+            loot.u32(0);
+        }
+        loot
+    }
+
+    #[test]
+    fn legacy_level_archive_has_no_interactive_physics() {
+        let data = pack("factory", None, empty_loot(), None, None).unwrap();
+        validate_archive("factory", &data).unwrap();
+        let record = parts("factory", &data).unwrap();
+        assert!(record.physics.is_empty());
+        assert!(record.ragdolls.is_empty());
+        assert!(validate_archive("other", &data).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires GWE_ROOT and factory"]
+    fn factory_travel_archive_restores_ragdoll_after_offline_catchup() {
+        use crate::level::{load_with_options, LoadOptions};
+        use glam::Mat4;
+
+        let root = std::env::var("GWE_ROOT").unwrap();
+        let name = "factory";
+        let mut assets = load_with_options(&root, Some(name), LoadOptions {
+            prop_doors: true,
+            ..Default::default()
+        }).unwrap();
+        let template = Props::prepare(&mut assets, "interactive").unwrap();
+        let actor = ItemsApp::install(
+            &root, Some(name), &assets.static_visuals, assets.registry.take(), assets.spawn.take(),
+        ).shared_actor();
+        let mut source = SimRuntime::new(&root, name, 3).unwrap();
+        let mut props = template.clone();
+        StagedPhysics::default().restore(&mut props, &mut source, &actor).unwrap();
+        assert!(source.sim.apply_net_damage(0, 100.0).unwrap().killed);
+        props.after_tick(&mut source.sim);
+        for _ in 0..10 {
+            source.tick_once();
+            props.after_tick(&mut source.sim);
+        }
+        let identity = source.sim.agent_identity(0).unwrap();
+        let pose = props.ragdolls.pose(0, identity, source.sim.tick, 1.0).unwrap()
+            .translate_model(Mat4::IDENTITY);
+        let body_count = source.sim.physics.body_count();
+        let joint_count = source.sim.physics.joint_count();
+        assert_eq!(joint_count, 6);
+        let physics = PhysicsRecord::capture(&props, &source).unwrap();
+        let data = pack(name, Some(&source), empty_loot(), None, Some(physics)).unwrap();
+        validate_archive(name, &data).unwrap();
+        assert!(validate_archive(name, &data[..data.len() - 1]).is_err());
+        assert_eq!(source.sim.physics.body_count(), body_count);
+        assert_eq!(source.sim.physics.joint_count(), joint_count);
+        drop((source, props));
+
+        let record = parts(name, &data).unwrap();
+        let mut returned = SimRuntime::new(&root, name, 3).unwrap();
+        returned.sim.load_snapshot(record.sim).unwrap();
+        let archived_tick = returned.sim.tick;
+        let mut props = template;
+        let staged = StagedPhysics::decode(&record, &props, archived_tick).unwrap();
+        props.stage_offline_doors(&mut returned.sim, &staged.props).unwrap();
+        returned.sim.advance_offline(300).unwrap();
+        for _ in 0..2 {
+            let staged = StagedPhysics::decode(&record, &props, archived_tick).unwrap();
+            staged.restore(&mut props, &mut returned, &actor).unwrap();
+            let restored = props.ragdolls.pose(0, identity, returned.sim.tick, 1.0).unwrap()
+                .translate_model(Mat4::IDENTITY);
+            assert!(restored.abs_diff_eq(pose, 1e-5));
+            props.after_tick(&mut returned.sim);
+            assert_eq!(returned.sim.physics.body_count(), body_count);
+            assert_eq!(returned.sim.physics.joint_count(), joint_count);
+        }
+        assert!(returned.sim.remove_agent(0));
+        assert!(returned.sim.respawn_agent(0, None));
+        StagedPhysics::decode(&record, &props, archived_tick).unwrap()
+            .restore(&mut props, &mut returned, &actor).unwrap();
+        assert!(props.ragdolls.pose(0, identity, returned.sim.tick, 1.0).is_none());
+        assert_eq!(returned.sim.physics.joint_count(), 0);
+        assert_eq!(returned.sim.physics.body_count(), body_count - 7);
     }
 }

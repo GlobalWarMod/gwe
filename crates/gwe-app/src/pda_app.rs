@@ -14,6 +14,8 @@ use gwe_ui::{
 };
 use gwe_ui_xray::StringTable;
 
+use crate::{transit::Traffic, world_view::WorldView};
+
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const PANEL: Color = Color::rgba(0.055, 0.075, 0.065, 0.98);
 const CARD: Color = Color::rgba(0.10, 0.13, 0.105, 1.0);
@@ -57,10 +59,29 @@ struct MapCatalog {
     targets: BTreeMap<String, TargetPoint>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct TargetPoint {
     level: String,
     layer: Layer,
     uv: [f32; 2],
+}
+
+pub(crate) struct MarkerWorld<'a> {
+    pub level: &'a str,
+    pub view: &'a WorldView,
+    pub traffic: &'a Traffic,
+}
+
+impl MarkerWorld<'_> {
+    fn position(&self, home: &str, identity: (u32, u32)) -> Option<[f32; 2]> {
+        let local = self.traffic.local_quest_actor(home, identity, self.level)?;
+        let agent = self.view.agent(local.0 as usize)?;
+        if !agent.alive || agent.identity != local {
+            return None;
+        }
+        let position = agent.pair.curr.position;
+        Some([position.x, position.z])
+    }
 }
 
 fn bounds(raw: &str) -> Option<[f32; 4]> {
@@ -224,6 +245,31 @@ impl MapCatalog {
         }
         self.targets.get(&target.to_ascii_lowercase())
     }
+
+    fn resolve_marker(
+        &self,
+        entry: &QuestJournalEntry,
+        world: Option<&MarkerWorld<'_>>,
+    ) -> Option<TargetPoint> {
+        if entry.stage != "active" {
+            return None;
+        }
+        let target = entry.target.as_deref()?;
+        // Explicit NPC references use the campaign identity at the quest level.
+        // The target string is already part of the persisted quest record.
+        let Some(npc) = target.strip_prefix("npc:") else {
+            return self.marker(entry).cloned();
+        };
+        let (id, generation) = npc.split_once(':')?;
+        let identity = (id.parse().ok()?, generation.parse().ok()?);
+        let world = world?;
+        let position = world.position(entry.level.as_deref()?, identity)?;
+        let [min_x, min_z, max_x, max_z] = self.levels.get(world.level)?.local_bounds?;
+        if !(min_x..=max_x).contains(&position[0]) || !(min_z..=max_z).contains(&position[1]) {
+            return None;
+        }
+        self.project(world.level, position)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +284,8 @@ pub(crate) struct PdaApp {
     dialogs: SharedDialogs,
     strings: Arc<StringTable>,
     entries: Vec<QuestJournalEntry>,
+    markers: Vec<Option<TargetPoint>>,
+    world_epoch: Option<u64>,
     layer: Layer,
     selected: usize,
     first: usize,
@@ -273,6 +321,8 @@ impl PdaApp {
             dialogs,
             strings,
             entries: Vec::new(),
+            markers: Vec::new(),
+            world_epoch: None,
             layer: Layer::default(),
             selected: 0,
             first: 0,
@@ -309,11 +359,7 @@ impl PdaApp {
 
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.entries.len().saturating_sub(1));
-        if let Some(point) = self
-            .entries
-            .get(self.selected)
-            .and_then(|entry| self.catalog.marker(entry))
-        {
+        if let Some(point) = self.markers.get(self.selected).and_then(Option::as_ref) {
             self.layer = point.layer;
         }
         self.dirty = true;
@@ -390,7 +436,13 @@ impl PdaApp {
         true
     }
 
-    pub fn sync(&mut self, viewport: [f32; 2], scale: f32, shaper: &mut TextShaper) {
+    pub fn sync(
+        &mut self,
+        viewport: [f32; 2],
+        scale: f32,
+        shaper: &mut TextShaper,
+        world: Option<MarkerWorld<'_>>,
+    ) {
         if !self.open {
             if self.dirty {
                 self.draw = UiDrawList::new();
@@ -399,27 +451,33 @@ impl PdaApp {
             }
             return;
         }
+        let mut catalog_changed = false;
         if let Some(loader) = &self.catalog_loading {
             match loader.try_recv() {
                 Ok(catalog) => {
                     self.catalog = catalog;
                     self.catalog_loading = None;
-                    self.select(self.selected);
+                    catalog_changed = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => self.catalog_loading = None,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         let now = Instant::now();
-        if self
-            .last_poll
-            .is_none_or(|last| now.duration_since(last) >= POLL_INTERVAL)
+        let epoch = world.as_ref().map(|world| world.view.header().epoch);
+        if catalog_changed
+            || self.world_epoch != epoch
+            || self
+                .last_poll
+                .is_none_or(|last| now.duration_since(last) >= POLL_INTERVAL)
         {
+            self.world_epoch = epoch;
             let mut entries = self.dialogs.quest_journal(None);
             entries.sort_by_key(|entry| entry.stage != "active");
             let opening = self.last_poll.is_none();
             self.last_poll = Some(now);
-            if self.entries != entries {
+            let reselect = self.entries != entries;
+            let selected = if reselect {
                 let selected = self
                     .entries
                     .get(self.selected)
@@ -427,10 +485,33 @@ impl PdaApp {
                     .unwrap_or(self.selected);
                 self.entries = entries;
                 self.pressed = None;
-                self.select(selected);
-            } else if opening {
-                self.select(self.selected);
+                selected
+            } else {
+                self.selected
+            };
+            let previous_layer = self
+                .markers
+                .get(selected)
+                .and_then(Option::as_ref)
+                .map(|p| p.layer);
+            let markers: Vec<_> = self
+                .entries
+                .iter()
+                .map(|entry| self.catalog.resolve_marker(entry, world.as_ref()))
+                .collect();
+            if self.markers != markers {
+                self.markers = markers;
+                self.dirty = true;
             }
+            let next_layer = self
+                .markers
+                .get(selected)
+                .and_then(Option::as_ref)
+                .map(|p| p.layer);
+            if reselect || opening || previous_layer != next_layer {
+                self.select(selected);
+            }
+            self.dirty |= catalog_changed;
         }
         if !self.dirty && self.metrics == (viewport, scale) {
             return;
@@ -587,18 +668,32 @@ impl PdaApp {
             if entry.ready { "ready" } else { &entry.stage }
         );
         let stage = self.localized(&stage_key, if entry.ready { "Ready" } else { &entry.stage });
+        let story_target = entry.target.as_deref().filter(|target| {
+            !target.starts_with("npc:") && !matches!(*target, "-" | "nil" | "never")
+        });
         let location = self
-            .catalog
-            .marker(entry)
+            .markers
+            .get(self.selected)
+            .and_then(Option::as_ref)
             .map(|point| point.level.as_str())
-            .or(entry.level.as_deref())
+            .or_else(|| {
+                if entry
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| target.starts_with("npc:"))
+                {
+                    None
+                } else {
+                    entry.level.as_deref()
+                }
+            })
             .map(|level| self.localized(level, level));
         let mut summary = stage.to_owned();
         if let Some(location) = location {
             summary.push_str("   ·   ");
             summary.push_str(location);
         }
-        if let Some(target) = entry.target.as_deref().filter(|target| *target != "-") {
+        if let Some(target) = story_target {
             summary.push_str("   ·   ");
             summary.push_str(self.localized(target, target));
         }
@@ -639,10 +734,10 @@ impl PdaApp {
             tree.image(frame, texture, place([0.0, 0.0, map_width, map_height]));
         }
         let markers = self
-            .entries
+            .markers
             .iter()
             .enumerate()
-            .filter_map(|(index, entry)| Some((index, self.catalog.marker(entry)?)))
+            .filter_map(|(index, point)| Some((index, point.as_ref()?)))
             .filter(|(_, point)| point.layer == self.layer);
         let mut selected = None;
         let mut drawn = std::collections::BTreeSet::new();
@@ -718,6 +813,67 @@ fn pin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world_view::{AgentView, WorldViewStore};
+
+    #[test]
+    fn live_quest_pin_tracks_committed_motion_and_hides_stale_identity() {
+        let mut catalog = MapCatalog::from_document(&LtxDocument::parse(
+            "[global_map]\nbound_rect = 0,0,100,100\n[level_maps_single]\nfactory =\n\
+             [factory]\nglobal_rect = 20,30,70,80\n",
+        ));
+        catalog.levels.get_mut("factory").unwrap().local_bounds = Some([0.0, 0.0, 50.0, 50.0]);
+        let traffic = Traffic::default();
+        let mut entry = QuestJournalEntry {
+            id: "follow".into(),
+            stage: "active".into(),
+            ready: false,
+            deadline_ms: None,
+            reward: 0,
+            level: Some("factory".into()),
+            target: Some("npc:1:3".into()),
+            title: None,
+            description: None,
+            icon: None,
+        };
+        let mut store = WorldViewStore::new(1);
+        let publish = |store: &mut WorldViewStore, tick, generation, alive, x, z| {
+            store.publish(tick, 1.0, 2, |index| {
+                (index == 1).then(|| {
+                    let mut view = AgentView {
+                        identity: (1, generation),
+                        alive,
+                        ..Default::default()
+                    };
+                    view.pair.curr.position = gwe_physics::Vec3::new(x, 500.0, z);
+                    view
+                })
+            });
+        };
+        let marker = |entry: &QuestJournalEntry, store: &WorldViewStore| {
+            catalog.resolve_marker(
+                entry,
+                Some(&MarkerWorld {
+                    level: "factory",
+                    view: store.published(),
+                    traffic: &traffic,
+                }),
+            )
+        };
+        publish(&mut store, 1, 3, true, 0.0, 50.0);
+        assert_eq!(marker(&entry, &store).unwrap().uv, [0.2, 0.3]);
+        publish(&mut store, 2, 3, true, 20.0, 40.0);
+        assert_eq!(marker(&entry, &store).unwrap().uv, [0.4, 0.4]);
+        publish(&mut store, 3, 3, true, 60.0, 40.0);
+        assert!(marker(&entry, &store).is_none());
+        publish(&mut store, 4, 3, false, 20.0, 40.0);
+        assert!(marker(&entry, &store).is_none());
+        publish(&mut store, 5, 4, true, 20.0, 40.0);
+        assert!(marker(&entry, &store).is_none());
+        entry.target = Some("npc:1:4".into());
+        assert!(marker(&entry, &store).is_some());
+        entry.stage = "completed".into();
+        assert!(marker(&entry, &store).is_none());
+    }
 
     #[test]
     fn pda_draw_is_cached_and_cleared_on_close() {
@@ -734,19 +890,19 @@ mod tests {
         let mut shaper = TextShaper::new(fonts);
 
         let viewport = [1280.0, 720.0];
-        pda.sync(viewport, 1.0, &mut shaper);
+        pda.sync(viewport, 1.0, &mut shaper, None);
         assert!(pda.draw().indices.is_empty());
         assert_eq!(pda.revision(), 0);
 
         pda.toggle();
-        pda.sync(viewport, 1.0, &mut shaper);
+        pda.sync(viewport, 1.0, &mut shaper, None);
         assert!(!pda.draw().indices.is_empty());
         let open_revision = pda.revision();
-        pda.sync(viewport, 1.0, &mut shaper);
+        pda.sync(viewport, 1.0, &mut shaper, None);
         assert_eq!(pda.revision(), open_revision);
 
         assert!(pda.key(UiKey::Escape, true, false));
-        pda.sync(viewport, 1.0, &mut shaper);
+        pda.sync(viewport, 1.0, &mut shaper, None);
         assert!(pda.draw().indices.is_empty());
         assert_eq!(pda.revision(), open_revision + 1);
     }

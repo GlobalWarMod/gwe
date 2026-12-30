@@ -919,6 +919,19 @@ impl WorldSim {
         }
     }
 
+    /// Active NPC reload interval in completed simulation ticks, with an
+    /// exclusive end. The executor starts actions before committing motion.
+    pub fn agent_reload_window(&self, index: usize) -> Option<(u64, u64)> {
+        let agent = self.agents.get(index)?;
+        let combat = &agent.combat;
+        if !self.combat.enabled || agent.removed || !combat.alive || combat.timed_action != npc::ACT_RELOAD {
+            return None;
+        }
+        let start = combat.action_start_tick.saturating_add(1);
+        let end = start.saturating_add(self.combat.timing.reload_ticks);
+        (start <= self.tick && self.tick < end).then_some((start, end))
+    }
+
     /// ECS health of agent `index`.
     pub fn agent_hp(&self, index: usize) -> f32 {
         self.agents
@@ -1944,15 +1957,14 @@ impl WorldSim {
             }
             self.agents[i].combat.los_candidate = None;
             self.agents[i].combat.candidate_since_tick = 0;
-            let mut tried = [t; 4];
-            for index in 1..tried.len() {
+            if used + extra >= quota { continue; }
+            let alternatives = self.combat.search.alternatives(
+                &self.agents, &self.combat.pos, &self.combat.scan_alive, i, t,
+            );
+            for next in alternatives.into_iter().flatten() {
                 if used + extra >= quota { break; }
-                let Some(next) = self.combat.search.alternate(
-                    &self.agents, &self.combat.pos, &self.combat.scan_alive, i, &tried[..index],
-                ) else { break };
                 let j = next as usize;
                 if self.combat_pos_dist(i, j) > self.combat.weapons[i].range { break; }
-                tried[index] = next;
                 extra += 1;
                 if record_los(combat_ray(&self.physics, self.combat.pos[i], self.combat.pos[j]), counters) {
                     self.combat_acquire(i, j, tick, counters);
@@ -4409,7 +4421,7 @@ mod tests {
             };
             assert!(fire.len() * 10 >= visible.len() * 9);
             assert!(stats(&mut fire)[0] <= 30);
-            assert!(stats(&mut fire)[1] <= if agents == 1000 { 90 } else { 45 });
+            assert!(stats(&mut fire)[1] <= if agents == 1000 { 50 } else { 35 });
             println!("contact n={agents} visible={} acquired={} shot={} same={same} dead_no_shot={dead} alive_no_shot={} acquire={:?} fire={:?}",
                 visible.len(),acquire.len(),fire.len(),visible.len()-dead-fire.len(),stats(&mut acquire),stats(&mut fire));
         }
@@ -4474,6 +4486,11 @@ mod tests {
                 tick_time.push(started.elapsed().as_micros() as u64);
                 peak_routes = peak_routes.max(sim.workload().nav_waiting);
             }
+            let detail = sim.avg_phase_detail();
+            let phases = sim.avg_phase_times();
+            println!("Factory {agents} mean ms: tick={:.3} sensors={:.3} fire={:.3} contacts={:.3} planning={:.3} nav={:.3} movement={:.3}",
+                detail.tick_ms, detail.combat_sensors_ms, detail.combat_fire_ms, detail.contacts_ms,
+                phases.planning_ms, phases.nav_paths_ms, phases.move_batch_ms);
             let mut m = sim.combat.tactics_metrics.take().unwrap();
             assert!(p95(&mut m.acquire_wait) <= 10, "acquisition delayed for {agents}");
             assert!(p95(&mut m.fire_wait) <= 12, "fire delayed for {agents}");
@@ -4814,12 +4831,15 @@ mod tests {
         }
 
         // Reload takes 2 s = 120 ticks at 60 Hz after the action start tick.
+        assert_eq!(sim.agent_reload_window(0), None);
         let mut total_replans = 0u64;
         let mut total_shots = 0u64;
         for tick in 1..=121u64 {
             begin_combat_tick(&mut sim, tick);
             let mut c = TickCounters::default();
             sim.combat_fire(tick, &mut c);
+            sim.tick += 1;
+            assert_eq!(sim.agent_reload_window(0), (tick < 121).then_some((2, 122)));
             total_replans += c.replans;
             total_shots += c.shots;
         }

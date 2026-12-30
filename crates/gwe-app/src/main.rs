@@ -2190,11 +2190,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.level_transitions
         && (!cfg.play
-            || cfg.moving_prop.is_some()
+            || cfg.moving_prop.as_deref().is_some_and(|mode| mode != "interactive" || !cfg.sim)
             || cfg.free_cam
             || cfg.stress_platform)
     {
-        return Err("level transitions require --play without free camera or moving props".into());
+        return Err("level transitions require --play without free camera or stress platform; moving props require interactive mode with --sim".into());
     }
     if cfg.level_transitions && cfg.net_connect.is_some() && (!cfg.travel_route.is_empty() || cfg.npc_travel.is_some() || cfg.travel_alife) {
         return Err("only a host can control network travel or ALife".into());
@@ -4073,6 +4073,7 @@ fn run_headless(
                     net: net.as_mut(),
                     player: &mut player,
                     sim: &mut sim,
+                    props: &mut prop,
                     items: &mut items,
                     cull: &mut cull,
                     focus: &mut focus,
@@ -4276,11 +4277,6 @@ fn run_headless(
                 None => animate_default_views(renderer.views_mut(), t),
             }
         }
-        if let Some(audio) = trace_audio.as_mut() {
-            let gait = player.as_ref().map(|p| (actor_views.epoch(), p.controller.gait_cycles_at(p.alpha())));
-            let materials = player.as_ref().map_or([None; 2], player::PlayerSystem::step_materials);
-            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, materials, None);
-        }
         if let Some(strength) = cfg.camera_motion.filter(|_| cfg.camera.is_none()) {
             let sample = player.as_ref().map(|p| local_motion_sample(p, sim.as_ref()));
             motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim, strength);
@@ -4316,6 +4312,7 @@ fn run_headless(
         }
         drop(camera_zone);
         let before_publish = phase();
+        let audio_epoch = actor_views.epoch();
         let published = sim.as_ref().map(|rt| {
             if actor_views.epoch() != rt.world_epoch() {
                 actor_views.begin_epoch(rt.world_epoch());
@@ -4323,6 +4320,13 @@ fn run_headless(
             actor_views.publish_world(&rt.sim, 1.0)
         });
         let after_publish = phase();
+        let audio_epoch = published.map_or(audio_epoch, |view| view.header().epoch);
+        if let Some(audio) = trace_audio.as_mut() {
+            let gait = player.as_ref().map(|p| (audio_epoch, p.controller.gait_cycles_at(p.alpha())));
+            let materials = player.as_ref().map_or([None; 2], player::PlayerSystem::step_materials);
+            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, materials, None, published);
+        }
+
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
             c.update(&mut renderer);
@@ -4445,7 +4449,10 @@ fn run_headless(
                 frames_done + 1
             };
             lua_ui.push_sim_tick(tick);
-            if let Err(e) = lua_ui.frame(fixed_dt, &mut renderer) {
+            let marker_world = save_store.level().zip(published).map(|(level, view)| {
+                pda_app::MarkerWorld { level, view, traffic: &journey.traffic }
+            });
+            if let Err(e) = lua_ui.frame(fixed_dt, &mut renderer, marker_world) {
                 log::warn!("ui_lua frame failed: {e}");
             }
         }
@@ -5461,6 +5468,7 @@ impl WindowedState {
         drop(assets.take());
         self.details = display.details.take();
         self.renderer = gpu.renderer;
+        if let Some(props) = &mut self.prop { props.invalidate_render_poses(); }
         self.device = gpu.device;
         self.instance = gpu.instance;
         self.surface = Some(gpu.surface);
@@ -7135,6 +7143,7 @@ fn run_windowed(
                                 net: st.net.as_mut(),
                                 player: &mut st.player,
                                 sim: &mut st.sim,
+                                props: &mut st.prop,
                                 items: &mut st.items,
                                 cull: &mut st.cull,
                                 focus: &mut st.focus,
@@ -7741,7 +7750,7 @@ fn run_windowed(
                             st.sim_shots.as_mut().and_then(|shots| shots.take(st.world_views.epoch()))
                         };
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
-                        aud.frame(paused, pl_state, gait, materials, sim_shots);
+                        aud.frame(paused, pl_state, gait, materials, sim_shots, frame_world.as_deref());
                     }
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {
@@ -7774,7 +7783,12 @@ fn run_windowed(
                                 ));
                             }
                             lua_ui.sync_panels(Some(console), viewport);
-                            if let Err(e) = lua_ui.frame(dt, renderer) {
+                            let store = save_store_for_handler.borrow();
+                            let marker_world = store.level().zip(frame_world.as_deref())
+                                .map(|(level, view)| pda_app::MarkerWorld {
+                                    level, view, traffic: &journey.traffic,
+                                });
+                            if let Err(e) = lua_ui.frame(dt, renderer, marker_world) {
                                 log::warn!("ui_lua frame failed: {e}");
                             }
                         }
@@ -10108,6 +10122,14 @@ mod tests {
         assert_eq!(cfg.travel_route, ["labx8", "pripyat"]);
         assert!(cfg.level_transitions);
         assert_eq!(cfg.npcs, 0);
+    }
+
+    #[test]
+    fn travel_interactive_physics_requires_local_simulation() {
+        let args = ["--play", "--level-transitions", "--moving-prop", "interactive"];
+        assert!(parse(&args).is_err());
+        assert!(parse(&[&args[..], &["--sim"]].concat()).is_ok());
+        assert!(parse(&[&args[..], &["--sim", "--host"]].concat()).is_err());
     }
 
     #[test]

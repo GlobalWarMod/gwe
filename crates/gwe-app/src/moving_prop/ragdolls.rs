@@ -181,6 +181,17 @@ struct SavedCorpse {
 pub(crate) struct RagdollState(BTreeMap<usize, SavedCorpse>);
 
 impl RagdollState {
+    /// Rigid bodies do not step while their level is archived.
+    pub fn rebase(&mut self, archived_tick: u64, current_tick: u64) {
+        self.0.retain(|_, corpse| {
+            let Some(age) = archived_tick.checked_sub(corpse.born) else {
+                return false;
+            };
+            corpse.born = current_tick.saturating_sub(age);
+            true
+        });
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         let mut r = Reader::new(bytes);
         let count = usize::from(r.u16().map_err(read_error)?);

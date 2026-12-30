@@ -49,6 +49,8 @@ pub struct AgentView {
     pub grounded: bool,
     /// Ticks since lethal damage, saturated for restored corpses.
     pub death_age: u32,
+    /// Active combat reload interval in completed ticks, with an exclusive end.
+    pub reload_window: Option<(u64, u64)>,
     pub hp: f32,
     pub ammo: u32,
     pub aiming: bool,
@@ -482,6 +484,7 @@ impl WorldViewStore {
                     alive: sim.agent_alive(index),
                     grounded: sim.character_supported(index),
                     death_age: sim.agent_death_age(index),
+                    reload_window: if combat { sim.agent_reload_window(index) } else { None },
                     hp: sim.agent_hp(index),
                     ammo: if combat { sim.agent_ammo(index) } else { 0 },
                     aiming: combat && sim.agent_combat_target(index).is_some(),
