@@ -107,6 +107,7 @@ impl Input {
             aiming: later.weapon.aiming,
         };
         *self = Input {
+            step_length: later.step_length,
             tape: later.tape,
             auto: later.auto,
             jump_mark,
