@@ -221,6 +221,10 @@ pub struct ContactTotals {
     pub wall_checks: u64,
     /// Sum of [`ContactReport::residual_pairs`].
     pub residual_pairs: u64,
+    /// Ticks with at least one pair above the residual tolerance.
+    pub residual_ticks: u64,
+    /// Ticks with residual penetration above 5 cm.
+    pub deep_ticks: u64,
     /// Deepest pre-correction penetration over the run (m).
     pub max_pen_before: f32,
     /// Deepest post-correction residual over the run (m).
@@ -248,6 +252,8 @@ impl ContactTotals {
         self.wall_checks += report.wall_checks;
         self.ground_rejected += report.ground_rejected;
         self.residual_pairs += report.residual_pairs;
+        self.residual_ticks += u64::from(report.residual_pairs > 0);
+        self.deep_ticks += u64::from(report.max_pen_after > 0.05);
         if report.max_pen_before > self.max_pen_before {
             self.max_pen_before = report.max_pen_before;
         }
@@ -1788,6 +1794,17 @@ fn splitmix64(mut z: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p115_residual_depth_counts_ticks_separately_from_pairs() {
+        let mut totals = ContactTotals::default();
+        for (pairs, depth) in [(0, 0.), (3, 0.005), (1, 0.05), (2, 0.051)] {
+            totals.add(&ContactReport {
+                residual_pairs: pairs, max_pen_after: depth, ..Default::default()
+            }, 0.);
+        }
+        assert_eq!((totals.residual_pairs, totals.residual_ticks, totals.deep_ticks), (6, 3, 1));
+    }
 
     fn agent(i: usize, id: u32, old: Vec3, proposed: Vec3) -> ContactAgent {
         ContactAgent {

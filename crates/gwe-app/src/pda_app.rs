@@ -71,9 +71,13 @@ impl StoryActor {
     fn parse<'a>(
         mut fields: impl Iterator<Item = &'a str>,
         levels: &BTreeMap<String, LevelArea>,
+        installed: Option<&AssetRoot>,
     ) -> Result<Self, &'static str> {
         let home = fields.next().ok_or("missing home level")?.to_ascii_lowercase();
-        if !levels.contains_key(&home) {
+        // An installed gameplay level can legitimately have no PDA rectangle.
+        // Keep its actor bindings, without fabricating a map marker.
+        if !levels.contains_key(&home) && !(home.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            && !home.is_empty() && installed.is_some_and(|root| root.exists(&format!("levels/{home}/level")))) {
             return Err("home level has no PDA map area");
         }
         let id = fields.next().and_then(|value| value.parse::<u32>().ok())
@@ -163,6 +167,20 @@ impl MapCatalog {
                 || sim.agent_identity(slot) != Some(actor.identity) || sim.agent_removed(slot)
                 || route.contains(',') || route.is_empty() {
                 return Err(format!("invalid, duplicate or stale resident {name}"));
+            }
+            if let Some(mode) = route.strip_prefix("escort:") {
+                use gwe_headless::sim::EscortOrder;
+                // The local campaign actor is player 0. Network clients cannot
+                // select another peer by editing a local patrol row.
+                let order = match mode {
+                    "follow" => EscortOrder::Follow(0),
+                    "watch" => EscortOrder::Watch(0),
+                    _ => return Err(format!("invalid escort order for {name}")),
+                };
+                if !sim.set_escort_order(slot, Some(order)) {
+                    return Err(format!("escort unavailable for {name}"));
+                }
+                continue;
             }
             if let Some(prey) = route.strip_prefix("dog:") {
                 if prey.trim() == "*" {
@@ -271,7 +289,7 @@ impl MapCatalog {
         let mut story_actors = BTreeMap::<String, Option<StoryActor>>::new();
         if let Some(section) = document.section("pda_story_npcs") {
             for (name, value) in section.items() {
-                let actor = StoryActor::parse(value.split(',').map(str::trim), &levels).ok();
+                let actor = StoryActor::parse(value.split(',').map(str::trim), &levels, None).ok();
                 story_actors
                     .entry(name.to_ascii_lowercase())
                     .and_modify(|previous| {
@@ -299,10 +317,10 @@ impl MapCatalog {
             Err(AssetError::NotFound(_)) => return Ok(()),
             Err(error) => return Err(error.to_string()),
         };
-        self.parse_story_actors(&source)
+        self.parse_story_actors(&source, root)
     }
 
-    fn parse_story_actors(&mut self, source: &str) -> Result<(), String> {
+    fn parse_story_actors(&mut self, source: &str, root: &AssetRoot) -> Result<(), String> {
         let lines = source.lines().enumerate().map(|(index, line)| (index + 1, line.trim()));
         let mut rows = lines.filter(|(_, line)| !line.is_empty() && !line.starts_with('#'));
         let Some((header_line, header)) = rows.next() else {
@@ -324,7 +342,7 @@ impl MapCatalog {
             {
                 return Err(format!("line {line}: invalid story ID"));
             }
-            let actor = StoryActor::parse(fields, &self.levels)
+            let actor = StoryActor::parse(fields, &self.levels, Some(root))
                 .map_err(|error| format!("line {line}, {name}: {error}"))?;
             if actors.insert(key, actor).is_some() {
                 return Err(format!("line {line}, {name}: duplicate story ID"));
@@ -1067,6 +1085,30 @@ fn pin(
 mod tests {
     use super::*;
     use crate::world_view::{AgentView, WorldViewStore};
+
+    #[test]
+    #[ignore = "requires Factory assets"]
+    fn p115_escort_resident_bindings() {
+        let root = std::env::var("GWE_ROOT").unwrap();
+        let mut sim = gwe_headless::sim::WorldSim::new(&gwe_headless::sim::SimConfig {
+            root: root.clone(), level: "factory".into(), agents: 4, ..Default::default()
+        }).unwrap();
+        let assets = AssetRoot::open(Path::new(&root)).unwrap();
+        let mut catalog = MapCatalog::default();
+        let file = "story_id,home_level,slot,generation\nlead,factory,0,1\nguard,factory,1,1";
+        catalog.parse_story_actors(file, &assets).unwrap();
+        assert!(catalog.story_actor("lead").is_some());
+        assert!(catalog.levels.is_empty());
+        assert!(catalog.parse_story_actors(&file.replace("factory", "../factory"), &assets).is_err());
+        let source = "story_id,patrol\nlead,escort:follow\nguard,escort:watch";
+        assert!(catalog.assign_residents(&source.replace("watch", "unknown"), "factory", &mut sim, &root).is_err());
+        catalog.assign_residents(source, "factory", &mut sim, &root).unwrap();
+        assert!(sim.has_escorts());
+        assert!(sim.set_escort_order(0, None));
+        assert!(sim.has_escorts());
+        assert!(sim.set_escort_order(1, None));
+        assert!(!sim.has_escorts());
+    }
 
     #[test]
     #[ignore = "requires Factory assets"]

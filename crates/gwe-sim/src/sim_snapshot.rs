@@ -115,6 +115,7 @@ pub const SECTION_PROFILE: u32 = 10;
 pub const SECTION_SCHEDULE: u32 = 11;
 /// Optional camp and creature state.
 pub const SECTION_LIFE: u32 = 14;
+const SECTION_ESCORT: u32 = 15;
 /// Version of the `Alife` section payload (version 2 added the full offline
 /// world state, version 3 the plan 58 A1/A2 member bindings and order keys;
 /// container format version 2).
@@ -276,6 +277,7 @@ struct PreparedSnapshot {
     alife_world: Option<gwe_alife::AlifeWorld>,
     shots: ShotManager,
     combat: Option<combat::CombatSnapshot>,
+    escort: escort::Escort,
 }
 
 /// Decoded `Nav` section.
@@ -1934,6 +1936,10 @@ impl WorldSim {
         if let Some(ref data) = facts {
             sections.push((SECTION_FACTS, data));
         }
+        let escort = self.encode_escort_snapshot();
+        if let Some(data) = escort.as_deref() {
+            sections.push((SECTION_ESCORT, data));
+        }
         container::append_streamed_container(
             &header, &sections, prefix, trailer_capacity,
             Some((SECTION_SIM, 96 + self.agents.len() * 512)),
@@ -3171,6 +3177,7 @@ impl WorldSim {
                 && *id != SECTION_PROFILE
                 && *id != SECTION_SCHEDULE
                 && *id != SECTION_LIFE
+                && *id != SECTION_ESCORT
             {
                 return Err(format!(
                     "cannot load snapshot: unknown section id {id} (format version {})",
@@ -3929,7 +3936,7 @@ impl WorldSim {
         // and validated here, before the commit touches anything.
         let shots =
             self.decode_shots_section(parsed.section(shots::SECTION_SHOTS), d.sim.tick)?;
-        let combat = self.decode_combat_section(parsed.section(combat::SECTION_COMBAT), d.sim.tick)?;
+        let combat = self.decode_combat_section(parsed.section(combat::SECTION_COMBAT), d.sim.tick, |slot| d.life.is_dog(slot))?;
         // Plan 67 T3: the combat alive flags must agree with the hit points of
         // the same snapshot (`alive` iff `hp > 0`, the explicit death state).
         if let Some(snapshot) = combat.as_ref() {
@@ -3948,11 +3955,16 @@ impl WorldSim {
                 return Err(format!("Shots shooter {} has a removed owner", shooter.id));
             }
         }
+        let escort = escort::Escort::decode_snapshot(parsed.section(SECTION_ESCORT), d.sim.tick, |slot| {
+            let agent = d.sim.agents.get(slot)?;
+            (!agent.removed && agent.hp > 0.0).then_some(agent.generation)
+        })?;
         Ok(PreparedSnapshot {
             lua: prepared_lua,
             alife_world: prepared_world,
             shots,
             combat,
+            escort,
         })
     }
 
@@ -3972,7 +3984,9 @@ impl WorldSim {
             alife_world: prepared_world,
             shots: prepared_shots,
             combat: prepared_combat,
+            escort,
         } = prepared;
+        self.escort = escort;
         self.tick = d.sim.tick;
         self.counters = d.counters;
         // Plan 79/E5: `d.times` / `d.measured_ticks` are profiler data of the

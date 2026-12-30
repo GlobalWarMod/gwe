@@ -177,6 +177,14 @@ pub(super) struct LifeState {
 }
 
 impl LifeState {
+    pub(super) fn dog_matches(&self, slot: usize, generation: u32) -> bool {
+        self.dogs.get(&slot).is_some_and(|(g, _)| *g == generation)
+    }
+
+    pub(super) fn is_dog(&self, slot: usize) -> bool {
+        self.dogs.contains_key(&slot)
+    }
+
     pub(super) fn controls_slot(&self, slot: usize) -> bool {
         self.dogs.contains_key(&slot) || self.civilians.contains_key(&slot)
     }
@@ -448,10 +456,8 @@ impl WorldSim {
     }
 
     pub fn agent_is_dog(&self, slot: usize) -> bool {
-        self.life.dogs.get(&slot).is_some_and(|(g, _)| {
-            self.agents
-                .get(slot)
-                .is_some_and(|agent| !agent.removed && agent.generation == *g)
+        self.agents.get(slot).is_some_and(|agent| {
+            !agent.removed && self.life.dog_matches(slot, agent.generation)
         })
     }
 
@@ -542,7 +548,7 @@ impl WorldSim {
 
     fn foreign_life_order(&self, slot: usize) -> bool {
         let a = &self.agents[slot];
-        (a.order.active && a.order.source != OrderSource::Life)
+        self.escort_owns_movement(slot) || (a.order.active && a.order.source != OrderSource::Life)
             || a.pending_order
                 .is_some_and(|order| order.source != OrderSource::Life)
     }
@@ -831,11 +837,16 @@ mod tests {
         }
 
         fn world(&self, n: usize) -> WorldSim {
+            self.world_with_combat(n, false)
+        }
+
+        fn world_with_combat(&self, n: usize, combat: bool) -> WorldSim {
             WorldSim::new_with_cform(
                 &SimConfig {
                     root: self.root.display().to_string(),
                     level: "life-test".into(),
                     agents: n,
+                    combat,
                     no_nav: true,
                     plan_budget_us: 0,
                     nav_budget_us: 0,
@@ -980,6 +991,117 @@ mod tests {
         assert!(resumed.life.dogs[&0].1.hunt);
         assert!(resumed.life.dogs[&0].1.target.is_none());
         assert_eq!(resumed.agent_hp(2),100.);
+    }
+
+    fn mutant_fixture(room: &Room, mode: gwe_configs::zone_tactics::Mode) -> WorldSim {
+        let mut sim = room.world_with_combat(7, true);
+        let mut policy = gwe_configs::zone_tactics::Policy::parse(
+            include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60,
+        ).unwrap();
+        policy.mode = mode;
+        policy.coordinate = false;
+        sim.combat.zone_policy = Some(policy);
+        for slot in [1, 3, 5] {
+            assert!(sim.remove_agent(slot));
+        }
+        for (slot, x) in [(0, 0.0), (2, 1.1), (4, -5.0), (6, -8.0)] {
+            relocate(&mut sim, slot, [x, 0.92, 0.0]);
+        }
+        // Slot 6 shares synthetic parity and belongs to a different squad.
+        sim.agents[6].squad = Some(super::super::PARTY_BASE + 2);
+        sim.assign_civilian(2, None).unwrap();
+        sim.assign_hunting_dog(0, dog()).unwrap();
+        for _ in 0..15 {
+            sim.tick();
+            if sim.agent_hp(2) < 100.0 {
+                break;
+            }
+        }
+        assert_eq!(sim.agent_hp(2), 85.0);
+        sim
+    }
+
+    #[test]
+    #[ignore = "requires installed Factory, ALife and dog assets"]
+    fn p115_factory_confirmed_bite_and_support() {
+        let root = std::env::var("GWE_ROOT").unwrap();
+        let mut sim = WorldSim::new(&SimConfig {
+            root: root.clone(), level: "factory".into(), agents: 7, combat: true,
+            plan_budget_us: 0, nav_budget_us: 0, ..Default::default()
+        }).unwrap();
+        let mut policy = gwe_configs::zone_tactics::Policy::parse(
+            include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60,
+        ).unwrap();
+        policy.mode = gwe_configs::zone_tactics::Mode::Combat;
+        sim.combat.zone_policy = Some(policy);
+        let base = sim.agent_position(0).unwrap();
+        for slot in [1, 3, 5] {
+            assert!(sim.remove_agent(slot));
+        }
+        for (slot, x) in [(2, 1.1), (4, -4.0), (6, -6.0)] {
+            assert!(sim.remove_agent(slot));
+            assert!(sim.respawn_agent(slot, Some(Vec3::new(base.x + x, base.y, base.z))));
+        }
+        sim.assign_civilian(2, None).unwrap();
+        sim.assign_hunting_dog(0, DogProfile::load_dog_cute(&root).unwrap()).unwrap();
+        assert!(!sim.alife_slot_live(0));
+        for _ in 0..156 {
+            sim.tick();
+        }
+        let m = sim.mutant_support_metrics();
+        assert!(m.threats > 0 && m.assigned > 0 && m.held_fire_behind > 0, "{m:?}");
+    }
+
+    #[test]
+    fn zone_mutant_help_observes_and_recruits_only_in_combat() {
+        use gwe_configs::zone_tactics::Mode;
+
+        let room = Room::new("mutant-modes");
+        let off = mutant_fixture(&room, Mode::Off);
+        let observe = mutant_fixture(&room, Mode::Observe);
+        assert_eq!(off.save_snapshot().unwrap(), observe.save_snapshot().unwrap());
+        assert_eq!(off.mutant_support_metrics().threats, 0);
+        assert!(observe.mutant_support_metrics().candidates >= 1);
+        assert_eq!(observe.mutant_support_metrics().assigned, 0);
+
+        let combat = mutant_fixture(&room, Mode::Combat);
+        assert_eq!(combat.mutant_support_metrics().threats, 1);
+        assert_eq!(combat.agent_combat_target(4), Some(0));
+        assert_eq!(combat.agent_combat_target(6), None);
+
+        let mut restored = room.world_with_combat(7, true);
+        restored.combat.zone_policy = combat.combat.zone_policy;
+        restored.load_snapshot(&combat.save_snapshot().unwrap()).unwrap();
+        assert_eq!(restored.agent_combat_target(4), Some(0));
+        assert!(restored.remove_agent(0));
+        assert_eq!(restored.agent_combat_target(4), None);
+    }
+
+    #[test]
+    fn zone_mutant_guard_holds_ammo_for_ally_behind_target() {
+        use gwe_configs::zone_tactics::Mode;
+
+        let room = Room::new("mutant-guard");
+        let mut sim = mutant_fixture(&room, Mode::Combat);
+        let ammo = sim.agent_ammo(4);
+        for _ in 0..24 {
+            sim.tick();
+            if sim.mutant_support_metrics().held_fire_behind != 0 {
+                break;
+            }
+        }
+        assert!(sim.mutant_support_metrics().held_fire_behind > 0);
+        assert_eq!(sim.agent_ammo(4), ammo);
+
+        // Disable the independent guard and let the queued fire action retry.
+        sim.combat.zone_policy.as_mut().unwrap().guard_allies = false;
+        for _ in 0..24 {
+            sim.tick();
+            if sim.agent_ammo(4) < ammo {
+                break;
+            }
+        }
+        assert!(sim.agent_ammo(4) < ammo);
     }
 
     #[test]

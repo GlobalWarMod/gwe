@@ -23,8 +23,14 @@ pub struct Policy {
     pub mode: Mode,
     /// Hold a shot while another friendly occupies the corridor.
     pub guard_allies: bool,
+    /// Share confirmed dog attacks with nearby available allies.
+    pub monster_help: bool,
+    /// Maximum distance from the attacked ally, in metres.
+    pub monster_help_dist: f32,
     /// Run scheduled pair selection instead of individual maneuver selection.
     pub coordinate: bool,
+    /// Consider threats near the player who issued the escort order.
+    pub escort_alert: bool,
     /// Maximum scheduled groups per tick.
     pub squads: usize,
     /// Maximum considered members per group.
@@ -155,7 +161,14 @@ impl Policy {
         Ok(Self {
             mode,
             guard_allies: setting("guard_allies") != Some("false"),
+            monster_help: doc.get(SQUAD, "monster_help") != Some("false"),
+            monster_help_dist: if doc.get(SQUAD, "monster_help_dist").is_some() {
+                number("monster_help_dist", 500.)?
+            } else {
+                70.0
+            },
             coordinate: setting("coordinate") != Some("false"),
+            escort_alert: doc.get(SQUAD, "escort_alert") != Some("false"),
             squads: count("squads_per_tick", 64)?,
             members,
             pairs,
@@ -182,6 +195,10 @@ mod tests {
         assert_eq!((p.mode, p.interval), (Mode::Off, 92));
         assert_eq!((p.pairs, p.role_ttl), (1, 275));
         assert_eq!(p.contact_ticks, 183);
+        assert!(p.monster_help);
+        assert_eq!(p.monster_help_dist, 70.0);
+        assert!(Policy::parse(&PROFILE.replace("monster_help_dist = 70", "monster_help_dist = 0"), 60).is_err());
+        assert!(!Policy::parse(&PROFILE.replace("monster_help = true", "monster_help = false"), 60).unwrap().monster_help);
         assert!(Policy::parse(&PROFILE.replace("contact_ms = 3000", "contact_ms = 0"), 60).is_err());
         let multi = PROFILE.replace("[gwe_zt_squad]", "[gwe_zt_squad]\npairs_per_squad = 2");
         assert_eq!(Policy::parse(&multi, 60).unwrap().pairs, 2);

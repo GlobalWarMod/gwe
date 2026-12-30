@@ -149,6 +149,7 @@ impl WorldInput<'_> {
                     }
                 }
             }
+            prop.open_for_npcs(world);
             let world_ms = (u128::from(world.tick) * 1000 / u128::from(world.hz.max(1)))
                 .min(u128::from(u64::MAX)) as u64;
             prop.before_timed_tick(&mut world.physics, aim, self.actor, world_ms)?;
@@ -164,11 +165,20 @@ impl WorldInput<'_> {
                 }
             }
         }
+        if self.host.is_none() && world.has_escorts() {
+            let position = self.player.as_deref()
+                .filter(|_| self.actor.is_none_or(|actor| actor.snapshot().hp > 0.0))
+                .map(|player| player.controller.player.position.to_array());
+            world.set_escort_player(0, position);
+        }
         if let Some(host) = self.host.as_mut() {
             let picked = host.begin_world_tick(self.player.as_deref(), world);
             let damage = host.take_host_shot_damage();
             if let Some(actor) = self.actor.filter(|_| damage > 0.) {
                 actor.apply_damage(damage);
+            }
+            if world.has_escorts() && self.actor.is_some_and(|actor| actor.snapshot().hp <= 0.0) {
+                world.set_escort_player(0, None);
             }
             crate::cull::CullContext::picked(self.cull.as_deref_mut(), &picked);
             if let Some(prop) = &mut self.prop {

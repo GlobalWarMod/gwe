@@ -81,8 +81,11 @@ use crate::attitude;
 
 use super::*;
 
+#[path = "combat/mutant_support.rs"]
+mod mutant_support;
 #[path = "combat/tactics.rs"]
 mod tactics;
+pub use mutant_support::MutantSupportMetrics;
 use tactics::Maneuver;
 
 // These queues have one entry per slot. The full (tick, slot) key is
@@ -217,7 +220,7 @@ pub(crate) const SECTION_COMBAT: u32 = 6;
 /// [`validate_combat_states`]: the reader enforces it on load, the writer gate
 /// ([`WorldSim::validate_combat_save_state`]) before a snapshot is encoded, so
 /// a payload the reader would reject is never written (plan 72 S1, 70 B2).
-const COMBAT_SECTION_VERSION: u32 = 7;
+const COMBAT_SECTION_VERSION: u32 = 8;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
 
@@ -362,6 +365,7 @@ pub(crate) struct AgentCombat {
     suppressed_until: u64,
     pressure_source: Option<u32>,
     supporting_until: u64,
+    mutant_contact_until: u64,
 }
 
 impl AgentCombat {
@@ -392,6 +396,7 @@ impl AgentCombat {
             suppressed_until: 0,
             pressure_source: None,
             supporting_until: 0,
+            mutant_contact_until: 0,
         }
     }
 }
@@ -498,6 +503,8 @@ pub(crate) struct CombatCtx {
     // Empty outside the ordered fire pass and for dense listener sets.
     listener_slots: Vec<u64>,
     // Per-block tactical candidates, refreshed after each volley.
+    mutant_support_metrics: MutantSupportMetrics,
+    mutant_support_rays_left: usize,
     pub(super) zone_policy: Option<gwe_configs::zone_tactics::Policy>,
     zone_stats: [u64; 4],
     tactical_slots: Vec<Vec<usize>>,
@@ -757,6 +764,8 @@ impl CombatCtx {
             pos: vec![Vec3::ZERO; n],
             listener_blocks: Vec::new(),
             listener_slots: Vec::new(),
+            mutant_support_metrics: MutantSupportMetrics::default(),
+            mutant_support_rays_left: COMBAT_ALERT_BUDGET,
             zone_policy: None,
             zone_stats: [0; 4],
             tactical_slots: Vec::new(),
@@ -1293,7 +1302,7 @@ impl WorldSim {
     }
 
     #[inline]
-    fn agents_hostile(agents: &[AgentSim], i: usize, t: usize) -> bool {
+    pub(super) fn agents_hostile(agents: &[AgentSim], i: usize, t: usize) -> bool {
         let (Some(a), Some(b)) = (agents.get(i), agents.get(t)) else {
             return false;
         };
@@ -1309,6 +1318,13 @@ impl WorldSim {
                     attitude: b.attitude.attitude(),
                 },
             )
+    }
+
+    fn agents_target_hostile(agents: &[AgentSim], i: usize, t: usize, tick: u64) -> bool {
+        Self::agents_hostile(agents, i, t) || agents.get(i).zip(agents.get(t)).is_some_and(|(a, b)| {
+            a.combat.alive && b.combat.alive && !b.removed
+                && a.combat.target == Some(t as u32) && tick < a.combat.mutant_contact_until
+        })
     }
 
     /// Whether at least one living agent is hostile to `i`. With the two
@@ -1653,6 +1669,7 @@ impl WorldSim {
     fn clear_combat_target(&mut self, i: usize) {
         let state = &mut self.agents[i].combat;
         state.target = None;
+        state.mutant_contact_until = 0;
         state.supporting_until = 0;
         if state.maneuver.is_some_and(|m| m.support.is_some()) {
             state.maneuver = None;
@@ -1805,6 +1822,7 @@ impl WorldSim {
         self.combat.hear += 1;
         let tick = self.tick;
         let pos = self.combat.pos[shooter];
+        self.report_escort_noise(shooter, pos, COMBAT_HEAR_RADIUS);
         let _zone = gwe_profiler::zone!("combat/noise");
         let mut listeners = ListenerScan::opponents(self.agents[shooter].combat.team);
         while let Some(j) = listeners.next_audible(&self.combat, n, pos, ranges) {
@@ -1853,6 +1871,10 @@ impl WorldSim {
         if self.agent_is_dog(i) || !self.combat_hostile(i, t) {
             return;
         }
+        self.combat_acquire_contact(i, t, tick, counters);
+    }
+
+    fn combat_acquire_contact(&mut self, i: usize, t: usize, tick: u64, counters: &mut TickCounters) {
         #[cfg(test)]
         if let Some(record) = self.combat.tactics_metrics.as_mut().and_then(|m| m.first_contact.get_mut(i)) {
             record.0.get_or_insert(tick);
@@ -1908,7 +1930,7 @@ impl WorldSim {
                 || brain.ws.get_fact(npc::F_LOW_HP)
                 || brain.ws.get_fact(npc::F_ENEMY_DEAD)
                 || brain.ws.get_fact(npc::F_OUT_OF_RANGE)
-                || !Self::agents_hostile(agents, i, t)
+                || !Self::agents_target_hostile(agents, i, t, tick)
                 || !agents[t].combat.alive
                 || Self::scan_distance(pos, i, t) > weapons[i].range
             {
@@ -1961,6 +1983,7 @@ impl WorldSim {
         self.combat.los_fire_reserve = fire;
         self.gather_perception::<true>();
         self.combat.alert_budget = COMBAT_ALERT_BUDGET;
+        self.combat.mutant_support_rays_left = COMBAT_ALERT_BUDGET;
         self.combat.hear_budget = COMBAT_HEAR_BUDGET;
 
         let sense_zone = gwe_profiler::zone!("combat/search");
@@ -2260,6 +2283,9 @@ impl WorldSim {
     /// replanning when the target enters/leaves weapon range.
     fn combat_refresh_target_contact(&mut self, i: usize, counters: &mut TickCounters) {
         let _ = counters;
+        if self.combat_expire_mutant_contact(i, self.tick) {
+            return;
+        }
         let n = self.agents.len();
         let Some(t32) = self.agents[i].combat.target else {
             return;
@@ -2268,7 +2294,7 @@ impl WorldSim {
         let lose_sq = (COMBAT_SENSE_RANGE * 1.2) * (COMBAT_SENSE_RANGE * 1.2);
         let valid = t < n
             && self.combat.scan_alive[t] != 0
-            && self.combat_hostile(i, t);
+            && Self::agents_target_hostile(&self.agents, i, t, self.tick);
         let d2 = if valid {
             let a = self.combat.pos[i];
             let b = self.combat.pos[t];
@@ -2325,9 +2351,12 @@ impl WorldSim {
         tick: u64,
         counters: &mut TickCounters,
     ) {
+        let dog_support = self.agent_is_dog(i) && self.combat_note_mutant_attack(i, t, tick, counters);
         if hp_after <= 0.0 {
             // Wave 18C: a killed member alerts its squad before it dies.
-            self.combat_squad_alert(i, t, tick, counters);
+            if !dog_support {
+                self.combat_squad_alert(i, t, tick, counters);
+            }
             self.combat_kill(t, i, counters);
             return;
         }
@@ -2342,9 +2371,11 @@ impl WorldSim {
         self.agents[t].combat.last_attacker = Some(i as u32);
         // Wave 18C: panic on low hp / heavy hit, then the squad alarm.
         self.combat_maybe_panic(t, hp_before, hp_after, tick);
-        self.combat_squad_alert(i, t, tick, counters);
+        if !dog_support {
+            self.combat_squad_alert(i, t, tick, counters);
+        }
         let healing = self.combat_is_healing(t);
-        if self.agents[t].combat.target.is_none() && !healing && self.combat_hostile(t, i) {
+        if self.agents[t].combat.target.is_none() && !dog_support && !healing && self.combat_hostile(t, i) {
             // Taking damage reveals a hostile attacker; friendly fire is only
             // attributed in `last_attacker` (plan 72/S1).
             self.combat_acquire(t, i, tick, counters);
@@ -2370,6 +2401,9 @@ impl WorldSim {
             let agent = &self.agents[victim];
             deaths.push((agent.id, agent.generation));
         }
+        if self.agent_is_dog(victim) {
+            self.combat_revoke_mutant_contacts(victim);
+        }
         let entity = self.agents[victim].entity;
         {
             let a = &mut self.agents[victim].combat;
@@ -2381,6 +2415,7 @@ impl WorldSim {
                 self.combat.alive_counts[team] = self.combat.alive_counts[team].saturating_sub(1);
             }
             a.target = None;
+            a.mutant_contact_until = 0;
             a.los_candidate = None;
             a.retreating = false;
             a.last_attacker = None;
@@ -2470,7 +2505,7 @@ impl WorldSim {
             NO_ACTION if !entering => return None,
             npc::ACT_FIRE | npc::ACT_CLOSE_DISTANCE => {
                 let Some(t) = c.target.map(|t| t as usize).filter(|&t| {
-                    t < agents.len() && agents[t].combat.alive && Self::agents_hostile(agents, i, t)
+                    t < agents.len() && agents[t].combat.alive && Self::agents_target_hostile(agents, i, t, tick)
                 }) else {
                     return Some(step);
                 };
@@ -2642,12 +2677,28 @@ impl WorldSim {
         });
     }
 
+    // The projected danger cone behind a mutant is finite even for a rifle.
+    // Keep the immediate segment's capsule test separate from this cone.
+    fn mutant_backstop(length: f32, along: f32, lateral_sq: f32, dy: f32, range: f32) -> bool {
+        if length < 0.1 || along < length || dy.abs() >= 2.5 {
+            return false;
+        }
+        let radius = (along * (0.95 / length.max(3.) + 0.015)).min(3.5);
+        lateral_sq <= radius * radius
+            && along * along + lateral_sq <= range.min(length + 20.).powi(2)
+            && (along - length).powi(2) + lateral_sq <= 21. * 21.
+    }
+
     // Query the same frozen positions used by the authoritative LOS ray.
     // NPCs hold fire without changing the damage rules for stray projectiles.
     fn blocked_lane_side(&mut self, shooter: usize, target: usize) -> Option<i8> {
+        let mutant = self.agent_is_dog(target);
         let agents = &self.agents;
-        if agents[shooter].squad.is_none() ||
-            !self.combat.zone_policy.is_some_and(|p| p.guard_allies && p.mode == gwe_configs::zone_tactics::Mode::Combat) {
+        if (agents[shooter].squad.is_none() && !mutant)
+            || !self.combat.zone_policy.is_some_and(|p| {
+                p.guard_allies && p.mode == gwe_configs::zone_tactics::Mode::Combat
+            })
+        {
             return None;
         }
         let positions = &self.combat.pos;
@@ -2658,24 +2709,57 @@ impl WorldSim {
         if length_sq < 1e-6 {
             return Some(0);
         }
-        let margin = Vec3::splat(0.45);
+        let length = length_sq.sqrt();
+        let limit = if mutant {
+            (self.combat.weapons[shooter].range.min(length + 20.) / length).max(1.0)
+        } else {
+            1.0
+        };
+        let end = from + line * limit;
+        let margin = if mutant { Vec3::splat(3.5) } else { Vec3::new(0.45, 1.2, 0.45) };
         let mut blocked = None;
-        self.combat.search.visit_box(positions, &self.combat.scan_alive,
-            from.min(to) - margin, from.max(to) + margin, |i| {
-                if blocked.is_some() || i == shooter || i == target || agents[i].removed
-                    || !agents[i].combat.alive || Self::agents_hostile(agents, shooter, i) {
+        let mut behind = None;
+        self.combat.search.visit_box(
+            positions, &self.combat.scan_alive, from.min(end) - margin, from.max(end) + margin, |i| {
+                if i == shooter || i == target || agents[i].removed || !agents[i].combat.alive
+                    || Self::agents_hostile(agents, shooter, i)
+                {
                     return;
                 }
                 let offset = positions[i] - from;
                 let t = offset.dot(line) / length_sq;
-                if t > 0.0 && t < 1.0 {
-                    let d = offset - t * line;
-                    if d.x * d.x + d.z * d.z <= 0.45 * 0.45 && (-1.2..=0.6).contains(&d.y) {
-                        let cross = line.x * d.z - line.z * d.x;
-                        blocked = Some(if cross > 0. { -1 } else if cross < 0. { 1 } else { 0 });
-                    }
+                if t <= 0.0 || t > limit || (!mutant && t >= 1.) {
+                    return;
                 }
-            });
+                let d = offset - t * line;
+                if t >= 1. {
+                    if self.life.dog_matches(i, agents[i].generation) || !Self::mutant_backstop(
+                        length, t * length, d.length_squared(), positions[i].y - to.y,
+                        self.combat.weapons[shooter].range,
+                    ) {
+                        return;
+                    }
+                } else if d.x * d.x + d.z * d.z > 0.45 * 0.45 || !(-1.2..=0.6).contains(&d.y) {
+                    return;
+                }
+                let cross = line.x * d.z - line.z * d.x;
+                let side = if cross > 0.0 { -1 } else if cross < 0.0 { 1 } else { 0 };
+                if t < 1.0 {
+                    blocked.get_or_insert(side);
+                } else if behind.is_none_or(|(nearest, _, _)| t < nearest) {
+                    behind = Some((t, side, positions[i]));
+                }
+            },
+        );
+        if blocked.is_none() {
+            if let Some((_, side, ally)) = behind {
+                // A solid surface behind the target can shield the ally.
+                if !combat_ray(&self.physics, from, ally).1 {
+                    self.combat.mutant_support_metrics.held_fire_behind += 1;
+                    blocked = Some(side);
+                }
+            }
+        }
         blocked
     }
 
@@ -2693,13 +2777,16 @@ impl WorldSim {
         tick: u64,
         counters: &mut TickCounters,
     ) -> bool {
+        if self.combat_expire_mutant_contact(i, tick) {
+            return false;
+        }
         let n = self.agents.len();
         let t = match self.agents[i].combat.target {
             Some(t32) => {
                 let t = t32 as usize;
                 if t < n
                     && self.agents[t].combat.alive
-                    && self.combat_hostile(i, t)
+                    && Self::agents_target_hostile(&self.agents, i, t, tick)
                 {
                     t
                 } else {
@@ -3437,7 +3524,14 @@ impl WorldSim {
         let mut w = Writer::with_capacity(64 + n * 48);
         // Preserve the v6 payload for worlds with purely ballistic damage.
         let physical = self.counters.non_ballistic_hits;
-        w.u32(if physical == 0 { 6 } else { COMBAT_SECTION_VERSION });
+        let version = if self.agents.iter().any(|a| a.combat.mutant_contact_until != 0) {
+            COMBAT_SECTION_VERSION
+        } else if physical != 0 {
+            7
+        } else {
+            6
+        };
+        w.u32(version);
         w.bool(self.combat.enabled);
         w.f32(self.combat.range_override);
         w.f32(self.combat.damage_override);
@@ -3470,6 +3564,7 @@ impl WorldSim {
             w.u64(c.contact_checked_tick);
             tactics::encode(&mut w, c);
             w.u64(c.aim_since);
+            if version >= 8 { w.u64(c.mutant_contact_until); }
         }
         w.u64(self.counters.shots);
         w.u64(self.counters.hits);
@@ -3489,7 +3584,7 @@ impl WorldSim {
         w.u64(0); // sensors_ns_sum
         w.u64(0); // fire_ns_sum
         w.u64(0); // measured_ticks
-        if physical != 0 { w.u64(physical); }
+        if version >= 7 { w.u64(physical); }
         Ok(w.finish())
     }
 
@@ -3503,6 +3598,7 @@ impl WorldSim {
         &self,
         data: Option<&[u8]>,
         tick: u64,
+        is_mutant: impl Fn(usize) -> bool,
     ) -> Result<Option<CombatSnapshot>, String> {
         let Some(data) = data else {
             if self.combat.enabled {
@@ -3596,7 +3692,9 @@ impl WorldSim {
             if aim_since > tick {
                 return Err("cannot restore combat state: aim starts in the future".into());
             }
+            let mutant_contact_until = if version >= 8 { r.u64().map_err(err)? } else { 0 };
             states.push(AgentCombat {
+                mutant_contact_until,
                 aim_since,
                 alive,
                 death_tick: u64::MAX,
@@ -3626,7 +3724,7 @@ impl WorldSim {
         // Plan 67 T3 + plan 72 S1 (owner decision 2026-12-27): the single
         // rule set of the `Combat` section — the same one the snapshot writer
         // gate ([`Self::validate_combat_save_state`]) runs on the live state.
-        validate_combat_states(&states, tick, panic_ticks, cover_ticks, |action| {
+        validate_combat_states(&states, tick, panic_ticks, cover_ticks, self.hz, is_mutant, |action| {
             is_timed_action(action) && self.domain.action(action).is_some()
         })?;
         let shots = r.u64().map_err(err)?;
@@ -3774,8 +3872,8 @@ impl WorldSim {
     /// S1: «До записи проверять семантику временного результата, сохранять
     /// предыдущий рабочий слот при ошибке»).
     ///
-    /// An ally `last_attacker` (friendly fire, owner decision 2026-12-27) is
-    /// valid; an ally `target` or `los_candidate` is refused.
+    /// Friendly fire can set `last_attacker`. A target with the same parity
+    /// requires a confirmed contact with a dog.
     pub(crate) fn validate_combat_save_state(&self) -> Result<(), String> {
         let states: Vec<AgentCombat> = self.agents.iter().map(|a| a.combat).collect();
         validate_combat_states(
@@ -3783,6 +3881,8 @@ impl WorldSim {
             self.tick,
             self.combat.timing.panic_ticks,
             self.combat.timing.cover_ticks,
+            self.hz,
+            |slot| self.agent_is_dog(slot),
             |action| is_timed_action(action) && self.domain.action(action).is_some(),
         )?;
         for (i, s) in states.iter().enumerate() {
@@ -3822,15 +3922,16 @@ fn combat_alive_matches_hp(i: usize, alive: bool, hp: f32) -> Result<(), String>
 ///   `cover_until_tick` within `tick + cover_ticks`);
 /// * a dead agent keeps no target, candidate or attacker and no
 ///   retreat/panic/cover/timed action;
-/// * `target` and `los_candidate` are AI choices and may only point to another
-///   team — a target search, hearing, a squad alarm or a friendly hit never
-///   makes an ally a target; `last_attacker` only records who hit the agent,
-///   so an ally hit (friendly fire, plan 72 S1 / 70 B2) is valid there.
+/// * `target` and `los_candidate` normally refer to the opposing team. A
+///   confirmed mutant contact permits targeting a dog of either parity.
+///   `last_attacker` records friendly fire as well.
 fn validate_combat_states(
     states: &[AgentCombat],
     tick: u64,
     panic_ticks: u64,
     cover_ticks: u64,
+    hz: u32,
+    is_mutant: impl Fn(usize) -> bool,
     is_known_action: impl Fn(u32) -> bool,
 ) -> Result<(), String> {
     let n = states.len();
@@ -3865,6 +3966,12 @@ fn validate_combat_states(
                     ));
                 }
             }
+        }
+        if s.mutant_contact_until != 0
+            && (!s.alive || s.mutant_contact_until > tick.saturating_add(60 * u64::from(hz))
+                || !s.target.is_some_and(|target| is_mutant(target as usize)) || is_mutant(i))
+        {
+            return Err(format!("Combat section agent {i} has invalid mutant contact"));
         }
         if s.ammo > COMBAT_MAGAZINE {
             return Err(format!(
@@ -3950,7 +4057,7 @@ fn validate_combat_states(
         for (what, r) in [("target", s.target), ("LOS candidate", s.los_candidate)] {
             if let Some(other) = r {
                 let other = other as usize;
-                if states[other].team == s.team {
+                if states[other].team == s.team && !(what == "target" && s.mutant_contact_until != 0) {
                     return Err(format!(
                         "Combat section agent {i} {what} {other} is on its own team {}",
                         s.team
@@ -4855,7 +4962,7 @@ mod tests {
         assert_eq!(sim.combat.covers, 1);
         assert_eq!(sim.combat_velocity(0, Vec3::ZERO), Vec3::ZERO);
         let bytes = sim.encode_combat_section().unwrap();
-        let snapshot = sim.decode_combat_section(Some(&bytes), 3).unwrap().unwrap();
+        let snapshot = sim.decode_combat_section(Some(&bytes), 3, |_| false).unwrap().unwrap();
         assert_eq!(snapshot.states[0].maneuver.unwrap().destination, p);
         assert_eq!(snapshot.states[0].cover_until_tick, 3 + sim.combat.timing.cover_ticks);
     }
@@ -4921,6 +5028,17 @@ mod tests {
         assert!(sim.combat_velocity(0, Vec3::ZERO).z > 0.);
         sim.tick = 4;
         assert_eq!(sim.combat_velocity(0, Vec3::ZERO).z, 0.);
+    }
+
+    #[test]
+    fn zone_mutant_cone_respects_floor_distance_and_weapon_range() {
+        let covers = WorldSim::mutant_backstop;
+        assert!(covers(8., 14., 1., 0., 80.));
+        assert!(!covers(8., 14., 4., 0., 80.));
+        assert!(!covers(8., 14., 0., 2.5, 80.));
+        assert!(!covers(8., 14., 0., 0., 12.));
+        assert!(!covers(8., 28.1, 0., 0., 80.));
+        assert!(!covers(8., 7., 0., 0., 80.));
     }
 
     #[test]
@@ -5050,7 +5168,7 @@ mod tests {
         let turn = maneuver.next_position();
         assert_eq!(turn.z, 4.0);
         let bytes = sim.encode_combat_section().unwrap();
-        let snapshot = sim.decode_combat_section(Some(&bytes), 0).unwrap().unwrap();
+        let snapshot = sim.decode_combat_section(Some(&bytes), 0, |_| false).unwrap().unwrap();
         assert_eq!(snapshot.states[0].maneuver.unwrap().next_position(), turn);
 
         place_agent(&mut sim, 0, turn.x, turn.y, turn.z);

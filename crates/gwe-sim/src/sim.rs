@@ -1152,9 +1152,15 @@ enum OrderSource {
     /// Background order of the offline ALife squad bridge.
     Alife = 3,
     Life = 4,
+    /// Route issued by a player escort command.
+    Escort = 5,
 }
 
 impl OrderSource {
+    fn is_explicit(self) -> bool {
+        matches!(self, Self::Lua | Self::Alife | Self::Life | Self::Escort)
+    }
+
     fn code(self) -> u8 {
         self as u8
     }
@@ -1165,6 +1171,7 @@ impl OrderSource {
             2 => Some(Self::Lua),
             3 => Some(Self::Alife),
             4 => Some(Self::Life),
+            5 => Some(Self::Escort),
             _ => None,
         }
     }
@@ -1525,6 +1532,7 @@ struct AgentSim {
     nav_retry_tick: u64,
     /// Steering target of the next move (`point` or the current path node).
     steer_target: Vec3,
+    waiting_for_door: Option<u64>,
     /// Smoothed XZ heading direction (zero when not walking).
     heading: Vec3,
     /// ALife squad this agent is bound to (online bubble composition).
@@ -1750,7 +1758,7 @@ fn reset_unplanned(agent: &mut AgentSim) {
 fn explicit_order(agent: &AgentSim) -> bool {
     agent.order.active
         && !agent.order.paused
-        && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life)
+        && agent.order.source.is_explicit()
 }
 
 // The common route step has no queue, plan or other-agent writes. Keep
@@ -1896,6 +1904,7 @@ struct SpawnCheckpoints {
 }
 /// One simulated world: ECS agents, physics world and GOAP brains.
 pub struct WorldSim {
+    escort: escort::Escort,
     /// ECS world holding `Position`, `Velocity`, `Goal`, `Agent` and [`PhysCharacter`].
     pub world: World,
     /// Physics world owning the static level trimesh and the character controllers.
@@ -1978,6 +1987,7 @@ pub struct WorldSim {
     /// in-flight queries when the graph changes; plan 58, D3).
     nav_graph_revision: u64,
     closed_doors: std::collections::BTreeMap<u64, DoorPassage>,
+    npc_openable_doors: std::collections::BTreeMap<u64, DoorPassage>,
     /// Cheap destination picker (`--nav-pick-cheap`).
     nav_pick_cheap: bool,
     /// Offline ALife bridge (`--alife`).
@@ -2199,9 +2209,20 @@ struct SensorChunk {
 struct DoorPassage {
     min: [f32; 3],
     max: [f32; 3],
+    npc_openable: bool,
 }
 
 impl DoorPassage {
+    fn approaching(self, pos: Vec3, target: Vec3, y_offset: f32) -> bool {
+        const REACH: f32 = 1.7;
+        let dx = pos.x - pos.x.clamp(self.min[0], self.max[0]);
+        let dz = pos.z - pos.z.clamp(self.min[2], self.max[2]);
+        self.npc_openable
+            && (pos.y - y_offset - self.min[1]).abs() <= 1.5
+            && dx * dx + dz * dz <= REACH * REACH
+            && self.intersects(pos.to_array(), target.to_array(), 0.0)
+    }
+
     fn intersects(self, mut a: [f32; 3], mut b: [f32; 3], offset: f32) -> bool {
         a[1] += offset;
         b[1] += offset;
@@ -2583,6 +2604,7 @@ impl WorldSim {
                     nav_attempts: 0,
                     nav_retry_tick: 0,
                     steer_target: *pos,
+                    waiting_for_door: None,
                     heading: Vec3::ZERO,
                     squad: None,
                     speed: travel_speed,
@@ -2722,6 +2744,7 @@ impl WorldSim {
             nav_ticket_next: 1,
             nav_graph_revision: 0,
             closed_doors: Default::default(),
+            npc_openable_doors: Default::default(),
             nav_pick_cheap: config.nav_pick_cheap,
             alife,
             alife_rate: config.alife_rate.max(1),
@@ -2736,6 +2759,7 @@ impl WorldSim {
             campaign_epoch_ms: 0,
             campaign_scale: 1,
             alife_order_cursor: 0,
+            escort: Default::default(),
             alife_squad_last_pos: vec![[f32::NAN; 3]; alife_squads],
             alife_squad_last_state: vec![0xFFu8; alife_squads],
             alife_squad_last_leader: vec![(u32::MAX, u32::MAX); alife_squads],
@@ -3126,17 +3150,35 @@ impl WorldSim {
     /// doorway cuts crossing links, including links with both endpoints outside.
     /// Returns true only for a change to the obstacle set.
     pub fn set_door_passage(&mut self, id: u64, min: [f32; 3], max: [f32; 3], passable: bool) -> bool {
-        let door = DoorPassage { min, max };
-        if passable {
-            if self.closed_doors.remove(&id).is_none() { return false; }
+        self.set_interactive_door_passage(id, min, max, passable, false)
+    }
+
+    /// NPC-openable doors remain in the graph while their collider reserves the doorway.
+    pub fn set_interactive_door_passage(
+        &mut self, id: u64, min: [f32; 3], max: [f32; 3], passable: bool, npc_openable: bool,
+    ) -> bool {
+        let door = DoorPassage { min, max, npc_openable };
+        let previous = if passable {
+            let Some(previous) = self.closed_doors.remove(&id) else { return false; };
+            Some(previous)
         } else {
             if !(0..3).all(|i| min[i].is_finite() && max[i].is_finite() && min[i] <= max[i]) {
                 return false;
             }
-            if self.closed_doors.insert(id, door) == Some(door) { return false; }
+            let previous = self.closed_doors.insert(id, door);
+            if previous == Some(door) { return false; }
+            previous
+        };
+        if !passable && npc_openable {
+            self.npc_openable_doors.insert(id, door);
+        } else {
+            self.npc_openable_doors.remove(&id);
         }
+        let blocked_before = previous.is_some_and(|door| !door.npc_openable);
+        let blocked_now = !passable && !npc_openable;
+        if !blocked_before && !blocked_now { return true; }
         self.nav_graph_revision = self.nav_graph_revision.wrapping_add(1);
-        if passable { return true; }
+        if !blocked_now { return true; }
         let Some(graph) = self.nav.as_ref() else { return true; };
         let mut requeue = Vec::new();
         for (index, agent) in self.agents.iter_mut().enumerate() {
@@ -3155,6 +3197,19 @@ impl WorldSim {
         }
         for index in requeue { self.queue_nav_request(index, 0); }
         true
+    }
+
+    /// Closed doors along the next segment of a live NPC route, in agent order.
+    pub fn npc_door_requests(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        let count = if self.npc_openable_doors.is_empty() { 0 } else { self.agents.len() };
+        self.agents[..count].iter().enumerate().filter_map(move |(slot, agent)| {
+            if agent.moving && agent.combat.alive && !agent.removed && !agent.path.is_empty() {
+                agent.waiting_for_door.filter(|door| self.npc_openable_doors.contains_key(door))
+                    .map(|door| (door, slot))
+            } else {
+                None
+            }
+        })
     }
 
     /// Whether a `level.ai` navigation graph is loaded.
@@ -3189,7 +3244,7 @@ impl WorldSim {
             a.order.active
                 && !a.order.paused
                 && a.order.failure.is_none()
-                && matches!(a.order.source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life)
+                && a.order.source.is_explicit()
         })
     }
 
@@ -3337,7 +3392,7 @@ impl WorldSim {
         agent.attitude = crate::attitude::AttitudeState::neutral();
         // Plan 58 D1/D2: removal cancels the active order and drops the queue ticket.
         if agent.order.active
-            && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life)
+            && agent.order.source.is_explicit()
         {
             agent.order.failure = Some(NavFailReason::Cancelled);
         }
@@ -3873,6 +3928,7 @@ impl WorldSim {
             let t = Instant::now();
             {
                 let _z = gwe_profiler::zone!("sim/combat_sensors");
+                self.escort_contacts();
                 self.combat_sensors(tick, &mut counters);
             }
             combat_sensors_ns = t.elapsed().as_nanos() as u64;
@@ -3911,6 +3967,7 @@ impl WorldSim {
         // critical actions (healing / combat) at the tick boundary.
         let t = Instant::now();
         self.arbitrate_orders(tick, &mut counters);
+        self.escort_phase();
         let orders_ns = t.elapsed().as_nanos() as u64;
 
         // b) planning (budgeted GOAP) ------------------------------------------------------
@@ -3937,6 +3994,8 @@ impl WorldSim {
         let plan_phase = self.workload_after_planning(tick);
         workload_ns += t.elapsed().as_nanos() as u64;
         self.plan_tick = plan_phase;
+
+        self.escort_hold();
 
         // c) navigation: collect path requests and solve them in budgeted A* batches -----
         let mut nav_request_ns = 0u64;
@@ -4375,6 +4434,7 @@ impl WorldSim {
         // update the separate steering mask, never perception's snapshot.
         let world = &self.world;
         let graph = follow.as_ref().and_then(|_| self.nav.as_ref());
+        let doors = &self.npc_openable_doors;
         let y_offset = self.nav_y_offset;
         let positions = &self.combat.pos;
         let alive = &self.combat.steering_alive;
@@ -4415,7 +4475,7 @@ impl WorldSim {
                 let base = c * STEER_CHUNK;
                 let local = graph.map_or_else(Default::default, |graph| {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/nav/follow");
-                    Self::follow_chunk(graph, y_offset, pos, valid, base, ag_chunk)
+                    Self::follow_chunk(graph, doors, y_offset, pos, valid, base, ag_chunk)
                 });
                 for k in 0..ag_chunk.len() {
                     let i = base + k;
@@ -5044,7 +5104,9 @@ impl WorldSim {
                     if self.scheme_rt[i].scheme != Scheme::Walker {
                         counters.scheme_arrivals += 1;
                     }
-                } else if !commit_progress(&mut self.agents[i], out.translation, self.dt, now_tick) {
+                } else if self.agents[i].waiting_for_door.is_none()
+                    && !commit_progress(&mut self.agents[i], out.translation, self.dt, now_tick)
+                {
                     self.agents[i].stuck_ticks += 1;
                     let blocked_ticks = self.agents[i].stuck_ticks;
                     // A followed path blocked for a short window is usually a tight corner,
@@ -5750,7 +5812,7 @@ impl WorldSim {
             agent.order = OrderIntent {
                 active: true,
                 source,
-                mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
+                mandatory: source.is_explicit(),
                 target,
                 tolerance: tolerance.max(ARRIVE_RADIUS),
                 speed: speed.map(|s| s.clamp(ORDER_MIN_SPEED, ORDER_MAX_SPEED)),
@@ -5863,7 +5925,7 @@ impl WorldSim {
                 agent.pending_order = Some(OrderIntent {
                     active: false,
                     source,
-                    mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
+                    mandatory: source.is_explicit(),
                     target,
                     tolerance: ARRIVE_RADIUS,
                     speed: norm_speed,
@@ -5924,7 +5986,7 @@ impl WorldSim {
                 OrderIntent {
                     active: false,
                     source,
-                    mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
+                    mandatory: source.is_explicit(),
                     target,
                     tolerance,
                     speed: norm_speed,
@@ -6001,7 +6063,7 @@ impl WorldSim {
             agent.pending_order = Some(OrderIntent {
                 active: false,
                 source,
-                mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
+                mandatory: source.is_explicit(),
                 target,
                 tolerance: ARRIVE_RADIUS,
                 speed: norm_speed,
@@ -6114,7 +6176,9 @@ impl WorldSim {
         let Some(agent) = self.agents.get(slot) else {
             return false;
         };
-        if agent.removed || !agent.combat.alive {
+        // The generic ALife bridge binds human combatants. A hunting dog
+        // cannot receive the squad's patrol order or lead its fire team.
+        if agent.removed || !agent.combat.alive || self.agent_is_dog(slot) {
             return false;
         }
         self.world
@@ -6475,6 +6539,11 @@ impl WorldSim {
                                 continue;
                             }
                             if self.alife_member_generation[m] != self.agents[si].generation {
+                                continue;
+                            }
+                            // A companion cannot lead the strategic order.
+                            // Continue looking for the next eligible squad member.
+                            if self.escort_owns_movement(si) {
                                 continue;
                             }
                             leader = Some(si);
@@ -6871,10 +6940,7 @@ impl WorldSim {
                     // `go_to_point` reaches the order target (plan 58, D1/D2).
                     if action == Some(npc::ACT_GO_TO_POINT)
                         && self.agents[index].order.active
-                        && matches!(
-                            self.agents[index].order.source,
-                            OrderSource::Lua | OrderSource::Alife | OrderSource::Life
-                        )
+                        && self.agents[index].order.source.is_explicit()
                     {
                         let agent = &mut self.agents[index];
                         agent.order.active = false;
@@ -6908,6 +6974,7 @@ impl WorldSim {
     // only after every chunk has finished reading the old pending flags.
     fn follow_chunk(
         graph: &NavGraph,
+        doors: &std::collections::BTreeMap<u64, DoorPassage>,
         y_offset: f32,
         positions: &[CVec3],
         valid: &[u8],
@@ -6918,6 +6985,7 @@ impl WorldSim {
         let mut pending = 0u64;
         let mut resume = Vec::new();
         for (offset, agent) in agents.iter_mut().enumerate() {
+            agent.waiting_for_door = None;
             pending += u64::from(agent.nav_pending && !agent.removed);
             let i = base + offset;
             if !agent.moving {
@@ -6956,6 +7024,17 @@ impl WorldSim {
             agent.path_cursor = cursor;
             let node = graph.node_position(agent.path[cursor]);
             agent.steer_target = Vec3::new(node[0], node[1] + y_offset, node[2]);
+            if !doors.is_empty() && cursor > 0 && valid[i] != 0 && agent.combat.alive && !agent.removed {
+                let position = Vec3::new(pos.x, pos.y, pos.z);
+                agent.waiting_for_door = doors.iter().find_map(|(&id, door)| {
+                    door.approaching(position, agent.steer_target, y_offset).then_some(id)
+                });
+                if agent.waiting_for_door.is_some() {
+                    agent.steer_target = position;
+                    agent.heading = Vec3::ZERO;
+                    continue;
+                }
+            }
             // Intermediate leg (plan 58, D2): the path ends at a leg node that
             // is not the order's final goal node. Once the agent reaches it,
             // continue towards the same original goal.
@@ -7003,7 +7082,7 @@ impl WorldSim {
         let positions = &self.pos_buf;
         let valid = &self.pos_valid;
         let follow = |base: usize, agents: &mut [AgentSim]| {
-            Self::follow_chunk(graph, y_offset, positions, valid, base, agents)
+            Self::follow_chunk(graph, &self.npc_openable_doors, y_offset, positions, valid, base, agents)
         };
         let paths = if crowd_parallel(self.agents.len()) {
             self.agents
@@ -7263,7 +7342,7 @@ impl WorldSim {
                 let Some(graph) = self.nav.as_ref() else {
                     break;
                 };
-                let results = if self.closed_doors.is_empty() {
+                let results = if self.closed_doors.values().all(|door| door.npc_openable) {
                     graph.find_paths_nodes_batch_with_options(
                         &self.nav_node_queries, self.nav_limits, &self.nav_options,
                     )
@@ -7275,7 +7354,7 @@ impl WorldSim {
                         |from, to| {
                             let a = graph.node_position(from);
                             let b = graph.node_position(to);
-                            doors.values().any(|d| d.intersects(a, b, offset))
+                            doors.values().any(|d| !d.npc_openable && d.intersects(a, b, offset))
                         },
                     )
                 };
@@ -8672,7 +8751,7 @@ mod combat;
 mod life;
 pub use life::{CivilianDuty, DogProfile, DogPose};
 /// Public combat diagnostics snapshot (see [`WorldSim::combat_summary`]).
-pub use combat::CombatSummary;
+pub use combat::{CombatSummary, MutantSupportMetrics};
 /// Shot/Bullet Manager simulation core: weapon fire/ammo/reload/bullets/hits/events.
 #[path = "shots/mod.rs"]
 mod shots;
@@ -8688,6 +8767,9 @@ pub use shots::{
 };
 #[path = "npc_travel.rs"]
 mod npc_travel;
+#[path = "escort.rs"]
+mod escort;
+pub use escort::EscortOrder;
 // The upper half of the label space is reserved for travelling parties.
 // These groups share combat alerts but have no local ALife member slots.
 const PARTY_BASE: u32 = 1 << 31;
@@ -12649,7 +12731,7 @@ return mod
             ([0., 0., 2.], &[0, 3]),
             ([2., 0., 2.], &[1, 2]),
         ]);
-        let door = DoorPassage { min: [0.9, 0., -0.5], max: [1.1, 2., 0.5] };
+        let door = DoorPassage { min: [0.9, 0., -0.5], max: [1.1, 2., 0.5], npc_openable: false };
         assert!(!door.intersects([0., 3., 0.], [2., 3., 0.], 0.9));
         for cap in [0, 4] {
             let paths = graph.find_paths_excluding_links(
@@ -12683,6 +12765,50 @@ return mod
         sim.collect_nav_queries(1, &mut counters);
         sim.solve_nav_queries(1, &mut counters);
         assert_eq!(sim.agents[0].path, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn p115_npc_door_route_waits_and_resumes_on_physical_passage() {
+        if !level_available() { return; }
+        let mut sim = WorldSim::new(&small_config(4, 4)).unwrap();
+        install_synthetic_nav(&mut sim, graph_line3(), [0., 0., 0.]);
+        let min = [1., 0., -0.5];
+        let max = [1.1, 2., 0.5];
+        assert!(sim.set_interactive_door_passage(8, min, max, false, true));
+        let goal = Vec3::new(5., sim.nav_y_offset, 0.);
+        assert_eq!(sim.order_agent_to(0, goal, None, false, OrderSource::Lua), OrderOutcome::Applied);
+        let mut counters = TickCounters::default();
+        sim.begin_walk(0, &mut counters);
+        sim.collect_nav_queries(0, &mut counters);
+        sim.solve_nav_queries(0, &mut counters);
+        assert_eq!(sim.agents[0].path, vec![0, 1, 2]);
+        sim.nav_follow(&mut counters);
+        assert_eq!(sim.npc_door_requests().collect::<Vec<_>>(), vec![(8, 0)]);
+        assert_eq!(sim.agents[0].steer_target, Vec3::new(0., sim.nav_y_offset, 0.));
+
+        let door = sim.closed_doors[&8];
+        let upper = Vec3::new(0., sim.nav_y_offset + 3., 0.);
+        let across = Vec3::new(2.5, sim.nav_y_offset, 0.);
+        assert!(!door.approaching(upper, across + Vec3::Y * 3., sim.nav_y_offset));
+        assert!(!door.approaching(Vec3::new(0., sim.nav_y_offset, 0.), goal + Vec3::Z * 4., sim.nav_y_offset));
+        assert!(!DoorPassage { npc_openable: false, ..door }.approaching(
+            Vec3::new(0., sim.nav_y_offset, 0.), across, sim.nav_y_offset,
+        ));
+
+        assert!(sim.set_interactive_door_passage(8, min, max, true, true));
+        sim.nav_follow(&mut counters);
+        assert_eq!(sim.npc_door_requests().next(), None);
+        assert_eq!(sim.agents[0].steer_target, across);
+        assert_eq!(sim.agents[0].path, vec![0, 1, 2]);
+
+        // The app withdraws permission when a blocked leaf has not opened.
+        assert!(sim.set_interactive_door_passage(8, min, max, false, true));
+        sim.nav_follow(&mut counters);
+        assert_eq!(sim.npc_door_requests().next(), Some((8, 0)));
+        assert!(sim.set_interactive_door_passage(8, min, max, false, false));
+        assert_eq!(sim.npc_door_requests().next(), None);
+        assert!(sim.agent_nav_pending(0));
+        assert!(sim.agents[0].path.is_empty());
     }
 
     /// Line of three nodes `0 <-> 1 <-> 2` on one floor, 2.5 m apart.

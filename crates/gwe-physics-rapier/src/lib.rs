@@ -3527,6 +3527,25 @@ impl RapierPhysicsWorld {
         half: Vec3,
         motion: Vec3,
     ) -> bool {
+        self.prop_box_query(id, pose, half, motion, None)
+    }
+
+    /// Check the full moving leaf against characters and props. Only the
+    /// static level mesh may overlap the decorative trim of the doorway.
+    pub fn door_pose_blocked(
+        &self, id: BodyId, pose: Transform, half: Vec3, panel: Vec3,
+    ) -> bool {
+        if !panel.is_finite() || panel.x <= 0. || panel.y <= 0. || panel.z <= 0.
+            || panel.x > half.x || panel.y > half.y || panel.z > half.z
+        {
+            return true;
+        }
+        self.prop_box_query(id, pose, half, Vec3::ZERO, Some(panel))
+    }
+
+    fn prop_box_query(
+        &self, id: BodyId, pose: Transform, half: Vec3, motion: Vec3, panel: Option<Vec3>,
+    ) -> bool {
         let Some(entry) = self.bodies_by_id.get(&id) else {
             return true;
         };
@@ -3562,6 +3581,23 @@ impl RapierPhysicsWorld {
                 .predicate(&solid),
         );
         if motion.length_squared() <= 1.0e-12 {
+            if let Some(panel) = panel {
+                let mut frame_contact = false;
+                for (_, collider) in queries.intersect_shape(pose, &shape) {
+                    if collider.shape().as_trimesh().is_none()
+                        || collider.position() != &Pose::IDENTITY
+                        || !collider.parent().is_some_and(|body| self.bodies[body].is_fixed())
+                    {
+                        return true;
+                    }
+                    frame_contact = true;
+                }
+                if !frame_contact {
+                    return false;
+                }
+                let core = rapier3d::parry::shape::Cuboid::new(to_vec(panel));
+                return queries.intersect_shape(pose, &core).next().is_some();
+            }
             return queries.intersect_shape(pose, &shape).next().is_some();
         }
         let options = ShapeCastOptions {

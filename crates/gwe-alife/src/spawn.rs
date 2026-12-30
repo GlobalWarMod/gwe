@@ -196,6 +196,8 @@ pub struct SpawnObject {
     /// String story id of the `[story_object]` section of the object spawn ini
     /// (`scripts/story_objects.script`, GlobalWar style).
     pub story_name: Option<String>,
+    /// Object spawn INI for a potential interactive door.
+    pub door_ini: Option<String>,
 }
 
 impl SpawnObject {
@@ -661,7 +663,10 @@ fn parse_packet(
         transitions.push(Transition::parse(spawn_id, c.rest()).map_err(|e|
             AlifeError::invalid("level_changer", format!("object {spawn_id}: {e}")))?);
     }
-    let (story, zone) = parse_packet_story(&mut c, version, zone_geometry.is_some());
+    let (story, zone) = parse_packet_story(
+        &mut c, version, zone_geometry.is_some(),
+        zone_geometry.is_some() && (section.contains("door") || name.contains("door")),
+    );
     if let (Some(geometry), Some(zone)) = (zone_geometry, zone) {
         geometry.insert(spawn_id, zone);
     }
@@ -680,6 +685,7 @@ fn parse_packet(
         story_id: story.story_id,
         spawn_story_id: story.spawn_story_id,
         story_name: story.story_name,
+        door_ini: story.door_ini,
     })
 }
 
@@ -690,6 +696,7 @@ struct PacketStory {
     story_id: Option<u32>,
     spawn_story_id: Option<u32>,
     story_name: Option<String>,
+    door_ini: Option<String>,
 }
 
 /// Skip `n` bytes of the cursor; `false` when they are not there.
@@ -713,6 +720,7 @@ fn parse_packet_story(
     c: &mut Cursor<'_>,
     version: u16,
     zone_geometry: bool,
+    keep_door_ini: bool,
 ) -> (PacketStory, Option<ZoneGeometry>) {
     let mut out = PacketStory::default();
     if version <= STATE_SPAWN_STORY_ID_VERSION {
@@ -761,6 +769,7 @@ fn parse_packet_story(
     out.story_id = (story != INVALID_STORY_ID).then_some(story);
     out.spawn_story_id = (spawn_story != INVALID_STORY_ID).then_some(spawn_story);
     out.story_name = story_name_from_spawn_ini(&ini);
+    out.door_ini = keep_door_ini.then_some(ini);
     let geometry = if zone_geometry && version == 128 && s.remaining() >= 39 {
         ZoneGeometry::parse(&mut s).ok()
     } else {
