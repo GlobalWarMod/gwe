@@ -146,6 +146,24 @@ pub(crate) fn register(registry: &mut CVars) {
             "Surface snow: 0 hidden, 1 uniform, 2 patchy and detailed",
         ),
         (
+            "r_snow_mesh",
+            "0",
+            Int { min: 0, max: 2 },
+            "Experimental snow geometry: 0 off, 1 coarse grid, 2 finer centre",
+        ),
+        (
+            "r_snow_mesh_height",
+            "1",
+            Float { min: 0., max: 1.5 },
+            "Height multiplier for experimental snow geometry",
+        ),
+        (
+            "r_snow_mesh_tracks",
+            "1",
+            Float { min: 0., max: 1. },
+            "Footprint depth multiplier for experimental snow geometry",
+        ),
+        (
             "r_snow_canopy",
             "0.68",
             Float { min: 0., max: 1. },
@@ -189,6 +207,9 @@ pub(crate) struct ClimateSettings {
     relief: f32,
     step_gain: f32,
     quality: u8,
+    mesh_quality: u8,
+    mesh_height: f32,
+    mesh_tracks: f32,
     particles: f32,
     canopy: f32,
     foliage: f32,
@@ -220,10 +241,22 @@ impl ClimateSettings {
             relief: f("r_snow_tracks", 1.),
             step_gain: f("snd_snow_steps", 1.),
             quality: reg.get_i32("r_snow_quality").unwrap_or(2) as u8,
+            mesh_quality: reg.get_i32("r_snow_mesh").unwrap_or(0) as u8,
+            mesh_height: f("r_snow_mesh_height", 1.),
+            mesh_tracks: f("r_snow_mesh_tracks", 1.),
             particles: f("r_snow_particles", 1.),
             canopy: f("r_snow_canopy", 0.68),
             foliage: f("r_snow_foliage", 0.85),
         }
+    }
+
+    fn snow_mesh(self) -> (u8, f32, f32) {
+        if !self.enabled || self.quality == 0 {
+            return (0, 0., 0.);
+        }
+        // Uploaded footprint visibility already includes the global relief strength.
+        let tracks = if self.relief > 0. { self.mesh_tracks } else { 0. };
+        (self.mesh_quality, self.mesh_height, tracks)
     }
 }
 
@@ -373,6 +406,8 @@ impl ClimateRuntime {
             renderer.set_climate_day(None);
             renderer.set_snowfall(0., 1.);
             renderer.set_snow_cover(0., 0, 0., 0.);
+            let (quality, height, tracks) = cfg.snow_mesh();
+            renderer.set_snow_mesh(quality, height, tracks);
             return true;
         }
         self.seed = opts.dynamic.seed as u32;
@@ -468,6 +503,8 @@ impl ClimateRuntime {
             cfg.canopy,
             cfg.foliage,
         );
+        let (quality, height, tracks) = cfg.snow_mesh();
+        renderer.set_snow_mesh(quality, height, tracks);
         self.thermal = Some(thermal);
         if underground {
             0.
@@ -533,6 +570,57 @@ mod tests {
         let live = crate::weather_app::WeatherRuntimeCvars::from_cvars(&reg).climate;
         assert!(live.enabled);
         assert_eq!(live.override_c, Some(-5.));
+    }
+
+    #[test]
+    fn snow_mesh_cvars_validate_archive_and_apply_without_restart() {
+        let registry = new_registry();
+        let mut reg = lock(&registry);
+        let live = |reg: &CVars| crate::weather_app::WeatherRuntimeCvars::from_cvars(reg).climate;
+        assert_eq!(live(&reg).snow_mesh(), (0, 0., 0.));
+        reg.set("g_seasons", "1").unwrap();
+        assert_eq!(live(&reg).snow_mesh(), (0, 1., 1.));
+
+        for (name, value) in [
+            ("r_snow_mesh", "-1"),
+            ("r_snow_mesh", "3"),
+            ("r_snow_mesh", "1.5"),
+            ("r_snow_mesh_height", "-0.01"),
+            ("r_snow_mesh_height", "1.51"),
+            ("r_snow_mesh_height", "NaN"),
+            ("r_snow_mesh_tracks", "-0.01"),
+            ("r_snow_mesh_tracks", "1.01"),
+            ("r_snow_mesh_tracks", "inf"),
+        ] {
+            assert!(reg.set(name, value).is_err(), "{name} = {value}");
+        }
+        assert_eq!(live(&reg).snow_mesh(), (0, 1., 1.));
+
+        reg.set("r_snow_mesh", "1").unwrap();
+        reg.set("r_snow_mesh_height", "0").unwrap();
+        reg.set("r_snow_mesh_tracks", "0").unwrap();
+        assert_eq!(live(&reg).snow_mesh(), (1, 0., 0.));
+
+        reg.set("r_snow_mesh", "2").unwrap();
+        reg.set("r_snow_mesh_height", "1.5").unwrap();
+        reg.set("r_snow_mesh_tracks", "0.5").unwrap();
+        assert_eq!(live(&reg).snow_mesh(), (2, 1.5, 0.5));
+
+        let restored = new_registry();
+        let mut restored = lock(&restored);
+        assert!(restored.apply_archive(&reg.archive_text()).is_empty());
+        assert_eq!(live(&restored).snow_mesh(), (2, 1.5, 0.5));
+
+        reg.set("r_snow_tracks", "0").unwrap();
+        assert_eq!(live(&reg).snow_mesh(), (2, 1.5, 0.));
+        reg.set("r_snow_tracks", "0.5").unwrap();
+        reg.set("r_snow_mesh_tracks", "1").unwrap();
+        assert_eq!(live(&reg).snow_mesh(), (2, 1.5, 1.));
+        reg.set("r_snow_quality", "0").unwrap();
+        assert_eq!(live(&reg).snow_mesh(), (0, 0., 0.));
+        reg.set("r_snow_quality", "1").unwrap();
+        reg.set("g_seasons", "0").unwrap();
+        assert_eq!(live(&reg).snow_mesh(), (0, 0., 0.));
     }
 
     #[test]
