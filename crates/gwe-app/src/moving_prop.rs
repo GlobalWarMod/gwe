@@ -612,6 +612,39 @@ mod tests {
     }
 
     #[test]
+    fn network_door_archive_restores_the_host_pose_and_rejects_foreign_spawns() {
+        let mut host_world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        let mut door = sample_door();
+        door.interactive = true;
+        door.opened = true;
+        let mut host = Props {
+            bodies: vec![door],
+            held: None,
+            ragdolls: Default::default(),
+            grenades: Some(Grenades::default()),
+        };
+        host.advance_local(&mut host_world, 60, None).unwrap();
+        let archive = host.encode_state(&host_world).unwrap();
+        let wire = PhysicsState::encode_travel_doors(Some(&archive)).unwrap();
+        let mut client_world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        let mut client = Props {
+            bodies: vec![sample_door()],
+            held: None,
+            ragdolls: Default::default(),
+            grenades: Some(Grenades::default()),
+        };
+        let state = PhysicsState::decode_travel_doors(&wire, &client).unwrap();
+        client.restore_state(&mut client_world, state, None).unwrap();
+        assert_eq!(client.encode_state(&client_world).unwrap(), archive);
+        assert_eq!(client_world.body_count(), 1);
+        client.bodies[0].spawn += 1;
+        assert!(PhysicsState::decode_travel_doors(&wire, &client).is_err());
+        client.bodies[0].door = false;
+        let dynamic_archive = client.encode_state(&client_world).unwrap();
+        assert!(PhysicsState::encode_travel_doors(Some(&dynamic_archive)).is_err());
+    }
+
+    #[test]
     fn interact_obeys_reach_and_cover_and_changes_physical_passage() {
         let mut world = gwe_physics_rapier::RapierPhysicsWorld::new();
         let mut door = sample_door();
