@@ -339,7 +339,7 @@ impl ServerItems {
         let key = ITEM_KEY_BASE + u64::from(spawn);
         let Some(item) = self.items.iter_mut().find(|item| {
             item.key == key && !item.taken
-                && matches!(item.section.as_str(), "grenade_rgd5" | "grenade_f1")
+                && is_grenade(&item.section)
         }) else {
             return false;
         };
@@ -1406,6 +1406,10 @@ impl ServerAuthority {
             )
         })
     }
+}
+
+pub(super) fn is_grenade(section: &str) -> bool {
+    matches!(section, "grenade_rgd5" | "grenade_f1")
 }
 
 /// `true` when the straight segment from `from` (the picking player's eye) to `to`

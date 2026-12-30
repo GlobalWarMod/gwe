@@ -3234,6 +3234,7 @@ impl NetSession {
         self.wave22c.authority.configure_items(source.world_items(), |spawn| {
             source.item_visuals(spawn).to_vec()
         });
+        self.reset_grenade_sync();
         log::info!(
             "net: items configured ({} world item(s) replicated as kind {})",
             self.wave22c.authority.items().items().len(),
@@ -3246,7 +3247,7 @@ impl NetSession {
         let key = intents::ITEM_KEY_BASE + u64::from(spawn);
         let authority = &mut self.wave22c.authority;
         let Some(item) = authority.items().item(key).filter(|item| {
-            matches!(item.section.as_str(), "grenade_rgd5" | "grenade_f1")
+            intents::is_grenade(&item.section)
         }) else {
             return Vec::new();
         };
@@ -3491,6 +3492,16 @@ impl NetSession {
                         accepted.events.len()
                     );
                     for event in accepted.events {
+                        if let GameEvent::ItemPicked { item, section, .. } = &event {
+                            if self.props_enabled() && intents::is_grenade(section) {
+                                if let Some(spawn) = self.host_rep.key_of_object_id(*item)
+                                    .and_then(|key| self.wave22c.authority.items().item(key))
+                                    .map(|item| item.spawn_id)
+                                {
+                                    self.broadcast_grenade_picked(spawn);
+                                }
+                            }
+                        }
                         if let Some(shared) = &self.wave22c.net_shared {
                             intents::ServerAuthority::publish_named_event(shared, &event);
                         }
