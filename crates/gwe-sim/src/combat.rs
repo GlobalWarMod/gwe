@@ -848,12 +848,20 @@ fn hearing_range(blocks: &[ListenerBlock], positions: &[Vec3], origin: Vec3, out
     debug_assert_eq!(blocks.len(), positions.len() / 8);
     out.clear();
     out.reserve(positions.len().div_ceil(64));
-    for chunk in blocks.chunks(8) {
-        let mut word = 0u64;
-        for (i, block) in chunk.iter().enumerate() {
-            word |= u64::from(block.mask::<false>(origin, HEAR_RADIUS_SQ)) << (8 * i);
+    // Form one listener word from eight SIMD masks. Keep the final
+    // incomplete word and the scalar tail in the same slot numbering.
+    let mut full = blocks.chunks_exact(8);
+    for chunk in &mut full {
+        let masks = chunk.first_chunk::<8>().unwrap()
+            .each_ref().map(|b| b.mask::<false>(origin, HEAR_RADIUS_SQ) as u8);
+        out.push(u64::from_le_bytes(masks));
+    }
+    if !full.remainder().is_empty() {
+        let mut masks = [0; 8];
+        for (dst, block) in masks.iter_mut().zip(full.remainder()) {
+            *dst = block.mask::<false>(origin, HEAR_RADIUS_SQ) as u8;
         }
-        out.push(word);
+        out.push(u64::from_le_bytes(masks));
     }
     out.resize(positions.len().div_ceil(64), 0);
     for (i, &p) in positions.iter().enumerate().skip(blocks.len() * 8) {
@@ -3248,7 +3256,13 @@ impl WorldSim {
                     out.clear();
                     for (offset, brain) in brains.iter_mut().enumerate() {
                         let i = start + offset;
-                        if agents[i].combat.target.is_none() && combat.scan_alive[i] != 0 {
+                        // Both the noise masks and timed actions use the
+                        // frozen sensor snapshot. Skip dead slots before
+                        // touching the much larger AgentSim records.
+                        if combat.scan_alive[i] == 0 {
+                            continue;
+                        }
+                        if agents[i].combat.target.is_none() {
                             let bit = 1 << (offset % 64);
                             // A panic cannot expire during this volley. It
                             // suppresses squad alerts but not hearing.
