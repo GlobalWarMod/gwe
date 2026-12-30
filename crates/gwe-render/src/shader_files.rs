@@ -449,6 +449,11 @@ impl Preprocessor<'_> {
             let line = raw_line.trim_end_matches('\r');
             let active = conds.last().map(|f| f.active).unwrap_or(true);
             let trimmed = line.trim_start();
+            // Optional layout extensions are plain comments to older engines
+            // sharing the same gamedata directory. Resolve as normal includes
+            // here, including dependency tracking and the same path checks.
+            let trimmed = trimmed.strip_prefix("// @gwe-v2 ")
+                .filter(|s| s.starts_with("#include ")).unwrap_or(trimmed);
             if let Some(directive) = trimmed.strip_prefix('#') {
                 let mut parts = directive.trim().splitn(2, char::is_whitespace);
                 let word = parts.next().unwrap_or("").trim();

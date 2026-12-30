@@ -456,6 +456,7 @@ impl WeatherRuntime {
         // A load committed after the last frame: restore it first so a save
         // in the same tick captures the loaded state.
         self.consume_pending_load(cvars);
+        self.climate.sync(cvars);
         let _ = self.apply_pending_load();
         let Some(m) = self.dynamic.as_ref() else {
             return;
@@ -488,7 +489,9 @@ impl WeatherRuntime {
         let events = LOAD_EVENTS.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = events.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some((entry_gen, state)) = map.remove(&registry_key(cvars)) {
+            drop(map);
             if entry_gen > self.created_load_gen && entry_gen > self.last_applied_load_gen {
+                self.climate.load(cvars, true);
                 self.pending_load = Some((entry_gen, state));
                 self.surface_wetness = None;
             }
@@ -514,6 +517,10 @@ impl WeatherRuntime {
         generation: u64,
     ) -> bool {
         let _z = gwe_profiler::zone!("weather/frame");
+        if opts.climate.enabled || self.climate.hour().is_some() {
+            self.consume_pending_load(cvars);
+            self.climate.load(cvars, false);
+        }
         let leaving = self.climate.begin(renderer, opts, dt, self.cycle_secs);
         let calendar_hour = self.climate.hour();
         if leaving {

@@ -312,6 +312,21 @@ impl SoundDirector {
         });
     }
 
+    /// Deliver the weather-aware contact after polling completed voices.
+    pub fn update_with_step_mix(
+        &mut self,
+        listener: ListenerPose,
+        footstep: Option<(f32, StepMix)>,
+        sim: Option<SimSnapshot>,
+        shots: &[PositionalShot],
+    ) {
+        self.update_frame(listener, sim, shots, |director| {
+            if let Some((speed, mix)) = footstep {
+                director.play_layered_step(speed, mix, None);
+            }
+        });
+    }
+
     fn update_frame(
         &mut self,
         listener: ListenerPose,
@@ -431,36 +446,65 @@ impl SoundDirector {
     }
 
     fn play_step(&mut self, speed: f32, sample: Option<SoundId>, spatial: Option<([f32; 3], f32)>) -> bool {
-        let sound = if let Some(id) = sample.filter(|&id| self.bank.audio(id).is_some()) {
-            id
-        } else if !self.default_steps.is_empty() {
+        self.play_layered_step(speed, StepMix { ground: sample, snow: None }, spatial)
+    }
+
+    /// Keep a single logical footfall. A partial layer may use a quieter
+    /// secondary voice, always lower priority than the main impact.
+    pub fn play_layered_step(
+        &mut self,
+        speed: f32,
+        mix: StepMix,
+        spatial: Option<([f32; 3], f32)>,
+    ) -> bool {
+        let ground = mix.ground.filter(|&id| self.bank.audio(id).is_some()).or_else(|| {
+            if self.default_steps.is_empty() {
+                return None;
+            }
             let sound = self.default_steps[self.step_variant % self.default_steps.len()];
             self.step_variant = self.step_variant.wrapping_add(1);
-            sound
-        } else {
-            self.stats.missing_sounds += 1;
-            return false;
+            Some(sound)
+        });
+        let snow = mix.snow.filter(|&(id, w)| w.is_finite() && w > 0. && self.bank.audio(id).is_some());
+        let (first, gain, second) = match (ground, snow) {
+            (Some(base), Some((top, w))) if w < 1. => {
+                if w < 0.5 {
+                    (base, (1. - w).sqrt(), Some((top, w.sqrt())))
+                } else {
+                    (top, w.sqrt(), Some((base, (1. - w).sqrt())))
+                }
+            }
+            (_, Some((id, _))) | (Some(id), None) => (id, 1., None),
+            (None, None) => {
+                self.stats.missing_sounds += 1;
+                return false;
+            }
         };
         let faster = ((speed - self.cfg.step_min_speed)
             / (self.cfg.step_run_speed - self.cfg.step_min_speed).max(0.1))
         .clamp(0.0, 1.0);
         let volume = self.cfg.step_volume * (0.85 + 0.15 * faster);
-        let mut desc = VoiceDesc::new(VoiceId(0), sound)
-            .with_volume(volume)
-            .with_priority(PRIORITY_STEP);
-        if let Some((position, radius)) = spatial {
-            desc = desc.with_spatial(position, Attenuation {
-                min_distance: 1.0,
-                max_distance: radius,
-                rolloff: 1.5,
-            });
+        let voice = |sound, weight, priority| {
+            let mut desc = VoiceDesc::new(VoiceId(0), sound)
+                .with_volume(volume * weight)
+                .with_priority(priority);
+            if let Some((position, radius)) = spatial {
+                desc = desc.with_spatial(position, Attenuation {
+                    min_distance: 1.0,
+                    max_distance: radius,
+                    rolloff: 1.5,
+                });
+            }
+            desc
+        };
+        if self.start_voice(voice(first, gain, PRIORITY_STEP)).is_none() {
+            return false;
         }
-        if self.start_voice(desc).is_some() {
-            self.stats.footsteps += 1;
-            true
-        } else {
-            false
+        self.stats.footsteps += 1;
+        if let Some((sound, weight)) = second.filter(|&(_, w)| w > 0.05) {
+            self.start_voice(voice(sound, weight, PRIORITY_STEP - 1));
         }
+        true
     }
 
     /// Starts one positional shot voice at the shooter `position`, attenuated
@@ -749,4 +793,12 @@ impl SoundDirector {
         let _ = self.engine.stop_all();
         self.engine.shutdown();
     }
+}
+
+/// Surface sample and optional snow overlay. Weight is the snow share of
+/// acoustic power, so the two gains preserve the overall footstep level.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepMix {
+    pub ground: Option<SoundId>,
+    pub snow: Option<(SoundId, f32)>,
 }

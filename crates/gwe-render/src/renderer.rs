@@ -1791,6 +1791,9 @@ pub struct Renderer {
     sky_clock: crate::celestial::SkyClock,
     original_sky_day: Option<f32>,
     snow_cover: [f32; 2],
+    snow_tracks: crate::snow_tracks::SnowTracks,
+    snow_track_buffer: Buffer,
+    snow_visible: bool,
     sky_lut: crate::atmosphere::SkyLut,
     /// `true` while a weather clouds texture is bound (`sky_params.z`).
     clouds_bound: bool,
@@ -2625,6 +2628,11 @@ impl Renderer {
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::UniformBuffer,
                 },
+                BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
             ],
         })?;
         // Skinned instances: binding 0 = instance uniform (model + tint),
@@ -2888,6 +2896,10 @@ impl Renderer {
                 },
             ],
         })?;
+        let snow_track_buffer = device.create_buffer(&BufferDesc::new(
+            "snow-contacts", crate::snow_tracks::GPU_BYTES as u64,
+            BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+        ))?;
         let rain_cover_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "precipitation-cover-layout".to_string(),
             entries: vec![
@@ -4964,6 +4976,9 @@ impl Renderer {
         sky_clock: Default::default(),
         original_sky_day: None,
         snow_cover: [0.; 2],
+        snow_tracks: Default::default(),
+        snow_track_buffer,
+        snow_visible: false,
         sky_lut: Default::default(),
         clouds_bound: false,
         last_pipeline_cache_save: std::time::Instant::now(),
@@ -5569,6 +5584,14 @@ impl Renderer {
                                     size: 16,
                                 },
                             },
+                            BindGroupEntry {
+                                binding: 11,
+                                resource: BindingResource::UniformBuffer {
+                                    buffer: self.snow_track_buffer.clone(),
+                                    offset: 0,
+                                    size: crate::snow_tracks::GPU_BYTES as u64,
+                                },
+                            },
                         ],
                     })?;
                     if b.bump != WORLD_NO_TEXTURE && b.bump_strength > 0.0 {
@@ -5737,6 +5760,8 @@ impl Renderer {
         }
         self.water_contacts.fill([0., 0., 0., -10.]);
         self.env_visual_dirty = true;
+        self.snow_tracks.set_cover(rain_cover.cloned());
+        self.snow_visible = false;
         self.world = Some(WorldGpu {
             dynamic_cover: Default::default(),
             blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps, &dynamic),
@@ -7389,7 +7414,24 @@ impl Renderer {
         self.underground
     }
 
-    /// Only upload visually meaningful changes to the existing environment buffer.
+    /// Share the static cover and contact state with local movement.
+    pub fn snow_tracks(&self) -> crate::snow_tracks::SnowTracks {
+        self.snow_tracks.clone()
+    }
+
+    pub fn sync_snow_tracks(&mut self) {
+        let mut bytes = [0; crate::snow_tracks::GPU_BYTES];
+        if let Some(visible) = self.snow_tracks.take_gpu(&mut bytes) {
+            if visible {
+                self.device.write_buffer(&self.snow_track_buffer, 0, &bytes);
+            }
+            if self.snow_visible != visible {
+                self.snow_visible = visible;
+                self.env_visual_dirty = true;
+            }
+        }
+    }
+
     pub fn set_snow_cover(&mut self, cm: f32, quality: u8, through: f32, leaves: f32) {
         let next = if quality == 0 && through == 0. && leaves == 0. {
             [0.; 2]
@@ -8761,6 +8803,7 @@ impl Renderer {
         if !self.underground {
             let slot = crate::weather_visual::DYNAMIC_COVER_START + 2;
             packed[slot..slot + 2].copy_from_slice(&self.snow_cover);
+            if self.snow_visible { packed[slot + 1] += 262144.; }
         }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();
@@ -18728,7 +18771,7 @@ pub(crate) mod tests {
                 [-8.0, 0.0, -8.0, 8.0, 4.0, 8.0], [[a, b, c], [a, c, d]],
             ).unwrap();
             let split = ((2.0 - half.grid[0]) * half.grid[2]) as usize;
-            for row in half.heights.chunks_exact_mut(half.size[0] as usize) {
+            for row in std::sync::Arc::make_mut(&mut half.heights).chunks_exact_mut(half.size[0] as usize) {
                 row[split..].fill(0.0);
             }
             r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&half)).unwrap();

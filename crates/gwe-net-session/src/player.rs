@@ -2411,6 +2411,8 @@ pub struct PlayerSystem {
     // Last two confirmed contacts, indexed by half-cycle parity. The render
     // interpolation may still show the preceding step after a long frame.
     step_materials: [Option<u16>; 2],
+    snow: Option<gwe_render::snow_tracks::SnowTracks>,
+    step_snow: [gwe_render::snow_tracks::SnowFooting; 2],
     /// Soft foliage volume (bush / leaf cards, non-solid): the capsule is
     /// slowed to [`FOLIAGE_SPEED_SCALE`] while it overlaps this field.
     foliage: FoliageField,
@@ -2505,6 +2507,23 @@ fn underground_focus_uses_walkable_graph_instead_of_roof() {
 }
 
 impl PlayerSystem {
+    /// Local worlds only. Network prediction and server replay have no
+    /// authoritative climate stream yet.
+    pub fn set_snow_tracks(&mut self, snow: gwe_render::snow_tracks::SnowTracks) {
+        self.snow = Some(snow);
+    }
+
+    pub fn step_snow(&self) -> [gwe_render::snow_tracks::SnowFooting; 2] {
+        self.step_snow
+    }
+
+    fn on_snow(&self) -> bool {
+        let feet = self.controller.player.position;
+        self.snow.as_ref().is_some_and(|s| s.active())
+            && self.controller.player.grounded
+            && !self.water.surface_y(feet.x, feet.z).is_some_and(|y| y > feet.y)
+    }
+
     /// Place the destination world's existing capsule near an all.spawn marker.
     /// Drop onto the local floor only, never search another storey on failure.
     pub fn arrive(
@@ -2549,6 +2568,7 @@ impl PlayerSystem {
         }).map_err(|e| format!("arrival character: {e}"))?;
         self.controller = next;
         self.step_materials = [None; 2];
+        self.step_snow = Default::default();
         self.clock = FixedClock::new();
         self.alpha = 0.;
         self.pending_jump = false;
@@ -3144,6 +3164,11 @@ impl PlayerSystem {
         if !self.water.is_empty() {
             scale *= self.water.wade_speed_scale([feet.x, feet.y, feet.z]);
         }
+        if self.on_snow() {
+            if let Some(snow) = &self.snow {
+                scale *= snow.speed_scale(feet.to_array());
+            }
+        }
         scale
     }
 
@@ -3164,10 +3189,16 @@ impl PlayerSystem {
         let outcome = self.controller.apply_scaled(input, dt, &mut back, scale)?;
         let [before, after] = self.controller.gait_cycles;
         let contact = (after * 2.0) as u64;
-        if sample_steps && contact > (before * 2.0) as u64 {
+        if contact > (before * 2.0) as u64 {
             let at = ((contact as f64 * 0.5 - before) / (after - before)) as f32;
             let position = feet.lerp(self.controller.player.position, at);
-            self.step_materials[contact as usize & 1] = back.world.footstep_material(to_p(position));
+            if sample_steps {
+                self.step_materials[contact as usize & 1] = back.world.footstep_material(to_p(position));
+            }
+            let side = contact as usize & 1;
+            self.step_snow[side] = self.snow.as_ref().filter(|_| self.on_snow())
+                .map(|s| s.footstep(position.to_array(), self.controller.player.yaw, side != 0))
+                .unwrap_or_default();
         }
         Ok(outcome)
     }
@@ -3311,6 +3342,8 @@ fn create_player_system(
         character,
         own_world: None,
         step_materials: [None; 2],
+        step_snow: Default::default(),
+        snow: None,
         foliage,
         water,
         clock: FixedClock::new(),
@@ -6070,6 +6103,8 @@ jump_speed = 1\n";
                 character: ch,
                 own_world: None,
                 step_materials: [None; 2],
+                step_snow: Default::default(),
+                snow: None,
                 foliage: field,
                 water: WaterField::default(),
                 clock: FixedClock::new(),

@@ -69,13 +69,14 @@ const NO_ROOF: f32 = -1.0e20;
 
 /// The highest static obstruction over each column of the map. This models
 /// vertical rain on static materials. It remains valid without camera data.
+#[derive(Clone)]
 pub struct RainCover {
     pub(crate) size: [u32; 2],
     /// XZ grid origin, inverse cell size, and surface bias in metres.
     pub(crate) grid: [f32; 4],
-    pub(crate) heights: Vec<f32>,
+    pub(crate) heights: std::sync::Arc<Vec<f32>>,
     // Optional second plane excludes leaves, never solid roofs below them.
-    solid: Option<Vec<f32>>,
+    solid: Option<std::sync::Arc<Vec<f32>>>,
     foliage_batches: Vec<u32>,
 }
 
@@ -101,12 +102,14 @@ impl RainCover {
         let cell = MIN_CELL_METRES.max(span[0].max(span[1]) / MAX_EDGE as f32);
         let size = span.map(|v| ((v / cell).ceil() as u32).clamp(1, MAX_EDGE));
         let inv_cell = cell.recip();
+        let mut heights = vec![NO_ROOF; (size[0] * size[1]) as usize];
+        let mut solid_plane: Option<Vec<f32>> = None;
         let mut cover = Self {
             size,
             grid: [origin[0], origin[1], inv_cell, cell * 0.65],
             solid: None,
             foliage_batches: Vec::new(),
-            heights: vec![NO_ROOF; (size[0] * size[1]) as usize],
+            heights: Default::default(),
         };
         let mut tests = 0;
         for (tri, foliage) in triangles {
@@ -151,17 +154,19 @@ impl RainCover {
                         let y = a.y + u * (b.y - a.y) + v * (c.y - a.y);
                         let slot = (z * size[0] + x) as usize;
                         if foliage {
-                            if cover.solid.is_none() {
-                                cover.solid = Some(cover.heights.clone());
+                            if solid_plane.is_none() {
+                                solid_plane = Some(heights.clone());
                             }
-                        } else if let Some(solid) = &mut cover.solid {
+                        } else if let Some(solid) = &mut solid_plane {
                             solid[slot] = solid[slot].max(y);
                         }
-                        cover.heights[slot] = cover.heights[slot].max(y);
+                        heights[slot] = heights[slot].max(y);
                     }
                 }
             }
         }
+        cover.heights = heights.into();
+        cover.solid = solid_plane.map(Into::into);
         cover.heights.iter().any(|&h| h > NO_ROOF).then_some(cover)
     }
 
@@ -175,6 +180,24 @@ impl RainCover {
         self.foliage_batches.binary_search(&start).is_ok()
     }
 
+    /// Gameplay samples the baked planes once per foot contact. Never use
+    /// the artistic canopy gain or the camera-dependent rain mask here.
+    pub fn snow_exposure(&self, [x, y, z]: [f32; 3]) -> f32 {
+        let [ox, oz, inv, bias] = self.grid;
+        let u = ((x - ox) * inv).floor();
+        let v = ((z - oz) * inv).floor();
+        if !(0.0..self.size[0] as f32).contains(&u) || !(0.0..self.size[1] as f32).contains(&v) {
+            return 0.;
+        }
+        let i = (v as usize) * self.size[0] as usize + u as usize;
+        let top = self.heights[i];
+        let floor = self.solid.as_ref().map_or(top, |s| s[i]);
+        if floor <= NO_ROOF || (y - floor).abs() > bias.max(0.35) {
+            return 0.;
+        }
+        if top > y + bias { 0.68 } else { 1. }
+    }
+
     pub fn dimensions(&self) -> [u32; 2] {
         self.size
     }
@@ -186,7 +209,7 @@ impl RainCover {
         use gwe_rhi::{BufferDesc, BufferUsage, Format, TextureDesc, TextureUsage};
         let size = cover.map_or([1, 1], |c| c.size);
         let heights = cover.map_or(&[NO_ROOF][..], |c| c.heights.as_slice());
-        let solid = cover.and_then(|c| c.solid.as_deref()).unwrap_or_default();
+        let solid = cover.and_then(|c| c.solid.as_deref().map(Vec::as_slice)).unwrap_or_default();
         let pixels: Vec<_> = heights.iter().chain(solid).flat_map(|h| h.to_le_bytes()).collect();
         let texture = device.create_texture_with_data(
             &TextureDesc::new(

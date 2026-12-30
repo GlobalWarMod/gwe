@@ -32,7 +32,7 @@ pub(crate) struct ThermalSample {
 
 #[derive(Default)]
 pub(crate) struct ClimateTemperature {
-    ground: Option<f32>,
+    pub(crate) ground: Option<f32>,
 }
 
 impl ClimateTemperature {

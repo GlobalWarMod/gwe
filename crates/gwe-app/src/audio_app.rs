@@ -30,7 +30,7 @@ use gwe_audio::{AudioEngine, ListenerPose, SoundId};
 use gwe_audio_cpal::{AudioConfig, CpalAudio};
 use gwe_sound::{
     synth, BankConfig, DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundBank,
-    SoundDirector,
+    SoundDirector, StepMix,
 };
 
 use crate::player::PlayerSystem;
@@ -53,14 +53,12 @@ const ROLE_CANDIDATES: &[(&str, &[&str])] = &[
         "footstep_a",
         &[
             "gamedata/sounds/material/human/step/asphalt1.ogg",
-            "gamedata/sounds/help_4.ogg",
         ],
     ),
     (
         "footstep_b",
         &[
             "gamedata/sounds/material/human/step/asphalt2.ogg",
-            "gamedata/sounds/help_6.ogg",
         ],
     ),
     (
@@ -211,6 +209,45 @@ fn step_sample<'a>(
     None
 }
 
+const SNOW_STEPS: [[&str; 3]; 2] = [
+    ["material/snow/walk/f_llsnow.ogg", "material/snow/walk/f_mlsnow.ogg", "material/snow/walk/f_rlsnow.ogg"],
+    ["material/snow/walk/f_lhsnow.ogg", "material/snow/walk/f_mhsnow.ogg", "material/snow/walk/f_rhsnow.ogg"],
+];
+
+pub struct StepSurfaces<'a> {
+    pub materials: [Option<u16>; 2],
+    pub snow: [gwe_render::snow_tracks::SnowFooting; 2],
+    pub climate: &'a crate::climate::ClimateRuntime,
+}
+
+/// Thin cover lets the substrate through. A compressed bed is shallower
+/// and uses the brighter crunch. Deep powder muffles the underlying ground.
+fn snow_sample(
+    bank: &SoundBank,
+    footing: gwe_render::snow_tracks::SnowFooting,
+    gain: f32,
+    contact: u64,
+    previous: Option<SoundId>,
+) -> Option<(SoundId, f32, &'static str)> {
+    let t = ((footing.depth_cm - 0.15) / 10.).clamp(0., 1.);
+    let power = gain * t * (2. - t);
+    if power < 0.003 { return None; }
+    let powder = (footing.depth_cm > 4. && footing.packed_fraction < 0.35) as usize;
+    let mut fallback = None;
+    for group in [powder, 1 - powder] {
+        for offset in 0..3 {
+            let path = SNOW_STEPS[group][(contact % 3 + offset) as usize % 3];
+            if let Some(id) = bank.sound(path) {
+                let found = Some((id, power, path));
+                if Some(id) != previous { return found; }
+                fallback = found;
+            }
+        }
+        if fallback.is_some() { break; }
+    }
+    fallback
+}
+
 /// Running sound of the app: engine + bank + director.
 pub struct AudioApp {
     director: SoundDirector,
@@ -227,6 +264,7 @@ pub struct AudioApp {
     last_flyby: [Option<Instant>; 4],
     steps: HashMap<u16, ActorSteps>,
     previous_step: Option<SoundId>,
+    previous_snow: [Option<SoundId>; 2],
     previous_npc_step: Option<SoundId>,
     trace_steps: bool,
     /// Chosen role -> file lines (logged at start, repeated in the summary).
@@ -336,6 +374,12 @@ impl AudioApp {
             }
         }
         let mut steps = register_steps(root_path, &mut bank);
+        for path in SNOW_STEPS.into_iter().flatten() {
+            let relative = format!("gamedata/sounds/{path}");
+            if root_path.join(&relative).is_file() {
+                bank.register(path, relative);
+            }
+        }
         let bank_stats = bank.load(root_path);
         let local_shot_roles = local_shot_roles.into_iter().filter_map(|(role, path)| {
             if !bank.has(&role) {
@@ -409,6 +453,7 @@ impl AudioApp {
             blast_listener_alive: true,
             steps,
             previous_step: None,
+            previous_snow: [None; 2],
             previous_npc_step: None,
             trace_steps: Self::trace_enabled(),
             role_lines,
@@ -484,6 +529,7 @@ impl AudioApp {
         self.footstep_cursor = FootstepCursor::default();
         self.npc_step_tick = None;
         self.previous_step = None;
+        self.previous_snow = [None; 2];
         self.previous_npc_step = None;
         self.listener = ListenerPose::default();
         self.detach_pending = !self.director.detach_sources();
@@ -497,7 +543,7 @@ impl AudioApp {
         paused: bool,
         player: Option<PlayerState>,
         gait_cycles: Option<(u64, f64)>,
-        materials: [Option<u16>; 2],
+        surfaces: StepSurfaces<'_>,
         sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
         world: Option<&WorldView>,
     ) {
@@ -505,20 +551,30 @@ impl AudioApp {
         let footstep = if let (true, Some(p), Some((_, contact))) =
             (crossed, player.as_ref(), self.footstep_cursor.contact)
         {
-            let material = materials[contact as usize & 1];
+            let side = contact as usize & 1;
+            let material = surfaces.materials[side];
+            let footing = surfaces.snow[side];
+            let snow = snow_sample(self.director.bank(), footing, surfaces.climate.step_gain(),
+                contact, self.previous_snow[0]);
+            self.previous_snow[0] = snow.map(|s| s.0);
             let list = material.and_then(|id| self.steps.get(&id));
             let sample = list.and_then(|list| {
                 step_sample(list, self.director.bank(), contact, self.previous_step)
             });
             if self.trace_steps {
                 println!(
-                    "audio: step {contact} material {material:?} {} sample {}",
+                    "audio: step {contact} material {material:?} {} sample {} snow {} power {:.3} depth_cm {:.2} packed {:.2}",
                     list.map_or("unknown", |l| l.name.as_str()),
                     sample.map_or("fallback", |(_, path)| path),
+                    snow.map_or("off", |s| s.2), snow.map_or(0., |s| s.1),
+                    footing.depth_cm, footing.packed_fraction,
                 );
             }
             self.previous_step = sample.map(|(id, _)| id);
-            Some((p.horizontal_speed(), self.previous_step))
+            Some((p.horizontal_speed(), StepMix {
+                ground: self.previous_step,
+                snow: snow.map(|(id, weight, _)| (id, weight)),
+            }))
         } else {
             None
         };
@@ -533,9 +589,15 @@ impl AudioApp {
                             step_sample(list, self.director.bank(), step.tick, self.previous_npc_step)
                         })
                         .map(|(id, _)| id);
-                    if self.director.play_positional_step_sound(
-                        step.speed, step.position, NPC_STEP_RADIUS, sample,
+                    let layer = if surfaces.climate.step_gain() > 0. {
+                        snow_sample(self.director.bank(), surfaces.climate.tracks.footing(step.position),
+                            surfaces.climate.step_gain(), step.tick, self.previous_snow[1])
+                    } else { None };
+                    let mix = StepMix { ground: sample, snow: layer.map(|s| (s.0, s.1)) };
+                    if self.director.play_layered_step(
+                        step.speed, mix, Some((step.position, NPC_STEP_RADIUS)),
                     ) {
+                        self.previous_snow[1] = layer.map(|s| s.0);
                         self.previous_npc_step = sample;
                     }
                 }
@@ -547,7 +609,7 @@ impl AudioApp {
     pub fn present(
         &mut self,
         player: Option<PlayerState>,
-        footstep: Option<(f32, Option<SoundId>)>,
+        footstep: Option<(f32, StepMix)>,
         sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
     ) {
         let _z = gwe_profiler::zone!("audio/frame");
@@ -564,7 +626,7 @@ impl AudioApp {
             Some((snapshot, shots)) => (Some(snapshot), shots),
             None => (None, &[][..]),
         };
-        self.director.update_with_step_sound(self.listener, footstep, sim, shots);
+        self.director.update_with_step_mix(self.listener, footstep, sim, shots);
     }
 
     /// Starts the `shot` bank voice for a local player weapon shot (`--weapon`)
@@ -730,6 +792,30 @@ mod tests {
         assert_eq!(new_npc_step_tick(&mut cursor, Some(repeated)), None);
         let expired = world.publish(19, 0., 2, |i| row(i, 19, 0.81, 0.82, i as u32));
         assert!(expired.npc_contacts().is_empty());
+    }
+
+    #[test]
+    fn snow_steps_mix_physical_cover_rotate_and_fall_back_to_the_ground() {
+        use gwe_render::snow_tracks::SnowFooting;
+        let mut bank = SoundBank::new();
+        let fresh = SnowFooting { depth_cm: 15., packed_fraction: 0. };
+        assert!(snow_sample(&bank, fresh, 1., 1, None).is_none());
+        for path in SNOW_STEPS.into_iter().flatten() {
+            bank.register_decoded(path, Arc::new(synth::gunshot(44100, 0)));
+        }
+        bank.load(Path::new("."));
+        assert!(snow_sample(&bank, fresh, 0., 1, None).is_none());
+        assert!(snow_sample(&bank, SnowFooting::default(), 1., 1, None).is_none());
+        let (id, w, path) = snow_sample(&bank, fresh, 1., 1, None).unwrap();
+        assert_eq!(w, 1.);
+        assert!(SNOW_STEPS[1].contains(&path));
+        let next = snow_sample(&bank, fresh, 1., 4, Some(id)).unwrap();
+        assert_ne!(id, next.0);
+        let packed = SnowFooting {depth_cm: 7., packed_fraction: 0.6};
+        let thin = SnowFooting {depth_cm: 1., packed_fraction: 0.};
+        let (_, weight, sample) = snow_sample(&bank, packed, 1., 2, None).unwrap();
+        assert!(SNOW_STEPS[0].contains(&sample));
+        assert!(snow_sample(&bank, thin, 1., 3, None).unwrap().1 < weight && weight < 1.);
     }
 
     #[test]

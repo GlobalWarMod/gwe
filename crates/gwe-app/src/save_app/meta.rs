@@ -711,6 +711,12 @@ const MAX_WEATHER_CLASS_BYTES: usize = 32;
 /// replaced). Empty values (e.g. the state before dynamic weather started)
 /// are always accepted.
 fn validate_weather_value(name: &str, value: &str) -> Result<(), String> {
+    if name == crate::climate::SNOW_STATE {
+        if value.len() > crate::climate::STATE_MAX || !crate::climate::valid_snapshot(value) {
+            return Err("Weather/Time: invalid snow snapshot".to_owned());
+        }
+        return Ok(());
+    }
     if value.len() > MAX_WEATHER_VALUE_BYTES {
         return Err(format!(
             "Weather/Time '{name}': value is {} bytes (limit {MAX_WEATHER_VALUE_BYTES})",
@@ -847,7 +853,7 @@ pub(super) fn decode_weather(payload: &[u8]) -> Result<Vec<(String, String)>, St
         let value = read_string(
             &mut r,
             &format!("Weather/Time '{name}' value"),
-            MAX_WEATHER_VALUE_BYTES,
+            if name == crate::climate::SNOW_STATE { crate::climate::STATE_MAX } else { MAX_WEATHER_VALUE_BYTES },
         )?;
         validate_weather_value(&name, &value)?;
         pairs.push((name, value));
@@ -1925,5 +1931,20 @@ mod tests {
         assert_eq!(section.bytes, good, "previous slot content intact");
         assert!(decode_weather(&section.bytes).is_ok());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snow_slot_accepts_full_history_and_rejects_bad_mass_and_contacts() {
+        let registry = cvars_app::new_registry();
+        let row = "000000000000000000000000000000003f8000003f80000000000000";
+        let state = format!("v1;10;-5.25;1234.125;{}", row.repeat(64));
+        cvars_app::lock(&registry).set(crate::climate::SNOW_STATE, &state).unwrap();
+        let bytes = encode_weather(&registry).unwrap();
+        let pairs = decode_weather(&bytes).unwrap();
+        assert!(pairs.iter().any(|(k, v)| k == crate::climate::SNOW_STATE && v == &state));
+        for value in ["v2;1;2;3;", "v1;NaN;2;3;", "v1;1;2;31536000;", "v1;1;2;3;garbage",
+                      &format!("v1;10;0;0;{}", row.repeat(65)), &format!("v1;0;0;0;{row}")] {
+            assert!(validate_weather_value(crate::climate::SNOW_STATE, value).is_err());
+        }
     }
 }

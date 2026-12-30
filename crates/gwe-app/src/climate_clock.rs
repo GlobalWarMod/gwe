@@ -19,7 +19,8 @@ pub(crate) struct CalendarSample {
 pub(crate) struct ClimateClock {
     settings: Option<(u32, f32, f32)>,
     stamp: Option<(u64, u128)>,
-    year_seconds: f64,
+    pub(crate) year_seconds: f64,
+    pub(crate) resume: Option<f64>,
 }
 
 impl ClimateClock {
@@ -83,6 +84,11 @@ impl ClimateClock {
             }
         };
 
+        if let Some(seconds) = self.resume.take() {
+            if stamp.is_none() {
+                self.year_seconds = seconds;
+            }
+        }
         let day = self.year_seconds / SECONDS_PER_DAY;
         let hour = (self.year_seconds % SECONDS_PER_DAY) / SECONDS_PER_HOUR;
         CalendarSample {
