@@ -824,6 +824,7 @@ const VISUAL_CLOUD_RELIEF: u32 = 1 << 12;
 const VISUAL_CLOUD_VOLUME: u32 = 1 << 13;
 const VISUAL_SKY_CLEAR: u32 = 1 << 14;
 const VISUAL_WATER_CLOUDS: u32 = 1 << 15;
+const VISUAL_ENCODE_PRIMARY: u32 = 1 << 16;
 const DEFAULT_VISUAL_FLAGS: u32 = 1
     | VISUAL_RT_NPC
     | VISUAL_TERRAIN_DETAIL
@@ -2245,6 +2246,7 @@ impl Renderer {
     /// Bits 12 and 13 select cloud relief and optional volume sampling.
     /// Bit 14 removes painted clouds from the weather sky and water reflections.
     /// Bit 15 reflects the procedural cloud layers on water.
+    /// Bit 16 records the primary view on the caller alongside secondary workers.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps, self.frame_index);
         let previous = self.visual_flags;
@@ -2253,6 +2255,10 @@ impl Renderer {
             return;
         }
         self.visual_flags = flags;
+        if changed == VISUAL_ENCODE_PRIMARY {
+            // Scheduling alone does not invalidate temporal samples or RT budgets.
+            return;
+        }
         self.ray_controller.reset_guard(self.frame_index);
         if changed & VISUAL_RT_NPC != 0 && flags & VISUAL_RT_NPC == 0 {
             if let Some((_, scene, _)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
@@ -10709,19 +10715,34 @@ impl Renderer {
                 && active.len() > 1
                 && self.last_draw_hint >= PARALLEL_ENCODE_MIN_DRAW_CALLS
         });
+        let mut primary = None;
         if let Some(pool) = encode_pool {
             use rayon::prelude::*;
             let me: &Renderer = self;
             let _z = gwe_profiler::zone!("render/parallel_views");
-            pool.install(|| {
-                active
-                    .par_iter()
+            let mut workers = |views: &[usize]| {
+                views.par_iter()
                     .map(|&vi| {
                         let _task = gwe_profiler::tracy_zone!(rayon, "worker/render/view");
                         me.encode_view(vi)
                     })
                     .collect_into_vec(&mut results);
-            });
+            };
+            // Avoid queuing the longest view behind a worker wakeup. Keep
+            // the old concurrency ceiling and submit order, including when
+            // an interval skips the primary camera.
+            if self.visual_flags & VISUAL_ENCODE_PRIMARY != 0
+                && active.first() == Some(&PRIMARY_VIEW_INDEX)
+                && active.len() <= pool.current_num_threads()
+            {
+                let secondary = &active[1..];
+                primary = Some(pool.in_place_scope(|scope| {
+                    scope.spawn(move |_| workers(secondary));
+                    me.encode_view(PRIMARY_VIEW_INDEX)
+                }));
+            } else {
+                pool.install(|| workers(&active));
+            }
         } else {
             let _z = gwe_profiler::zone!("render/serial_views");
             for &vi in &active {
@@ -10742,7 +10763,7 @@ impl Renderer {
         let mut shadow_draw_calls: u32 = 0;
         let mut shadow_triangles: u64 = 0;
         let mut submitted = Vec::new();
-        for result in results.drain(..) {
+        for result in primary.into_iter().chain(results.drain(..)) {
             let encoded = result?;
             submitted.extend(encoded.submitted);
             encode_cpu_ms = encode_cpu_ms.max(encoded.encode_ms + encoded.build_ms);
@@ -21016,7 +21037,10 @@ pub(crate) mod tests {
         };
         for hdr in [true, false] {
             for deferred in [false, true] {
-                for (parallel, missing_pool) in [(false, false), (true, false), (true, true)] {
+                for (parallel, missing_pool, inline) in [
+                    (false, false, false), (true, false, false),
+                    (true, false, true), (true, true, true),
+                ] {
                     let mode = format!("hdr={hdr} deferred={deferred} parallel={parallel} missing_pool={missing_pool}");
                     let mut r = Renderer::new(
                         device.clone(),
@@ -21049,6 +21073,9 @@ pub(crate) mod tests {
                         r.set_deferred(true).expect("deferred");
                     }
                     r.set_parallel_encoding(parallel);
+                    if inline {
+                        r.set_visual_options(DEFAULT_VISUAL_FLAGS | VISUAL_ENCODE_PRIMARY, 60);
+                    }
                     if missing_pool {
                         // A failed private pool must never dispatch into the simulation pool.
                         r.encode_pool = None;

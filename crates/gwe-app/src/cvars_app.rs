@@ -59,6 +59,7 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
     ("r_cloud_volume", false, "Integrate cumulus depth along the sky ray at high cloud quality"),
     ("r_sky_clear", true, "Replace painted weather clouds with a clear sky outside legacy mode"),
     ("r_water_clouds", true, "Reflect procedural clouds on X-Ray and high water"),
+    ("r_encode_primary_inline", false, "Record Primary on the caller while workers record other views"),
 ];
 
 pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[

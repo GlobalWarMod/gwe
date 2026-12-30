@@ -4,7 +4,10 @@ use super::*;
 use crate::clouds::{CloudQuality, CloudType};
 
 const HISTORY_WEIGHT: f32 = 0.84;
-const STOP_HISTORY_WEIGHT: f32 = 0.40;
+// Cap the contribution of the first new jitter phase. The moving pass
+// already rejected disocclusions. Giving the next phase a majority vote
+// makes a stationary sky pulse, especially when motion ends on a thin rim.
+const STOP_HISTORY_WEIGHT: f32 = 0.78;
 const RECOVERY_FRAMES: u8 = 8;
 
 struct Frame {
@@ -84,9 +87,9 @@ impl CameraRecovery {
         }
         let progress = (RECOVERY_FRAMES - self.remaining) as f32 / (RECOVERY_FRAMES - 1) as f32;
         self.remaining -= 1;
-        // Retain more samples as soon as the first stationary phase has
-        // landed. A slow start here makes the eight jitter phases flicker.
-        let residual = (1. - progress).powi(2);
+        // Fade out the small extra contribution over one complete jitter
+        // cycle, with zero slope at both ends of the transition.
+        let residual = 1. - progress * progress * (3. - 2. * progress);
         HISTORY_WEIGHT - (HISTORY_WEIGHT - STOP_HISTORY_WEIGHT) * residual * rejection
     }
 }
@@ -273,6 +276,12 @@ impl Renderer {
             let aspect = size.0 as f32 / size.1.max(1) as f32;
             data[..16].copy_from_slice(&prev.camera.view_proj(aspect).to_cols_array());
             data[17] = now.time - prev.time;
+            // Only a stopped camera gets a temporary floor on history
+            // confidence. A moving or invalid frame never receives it.
+            if h.recovery.remaining > 0 && h.recovery.remaining < RECOVERY_FRAMES {
+                data[23] = rejection * f32::from(h.recovery.remaining)
+                    / f32::from(RECOVERY_FRAMES - 1);
+            }
             // A frozen view must keep accumulating across all eight march
             // phases, even if inverse projection has a small round-off error.
             if now.has_motion(prev) {
@@ -364,9 +373,11 @@ mod tests {
             assert!((last_weight..=HISTORY_WEIGHT).contains(&weight));
             if offset == 0 {
                 assert!((weight - STOP_HISTORY_WEIGHT).abs() < 1e-6);
-            } else if offset == 1 {
-                assert!((0.50..=0.53).contains(&weight));
+            } else {
+                assert!(weight - last_weight <= 0.014);
             }
+            // Catch a large first-frame step even if the configured weight changes.
+            assert!(1. - weight <= 0.225);
             if offset >= u64::from(RECOVERY_FRAMES - 1) {
                 assert_eq!(weight, HISTORY_WEIGHT);
             }
@@ -467,6 +478,7 @@ mod tests {
             let eye = Vec3::new(x, 100., 0.);
             crate::Camera::look_at(eye, eye + Vec3::new(yaw, 0.6, 1.), 16.)
         };
+        let mut last_moving = Vec::new();
         let mut sample = |pose, time, rejection: Option<f32>, altitude, stop: bool| {
             let mut controls = r.sky_clock.controls;
             controls.cloud_structure = 1.;
@@ -496,6 +508,14 @@ mod tests {
             if stop {
                 r.frame(None).unwrap();
                 device.poll(false);
+                if rejection == Some(1.) {
+                    device.poll(true);
+                    let h = r.cloud_history.as_ref().unwrap();
+                    let data = device.read_texture(h.targets[h.write].texture()).unwrap();
+                    last_moving = decode_f16_rgba_to_u8(
+                        &data.data, h.size.0.div_ceil(2), h.size.1.div_ceil(2),
+                    );
+                }
                 controls.cloud_rejection = rejection.unwrap_or_default();
                 r.set_sky_controls(controls);
             }
@@ -549,9 +569,14 @@ mod tests {
                 .map(|(x, y)| difference(&x[..3], &y[..3]))
                 .sum()
         };
-        let before = rgb_difference(&legacy, &fresh);
-        let after = rgb_difference(&corrected, &fresh);
-        eprintln!("cloud history stop RGB residual {before} -> {after}");
-        assert!(after < before, "stop RGB residual {before} -> {after}");
+        // Measure the discontinuity from the final moving frame. A single
+        // unfiltered jitter phase is a bound on the jump, not the desired
+        // output of temporal integration on a stationary camera.
+        assert_eq!(last_moving.len(), corrected.len());
+        let jump = rgb_difference(&last_moving, &corrected);
+        let unfiltered = rgb_difference(&last_moving, &fresh);
+        let previous = rgb_difference(&last_moving, &legacy);
+        eprintln!("cloud history stop RGB jump {previous} -> {jump} of {unfiltered}");
+        assert!(jump > 0 && jump < previous && 5 * jump < 2 * unfiltered);
     }
 }
