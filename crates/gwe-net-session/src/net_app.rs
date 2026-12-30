@@ -3465,6 +3465,8 @@ impl NetSession {
         }
         self.sync_world_clock(sim.tick, sim.hz);
         if let Some(server) = self.server_players.as_mut() {
+            server.host_character = local.map(|player| player.character);
+            server.host_shot_damage = 0.;
             if let Some(local) = local {
                 let state = players::state_from_player_opt(
                     PeerId::SERVER, 0, local, Some(&sim.physics),
@@ -3485,6 +3487,11 @@ impl NetSession {
         let mut picked = self.apply_intents(Some(sim));
         picked.extend(self.apply_grenade_pickups());
         picked
+    }
+
+    /// Drain validated guest hits once, on the same tick as local actor damage.
+    pub fn take_host_shot_damage(&mut self) -> f32 {
+        self.server_players.as_mut().map_or(0., |server| std::mem::take(&mut server.host_shot_damage))
     }
 
     /// Expose confirmations and replication only after completing the world step.
@@ -3533,6 +3540,11 @@ impl NetSession {
             match result {
                 Ok(accepted) => {
                     if let Some(shot) = accepted.shot {
+                        if shot.contact == Some(PeerId::SERVER) {
+                            if let Some(server) = self.server_players.as_mut() {
+                                server.host_shot_damage += intents::NET_SHOT_DAMAGE;
+                            }
+                        }
                         self.shot_audio.queue(shot);
                     }
                     if let Some(victim) = accepted.killed_peer {

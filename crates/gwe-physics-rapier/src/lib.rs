@@ -2212,6 +2212,12 @@ impl RapierPhysicsWorld {
         );
     }
 
+    /// Identify the shooter's mirror capsule in the simulation world.
+    pub fn network_character_for_owner(&self, owner: u32) -> Option<CharacterId> {
+        self.network_character_proxies.iter()
+            .find_map(|&(key, id)| (key == owner).then_some(id))
+    }
+
     /// Replace the remote player capsules in this level's local physics world.
     /// These colliders participate in controller casts without exerting forces
     /// on locally simulated props.
@@ -2248,6 +2254,12 @@ impl RapierPhysicsWorld {
             self.publish_character_collision(id, true);
         }
         Ok(())
+    }
+
+    /// Network owner key of a remote capsule, if this character is a proxy.
+    pub fn network_character_owner(&self, character: CharacterId) -> Option<u32> {
+        self.network_character_proxies.iter()
+            .find_map(|&(owner, id)| (id == character).then_some(owner))
     }
 
     /// Release every remote capsule when the local world leaves a session.

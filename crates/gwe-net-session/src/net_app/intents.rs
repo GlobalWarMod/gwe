@@ -1188,7 +1188,7 @@ impl ServerAuthority {
                     format!("agent {agent} took no damage"),
                 ));
             };
-            shot = Some(super::shot_audio::ConfirmedShot { source: peer, contact: None, from: origin, to: goal });
+            shot = Some(super::shot_audio::ConfirmedShot { flight: None, source: peer, contact: None, from: origin, to: goal });
             damage_done = (outcome.hp_before - outcome.hp_after).max(0.0);
             killed = outcome.killed;
             events.push(GameEvent::Damage {

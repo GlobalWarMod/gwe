@@ -4402,7 +4402,7 @@ fn run_headless(
                 weapon_app::aim_from_player(player)
             };
             let schedule = plan.unwrap_or_else(|| weapon.standalone_schedule(fixed_dt, false));
-            weapon.step_schedule(&schedule, weapon_app::WeaponInput { aiming: cfg.viewmodel_aim, ..Default::default() }, aim, physics, Some(player.character));
+            weapon.step_schedule(&schedule, weapon_app::WeaponInput { aiming: cfg.viewmodel_aim, ..Default::default() }, aim, physics, Some(player.character), |_| {});
             Some((schedule.steps, aim))
         });
         let visual = weapon.as_ref().map(weapon_app::WeaponApp::visual_frame);
@@ -7474,16 +7474,6 @@ fn run_windowed(
                             }
                             _ => None,
                         };
-                        if picked.is_none() && !used_prop && st.net.is_none() {
-                            if let Some(distance) = st.player.as_ref().zip(st.items.as_ref())
-                                .and_then(|(player, items)| items.detector_signal(player.controller.eye().to_array()))
-                            {
-                                if let Some(hud) = st.ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
-                                    hud.detector_signal(distance);
-                                }
-                                log::info!(target: "items", "detector: {distance:.1} m");
-                            }
-                        }
                         if let Some(pickup) = picked {
                             cull::CullContext::picked(st.cull.as_mut(), &pickup.visual_ids);
                             let fields = [
@@ -7762,7 +7752,14 @@ fn run_windowed(
                         let physics = player.physics_world(st.sim.as_ref().map(|rt| &rt.sim.physics))?;
                         let plan = world_plan.unwrap_or_else(|| weapon.standalone_schedule(dt_raw, paused));
                         let previous_shot = weapon.visual_frame().shot_tick;
-                        weapon.step_schedule(&plan, weapon_input, weapon_app::aim_from_player(player), physics, Some(player.character));
+                        weapon.step_schedule(
+                            &plan, weapon_input, weapon_app::aim_from_player(player), physics, Some(player.character),
+                            |segments| {
+                                if let Some(net) = st.net.as_mut() {
+                                    net.apply_host_weapon_contacts(physics, segments);
+                                }
+                            },
+                        );
                         let shot = weapon.visual_frame().shot_tick;
                         if let Some(net) = st.net.as_mut() {
                             let pose = &player.controller.player;
@@ -7788,8 +7785,19 @@ fn run_windowed(
                     let (base_camera, crosshair_offset) = st.fire_camera.apply(
                         st.renderer.views_mut(), viewport, weapon_visual, st.world_views.epoch(), strength,
                     );
+                    let detector_eye = if playing && !paused && !controls_blocked && st.input.focused
+                        && st.net.is_none() && st.free_cam.is_none() && st.camera_override.is_none()
+                    {
+                        st.player.as_ref().map(|pl| pl.controller.eye().to_array())
+                            .or_else(|| st.owner.as_ref().and_then(|owner| owner.frame.eye.map(|eye| eye.to_array())))
+                    } else {
+                        None
+                    };
+                    let (detector_signal, detector_beep) = st.items.as_mut()
+                        .map_or((None, false), |items| items.update_detector(detector_eye, dt));
                     if let Some(hud) = st.ui_lua.as_mut().and_then(|ui| ui.hud_mut()) {
                         hud.set_crosshair_offset(crosshair_offset);
+                        hud.set_detector_signal(detector_signal);
                     }
                     drop(camera_zone);
                     // 2b) per-view world culling (frustum + far distance).
@@ -7957,6 +7965,9 @@ fn run_windowed(
                         }
                     }
                     if let Some(aud) = audio_for_handler.borrow_mut().as_mut() {
+                        if detector_beep && aud.has_sound("detector_beep") {
+                            aud.play_click("detector_beep");
+                        }
                         let pl_state = st.player.as_ref().map(audio_app::player_state)
                             .or_else(|| st.owner.as_ref().and_then(|o| o.frame.listener));
                         let gait_cycles = st.player.as_ref()

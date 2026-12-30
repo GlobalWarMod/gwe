@@ -1768,6 +1768,10 @@ dl._quest_accept_catalog, dl._quest_catalog = nil, nil
 local bind_story = dl._bind_story
 dl._bind_story = nil
 gwe.quests = {
+    rebind_story = function(name, old_level, old_slot, old_generation, level, slot, generation)
+        if checking or old_generation == nil then return false end
+        return bind_story(name, level, slot, generation, old_level, old_slot, old_generation)
+    end,
     bind_story = function(name, level, slot, generation)
         if checking then return false end
         return bind_story(name, level, slot, generation)

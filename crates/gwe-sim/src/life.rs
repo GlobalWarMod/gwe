@@ -414,18 +414,22 @@ impl WorldSim {
         }
         // Rotate a bounded slice of the ordered roster and test at most two rays.
         let roster = &self.life.civilians;
-        let mut nearest = [(f32::INFINITY, usize::MAX); 2];
+        // One probe for the nearest and one for the next eligible resident in
+        // roster order. Two occluded neighbours must not starve the rest.
+        let mut nearest = (f32::INFINITY, usize::MAX);
+        let mut next = None;
         for (&i, _) in roster.range(dog.cursor..).chain(roster.range(..dog.cursor)).take(32) {
             dog.cursor = i + 1;
             let p = self.combat_ecs_pos(i);
             let d = dist_sq3(from, p);
-            if d <= 25. * 25. && (p.y-from.y).abs() <= 2. && (d,i) < nearest[1] {
-                nearest[1] = (d,i);
-                if nearest[1] < nearest[0] { nearest.swap(0,1); }
+            if d <= 25. * 25. && (p.y-from.y).abs() <= 2. {
+                if (d, i) < nearest { nearest = (d, i); }
+                next.get_or_insert(i);
             }
         }
-        for (_, i) in nearest {
-            if i == usize::MAX { break; }
+        let Some(next) = next else { return };
+        dog.cursor = next + 1;
+        for i in std::iter::once(nearest.1).chain((next != nearest.1).then_some(next)) {
             let t = Resident { slot: i, generation: roster[&i].0 };
             if visible(t, 25.) {
                 dog.target = Some(t);
@@ -914,6 +918,25 @@ mod tests {
         assert_eq!(sim.life.civilians[&0].1.cursor, 1);
         assert_eq!(sim.life.civilians[&0].1.place, Some(0));
         assert_eq!(sim.agent_goal(0).unwrap().x, 0.0);
+    }
+
+    #[test]
+    fn hunting_dog_checks_beyond_two_occluded_residents() {
+        use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as V};
+        let room = Room::new("hidden");
+        let mut sim = room.world(4);
+        sim.physics.add_body(&BodyDesc::static_body(ColliderShape::cuboid(0.25, 2., 2.))
+            .at(V::new(2., 1., 0.))).unwrap();
+        for (i, x) in [0., 4., 6., -8.].into_iter().enumerate() {
+            relocate(&mut sim, i, [x, 0.92, 0.]);
+            if i != 0 { sim.assign_civilian(i, None).unwrap(); }
+        }
+        sim.assign_hunting_dog(0, dog()).unwrap();
+        sim.physics.step(1. / 60.);
+        sim.tick();
+        assert!(sim.life.dogs[&0].1.target.is_none());
+        for _ in 0..32 { sim.tick(); }
+        assert_eq!(sim.life.dogs[&0].1.target.unwrap().slot, 3);
     }
 
     #[test]

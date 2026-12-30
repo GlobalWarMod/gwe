@@ -421,6 +421,11 @@ impl ShotManager {
         &self.events
     }
 
+    /// Collision-checked segments produced by the most recent weapon tick.
+    pub fn flight_segments(&self) -> &[FlightSegment] {
+        &self.flight_segments
+    }
+
     /// Clears the undrained events (keeps the allocation).
     pub fn clear_events(&mut self) {
         self.events.clear();

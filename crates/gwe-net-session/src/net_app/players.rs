@@ -347,6 +347,8 @@ pub struct ServerPlayers {
     requests: Vec<CharacterMoveRequest>,
     prepared: Vec<(PeerId, Option<u32>, Result<crate::player::PreparedMove, String>)>,
     host_state: Option<PlayerState>,
+    pub(super) host_character: Option<gwe_physics::CharacterId>,
+    pub(super) host_shot_damage: f32,
     tick: u64,
     stats: ServerPlayerStats,
     /// Spawn slots reserved by the live peers (plan 55/C6): a capsule created
@@ -394,6 +396,8 @@ impl ServerPlayers {
             requests: Vec::new(),
             prepared: Vec::new(),
             host_state: None,
+            host_character: None,
+            host_shot_damage: 0.,
             tick: 0,
             stats: ServerPlayerStats::default(),
             spawn_reserve: SpawnReserve::new(),
@@ -755,7 +759,7 @@ impl ServerPlayers {
         shooter: PlayerState,
         yaw: f32,
         pitch: f32,
-        sim_world: &dyn PhysicsWorld,
+        sim_world: &RapierPhysicsWorld,
         range: f32,
     ) -> Option<(super::shot_audio::ConfirmedShot, Option<PeerId>)> {
         let own = self.peers.get(&shooter.peer)?.system.character;
@@ -768,7 +772,8 @@ impl ServerPlayers {
         }
         let p = |v: Vec3| gwe_physics::Vec3::new(v.x, v.y, v.z);
         let player_hit = self.world.cast_ray_excluding(p(origin), p(direction), range, None, Some(own));
-        let sim_hit = sim_world.cast_ray(p(origin), p(direction), range);
+        let mirror = sim_world.network_character_for_owner(u32::from(shooter.peer.raw()));
+        let sim_hit = sim_world.cast_ray_excluding(p(origin), p(direction), range, None, mirror);
         let player_first = player_hit.hit && (!sim_hit.hit || player_hit.distance < sim_hit.distance);
         let distance = if player_first {
             player_hit.distance
@@ -778,13 +783,30 @@ impl ServerPlayers {
             range
         };
         let victim = if player_first {
-            player_hit.character.and_then(|id| self.peers.iter()
-                .find(|(_, peer)| peer.collision_active && !peer.dead && peer.system.character == id)
-                .map(|(&peer, _)| peer))
+            player_hit.character.and_then(|id| {
+                if self.world.network_character_owner(id) == Some(u32::from(PeerId::SERVER.raw())) {
+                    return Some(PeerId::SERVER);
+                }
+                self.peers.iter()
+                    .find(|(_, peer)| peer.collision_active && !peer.dead && peer.system.character == id)
+                    .map(|(&peer, _)| peer)
+            })
+        } else if sim_hit.hit {
+            sim_hit.character.and_then(|id| {
+                if self.host_character == Some(id) {
+                    return Some(PeerId::SERVER);
+                }
+                // The mirrored player can be closer than the same capsule in the
+                // authoritative world. Only match the same first-hit peer.
+                let owner = sim_world.network_character_owner(id)?;
+                let peer = PeerId::new(u16::try_from(owner).ok()?);
+                self.peers.get(&peer).filter(|p| p.collision_active && !p.dead
+                    && player_hit.character == Some(p.system.character)).map(|_| peer)
+            })
         } else {
             None
         };
-        Some((super::shot_audio::ConfirmedShot {
+        Some((super::shot_audio::ConfirmedShot { flight: None,
             source: shooter.peer,
             contact: victim,
             from: origin.to_array(),
