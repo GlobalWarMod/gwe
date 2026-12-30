@@ -74,3 +74,67 @@ fn installed_campaign_lifecycle() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires installed campaign resources under GWE_ROOT"]
+fn campaign_world() {
+    let mut previous = None;
+    for level in ["factory", "labx8", "factory"] {
+        let start = std::time::Instant::now();
+        let mut sim = WorldSim::new(&SimConfig {
+            root: std::env::var("GWE_ROOT").unwrap(),
+            level: level.into(),
+            agents: 16,
+            lua_module: Some("gwe_campaign".into()),
+            lua_tick_interval: 1,
+            hz: 60,
+            ..Default::default()
+        })
+        .unwrap();
+        let open = start.elapsed();
+        let travel = previous.is_some();
+        if let Some(source) = previous.take() {
+            let t = std::time::Instant::now();
+            sim.stage_campaign_from(&source).unwrap();
+            println!("campaign stage {level} {:?}", t.elapsed());
+        }
+        let mut original = None;
+        for phase in 0..3 {
+            let api = &sim.lua().unwrap().api;
+            api.eval(
+                r#"
+                first, updates = 0, 0
+                RegisterScriptCallback("actor_on_first_update", function() first = first + 1 end)
+                RegisterScriptCallback("actor_on_update", function() updates = updates + 1 end)
+            "#,
+            )
+            .unwrap();
+            if phase == 0 && !travel {
+                api.eval("gw_tasks.load_state({gw_tasks={probe={stage=3, data={count=42}}}})")
+                    .unwrap();
+            } else {
+                api.eval("local s = {} task_manager.save_state(s) assert(s.gw_tasks.probe.stage == 3 and s.gw_tasks.probe.data.count == 42)").unwrap();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..60 {
+                sim.tick();
+            }
+            let elapsed = t.elapsed();
+            let bridge = sim.lua().unwrap();
+            assert_eq!(bridge.events_failed, 0);
+            bridge
+                .api
+                .eval("assert(first == 1 and updates == 60)")
+                .unwrap();
+            assert!(bridge.api.script_errors().unwrap().is_empty());
+            println!("campaign {level} phase={phase} open={open:?} ticks60={elapsed:?}");
+            if phase == 0 {
+                original = Some(sim.save_snapshot().unwrap());
+            }
+            if phase < 2 {
+                sim.load_snapshot(original.as_ref().unwrap()).unwrap();
+            }
+        }
+        previous = Some(sim);
+    }
+}

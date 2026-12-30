@@ -1757,6 +1757,19 @@ impl WorldSim {
         self.encode_snapshot(true, true, None, Vec::new(), 0)
     }
 
+    /// Apply global quest and player progress only to a staged destination.
+    /// Keep the destination's entity store, positions and level-specific timers local.
+    pub fn stage_campaign_from(&mut self, source: &Self) -> Result<(), String> {
+        let campaign = |sim: &Self| sim.lua.as_ref().is_some_and(|l| l.module == "gwe_campaign");
+        match (campaign(source), campaign(self)) {
+            (false, false) => return Ok(()),
+            (true, true) => (),
+            _ => return Err("Lua campaign mode mismatch on travel".into()),
+        }
+        let progress = source.lua.as_ref().unwrap().encode_progress()?;
+        self.lua.as_ref().unwrap().apply_staged_campaign(&progress)
+    }
+
     /// Warm only the immutable graph digest on the level construction worker.
     /// Never reuse filesystem bindings between independent operations.
     pub fn warm_travel_graph(&self) {
@@ -3878,7 +3891,7 @@ impl WorldSim {
                 .unwrap_or_else(|| self.config_root.clone());
             let fresh = LuaBridge::open_restored(
                 &root, &module, event_budget, tick_interval, self.hz,
-                d.lua.progress.as_deref(), parsed.section(SECTION_SCRIPT),
+                d.lua.progress.as_deref(), parsed.section(SECTION_SCRIPT), &self.config_level,
             )
                 .map_err(|e| format!("cannot reopen Lua module '{module}': {e}"))?;
             if let Some(data) = parsed.section(SECTION_SCRIPT) {

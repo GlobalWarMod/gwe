@@ -120,8 +120,8 @@ impl Rotation {
         if o.travel_route.is_empty() {
             return Ok(None);
         }
-        if cfg.lua_module.is_some() || o.demo_item {
-            return Err("campaign travel excludes Lua modules and demo items".into());
+        if cfg.lua_module.as_deref().is_some_and(|name| name != "gwe_campaign") || o.demo_item {
+            return Err("campaign travel excludes custom Lua modules and demo items".into());
         }
         let policy = crate::travel_policy::Policy::load(&cfg.root)?;
         if !(1..=s.max_clients).contains(&o.travel_wait_peers) {
@@ -198,6 +198,7 @@ impl Rotation {
         let mut p = self.ready.take().unwrap();
         let campaign = if self.campaign {
             p.sim.align_travel_clock(&host.sim)?;
+            p.sim.stage_campaign_from(&host.sim)?;
             let target = format!("Campaign/{}", self.cfg.level);
             let mut section = pack(
                 &host.level,

@@ -185,6 +185,7 @@ struct Config {
     /// Localization language of the UI screen (`--ui-lang`, default `rus`).
     ui_lang: String,
     lua_ui_scale: f32,
+    lua_campaign: bool,
     lua_ui_dpi: bool,
     /// Lua UI module to load (`--ui-lua <module>`):
     /// `<root>/gamedata/scripts/<module>/main.lua`.
@@ -499,6 +500,7 @@ impl Default for Config {
             ui: None,
             ui_lang: "rus".to_string(),
             lua_ui_scale: 1.0,
+            lua_campaign: false,
             lua_ui_dpi: false,
             ui_lua: None,
             ui_screen: None,
@@ -698,6 +700,7 @@ fn print_help() {
     println!("  --ui <screen>        GlobalWar UI screen to overlay (e.g. gw_main_tiles, maingame_16, ui_mm_opt)");
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
+    println!("  --lua-campaign        Enable WorldSim and the GlobalWar Lua campaign");
     println!("  --lua-ui-dpi          Use monitor DPI as the minimum base UI scale");
     println!("  --lua-ui-scale N      Lua screen and HUD accessibility multiplier, 0.75..2 (default 1)");
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
@@ -1426,6 +1429,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.ui_lang = lang;
             }
             "--ui-lua" => cfg.ui_lua = Some(next("--ui-lua")?),
+            "--lua-campaign" => { cfg.sim = true; cfg.lua_campaign = true; }
             "--lua-ui-dpi" => cfg.lua_ui_dpi = true,
             "--lua-ui-scale" => cfg.lua_ui_scale = ui_lua_app::parse_scale(&next("--lua-ui-scale")?)?,
             "--ui-screen" => cfg.ui_screen = Some(next("--ui-screen")?),
@@ -9155,6 +9159,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                                 load.sim_agents,
                                 load.sim_combat,
                                 load.travel_alife,
+                                load.lua_campaign,
                                 prepared.as_ref().map(|(mesh, bytes)| (mesh, *bytes)),
                             )
                         });

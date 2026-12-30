@@ -2547,12 +2547,12 @@ impl WorldSim {
         };
         let lua = if let Some(module) = config.lua_module.as_deref() {
             let lua_root = config.lua_root.as_deref().unwrap_or(config.root.as_str());
-            Some(LuaBridge::open(
+            Some(LuaBridge::open_restored(
                 lua_root,
                 module,
                 config.lua_events,
                 config.lua_tick_interval,
-                config.hz,
+                config.hz, None, None, &config.level,
             )?)
         } else {
             None

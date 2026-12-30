@@ -512,6 +512,7 @@ if rawget(_G, "event_bus") == nil then
     subscribe = axr_main.callback_set,
     unsubscribe = axr_main.callback_unset,
     has_subscribers = axr_main.callback_exists,
+    callback_errors = axr_main.callback_errors,
     emit = axr_main.make_callback,
   }
   function bus.declare(name, schema)
