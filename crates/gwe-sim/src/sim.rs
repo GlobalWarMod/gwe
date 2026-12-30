@@ -4000,6 +4000,11 @@ impl WorldSim {
             self.slow_ticks.record(mt_overlap::SlowTick {
                 tick: self.tick,
                 total: tick_ns,
+                worker: rayon::current_thread_index(),
+                end_unix_ns: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
                 phases: [
                     move_batch_ns,
                     contact_ns[0],

@@ -93,6 +93,8 @@ const PHASES: [&str; 11] = [
 pub(super) struct SlowTick {
     pub tick: u64,
     pub total: u64,
+    pub worker: Option<usize>,
+    pub end_unix_ns: u128,
     pub phases: [u64; PHASES.len()],
     pub contacts: crate::agent_contacts::SlowContacts,
     pub steer: crate::agent_contacts::dispatch::Times,
@@ -133,6 +135,12 @@ impl std::fmt::Display for SlowTick {
             c.groups,
             c.started_later
         )?;
+        // Use the OS name of the coordinating worker. The overall duration
+        // also includes queueing and nested jobs, not just this thread's work.
+        if let Some(worker) = self.worker {
+            write!(f, " coordinator=gwe-rayon-{worker}")?;
+        }
+        write!(f, " end_unix_ns={}", self.end_unix_ns)?;
         let w = self.world.as_ref();
         write!(f, " parallel={} world_start_ms={:.3} physics_ms={:.3} owner_done_ms={:.3} world_join_ms={:.3}",
             u8::from(w.is_some()), ms(w.map_or(0, |v| v.first)), ms(w.map_or(0, |v| v.physics)),
@@ -229,6 +237,10 @@ mod tests {
         assert!(line.contains("steer_join_ms=0.250"));
         assert!(line.contains("fire=0 fire_start_ms=0.000"));
         assert!(line.contains("solve=0"));
+        assert!(!line.contains("coordinator="));
+        history.rows[1].worker = Some(7);
+        history.rows[1].end_unix_ns = 988;
+        assert!(history.rows[1].to_string().contains("coordinator=gwe-rayon-7 end_unix_ns=988"));
         history.clear();
         assert!(history.rows.is_empty());
     }

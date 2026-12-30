@@ -43,6 +43,8 @@ pub(super) fn startup(headless: bool, sim: bool, demo_views: bool) {
     // Keep that pool, log its actual width and avoid a private replacement.
     if let Err(error) = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
+        // Let OS traces identify the same workers even without a Tracy client.
+        .thread_name(|i| format!("gwe-rayon-{i}"))
         .build_global()
     {
         log::info!("cpu pools: retaining existing Rayon configuration ({error})");
