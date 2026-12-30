@@ -113,8 +113,9 @@ impl Route {
             }),
         };
         if let Some([x, y, z]) = pos {
-            println!("water sample: frame={frame} {:?} x={x:.4} y={y:.4} z={z:.4} swimming={} closed={} damage={}",
-                self.target, pl.swimming(), tracks.ice_closed(x, z), tracks.ice_damage().len());
+            println!("water sample: frame={frame} {:?} x={x:.4} y={y:.4} z={z:.4} swimming={} closed={} damage={} climbing={}",
+                self.target, pl.swimming(), tracks.ice_closed(x, z), tracks.ice_damage().len(),
+                pl.climbing_ice());
         }
     }
 }
