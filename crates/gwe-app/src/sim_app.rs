@@ -383,7 +383,7 @@ impl SimRuntime {
             }
             self.tick_collect(sounds.as_deref_mut(), &mut fx);
             if let Some(input) = &mut input {
-                input.after(&self.sim);
+                input.after(&mut self.sim);
             }
             committed(tick, &mut self.sim, input.as_ref().and_then(|i| i.player.as_deref()));
         }

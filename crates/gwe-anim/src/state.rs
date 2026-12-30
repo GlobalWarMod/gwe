@@ -1356,6 +1356,19 @@ impl AnimationStateMachine {
         self.prev_aux = None;
     }
 
+    /// Samples an externally synchronized gait cycle. The outgoing pose
+    /// keeps its fade and changing the sample does not emit animation events.
+    pub fn sync_gait_phase(&mut self, lib: &AnimLibrary, phase: f32) {
+        let clip = self.current_clip(lib);
+        if self.state.is_locomotion()
+            && self.clip_state.is_locomotion()
+            && clip.wrap() == TimeWrap::Loop
+            && phase.is_finite()
+        {
+            self.time = phase.rem_euclid(1.0) * clip.duration;
+        }
+    }
+
     /// Switches to `state` immediately (no fade) and resets the clip time and
     /// counters; used for teleports/respawns.
     pub fn reset(&mut self, lib: &AnimLibrary, state: AnimState) {
@@ -2652,6 +2665,26 @@ mod tests {
         }
         assert!(AnimState::Walk.is_locomotion() && AnimState::RunAim.is_locomotion());
         assert!(!AnimState::Idle.is_locomotion() && !AnimState::Fire.is_locomotion());
+    }
+
+    #[test]
+    fn authoritative_gait_samples_cycle_without_restarting_fade() {
+        let lib = test_lib();
+        let mut sm = AnimationStateMachine::new(&lib);
+        sm.update_with_step(&lib, &AnimSignals::moving(1.0), 0.05, 0.0);
+        let fade = sm.fade_weight();
+        assert!(fade > 0.0 && fade < 1.0);
+        let duration = sm.current_clip(&lib).duration;
+        sm.sync_gait_phase(&lib, 0.75);
+        assert_eq!(sm.time(), 0.75 * duration);
+        assert_eq!(sm.fade_weight(), fade);
+        assert!(!sm.events().contains(&AnimEvent::Footstep));
+
+        sm.reset(&lib, AnimState::Death);
+        sm.update_state(&lib, AnimState::Death, 0.05, 1.0);
+        let death_time = sm.time();
+        sm.sync_gait_phase(&lib, 0.75);
+        assert_eq!(sm.time(), death_time);
     }
 
     #[test]

@@ -103,6 +103,13 @@ fn meta_payload_roundtrip_and_validation() {
     assert_eq!(decoded, meta);
     // Validate against the matching expectation, then every mismatch is reported clearly.
     assert!(validate_meta(&decoded, &expect_for()).is_ok());
+    let mut previous = sample_meta();
+    previous.protocol_version = 7;
+    let previous = decode_meta(&encode_meta(&previous).unwrap()).unwrap();
+    assert!(validate_meta(&previous, &expect_for()).is_ok());
+    let mut obsolete = sample_meta();
+    obsolete.protocol_version = 6;
+    assert!(validate_meta(&obsolete, &expect_for()).unwrap_err().contains("protocol version"));
     let mut wrong = expect_for();
     wrong.level = "labx8";
     assert!(validate_meta(&decoded, &wrong).unwrap_err().contains("level"));
@@ -220,6 +227,7 @@ fn resumable_client(addr: &str, name: &str, identity: &net_app::LevelIdentity) -
 
 fn moved_state(peer: gwe_net::PeerId, position: [f32; 3]) -> PlayerState {
     PlayerState {
+        gait_phase: None,
         peer,
         acked_seq: 0,
         position,
