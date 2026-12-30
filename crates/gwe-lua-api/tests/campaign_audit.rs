@@ -19,8 +19,8 @@ fn campaign_execution_matrix() {
     let mut counts = [0usize; 4];
     for line in manifest
         .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|s| !s.is_empty())
     {
         let (kind, name) = line.split_once(char::is_whitespace).unwrap();
         let name = name.trim();
@@ -134,6 +134,23 @@ fn real_axr_main_uses_one_registry() {
         event_bus.subscribe("custom_test", function(obj,n) if obj==marker then seen=seen+n end end)
         _gw_internal.event_bus_dispatch_native("custom_test", 5)
         assert(seen == 7)
+    "#,
+    )
+    .unwrap();
+    assert!(api.script_errors().unwrap().is_empty());
+    for name in ["bind_stalker", "task_manager"] {
+        api.load_script_namespace(name).unwrap();
+    }
+    api.eval(
+        r#"
+        local state = {}
+        task_manager.save_state(state)
+        assert(type(state.task_info) == "table" and next(state.task_info) == nil)
+        task_manager.load_state(state)
+        task_manager.load_state(state)
+        local restored = {}
+        task_manager.save_state(restored)
+        assert(next(restored.task_info) == nil and next(restored.task_objects) == nil)
     "#,
     )
     .unwrap();

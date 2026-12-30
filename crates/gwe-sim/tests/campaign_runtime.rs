@@ -24,6 +24,16 @@ fn installed_campaign_lifecycle() {
         let mut previous = None;
         for phase in 0..3 {
             let before = sim.lua().unwrap().sim_tick_events;
+            let handled = || {
+                sim.lua()
+                    .unwrap()
+                    .api
+                    .eval("return gwe_demo.stats().ticks")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap()
+            };
+            let start = handled();
             let delivered = sim.lua().unwrap().events_delivered;
             for _ in 0..60 {
                 sim.tick();
@@ -45,6 +55,11 @@ fn installed_campaign_lifecycle() {
                 .collect();
             println!("runtime level={level} phase={phase} modules={:?} namespaces={loaded:?} ticks={} delivered={} errors={}",
                 api.module_names().unwrap(),bridge.sim_tick_events-before,bridge.events_delivered-delivered,bridge.events_failed);
+            assert!(loaded.is_empty());
+            assert_eq!(
+                api.eval("return gwe_demo.stats().ticks").unwrap().as_i64(),
+                Some(start + 60)
+            );
             assert_eq!(bridge.sim_tick_events - before, 60);
             assert!(bridge.events_delivered - delivered >= 60);
             assert_eq!(bridge.events_failed, 0);
