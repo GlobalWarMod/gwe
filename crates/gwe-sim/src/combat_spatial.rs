@@ -190,21 +190,23 @@ impl Search {
         }
     }
 
-    pub(super) fn alternatives(
-        &mut self, agents: &[AgentSim], pos: &[Vec3], alive: &[u8],
-        i: usize, excluded: u32,
-    ) -> [Option<u32>; 6] {
+    pub(super) fn alternatives<'a>(
+        &'a mut self, pos: &'a [Vec3], alive: &'a [u8],
+    ) -> impl Fn(&[AgentSim], usize, u32) -> [Option<u32>; 6] + Sync + 'a {
         let indexed = self.ensure_grid(pos, alive);
-        let hostile = |j: usize| {
-            excluded != j as u32 && WorldSim::agents_hostile(agents, i, j)
-        };
-        // At crowd scale retain the original three-ray cap. Keep the same
-        // choices as three successive nearest queries, including slot ties.
-        if agents.len() >= CROWD_MIN {
-            let [a, b, c] = self.grid.nearest_k::<3>(indexed, pos, alive, i, hostile);
-            [a, b, c, None, None, None]
-        } else {
-            self.grid.nearest_k(indexed, pos, alive, i, hostile)
+        let grid = &self.grid;
+        move |agents, i, excluded| {
+            let hostile = |j: usize| {
+                excluded != j as u32 && WorldSim::agents_hostile(agents, i, j)
+            };
+            // At crowd scale retain the original three-ray cap. Keep the same
+            // choices as three successive nearest queries, including slot ties.
+            if agents.len() >= CROWD_MIN {
+                let [a, b, c] = grid.nearest_k::<3>(indexed, pos, alive, i, hostile);
+                [a, b, c, None, None, None]
+            } else {
+                grid.nearest_k(indexed, pos, alive, i, hostile)
+            }
         }
     }
 

@@ -88,6 +88,7 @@ impl NpcContact {
 fn collect_npc_contacts(
     view: &mut WorldView,
     previous: Option<&WorldView>,
+    scratch: &mut Vec<Vec<NpcContact>>,
     listener: Option<[f32; 3]>,
     mut material_at_contact: impl FnMut(usize) -> Option<u16>,
 ) {
@@ -96,7 +97,7 @@ fn collect_npc_contacts(
     let previous = previous.filter(|old| {
         old.header.epoch == view.header.epoch && tick >= old.header.tick
     });
-    let mut old_contacts = previous.into_iter().flat_map(|old| old.npc_contacts.iter()).peekable();
+    let old_contacts = previous.into_iter().flat_map(|old| old.npc_contacts.iter());
     let tick_advanced = previous.is_none_or(|old| old.header.tick < tick);
     let short_gap = previous.is_some_and(|old| (2..=NPC_CONTACT_MAX_AGE).contains(&(tick - old.header.tick)));
     view.npc_contacts.clear();
@@ -115,9 +116,83 @@ fn collect_npc_contacts(
         return;
     }
 
-    let listener = listener.map(glam::Vec3::from_array);
+    gather_contact_batches(view, previous, scratch, tick, short_gap);
+
+    // Probe only new crossings. Merging ranges before ranking keeps
+    // equal distances in slot order and shares one global probe budget.
+    let Some(listener) = listener.map(glam::Vec3::from_array) else { return };
     let mut probes = [(f32::INFINITY, 0); NPC_MATERIAL_PROBES_PER_PUBLICATION];
-    for row in &view.agents {
+    for (index, contact) in view.npc_contacts.iter().enumerate() {
+        if contact.tick != tick {
+            continue;
+        }
+        if let Some(distance_sq) = contact.audible_distance_sq(listener) {
+            let rank = probes.partition_point(|probe| probe.0 <= distance_sq);
+            if rank < probes.len() {
+                probes.copy_within(rank..NPC_MATERIAL_PROBES_PER_PUBLICATION - 1, rank + 1);
+                probes[rank] = (distance_sq, index);
+            }
+        }
+    }
+    for (_, index) in probes.into_iter().take_while(|probe| probe.0.is_finite()) {
+        let contact = &mut view.npc_contacts[index];
+        contact.material = material_at_contact(contact.index as usize);
+    }
+}
+
+fn gather_contact_batches(
+    view: &mut WorldView,
+    previous: Option<&WorldView>,
+    scratch: &mut Vec<Vec<NpcContact>>,
+    tick: u64,
+    short_gap: bool,
+) {
+    // Split only an advancing publication. Reused buffers are owned by
+    // the publisher, never by a pinned view. Each range starts at the
+    // previous contact for its first *slot*, not its packed row offset.
+    let n = view.agents.len();
+    let collect = |rows: &[AgentView], out: &mut Vec<NpcContact>| {
+        collect_contact_rows(rows, previous, tick, short_gap, out);
+    };
+    if n < 8192 || rayon::current_num_threads() < 2 {
+        collect(&view.agents, &mut view.npc_contacts);
+        return;
+    }
+    let size = n.div_ceil((rayon::current_num_threads() + 1).min(16)).max(1024);
+    let count = n.div_ceil(size);
+    if scratch.len() < count {
+        scratch.resize_with(count, Vec::new);
+    }
+    let (own, tail) = view.agents.split_at(size);
+    let ranges = &mut scratch[..count - 1];
+    rayon::in_place_scope(|scope| {
+        let collect = &collect;
+        for (rows, out) in tail.chunks(size).zip(ranges.iter_mut()) {
+            scope.spawn(move |_| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/mt6/npc_contacts");
+                out.clear();
+                collect(rows, out);
+            });
+        }
+        collect(own, &mut view.npc_contacts);
+    });
+    for contacts in ranges {
+        view.npc_contacts.extend_from_slice(contacts);
+    }
+}
+
+fn collect_contact_rows(
+    rows: &[AgentView],
+    previous: Option<&WorldView>,
+    tick: u64,
+    short_gap: bool,
+    out: &mut Vec<NpcContact>,
+) {
+    let Some(first) = rows.first() else { return };
+    let prior = previous.map_or(&[][..], |v| v.npc_contacts.as_slice());
+    let start = prior.partition_point(|c| c.index < first.index);
+    let mut old_contacts = prior[start..].iter().peekable();
+    for row in rows {
         if !row.alive || !row.grounded {
             continue;
         }
@@ -148,33 +223,20 @@ fn collect_npc_contacts(
         if moving && before.is_finite()
             && (before / NPC_STEP_METRES).floor() < (pair.curr.path / NPC_STEP_METRES).floor()
         {
-            let contact = NpcContact {
+            out.push(NpcContact {
                 index: row.index,
                 tick,
                 position: pos.to_array(),
                 speed: pair.actual_speed,
                 material: None,
-            };
-            if let Some(distance_sq) =
-                listener.and_then(|listener| contact.audible_distance_sq(listener))
-            {
-                let rank = probes.partition_point(|probe| probe.0 <= distance_sq);
-                if rank < probes.len() {
-                    probes.copy_within(rank..NPC_MATERIAL_PROBES_PER_PUBLICATION - 1, rank + 1);
-                    probes[rank] = (distance_sq, view.npc_contacts.len());
-                }
-            }
-            view.npc_contacts.push(contact);
+            });
         } else if let Some(contact) = retained.filter(|_| old.is_some()) {
-            view.npc_contacts.push(*contact);
+            out.push(*contact);
         }
-    }
-    for (_, index) in probes.into_iter().take_while(|probe| probe.0.is_finite()) {
-        let contact = &mut view.npc_contacts[index];
-        contact.material = material_at_contact(contact.index as usize);
     }
 }
 
+#[inline]
 fn sample(
     history: &mut History,
     index: usize,
@@ -252,7 +314,10 @@ fn gather(
         gather_serial(agents, history, discontinuity, read);
         return;
     }
-    let chunk = if history.len() < 32_768 { 512 } else { 1024 };
+    // Give the publisher one range. Balance the rest into up to two
+    // ranges per worker, keeping tasks bounded even on a narrow pool.
+    let lanes = rayon::current_num_threads();
+    let chunk = history.len().div_ceil(2 * lanes + 1).clamp(512, 2048);
     if agents.len() < history.len() && agents.capacity() >= history.len() {
         gather_sparse(agents, history, chunk, discontinuity, present, read);
         return;
@@ -277,8 +342,9 @@ fn gather(
             missing.store(true, Ordering::Relaxed);
         }
     };
-    // Hand independent contiguous ranges to the pool directly. Let the
-    // publisher fill one range as well before joining the other writers.
+    // From outside the pool each spawn hits the shared injection queue.
+    // Send pairs together and split locally, where an idle worker can
+    // steal the second half. Keep the publisher working during the join.
     rayon::in_place_scope(|scope| {
         let mut ranges = agents
             .chunks_mut(chunk)
@@ -286,10 +352,18 @@ fn gather(
             .enumerate();
         let own = ranges.next().unwrap();
         let fill = &fill;
-        for range in ranges {
+        while let Some(left) = ranges.next() {
+            let right = ranges.next();
             scope.spawn(move |_| {
-                let _z = gwe_profiler::tracy_zone!(rayon, "worker/mt6/publish");
-                fill(range);
+                let run = |range| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/mt6/publish");
+                    fill(range);
+                };
+                if let Some(right) = right {
+                    rayon::join(|| run(left), || run(right));
+                } else {
+                    run(left);
+                }
             });
         }
         let _z = gwe_profiler::tracy_zone!("mt6/publish_local");
@@ -421,6 +495,7 @@ pub struct WorldViewStore {
     last_tick: Option<u64>,
     // Kept by source slot. None means the slot was absent last publication.
     history: Vec<History>,
+    contact_ranges: Vec<Vec<NpcContact>>,
     skipped: u64,
     /// The next accepted publication starts a new history (a publication was
     /// skipped or the epoch changed).
@@ -446,6 +521,7 @@ impl WorldViewStore {
             seq: 0,
             last_tick: None,
             history: Vec::new(),
+            contact_ranges: Vec::new(),
             skipped: 0,
             history_break: true,
         }
@@ -574,7 +650,7 @@ impl WorldViewStore {
             slots: count,
             discontinuity,
         };
-        collect_npc_contacts(slot, previous.as_deref(), listener, |index| {
+        collect_npc_contacts(slot, previous.as_deref(), &mut self.contact_ranges, listener, |index| {
             sim.and_then(|sim| sim.character_step_material(index))
         });
         gwe_profiler::plot(
@@ -670,13 +746,13 @@ mod tests {
         };
         let first = store.publish(10, 0.0, 1, |_| row(10, 0.74, 0.76));
         let mut contact = first.clone();
-        collect_npc_contacts(&mut contact, None, Some([0.; 3]), |index| {
+        collect_npc_contacts(&mut contact, None, &mut Vec::new(), Some([0.; 3]), |index| {
             assert_eq!(index, 0);
             Some(17)
         });
         assert_eq!(contact.npc_contacts()[0].material, Some(17));
         let mut next = store.publish(11, 0.0, 1, |_| row(11, 0.76, 0.78)).clone();
-        collect_npc_contacts(&mut next, Some(&contact), Some([0.; 3]), |_| panic!("no new contact"));
+        collect_npc_contacts(&mut next, Some(&contact), &mut Vec::new(), Some([0.; 3]), |_| panic!("no new contact"));
         assert_eq!(next.npc_contacts()[0].material, Some(17));
         assert_eq!(next.npc_contacts()[0].tick, 10);
     }
@@ -697,7 +773,7 @@ mod tests {
             })
             .clone();
         let mut probed = Vec::new();
-        collect_npc_contacts(&mut view, None, Some([0.; 3]), |index| {
+        collect_npc_contacts(&mut view, None, &mut Vec::new(), Some([0.; 3]), |index| {
             probed.push(index);
             Some(index as u16)
         });
@@ -709,9 +785,69 @@ mod tests {
             assert_eq!(contact.material, material);
         }
 
-        collect_npc_contacts(&mut view, None, Some([34., 0., 0.]), |_| panic!("at or beyond radius"));
+        collect_npc_contacts(&mut view, None, &mut Vec::new(), Some([34., 0., 0.]), |_| panic!("at or beyond radius"));
         assert!(view.npc_contacts().iter().all(|contact| contact.material.is_none()));
-        collect_npc_contacts(&mut view, None, None, |_| panic!("missing listener"));
+        collect_npc_contacts(&mut view, None, &mut Vec::new(), None, |_| panic!("missing listener"));
+    }
+
+    #[test]
+    fn parallel_material_budget_is_global_and_breaks_ties_by_slot() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let mut view = WorldView::default();
+        view.header.tick = 10;
+        for i in 0..10_003 {
+            let mut agent = agent_view(9, 10, if i == 10_002 { 0. } else { 1. }, 0);
+            agent.index = i;
+            agent.alive = true;
+            agent.grounded = true;
+            agent.pair.actual_speed = if i % 1000 == 0 || i == 10_002 { 1. } else { 0. };
+            view.agents.push(agent);
+        }
+        let mut probed = Vec::new();
+        pool.install(|| {
+            collect_npc_contacts(&mut view, None, &mut Vec::new(), Some([0.; 3]), |index| {
+                probed.push(index);
+                Some(index as u16)
+            });
+        });
+        assert_eq!(probed, [10_002, 0, 1000, 2000, 3000, 4000, 5000, 6000]);
+        for contact in &view.npc_contacts {
+            let expected = probed.contains(&(contact.index as usize)).then_some(contact.index as u16);
+            assert_eq!(contact.material, expected);
+        }
+    }
+
+    #[test]
+    fn parallel_contacts_follow_sparse_slots_across_gaps_and_reuse() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let mut previous = WorldView::default();
+        let mut buffers = Vec::new();
+        for (tick, n) in [(1, 50_003), (3, 10_003), (4, 50_001), (12, 10_001)] {
+            let mut view = WorldView::default();
+            view.header.tick = tick;
+            for i in 0..n {
+                if (i + tick) % 17 == 0 {
+                    continue;
+                }
+                let mut row = agent_view(tick - 1, tick, i as f32, 0);
+                row.index = i as u32;
+                row.identity = (i as u32, u32::from(i % 11 == 0 && tick > 1));
+                row.alive = i % 23 != 0;
+                row.grounded = i % 13 != 0;
+                row.pair.actual_speed = if (i + tick) % 5 == 0 { 1. } else { 0. };
+                view.agents.push(row);
+            }
+            let mut expected = Vec::new();
+            let gap = (2..=NPC_CONTACT_MAX_AGE).contains(&(tick - previous.header.tick));
+            collect_contact_rows(&view.agents, Some(&previous), tick, gap, &mut expected);
+            pool.install(|| {
+                collect_npc_contacts(&mut view, Some(&previous), &mut buffers, None, |_| unreachable!());
+            });
+            let fields = |c: &NpcContact| (c.index, c.tick, c.position, c.speed);
+            assert!(!expected.is_empty());
+            assert!(view.npc_contacts.iter().map(fields).eq(expected.iter().map(fields)));
+            previous = view;
+        }
     }
 
     #[test]
@@ -746,9 +882,15 @@ mod tests {
                 Some(v)
             };
             gather_serial(&mut serial, &mut a, tick == 1, read);
-            pool.install(|| {
+            let mut publish = || {
                 gather(&mut parallel, &mut b, tick == 1, |i| read(i).is_some(), read)
-            });
+            };
+            // Exercise the standalone MT6 owner as well as nested Rayon.
+            if tick % 2 == 0 {
+                pool.install(publish);
+            } else {
+                publish();
+            }
             assert_eq!(a, b);
             assert_eq!(serial, parallel);
         }
