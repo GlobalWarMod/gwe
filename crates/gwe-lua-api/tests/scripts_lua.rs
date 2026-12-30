@@ -711,7 +711,7 @@ fn real_d_migrated_scripts_load_with_the_layout_manifest() {
         files.remove(demo);
     }
     let mut declared = BTreeSet::new();
-    for entry in entries {
+    for entry in &entries {
         let mut words = entry.split_whitespace();
         let kind = words.next().unwrap();
         let name = words.next().expect("missing script name");
@@ -774,26 +774,13 @@ fn real_d_migrated_scripts_load_with_the_layout_manifest() {
     );
     // The unlisted demo GWE modules stay modules, never lazy namespaces.
 
-    // Report how many of the 569 migrated scripts actually executed in this
-    // smoke: the root namespaces published as globals plus the global script.
-    let root_names: Vec<&str> = entries
-        .iter()
-        .filter_map(|line| line.strip_prefix("namespace "))
-        .filter(|name| !name.contains('/'))
-        .collect();
-    let list = root_names
-        .iter()
-        .map(|name| format!("'{name}'"))
+    // A shim can publish a table without running the corresponding file.
+    let loaded = declared.iter()
+        .filter(|name| name.as_str() != "_g" && !name.contains('/'))
+        .filter(|name| api.script_namespace_loaded(name).unwrap())
+        .cloned()
         .collect::<Vec<_>>()
         .join(", ");
-    let loaded = eval_str(
-        &api,
-        &format!(
-            "local out = {{}}\nfor _, name in ipairs({{{list}}}) do\n\
-             if type(rawget(_G, name)) == 'table' then out[#out + 1] = name end\nend\n\
-             return table.concat(out, ', ')"
-        ),
-    );
     let executed = 1 + loaded.split(", ").filter(|name| !name.is_empty()).count();
     eprintln!(
         "real D smoke: manifest entries {}, files executed {} (loaded: _g, {loaded})",
