@@ -530,10 +530,16 @@ impl LuaBridge {
         part.clear();
         self.api.dialogs().encode_state(&mut part);
         out.bytes(part.as_slice());
+        if self.module == "gwe_campaign" {
+            let save = self.api.save();
+            let collection = save.collect_save_sections_strict().map_err(|e| e.to_string())?;
+            if collection.section.hooks.is_empty() { return Err("missing campaign save hook".into()); }
+            out.bytes(&collection.section.encode(&save.limits()).map_err(|e| e.to_string())?);
+        }
         Ok(out.into_vec())
     }
 
-    fn restore_progress(api: &LuaApi, bytes: &[u8]) -> Result<(), String> {
+    fn restore_progress(api: &LuaApi, bytes: &[u8], campaign: bool) -> Result<Option<gwe_save::lua::LuaSection>, String> {
         let mut data = gwe_save::Reader::new(bytes);
         for kind in ["Actor", "Inventory", "Dialogs"] {
             let part = data.bytes().map_err(|e| format!("Lua {kind}: {e}"))?;
@@ -546,8 +552,29 @@ impl LuaBridge {
             }
             if !reader.is_empty() { return Err(format!("Lua {kind}: trailing bytes")); }
         }
+        let section = if campaign {
+            let blob = data.bytes().map_err(|e| format!("campaign: {e}"))?;
+            Some(gwe_save::lua::LuaSection::decode(blob, &api.save().limits()).map_err(|e| e.to_string())?)
+        } else { None };
         if !data.is_empty() { return Err("Lua progress: trailing bytes".into()); }
+        Ok(section)
+    }
+
+    fn apply_campaign_hooks(api: &LuaApi, section: &gwe_save::lua::LuaSection) -> Result<(), String> {
+        let report = api.save().invoke_load_hooks_strict(section).map_err(|e| e.to_string())?;
+        if !report.missing_blocks.is_empty() || !report.unconsumed.is_empty() {
+            return Err("campaign hook mismatch".into());
+        }
+        // Decode in strict mode. Resolve task INI data only on the disposable VM.
+        api.eval("gwe_campaign.apply_loaded()").map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    // Only for disposable staged worlds. On any failure discard the staged world.
+    pub(crate) fn apply_staged_campaign(&self, bytes: &[u8]) -> Result<(), String> {
+        let section = Self::restore_progress(&self.api, bytes, true)?
+            .ok_or("campaign progress missing")?;
+        Self::apply_campaign_hooks(&self.api, &section)
     }
 
     /// Opens the Lua API on `root` and loads `module` from
@@ -559,7 +586,7 @@ impl LuaBridge {
         tick_interval: u64,
         hz: u32,
     ) -> Result<Self, String> {
-        Self::open_restored(root, module, event_budget, tick_interval, hz, None, None)
+        Self::open_restored(root, module, event_budget, tick_interval, hz, None, None, "")
     }
 
     /// The module runs in a private VM. Its initialization can inspect the
@@ -572,23 +599,25 @@ impl LuaBridge {
         hz: u32,
         progress: Option<&[u8]>,
         legacy_store: Option<&[u8]>,
+        level: &str,
     ) -> Result<Self, String> {
         let script_store = SharedScriptStore::new();
-        let config = LuaApiConfig::new()
-            // X-Ray globals (`db`, `level`, `game`, ...) for GW-compatible mods:
-            // the shim only, the global `_g.script` is not loaded here.
-            .with_xray_compat(XrayCompat {
-                shim: true,
-                ..XrayCompat::default()
-            })
+        let campaign = module == "gwe_campaign";
+        let compat = if campaign {
+            XrayCompat::enabled().with_preload(["utils", "db"]).with_actor_id(0)
+        } else {
+            XrayCompat { shim: true, ..XrayCompat::default() }
+        };
+        let mut config = LuaApiConfig::new().with_xray_compat(compat)
             .with_script_store(script_store.as_host());
+        if campaign { config = config.with_level_name(level); }
         let api = LuaApi::open(root, config)
             .map_err(|e| format!("lua api root '{root}': {e}"))?;
         api.eval(ALIFE_PRELUDE)
             .map_err(|e| format!("lua alife prelude: {e}"))?;
-        let restore = || -> Result<(), String> {
+        let restore = || {
             if let Some(data) = progress {
-                Self::restore_progress(&api, data)?;
+                return Self::restore_progress(&api, data, campaign);
             } else if let Some(data) = legacy_store {
                 let legacy = SharedScriptStore::new();
                 legacy.restore(data)?;
@@ -600,13 +629,29 @@ impl LuaBridge {
                 });
                 api.actor().migrate_conditions(values)?;
             }
-            Ok(())
+            Ok(None)
         };
-        restore()?;
-        let vfs_path = format!("scripts/{module}/main.lua");
-        api.load_module_vfs(module, &vfs_path)
-            .map_err(|e| format!("lua module '{module}' ({vfs_path}): {e}"))?;
-        restore()?;
+        let section = restore()?;
+        if campaign {
+            let trace = std::env::var_os("GWE_CAMPAIGN_TRACE").is_some();
+            for name in ["axr_main", "modules", "bind_stalker", "task_manager", "gw_tasks", "task_objects", "task_functor", "xr_logic", "xr_effects"] {
+                if trace { eprintln!("campaign: request {name} on {level}"); }
+                api.load_script_namespace(name).map_err(|e| format!("{name}: {e}"))?;
+                if trace { eprintln!("campaign: loaded {name} on {level}"); }
+            }
+            let errors = api.script_errors().map_err(|e| e.to_string())?;
+            if !errors.is_empty() { return Err(errors.join("\n")); }
+            api.eval(&format!("__campaign_tick_ms = {}", 1000.0 * tick_interval.max(1) as f64 / hz.max(1) as f64)).map_err(|e| e.to_string())?;
+            api.host().load_module(module, include_str!("campaign.lua")).map_err(|e| e.to_string())?;
+            if let Some(section) = section {
+                Self::apply_campaign_hooks(&api, &section)?;
+            }
+        } else {
+            let vfs_path = format!("scripts/{module}/main.lua");
+            api.load_module_vfs(module, &vfs_path)
+                .map_err(|e| format!("lua module '{module}' ({vfs_path}): {e}"))?;
+            restore()?;
+        }
         let command_budget = event_budget.max(1);
         Ok(Self {
             api,

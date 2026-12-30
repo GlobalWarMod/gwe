@@ -252,6 +252,7 @@ impl Local {
                 cfg.sim_agents,
                 cfg.sim_combat,
                 cfg.travel_alife,
+                cfg.lua_campaign,
                 a.collision.as_ref().map(|(m, b)| (m, *b)),
             );
             // Only construction uses the speculative pool. Prime contacts on
@@ -901,8 +902,11 @@ impl Journey {
             if next.sim.is_some() != a.sim.is_some() || next.props.is_some() != a.props.is_some() {
                 return Err("incompatible simulation".into());
             }
-            if let (Some(source), Some(target)) = (a.sim.as_ref(), next.sim.as_mut()) {
-                target.sim.align_travel_clock(&source.sim)?;
+            if let (Some(origin), Some(target)) = (a.sim.as_ref(), next.sim.as_mut()) {
+                target.sim.align_travel_clock(&origin.sim)?;
+                if origin.sim.lua().is_some() || target.sim.lua().is_some() {
+                    target.sim.stage_campaign_from(&origin.sim, parts(source, &snapshot)?.sim)?;
+                }
             }
             if let (false, Some(props)) = (next.network_props_staged, next.props.as_mut()) {
                 let rt = next.sim.as_mut().ok_or("missing staged simulation")?;

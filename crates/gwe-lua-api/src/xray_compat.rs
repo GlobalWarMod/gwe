@@ -185,10 +185,19 @@ pub(crate) fn install(
             ))
         }),
     )?;
+    host.register_fn(
+        "__gwe_xray_time_us",
+        Arc::new(move |_args| {
+            Ok(gwe_script::ScriptValue::Int(started.elapsed().as_micros() as i64))
+        }),
+    )?;
     host.eval(SHIM_PRELUDE)?;
     host.eval(xray_fs_lua::FS_PRELUDE)?;
     host.eval(xray_ini_lua::INI_PRELUDE)?;
     host.eval(&db_compat::prelude())?;
+    host.eval(include_str!("campaign_enums.lua"))?;
+    host.eval(include_str!("campaign_values.lua"))?;
+    host.eval(include_str!("campaign_ui.lua"))?;
     Ok(())
 }
 
@@ -512,6 +521,8 @@ if rawget(_G, "event_bus") == nil then
     subscribe = axr_main.callback_set,
     unsubscribe = axr_main.callback_unset,
     has_subscribers = axr_main.callback_exists,
+    callback_errors = axr_main.callback_errors,
+    callback_count = axr_main.callback_count,
     emit = axr_main.make_callback,
   }
   function bus.declare(name, schema)

@@ -244,6 +244,7 @@ impl RagdollState {
 fn matches_corpse(world: &WorldSim, slot: usize, identity: (u32, u32)) -> bool {
     world.agent_identity(slot) == Some(identity)
         && !world.agent_alive(slot)
+        && !world.agent_is_dog(slot)
         && !world.agent_removed(slot)
 }
 
@@ -283,6 +284,7 @@ impl Ragdolls {
             // In-tick and pre-tick damage are visible here once the world commits.
             if world.agent_alive(slot)
                 || world.agent_removed(slot)
+                || world.agent_is_dog(slot)
                 || world.agent_death_age(slot) > 1
                 || self.corpses.contains_key(&slot)
             {
