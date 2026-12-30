@@ -198,6 +198,11 @@ const TRACKED_CVARS: &[&str] = &[
     "g_seasons",
     "g_water_freeze",
     "g_ice_heat_exchange",
+    "g_ice_support",
+    "g_ice_min_cm",
+    "g_ice_load_kg",
+    "g_ice_break_radius",
+    "r_ice_snow",
     "g_water_initial_c",
     "g_calendar_start_day",
     "g_calendar_day_seconds",
@@ -307,6 +312,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
         | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
         | "r_snow_mesh_budget_kib" | "g_water_freeze" | "g_ice_heat_exchange"
+        | "g_ice_support" | "g_ice_min_cm" | "g_ice_load_kg" | "g_ice_break_radius" | "r_ice_snow"
         | "g_water_initial_c" | "r_ice_quality" | "r_cold_breath"
         | "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
@@ -851,6 +857,11 @@ mod tests {
             ("r_snow_mesh_budget_kib", "64"),
             ("g_water_freeze", "1"),
             ("g_ice_heat_exchange", "20"),
+            ("g_ice_support", "1"),
+            ("g_ice_min_cm", "8"),
+            ("g_ice_load_kg", "120"),
+            ("g_ice_break_radius", "0.8"),
+            ("r_ice_snow", "0.5"),
             ("g_water_initial_c", "0"),
             ("r_ice_quality", "0"),
             ("r_cold_breath", "0.5"),

@@ -1966,6 +1966,10 @@ mod tests {
         let expected = [
             ("g_water_freeze", "1"),
             ("g_ice_heat_exchange", "1.5"),
+            ("g_ice_support", "1"),
+            ("g_ice_min_cm", "8"),
+            ("g_ice_load_kg", "120"),
+            ("g_ice_break_radius", "0.8"),
             ("g_water_initial_c", "4"),
             (crate::climate::SNOW_STATE, state.as_str()),
         ];
@@ -1984,6 +1988,8 @@ mod tests {
             format!("v2;10;-5.25;1234.125;{marks};31;{}", ice.snapshot()),
             format!("v2;10;-5.25;1234.125;{marks};4;v1,0,NaN,0"),
             format!("{state};extra"),
+            format!("{};i1:invalid", state.replacen("v2;", "v3;", 1)),
+            format!("{};", state.replacen("v2;", "v3;", 1)),
         ] {
             assert!(validate_weather_value(crate::climate::SNOW_STATE, &invalid).is_err());
         }

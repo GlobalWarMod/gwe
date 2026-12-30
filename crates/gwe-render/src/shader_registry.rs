@@ -91,6 +91,7 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("water_depth_copy", false),
     ("water_high", true),
     ("water_ice", false),
+    ("water_ice_contact", false),
     ("water_sky", false),
     ("water_xray", true),
     ("world", true),
@@ -155,7 +156,7 @@ impl ShaderSourceRegistry {
                 | "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover"
                 | "models_lense_scope" | "models_scope_glass" | "scope_material"
                 | "snow_mesh" | "snow_mesh_gbuffer" | "snow_mesh_surface"
-                | "terrain_detail" | "water_ice" | "water_sky" | "sky_moon" | "sky_stars" | "sky_twilight"
+                | "terrain_detail" | "water_ice_contact" | "water_ice" | "water_sky" | "sky_moon" | "sky_stars" | "sky_twilight"
             ) {
                 priority += 1;
             }
@@ -347,6 +348,7 @@ mod tests {
         assert_eq!(priority("terrain_detail"), priority("sky_sampling"));
         assert_eq!(priority("cloud_sky_functions"), priority("cloud_sky"));
         assert_eq!(priority("water_sky"), priority("water_high"));
+        assert_eq!(priority("water_ice_contact"), priority("water_high"));
         assert_eq!(priority("water_ice"), priority("water_high"));
         assert_eq!(priority("scene"), 12);
         assert_eq!(priority("world_gbuffer"), 35);

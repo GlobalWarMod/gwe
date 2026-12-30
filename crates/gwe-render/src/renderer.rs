@@ -48,6 +48,11 @@ use crate::shadow::{
 };
 use crate::shader_files::{shader_source, VARS_NONE, VARS_SHADOW_1, VARS_SHADOW_2, VARS_SKY};
 use crate::shaders::{LIGHT_UNIFORM_BYTES, WATER_UNIFORM_BYTES};
+
+// Three thermal bands, surface controls and at most 16 local fractures.
+const ICE_MARKS: usize = 16;
+const ICE_FLOATS: usize = 8 + 4 * ICE_MARKS;
+const ICE_BYTES: u64 = (ICE_FLOATS * 4) as u64;
 use crate::sky::{
     pack_sky_uniform_ex, SkySettings, WeatherDay, SKY_UNIFORM_BYTES, SKY_UNIFORM_FLOATS,
 };
@@ -945,6 +950,8 @@ struct WorldGpu {
     ib: Buffer,
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
     _rain_cover_grid: Buffer,
+    // Keep queued uniform writes alive until the first submitted frame.
+    _shore: Option<(gwe_rhi::TextureResource, Buffer)>,
     rain_cover_group: BindGroup,
     dynamic_cover: crate::rain_cover::DynamicCover,
     vertex_count: u32,
@@ -1839,6 +1846,8 @@ pub struct Renderer {
     ice_uniform: Buffer,
     water_ice: [f32; 4],
     uploaded_ice: [f32; 4],
+    ice_surface: [f32; ICE_FLOATS - 4],
+    uploaded_surface: [f32; ICE_FLOATS - 4],
     /// `true` = draw water materials with the water shader (`--no-water`
     /// switches it off: water falls back to the plain alpha-blend pipeline).
     water_enabled: bool,
@@ -2204,7 +2213,7 @@ fn make_water_bind_group(
                 resource: BindingResource::UniformBuffer {
                     buffer: ice_uniform.clone(),
                     offset: 0,
-                    size: 16,
+                    size: ICE_BYTES,
                 },
             },
             BindGroupEntry {
@@ -4086,9 +4095,9 @@ impl Renderer {
         ))?;
         device.write_buffer(&water_uniform, 0, &[0u8; WATER_UNIFORM_BYTES as usize]);
         let ice_uniform = device.create_buffer(&BufferDesc::new(
-            "water-ice", 16, BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            "water-ice", ICE_BYTES, BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
-        device.write_buffer(&ice_uniform, 0, &[0; 16]);
+        device.write_buffer(&ice_uniform, 0, &[0; ICE_BYTES as usize]);
         let water_bind_group = make_water_bind_group(
             &*device, &water_layout, &water_uniform, &ice_uniform, &world_lmap_sampler, &world_sampler,
             &water_fallback, &water_normal_fallback, &water_fallback,
@@ -5026,6 +5035,8 @@ impl Renderer {
         ice_uniform,
         water_ice: [0.; 4],
         uploaded_ice: [0.; 4],
+        ice_surface: [0.; ICE_FLOATS - 4],
+        uploaded_surface: [0.; ICE_FLOATS - 4],
         water_enabled: false,
         water_ssr: false,
         water_contacts: [[0., 0., 0., -10.]; 4],
@@ -5827,6 +5838,7 @@ impl Renderer {
             vb,
             ib,
             _rain_cover_grid: rain_cover_grid,
+            _shore: shore,
             rain_cover_group,
             vertex_count: stats.vertices,
             index_count: stats.indices,
@@ -8458,7 +8470,7 @@ impl Renderer {
                         resource: BindingResource::UniformBuffer {
                             buffer: self.ice_uniform.clone(),
                             offset: 0,
-                            size: 16,
+                            size: ICE_BYTES,
                         },
                     },
                     BindGroupEntry {
@@ -9171,9 +9183,29 @@ impl Renderer {
         };
     }
 
+    /// Only upload changed controls and local contacts. No per-hole bindings.
+    pub fn set_ice_surface(&mut self, snow_cm: f32, marks: &[[f32; 4]]) {
+        let surface = &mut self.ice_surface;
+        surface.fill(0.);
+        if snow_cm.is_finite() {
+            surface[0] = snow_cm.clamp(0., 100.);
+        }
+        let mut count = 0;
+        for &[x, z, radius, damage] in marks.iter().take(ICE_MARKS) {
+            if x.is_finite() && z.is_finite() && (0.01..=10.).contains(&radius)
+                && (0.0..=1.).contains(&damage) && damage > 0.
+            {
+                count += 1;
+                surface[4 * count..4 * count + 4].copy_from_slice(&[x, z, radius, damage]);
+            }
+        }
+        surface[1] = count as f32;
+    }
+
     pub fn water_ice_summary(&self) -> String {
         let [near, mid, far, quality] = self.uploaded_ice;
-        format!("ice draw: quality {quality} shore_cm {near:.4} middle_cm {mid:.4} deep_cm {far:.4}")
+        format!("ice draw: quality {quality} shore_cm {near:.4} middle_cm {mid:.4} deep_cm {far:.4} snow_cm {:.3} damage_sites {:.0}",
+                self.uploaded_surface[0], self.uploaded_surface[1])
     }
 
     /// Packs the per-frame `WaterUniform` (16 `vec4` = 256 bytes):
@@ -9299,9 +9331,15 @@ impl Renderer {
             } else {
                 self.water_ice
             };
-            if ice != self.uploaded_ice {
-                write_uniform_f32(&*device, &self.ice_uniform, &ice, &mut scratch[..16]);
+            let surface = if ice[3] > 0. { self.ice_surface } else { [0.; ICE_FLOATS - 4] };
+            if ice != self.uploaded_ice || surface != self.uploaded_surface {
+                let mut values = [0.; ICE_FLOATS];
+                values[..4].copy_from_slice(&ice);
+                values[4..].copy_from_slice(&surface);
+                let mut bytes = [0; ICE_BYTES as usize];
+                write_uniform_f32(&*device, &self.ice_uniform, &values, &mut bytes);
                 self.uploaded_ice = ice;
+                self.uploaded_surface = surface;
             }
         }
         let base_quads = if self.rain.enabled && !self.underground {
@@ -17684,6 +17722,15 @@ pub(crate) mod tests {
                 let frozen = render_scene_bytes(&mut r, &device, 2);
                 assert!(frozen != clear, "{mode:?} quality {quality}");
                 assert_eq!(r.uploaded_ice, [8., 8., 8., quality as f32]);
+                r.set_ice_surface(12., &[]);
+                let snow = render_scene_bytes(&mut r, &device, 2);
+                assert!(snow != frozen, "missing snow in {mode:?}");
+                r.set_ice_surface(12., &[[0., 0., 8., 1.]; 20]);
+                let broken = render_scene_bytes(&mut r, &device, 2);
+                assert_eq!(r.uploaded_surface[1], ICE_MARKS as f32);
+                assert!(broken != snow, "missing hole in {mode:?}");
+                r.set_ice_surface(f32::NAN, &[[1., 1., f32::NAN, 1.]]);
+                assert!(frozen == render_scene_bytes(&mut r, &device, 2));
             }
             r.set_water_ice([0.; 3], 2);
             assert!(clear == render_scene_bytes(&mut r, &device, 2));
