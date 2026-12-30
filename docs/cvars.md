@@ -3,6 +3,8 @@
 В приложении `gwe` зарегистрированы 294 встроенных CVar. [Ядро](../crates/gwe-core/src/cvars.rs)
 регистрирует 92, [приложение](../crates/gwe-app/src/cvars_app.rs) добавляет 202.
 Отдельная утилита `gwe-headless` регистрирует только набор ядра.
+[Выход NPC, течение и звуки плавания](../plans/visual-controls-53.md) показаны в [галерее](file:///D:/Games/gwe-targets/visual-acceptance/stage53/compare.html).
+
 [Плавание NPC, выход из полыньи и плавучесть](../plans/visual-controls-52.md) показаны в [галерее](file:///D:/Games/gwe-targets/visual-acceptance/stage52/compare.html).
 
 [Плавание и нагрузка на лёд](../plans/visual-controls-51.md) показаны в [галерее](file:///D:/Games/gwe-targets/visual-acceptance/stage51/compare.html).
