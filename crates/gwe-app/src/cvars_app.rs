@@ -61,6 +61,7 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
     ("r_water_clouds", true, "Reflect procedural clouds on X-Ray and high water"),
     ("r_encode_primary_inline", false, "Record Primary on the caller while workers record other views"),
     ("r_floor_probe_cache", true, "Reuse exact static floor lighting at unchanged NPC positions"),
+    ("r_rain_share_views", true, "Build and upload rain streaks once per camera position in a frame"),
 ];
 
 pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
@@ -174,6 +175,7 @@ impl VisualOptions {
                 water_rt_debug: reg.get_f32("r_water_rt_debug").unwrap_or(0.0),
                 rain_dynamic_cover: reg.get_f32("r_rain_dynamic_cover").unwrap_or(0.0),
                 cloud_rejection: reg.get_f32("r_cloud_rejection").unwrap_or(0.0),
+                cloud_stop_stability: reg.get_f32("r_cloud_stop_stability").unwrap_or(1.0),
                 cloud_time_response: reg.get_f32("r_cloud_time_response").unwrap_or(1.0),
                 water_impacts: reg.get_f32("r_water_impacts").unwrap_or(0.0),
                 water_rt: reg.get_f32("r_water_rt").unwrap_or(0.0),
@@ -262,6 +264,7 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_water_rt_resolve", "0", 0.0, 1.0, "Resolve low-confidence water reflections from static ray hits"),
         ("r_water_rt_debug", "0", 0.0, 1.0, "Show water reflection sources on the primary view"),
         ("r_rain_dynamic_cover", "0", 0.0, 1.0, "Shelter wet surfaces from rain under moving objects"),
+        ("r_cloud_stop_stability", "1", 0.0, 1.0, "Stabilize the first stationary cloud sample after a long frame"),
         ("r_cloud_time_response", "1", 0.0, 1.0, "Adapt cloud history to elapsed time and changing wind"),
         ("r_cloud_rejection", "0", 0.0, 1.0, "Reject stale cloud history during camera and wind motion"),
         ("r_water_impacts", "0", 0.0, 1.0, "Rain rings and player wakes on water"),
