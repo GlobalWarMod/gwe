@@ -225,6 +225,22 @@ fn p115_danger() {
         kind=danger_object.entity_corpse
         obj=nil
         assert(xr_danger.get_danger_time(d)==0)
+        -- The perception enum reuses 0..2. Radius rules must use danger keys.
+        xr_danger.DangerIgnore={bullet_ricochet=4, attack_sound=9, entity_attacked=16}
+        xr_danger.xr_logic={
+            parse_condlist=function(_,key,section,value)
+                assert(section=="danger_object")
+                return value
+            end,
+            pick_section_from_condlist=function(_,_,value) return value end
+        }
+        local npc={id=function() return 7 end}
+        for i,k in ipairs({danger_object.visual,danger_object.sound,danger_object.hit}) do
+            local function within(x)
+                return xr_danger.danger_in_radius(npc,d,k,vector():set(0,0,0),vector():set(x,0,0),1000)
+            end
+            assert(within(i) and not within(i+1))
+        end
     "#,
     );
 }
