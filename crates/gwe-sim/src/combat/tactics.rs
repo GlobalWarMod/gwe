@@ -159,7 +159,7 @@ impl WorldSim {
         }
 
         let _zone = gwe_profiler::zone!("combat/tactics");
-        let mut active = std::mem::take(&mut self.combat.tactical_slots);
+        let active = std::mem::take(&mut self.combat.tactical_slots);
         // A position is reserved by one agent. Validate old reservations before
         // allocating new ones, in stable slot order.
         let mut reserved = BTreeSet::new();
