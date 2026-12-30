@@ -1057,14 +1057,15 @@ impl EquipmentState {
                 "wound_protection" => out.protection.wound += *delta,
                 "fire_wound_protection" => out.protection.fire_wound += *delta,
                 "hit_fraction_actor" => out.protection.hit_fraction_actor += *delta,
-                "artefact_count" => {
-                    out.artefact_count = out.artefact_count.saturating_add(delta.round().max(0.0) as u32);
-                }
                 "inv_weight" => weight += *delta,
                 "power_loss" => out.power_loss += *delta,
                 "control_inertion_factor" => out.control_inertion_factor += *delta,
                 _ => {}
             }
+        }
+        if let Some(delta) = mods.get("artefact_count") {
+            out.artefact_count = (f64::from(out.artefact_count) + f64::from(delta.round()))
+                .clamp(0.0, f64::from(u32::MAX)) as u32;
         }
         out.protection.hit_fraction_actor = out.protection.hit_fraction_actor.clamp(0.0, 1.0);
         out.hit_fraction_actor = out.protection.hit_fraction_actor;

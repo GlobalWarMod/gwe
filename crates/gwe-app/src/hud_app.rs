@@ -11,7 +11,7 @@
 //! * `Tab` / `I` â€” toggle the inventory panel;
 //! * `Up` / `Down` â€” move the selection;
 //! * `Enter` / `Space` — use/select the highlighted item (recognized healing
-//!   consumables are consumed for `USE_HEAL` HP when health is not full; other
+//!   consumables use effects defined in their item section; other
 //!   items and kinds are reported as selected and stay in the inventory);
 //! * `Escape` â€” close the panel;
 //! * pointer move / click / wheel â€” hover, row select, `Use` / `Close`
@@ -43,9 +43,6 @@ pub const POPUP_TTL: f32 = 2.5;
 /// equipped outfit adds its bonus on top). The inventory header shows the live
 /// limit from the equipment stats (`50 kg + outfit bonus`), not this constant.
 pub const MAX_WEIGHT: f32 = gwe_items::BASE_MAX_WEIGHT;
-/// HP restored when a recognized healing consumable is used.
-pub const USE_HEAL: f32 = 10.0;
-
 /// Formats the network HUD badge of an active session: role, link state, peers `N/M`, smoothed
 /// RTT (`ping`) and the transport drop counter. Finite numbers only (NaN/negative → `0`).
 pub fn format_net_indicator(indicator: &crate::net_app::intents::NetIndicator) -> String {
@@ -77,7 +74,6 @@ const TEXT_HINT_INVENTORY: &str = "Инвентарь";
 const TEXT_HINT_SELECT: &str = "Выбор";
 const TEXT_HINT_USE: &str = "Использовать";
 const TEXT_HINT_CLOSE: &str = "Закрыть";
-const TEXT_HP_FULL: &str = "здоровье уже полное";
 /// Snapshot of the gameplay values the HUD was last built from.
 ///
 /// Only the scalar vitals are read every frame (no heap allocation); the
@@ -871,12 +867,7 @@ impl HudApp {
         }
     }
 
-    /// An identified bag copy equips by ID. For ordinary stacks, only healing consumables (registry
-    /// definitions with a positive health effect: medkits, medical items,
-    /// healing food) are consumed: the use is refused without spending the
-    /// item when health is already full. Everything else — documents, PDAs,
-    /// torches, detectors, anonymous weapons and outfits — is reported as
-    /// selected and stays in the inventory.
+    /// Equips an identified bag copy or consumes one serving of a suitable stack.
     fn use_selected(&mut self) {
         let stacks = self.inventory.bag_rows();
         // Allow repeat use of the same stack, never a new occupant of its row.
@@ -897,7 +888,7 @@ impl HudApp {
         let (section, count, copy) = stacks[idx].clone();
         let def = self.items.registry().get(&section).cloned();
         let name = display_name(&self.items, self.strings.as_deref(), &section);
-        let heals = def.as_ref().is_some_and(|d| d.is_healing_consumable());
+        let effects = self.items.registry().consumable(&section);
         let kind_text = def
             .as_ref()
             .map(|d| d.kind.as_str().to_owned())
@@ -911,36 +902,10 @@ impl HudApp {
             self.mark_dirty();
             return;
         }
-        if heals && count > 0 {
-            let before = self.actor.snapshot();
-            if before.hp >= before.max_hp {
-                // Checked before spending anything: a full-health actor keeps
-                // the item and the inventory revision stays untouched.
-                self.status = format!(
-                    "{name}: {TEXT_HP_FULL} (hp {:.0}/{:.0})",
-                    before.hp, before.max_hp
-                );
-                log::info!("hud: refuse use {section}: hp is full");
-                self.mark_dirty();
-                return;
-            }
-            if self.inventory.remove(&section, 1) {
-                let hp = self.actor.heal(USE_HEAL);
-                let snap = self.actor.snapshot();
-                let gain = (hp - before.hp).max(0.0);
-                self.status = format!(
-                    "Использован {name} (+{gain:.1} HP, hp {hp:.0}/{:.0})",
-                    snap.max_hp
-                );
-                self.popup(format!("+ {name}"));
-                log::info!(
-                    "hud: use {section} x1 -> +{gain:.1} HP (hp {hp:.0}/{:.0})",
-                    snap.max_hp
-                );
-            } else {
-                self.status = format!("Выбрано {name} x{count} ({kind_text})");
-                log::info!("hud: select {section} x{count} ({kind_text})");
-            }
+        if effects.is_some_and(|effects| self.actor.consume(&section, effects)) {
+            self.status = format!("Использован {name}");
+            self.popup(format!("+ {name}"));
+            log::info!("hud: use {section} x1");
         } else {
             self.status = format!("Выбрано {name} x{count} ({kind_text})");
             log::info!("hud: select {section} x{count} ({kind_text})");
@@ -1284,7 +1249,7 @@ mod tests {
         let hp_before = hud.actor.snapshot().hp;
         assert!(hud.handle_key(UiKey::Enter, true, false));
         let snap = hud.actor.snapshot();
-        assert!((snap.hp - (hp_before + USE_HEAL)).abs() < 0.01, "hp {}", snap.hp);
+        assert!((snap.hp - (hp_before + 1.0)).abs() < 0.01, "hp {}", snap.hp);
         assert_eq!(hud.inventory.count("bread"), 0, "item consumed");
         hud.sync(vp, 1.0 / 60.0, &mut shaper);
         assert_eq!(hud.stats().rows, 0);
@@ -1316,30 +1281,31 @@ mod tests {
         let hp_before = hud.actor.snapshot().hp;
         hud.popups.clear();
         assert!(hud.handle_key(UiKey::Enter, true, false));
+        assert_eq!(hud.actor.snapshot().hp, hp_before);
+        for _ in 0..600 {
+            hud.actor.step_condition([0.0; 5]);
+        }
         let snap = hud.actor.snapshot();
-        assert!(
-            (snap.hp - (hp_before + USE_HEAL)).abs() < 0.01,
-            "hp {}",
-            snap.hp
-        );
+        assert!((snap.hp - (hp_before + 10.0)).abs() < 0.01, "hp {}", snap.hp);
         assert_eq!(hud.inventory.count("medkit"), 1, "one medkit consumed");
         assert!(hud.inventory.revision() > rev, "inventory mutated");
-        assert!(hud.status.contains("+10.0 HP"), "status: {}", hud.status);
+        assert!(hud.status.contains("Использован"), "status: {}", hud.status);
         assert!(
             hud.popups.iter().any(|(t, _)| t.starts_with("+ ")),
             "use popup: {:?}",
             hud.popups
         );
 
-        // Partial heal: hp 95 + 10 clamps at 100, so the reported gain is the
-        // actual +5 instead of the nominal 10.
+        // A course clamps health at the actor maximum.
         hud.actor.set_hp(95.0);
         hud.popups.clear();
         assert!(hud.handle_key(UiKey::Enter, true, false));
+        for _ in 0..600 {
+            hud.actor.step_condition([0.0; 5]);
+        }
         let snap = hud.actor.snapshot();
         assert!((snap.hp - 100.0).abs() < 1e-4, "hp {}", snap.hp);
         assert_eq!(hud.inventory.count("medkit"), 0);
-        assert!(hud.status.contains("+5.0 HP"), "status: {}", hud.status);
 
         // Full health: refused before spending the medkit.
         hud.inventory.add("medkit", 1);
@@ -1351,7 +1317,6 @@ mod tests {
         assert_eq!(hud.inventory.count("medkit"), 1, "medkit kept at full hp");
         assert_eq!(hud.inventory.revision(), rev_full, "no inventory mutation");
         assert!((hud.actor.snapshot().hp - 100.0).abs() < 1e-4);
-        assert!(hud.status.contains("полное"), "status: {}", hud.status);
         assert!(hud.popups.is_empty(), "no popups on refusal: {:?}", hud.popups);
     }
 

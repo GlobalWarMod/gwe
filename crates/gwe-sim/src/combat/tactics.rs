@@ -264,7 +264,7 @@ impl WorldSim {
         let n = self.agents.len();
         let stride = COMBAT_SENSE_STRIDE;
         let offset = ((tick as usize / stride).wrapping_mul(41)) % n;
-        let mut attempts = 0;
+        let mut attempts = self.zone_coordinate(tick, &support, &mut reserved, &mut flanks, counters);
         for i in sense_order(n, offset, (tick as usize) % stride) {
             if attempts == MAX_MANEUVER_ATTEMPTS || reserved.len() >= MAX_MANEUVER_RESERVATIONS {
                 break;
@@ -296,6 +296,9 @@ impl WorldSim {
             let covering_fire = if covering {
                 None
             } else {
+                // In combat mode the coordinator owns squad flanks. Personal
+                // escape and suppression still use the normal scheduler.
+                if self.zone_combat().is_some() { continue; }
                 let Some(key) = group else { continue };
                 let Some(&supporter) = support.get(&key) else {
                     continue;
@@ -410,7 +413,13 @@ impl WorldSim {
             return None;
         }
         let lateral = Vec3::new(-line.z, 0.0, line.x).normalize_or_zero();
-        for distance in [2.0, 4.0, 8.0, 12.0] {
+        let policy = self.zone_combat();
+        let distances = policy.map_or([2.0, 4.0, 8.0, 12.0], |p| {
+            let step = if support.is_some() { p.flank_step } else { p.cover_radius * 0.5 };
+            [step.min(2.), step, step * 1.5, step * 2.]
+        });
+        for distance in distances {
+            if policy.is_some_and(|p| support.is_none() && distance > p.cover_radius) { continue; }
             for side in [1.0, -1.0] {
                 let point = own + lateral * (side * distance);
                 let Some(node) =
@@ -422,6 +431,13 @@ impl WorldSim {
                     || graph.can_reach_with_options(start, node, &self.nav_options) == Some(false)
                 {
                     continue;
+                }
+                if let Some(policy) = policy {
+                    let [x, y, z] = graph.node_position(node);
+                    if (y - floor).abs() > policy.floor || reserved.iter().any(|&other| {
+                        let [a, b, c] = graph.node_position(other);
+                        (b-y).abs() <= policy.floor && (x-a).powi(2) + (z-c).powi(2) < policy.spacing.powi(2)
+                    }) { continue; }
                 }
                 let limits = PathLimits::default().max_expansions(128).max_path_nodes(64);
                 let PathResult::Found(path) =
@@ -641,3 +657,7 @@ pub(super) fn decode(
     };
     Ok((maneuver, suppressed, supporting, source))
 }
+
+
+#[path = "tactics/zone.rs"]
+mod zone;

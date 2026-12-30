@@ -23,6 +23,7 @@ mod details;
 mod free_cam;
 mod input_app;
 mod window_input;
+mod actor_environment;
 mod items_app;
 mod level;
 mod npc;
@@ -663,8 +664,8 @@ fn print_help() {
     println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
-    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it. G throws a grenade offline");
-    println!("  Network: both peers use --play --moving-prop interactive, host adds --sim. Host moves bodies, clients may operate doors.");
+    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it. G throws a grenade");
+    println!("  Network: both peers use --play --moving-prop interactive, host adds --sim. Host moves bodies and simulates grenade throws.");
     println!("  --moving-prop all     all physics props and doors, or inventory boxes on maps without either");
     println!("  --moving-prop boxes   test paper boxes at every inventory box spawn");
     println!("  --moving-prop auto|door|body|ID|box@ID|all|boxes  drive spawn bodies in offline --play or --sim (120-tick cycle)");
@@ -4164,6 +4165,7 @@ fn run_headless(
         if predicted {
             player_frame::receive_props(net.as_mut(), prop.as_mut(), player.as_mut())?;
         }
+        let environment = items.as_ref().filter(|_| net.is_none()).map(items_app::ItemsApp::environment);
         if let Some(pl) = player.as_mut().filter(|_| sim.is_none() || predicted) {
             pl.automate(automatic);
             let _z = gwe_profiler::zone!("frame/player");
@@ -4171,7 +4173,9 @@ fn run_headless(
             if let Some(deck) = &platform {
                 deck.frame(pl, &mut renderer, frames_done, fixed_dt)?;
             }
-            let result = player_frame::advance(pl, net.as_mut(), &pl_input, world_dt, false, shared);
+            let result = player_frame::advance_with_environment(
+                pl, net.as_mut(), &pl_input, world_dt, false, shared, environment.as_ref(),
+            );
             prop_steps = result.as_ref().copied().unwrap_or(0);
             if let Err(e) = result {
                 if stress.is_some() {
@@ -4191,6 +4195,7 @@ fn run_headless(
                 player: player.as_mut().filter(|_| !predicted),
                 host: net.as_mut().filter(|_| !predicted),
                 cull: cull.as_mut(),
+                environment: environment.as_ref(),
                 input: pl_input,
                 auto: automatic,
             };
@@ -7046,6 +7051,12 @@ fn run_windowed(
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
                     }
+                    if let (Some(session), Some(items)) = (st.net.as_mut(), st.items.as_mut()) {
+                        while let Some(spawn) = session.take_picked_grenade() {
+                            let visuals = items.hide_picked_grenade(spawn);
+                            cull::CullContext::picked(st.cull.as_mut(), &visuals);
+                        }
+                    }
                     // Wave 22C: apply queued client intents to the authoritative world and
                     // broadcast the resulting gameplay events; hide picked item visuals.
                     if let Some(session) = st.net.as_mut().filter(|_| st.sim.is_none() && !journey.packing()) {
@@ -7288,6 +7299,8 @@ fn run_windowed(
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
                     }
+                    let environment = st.items.as_ref().filter(|_| st.net.is_none())
+                        .map(items_app::ItemsApp::environment);
                     let scheduled = st.sim.is_some() && !predicted;
                     let mut moved = None;
                     if playing {
@@ -7304,7 +7317,9 @@ fn run_windowed(
                             pl.automate(owner_input.auto);
                             pl.player_clock_mut().set_output_cap(fps_cap);
                             let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
-                            match player_frame::advance(pl, st.net.as_mut(), &input, dt_raw, paused, shared) {
+                            match player_frame::advance_with_environment(
+                                pl, st.net.as_mut(), &input, dt_raw, paused, shared, environment.as_ref(),
+                            ) {
                                 Ok(n) => moved = Some(n),
                                 Err(e) => log::warn!("player move failed: {e}"),
                             }
@@ -7325,10 +7340,14 @@ fn run_windowed(
                             }
                         }
                     }
-                    if st.net.is_none() && !paused && playing && !controls_blocked && props_available
+                    if !paused && playing && !controls_blocked && props_available
                         && st.input.just_pressed(ActionId::ThrowGrenade)
                     {
-                        if let (Some(props), Some(items)) = (&mut st.prop, &st.items) {
+                        if let Some(net) = st.net.as_mut().filter(|_| predicted) {
+                            if let Err(e) = net.send_grenade_throw() {
+                                log::warn!("grenade throw: {e}");
+                            }
+                        } else if let (Some(props), Some(items)) = (&mut st.prop, &st.items) {
                             props.queue_grenade(items.shared_actor());
                         }
                     }
@@ -7369,12 +7388,31 @@ fn run_windowed(
                                 let physics = pl
                                     .physics_world(shared)
                                     .map(|world| world as &dyn gwe_physics::PhysicsWorld);
-                                app.try_pickup_in_world(
-                                    eye,
-                                    pl.controller.player.yaw,
-                                    physics,
-                                    None,
-                                )
+                                (|| {
+                                    let index = app.pickup_candidate(
+                                        eye,
+                                        pl.controller.player.yaw,
+                                        physics,
+                                        None,
+                                    )?;
+                                    let candidate = &app.world()[index];
+                                    if matches!(candidate.section.as_str(), "grenade_rgd5" | "grenade_f1")
+                                        && st.prop.is_some()
+                                    {
+                                        if let Some(net) = st.net.as_mut() {
+                                            if predicted {
+                                                if let Err(e) = net.send_grenade_pickup(candidate.spawn_id) {
+                                                    log::warn!("grenade pickup: {e}");
+                                                }
+                                                return None;
+                                            }
+                                            if !net.claim_local_grenade(candidate.spawn_id) {
+                                                return None;
+                                            }
+                                        }
+                                    }
+                                    Some(app.take_pickup(index))
+                                })()
                             }
                             _ => None,
                         };
@@ -7449,6 +7487,7 @@ fn run_windowed(
                                 player: st.player.as_mut().filter(|_| !predicted),
                                 host: net.as_mut().filter(|_| !predicted),
                                 cull: st.cull.as_mut(),
+                                environment: environment.as_ref(),
                                 input: owner_input.movement,
                                 auto: owner_input.auto,
                             };

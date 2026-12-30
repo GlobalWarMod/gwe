@@ -161,6 +161,7 @@ pub struct ActorSnapshot {
     pub money: i64,
 }
 
+const TREATMENT_TAG: u32 = u32::from_le_bytes(*b"ACT3");
 const CONDITION_TAG: u32 = u32::from_le_bytes(*b"ACT2");
 const CONDITION_KEYS: [&str; 4] = ["radiation", "bleeding", "satiety", "psy_health"];
 const DEFAULT_CONDITIONS: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -172,10 +173,84 @@ fn validate_fraction(name: &str, value: f64) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Course {
+    per_second: f64,
+    ticks: u32,
+}
+
 #[derive(Clone, Debug)]
 struct ActorData {
     vitals: ActorState,
     conditions: [f64; 4],
+    courses: [Course; 5],
+}
+
+impl ActorData {
+    fn normalized(&self) -> [f64; 5] {
+        let vitals = &self.vitals;
+        [
+            f64::from(vitals.hp) / f64::from(vitals.max_hp),
+            f64::from(vitals.stamina) / f64::from(vitals.max_stamina),
+            self.conditions[0],
+            self.conditions[1],
+            self.conditions[2],
+        ]
+    }
+
+    fn apply_deltas(&mut self, deltas: [f64; 5]) {
+        let mut next = self.normalized();
+        for (value, delta) in next.iter_mut().zip(deltas) {
+            if delta.is_finite() {
+                *value = (*value + delta).clamp(0.0, 1.0);
+            }
+        }
+        self.vitals.hp = (next[0] * f64::from(self.vitals.max_hp)) as f32;
+        self.vitals.stamina = (next[1] * f64::from(self.vitals.max_stamina)) as f32;
+        self.conditions[..3].copy_from_slice(&next[2..]);
+    }
+}
+
+/// Natural changes to actor conditions, in normalized units per second.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConditionRates {
+    /// Passive healing.
+    pub health_restore: f64,
+    /// Health loss per unit of radiation.
+    pub radiation_damage: f64,
+    /// Natural radiation clearance.
+    pub radiation_clearance: f64,
+    /// Health loss per unit of bleeding.
+    pub bleeding_damage: f64,
+    /// Natural wound recovery.
+    pub wound_recovery: f64,
+    /// Satiety depletion.
+    pub satiety_loss: f64,
+    /// Power restoration at full satiety.
+    pub satiety_power: f64,
+    /// Maximum health gain or loss linked to satiety.
+    pub satiety_health: f64,
+    /// Satiety threshold at which the health effect changes sign.
+    pub satiety_critical: f64,
+}
+
+impl ConditionRates {
+    fn deltas(self, [_, _, radiation, bleeding, satiety]: [f64; 5]) -> [f64; 5] {
+        let critical = self.satiety_critical.clamp(0.001, 0.999);
+        let satiety_factor = if satiety >= critical {
+            (satiety - critical) / (1.0 - critical)
+        } else {
+            (satiety - critical) / critical
+        };
+        [
+            self.health_restore + self.satiety_health * satiety_factor
+                - self.radiation_damage * radiation - self.bleeding_damage * bleeding,
+            self.satiety_power * satiety,
+            if radiation > 0.0 { -self.radiation_clearance } else { 0.0 },
+            -self.wound_recovery,
+            -self.satiety_loss,
+        ].map(|rate| rate / 60.0)
+    }
 }
 
 /// Live actor state shared between the application and the Lua `gwe.actor.*`
@@ -203,7 +278,7 @@ impl SharedActor {
             }
         };
         Self {
-            state: Arc::new(Mutex::new(ActorData { vitals, conditions: DEFAULT_CONDITIONS })),
+            state: Arc::new(Mutex::new(ActorData { vitals, conditions: DEFAULT_CONDITIONS, courses: Default::default() })),
             inventory,
         }
     }
@@ -301,6 +376,65 @@ impl SharedActor {
         self.lock().vitals.reload_ammo()
     }
 
+    /// Consumes one bag serving and applies its immediate effects atomically.
+    /// A new course replaces the course for each channel it affects.
+    pub fn consume(&self, section: &str, effects: gwe_items::ConsumableEffects) -> bool {
+        if effects.instant.iter().chain(&effects.per_second).any(|v| !v.is_finite()) {
+            return false;
+        }
+        let mut data = self.lock();
+        if data.vitals.hp <= 0.0 {
+            return false;
+        }
+        let values = data.normalized();
+        let useful = |index: usize, delta: f64| {
+            delta > 0.0 && values[index] < 1.0 || delta < 0.0 && values[index] > 0.0
+        };
+        let applicable = (0..values.len()).any(|i| {
+            useful(i, effects.instant[i])
+                || effects.ticks > 0 && useful(i, effects.per_second[i])
+        });
+        if !applicable || !self.inventory.remove(section, 1) {
+            return false;
+        }
+        data.apply_deltas(effects.instant);
+        for (course, rate) in data.courses.iter_mut().zip(effects.per_second) {
+            if effects.ticks != 0 && rate != 0.0 {
+                *course = Course { per_second: rate, ticks: effects.ticks };
+            }
+        }
+        true
+    }
+
+    /// Advances one committed 60 Hz player step. External deltas and courses
+    /// share one update, so the resulting values are published together.
+    pub fn step_condition(&self, deltas: [f64; 5]) {
+        self.step_condition_with_rates(deltas, ConditionRates::default());
+    }
+
+    /// Advances one committed step with the installed actor profile.
+    pub fn step_condition_with_rates(&self, mut deltas: [f64; 5], rates: ConditionRates) {
+        let mut data = self.lock();
+        if data.vitals.hp <= 0.0 {
+            data.courses.fill(Course::default());
+            return;
+        }
+        let natural = rates.deltas(data.normalized());
+        for ((delta, course), base) in deltas.iter_mut().zip(&mut data.courses).zip(natural) {
+            if base.is_finite() {
+                *delta += base;
+            }
+            if course.ticks != 0 {
+                *delta += course.per_second / 60.0;
+                course.ticks -= 1;
+                if course.ticks == 0 {
+                    *course = Course::default();
+                }
+            }
+        }
+        data.apply_deltas(deltas);
+    }
+
     /// Writes the actor vitals (`hp`, `max_hp`, `stamina`, `max_stamina`,
     /// `ammo`, `max_ammo`) to a save section payload (plan 44A).
     pub fn encode_state(&self, w: &mut gwe_save::Writer) {
@@ -312,9 +446,13 @@ impl SharedActor {
         w.f32(s.max_stamina);
         w.u32(s.ammo);
         w.u32(s.max_ammo);
-        w.u32(CONDITION_TAG);
+        w.u32(TREATMENT_TAG);
         for value in data.conditions {
             w.f64(value);
+        }
+        for course in data.courses {
+            w.f64(course.per_second);
+            w.u32(course.ticks);
         }
     }
 
@@ -331,16 +469,28 @@ impl SharedActor {
         let vitals = ActorState { hp, max_hp, stamina, max_stamina, ammo, max_ammo };
         vitals.validate()?;
         let mut conditions = DEFAULT_CONDITIONS;
+        let mut courses = [Course::default(); 5];
         if !r.is_empty() {
-            if r.u32().map_err(|e| e.to_string())? != CONDITION_TAG {
+            let tag = r.u32().map_err(|e| e.to_string())?;
+            if !matches!(tag, CONDITION_TAG | TREATMENT_TAG) {
                 return Err("actor: unknown condition payload".into());
             }
             for (key, value) in CONDITION_KEYS.iter().zip(&mut conditions) {
                 *value = r.f64().map_err(|e| format!("actor: {key}: {e}"))?;
                 validate_fraction(key, *value)?;
             }
+            if tag == TREATMENT_TAG {
+                for course in &mut courses {
+                    let per_second = r.f64().map_err(|e| format!("actor: treatment rate: {e}"))?;
+                    let ticks = r.u32().map_err(|e| format!("actor: treatment duration: {e}"))?;
+                    if !per_second.is_finite() || (ticks == 0) != (per_second == 0.0) {
+                        return Err("actor: invalid treatment course".into());
+                    }
+                    *course = Course { per_second, ticks };
+                }
+            }
         }
-        *self.lock() = ActorData { vitals, conditions };
+        *self.lock() = ActorData { vitals, conditions, courses };
         Ok(())
     }
 }
@@ -543,3 +693,58 @@ function actor.set_money(n)
     return nil, (type(res) == "table" and res.err) or "gwe.actor.set_money failed"
 end
 "#;
+
+#[cfg(test)]
+mod treatment_tests {
+    use super::*;
+    use gwe_items::ConsumableEffects;
+
+    #[test]
+    fn treatment_resume_matches_uninterrupted_course() {
+        let actor = SharedActor::default();
+        actor.apply_damage(30.0);
+        actor.migrate_conditions([None, None, Some(0.5), Some(0.4), None, None]).unwrap();
+        actor.inventory().add("dose", 1);
+        let effects = ConsumableEffects {
+            instant: [0.01, 0.0, 0.0, 0.0, 0.0],
+            per_second: [0.02, 0.0, -0.03, -0.04, 0.0],
+            ticks: 120,
+        };
+        assert!(actor.consume("dose", effects));
+        assert!(!actor.consume("dose", effects));
+        assert_eq!(actor.snapshot().hp, 71.0);
+        for _ in 0..53 {
+            actor.step_condition([0.0; 5]);
+        }
+        let mut writer = gwe_save::Writer::new();
+        actor.encode_state(&mut writer);
+        let bytes = writer.into_vec();
+        let restored = SharedActor::default();
+        restored.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+        for _ in 0..80 {
+            actor.step_condition([0.0; 5]);
+            restored.step_condition([0.0; 5]);
+        }
+        assert_eq!(actor.snapshot(), restored.snapshot());
+        let data = restored.lock();
+        assert!((data.vitals.hp - 75.0).abs() < 0.001);
+        assert!((data.conditions[0] - 0.44).abs() < 1e-10);
+        assert!((data.conditions[1] - 0.32).abs() < 1e-10);
+        assert!(data.courses.iter().all(|course| course.ticks == 0));
+    }
+
+    #[test]
+    fn a_bandage_can_be_used_at_full_health() {
+        let actor = SharedActor::default();
+        actor.inventory().add("bandage", 1);
+        let effects = ConsumableEffects {
+            per_second: [0.0, 0.0, 0.0, -0.02, 0.0],
+            ticks: 60,
+            ..Default::default()
+        };
+        assert!(!actor.consume("bandage", effects));
+        actor.migrate_conditions([None, None, None, Some(0.5), None, None]).unwrap();
+        assert!(actor.consume("bandage", effects));
+        assert_eq!(actor.inventory().count("bandage"), 0);
+    }
+}

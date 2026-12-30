@@ -1,4 +1,4 @@
-use super::{persistence::read_error, Prop, Props, MAX_INTERACTIVE_PROPS};
+use super::{grenades::GrenadeSnapshot, persistence::read_error, Prop, Props, MAX_INTERACTIVE_PROPS};
 use crate::weapon_app::WeaponAim;
 use glam::Quat;
 use gwe_net::PeerId;
@@ -7,7 +7,7 @@ use gwe_physics_rapier::RapierPhysicsWorld;
 use gwe_save::{Reader, Writer};
 use std::collections::BTreeMap;
 
-const VERSION: &[u8] = b"PRP2";
+const VERSION: &[u8] = b"PRP3";
 const DOOR_OPENED: u8 = 0x80;
 
 #[derive(Clone, Copy)]
@@ -19,6 +19,7 @@ enum State {
 struct Snapshot {
     states: BTreeMap<u64, State>,
     holders: Vec<PeerId>,
+    grenades: GrenadeSnapshot,
 }
 
 impl Props {
@@ -54,6 +55,12 @@ impl Props {
         for peer in self.remote_grabs.keys() {
             writer.u16(peer.raw());
         }
+        if let Some(grenades) = &self.grenades {
+            grenades.encode_network(world, &mut writer)?;
+        } else {
+            writer.u8(0);
+            writer.u8(0);
+        }
         Ok(writer.into_vec())
     }
 
@@ -63,7 +70,7 @@ impl Props {
         world: &mut RapierPhysicsWorld,
         bytes: &[u8],
     ) -> Result<(), String> {
-        let Snapshot { states, holders } = self.decode_network_state(bytes)?;
+        let Snapshot { states, holders, grenades } = self.decode_network_state(bytes)?;
         for prop in &mut self.bodies {
             let (pose, opened, tick) = match states[&prop.spawn] {
                 State::Door { opened, tick } => {
@@ -77,6 +84,9 @@ impl Props {
         }
         self.held = None;
         self.replica_holders = holders;
+        if let Some(state) = &mut self.grenades {
+            state.apply_network(grenades);
+        }
         Ok(())
     }
 
@@ -136,6 +146,7 @@ impl Props {
             }
             holders.push(peer);
         }
+        let grenades = GrenadeSnapshot::decode(&mut reader)?;
         if !reader.is_empty()
             || self.bodies.iter().any(|prop| {
                 !states
@@ -145,7 +156,7 @@ impl Props {
         {
             return Err("network prop snapshot differs from the level".into());
         }
-        Ok(Snapshot { states, holders })
+        Ok(Snapshot { states, holders, grenades })
     }
 
     /// Publish the level's initial or restored poses before the first snapshot.

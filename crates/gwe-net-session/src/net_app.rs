@@ -776,7 +776,7 @@ impl SessionMap {
         }
         if self.props {
             let mut hash = Fnv1a64::new();
-            hash.update(b"gwe-network-props-v1");
+            hash.update(b"gwe-network-props-v2");
             hash.update(&identity.configs_hash.to_le_bytes());
             identity.configs_hash = hash.finish();
         }
@@ -3234,11 +3234,35 @@ impl NetSession {
         self.wave22c.authority.configure_items(source.world_items(), |spawn| {
             source.item_visuals(spawn).to_vec()
         });
+        self.reset_grenade_sync();
         log::info!(
             "net: items configured ({} world item(s) replicated as kind {})",
             self.wave22c.authority.items().items().len(),
             replication::KIND_ITEM
         );
+    }
+
+    /// One authoritative pickup attempt for a known grenade spawn in interactive play.
+    fn pickup_prop_grenade(&mut self, peer: PeerId, spawn: u32) -> Vec<u32> {
+        let key = intents::ITEM_KEY_BASE + u64::from(spawn);
+        let authority = &mut self.wave22c.authority;
+        let Some(item) = authority.items().item(key).filter(|item| {
+            intents::is_grenade(&item.section)
+        }) else {
+            return Vec::new();
+        };
+        if item.taken {
+            self.report_grenade_picked(peer, spawn);
+            return Vec::new();
+        }
+        if !authority.peer_can_act(peer) {
+            return Vec::new();
+        }
+        let Ok(item) = authority.pickup_item(peer, key, self.server_players.as_ref()) else {
+            return Vec::new();
+        };
+        self.broadcast_grenade_picked(spawn);
+        item.visual_ids
     }
 
     /// Host: adds a synthetic demo item (`--net-demo-item`) at `position` and returns its
@@ -3410,7 +3434,9 @@ impl NetSession {
                 self.player_ticks_since_broadcast += 1;
             }
         }
-        self.apply_intents(Some(sim))
+        let mut picked = self.apply_intents(Some(sim));
+        picked.extend(self.apply_grenade_pickups());
+        picked
     }
 
     /// Expose confirmations and replication only after completing the world step.
@@ -3466,6 +3492,16 @@ impl NetSession {
                         accepted.events.len()
                     );
                     for event in accepted.events {
+                        if let GameEvent::ItemPicked { item, section, .. } = &event {
+                            if self.props_enabled() && intents::is_grenade(section) {
+                                if let Some(spawn) = self.host_rep.key_of_object_id(*item)
+                                    .and_then(|key| self.wave22c.authority.items().item(key))
+                                    .map(|item| item.spawn_id)
+                                {
+                                    self.broadcast_grenade_picked(spawn);
+                                }
+                            }
+                        }
                         if let Some(shared) = &self.wave22c.net_shared {
                             intents::ServerAuthority::publish_named_event(shared, &event);
                         }
@@ -5085,7 +5121,7 @@ mod tests {
 
     // ---- wave 22C: session-level intent / event / RPC / fault-injection tests ----------
 
-    fn flat_session_players() -> players::ServerPlayers {
+    pub(super) fn flat_session_players() -> players::ServerPlayers {
         use crate::player::PlayerConfig;
         use gwe_assets_xray::FoliageField;
         use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as PVec3};

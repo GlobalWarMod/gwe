@@ -113,6 +113,8 @@ pub const SECTION_LOGIC: u32 = 7;
 pub const SECTION_PROFILE: u32 = 10;
 /// Section id of the planner schedule snapshot (plan 58, R3).
 pub const SECTION_SCHEDULE: u32 = 11;
+/// Optional camp and creature state.
+pub const SECTION_LIFE: u32 = 14;
 /// Version of the `Alife` section payload (version 2 added the full offline
 /// world state, version 3 the plan 58 A1/A2 member bindings and order keys;
 /// container format version 2).
@@ -253,6 +255,7 @@ struct DataProfile {
 /// mutation of the live world.
 struct DecodedSnapshot {
     facts: Vec<WorldFact>,
+    life: life::LifeState,
     sim: SimSection,
     counters: TickCounters,
     times: PhaseTimes,
@@ -1348,6 +1351,7 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
         // Real-combat counters live in the optional `Combat` section (wave 12).
         shots: 0,
         hits: 0,
+        non_ballistic_hits: 0,
         damage_total: 0.0,
         deaths: 0,
         combat_los: 0,
@@ -1899,6 +1903,10 @@ impl WorldSim {
             .map(|lua| lua.script_store.snapshot());
         if let Some(data) = script_section.as_ref() {
             sections.push((SECTION_SCRIPT, data));
+        }
+        let life = self.life.encode()?;
+        if let Some(data) = life.as_ref() {
+            sections.push((SECTION_LIFE, data));
         }
         let facts = fact_snapshot::encode(self)?;
         if let Some(ref data) = facts {
@@ -3140,6 +3148,7 @@ impl WorldSim {
                 && *id != SECTION_FACTS
                 && *id != SECTION_PROFILE
                 && *id != SECTION_SCHEDULE
+                && *id != SECTION_LIFE
             {
                 return Err(format!(
                     "cannot load snapshot: unknown section id {id} (format version {})",
@@ -3205,8 +3214,11 @@ impl WorldSim {
             Some(data) if lua.present => fact_snapshot::decode(data, &sim, &self.logic).map_err(snap_err)?,
             Some(_) => return Err("Facts section without Lua".into()),
         };
+        let life = parsed.section(SECTION_LIFE).map(life::LifeState::decode)
+            .transpose()?.unwrap_or_default();
         let mut decoded = DecodedSnapshot {
             facts,
+            life,
             sim,
             counters,
             times,
@@ -3274,6 +3286,14 @@ impl WorldSim {
                 "Sim section holds {} agents, the world has {n}",
                 d.sim.agents.len()
             ));
+        }
+        d.life.validate(n, d.sim.tick, d.sim.hz, |slot| d.sim.agents[slot].generation)?;
+        for (slot, agent) in d.sim.agents.iter().enumerate() {
+            let active = agent.order.active && agent.order.source == OrderSource::Life;
+            let pending = agent.pending_order.is_some_and(|o| o.source == OrderSource::Life);
+            if (active || pending) && !d.life.has_owner(slot) {
+                return Err(format!("Life order without a resident at slot {slot}"));
+            }
         }
         if d.sim.hz != self.hz {
             return Err(format!(
@@ -4159,6 +4179,7 @@ impl WorldSim {
         if let Some(fresh) = prepared_lua {
             self.lua = Some(fresh);
         }
+        self.life = std::mem::take(&mut d.life);
         // ---- scheme/selector logic state (optional `Logic` section) ---------
         if let Some((runtimes, scheme_eval, scheme_switches, scheme_arrivals)) = d.logic.as_ref() {
             self.scheme_rt = runtimes.clone();

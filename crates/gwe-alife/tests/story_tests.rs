@@ -472,3 +472,30 @@ fn real_level_spawn_story_ids() {
         assert_eq!(total_both, 1);
     }
 }
+
+#[test]
+fn v128_zone_geometry_requires_complete_custom_zone_state() {
+    use gwe_alife::spawn::TriggerShape;
+    let mut tail = vec![1, 0]; // one sphere
+    for value in [1.0_f32, 2.0, 3.0, 4.0] {
+        tail.extend_from_slice(&value.to_le_bytes());
+    }
+    tail.push(1); // restrictor kind
+    tail.extend_from_slice(&0.02_f32.to_le_bytes());
+    for value in [u32::MAX, 8, 20, 1] {
+        tail.extend_from_slice(&value.to_le_bytes());
+    }
+    let complete = alife_state("", INVALID_STORY_ID, INVALID_STORY_ID, &tail);
+    let truncated = alife_state("", INVALID_STORY_ID, INVALID_STORY_ID, &tail[..tail.len() - 1]);
+    let spawn = parse_level(&[
+        packet("zone_radiation", "", 128, &complete),
+        packet("zone_radiation", "", 128, &truncated),
+    ]);
+    let zone = &spawn.zone_geometry[&0];
+    assert_eq!(zone.shapes, [TriggerShape::Sphere([1.0, 2.0, 3.0], 4.0)]);
+    assert_eq!(zone.max_power, 0.02);
+    assert_eq!(zone.enabled_seconds, 8);
+    assert_eq!(zone.disabled_seconds, 20);
+    assert_eq!(zone.offset_seconds, 1);
+    assert!(!spawn.zone_geometry.contains_key(&1));
+}

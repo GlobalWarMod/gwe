@@ -153,7 +153,7 @@ pub use dialogs::{
 };
 pub use trade::SharedTrade;
 pub use gameplay::{
-    ActorSnapshot, ActorState, EventValue, SharedActor, SharedEquipment, SharedInventory,
+    ActorSnapshot, ActorState, ConditionRates, EventValue, SharedActor, SharedEquipment, SharedInventory,
     SharedItems,
 };
 pub use ui::{

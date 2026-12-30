@@ -510,3 +510,42 @@ pub(super) fn quest_accept_catalog(
         Some(&definition),
     )))
 }
+
+/// Runtime aliases live in the campaign's existing saved facts. An alias
+/// cannot be rebound implicitly when a simulation slot is reused.
+pub(super) const STORY_PREFIX: &str = "@gwe/story/1/";
+
+pub(super) fn bind_story(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
+    let name = key(args, 0)?.to_ascii_lowercase();
+    let level = key(args, 1)?.to_ascii_lowercase();
+    let slot = index_arg(args, 2)?;
+    let generation = index_arg(args, 3)?;
+    if name.starts_with("npc:") || matches!(name.as_str(), "-"|"never"|"nil")
+        || !level.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_'|b'-'))
+        || slot >= 1_000_000 || generation == 0 || generation > u32::MAX as usize {
+        return Err(ScriptError::native("invalid campaign actor"));
+    }
+    let prefix = format!("{STORY_PREFIX}{name}|");
+    let row = format!("{prefix}{level}|{slot}|{generation}");
+    let mut inner = shared.lock();
+    if let Some(old) = inner.facts.range(prefix.clone()..).next().filter(|s| s.starts_with(&prefix)) {
+        return Ok(ScriptValue::Bool(old == &row));
+    }
+    if inner.facts.len() >= MAX_SAVE_DIALOG_LIST || row.len() > MAX_DIALOG_TEXT_BYTES {
+        return Ok(ScriptValue::Bool(false));
+    }
+    inner.facts.insert(row);
+    Ok(ScriptValue::Bool(true))
+}
+
+impl SharedDialogs {
+    /// Resolve a campaign alias. The caller must still check live generation and life.
+    pub fn story_actor(&self, name: &str) -> Option<(String, u32, u32)> {
+        let prefix = format!("{STORY_PREFIX}{}|",name.to_ascii_lowercase());
+        let inner = self.lock();
+        let mut rows = inner.facts.range(prefix.clone()..);
+        let mut fields = rows.next()?.strip_prefix(&prefix)?.split('|');
+        let result = (fields.next()?.to_owned(), fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+        (fields.next().is_none() && !rows.next().is_some_and(|s| s.starts_with(&prefix))).then_some(result)
+    }
+}
