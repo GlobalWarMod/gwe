@@ -2069,8 +2069,7 @@ impl CrowdStep {
         } else {
             count
         };
-        let mut publish = |change: &ColliderUpdate, colliders: &mut ColliderSet| {
-            colliders[change.handle].set_translation(change.position);
+        let mut enqueue = |change: &ColliderUpdate| {
             if change.escaped != Some(true) {
                 if padding == 0 {
                     return;
@@ -2079,11 +2078,32 @@ impl CrowdStep {
             }
             modified.push(change.handle);
         };
+        // Once the counts are known the BVH input depends only on the
+        // immutable staging rows. Keep both consumers in encounter order.
+        // The BVH itself must still wait for all collider translations.
+        if colliders.len() >= LARGE_CROWD_BODIES && count >= 4096 {
+            rayon::join(
+                || Self::write_staged(staged, colliders),
+                || {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/query_bvh_list");
+                    staged.iter().flatten().for_each(enqueue);
+                },
+            );
+        } else {
+            for change in staged.iter().flatten() {
+                colliders[change.handle].set_translation(change.position);
+                enqueue(change);
+            }
+        }
+        count
+    }
+
+    fn write_staged(staged: &[Option<ColliderUpdate>], colliders: &mut ColliderSet) {
         // Writes must stay ordered, but the next block's scattered collider
         // poses can be fetched while publishing the current block. Use
         // shared indexing for hints: IndexMut itself records a modification.
         #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
-        if colliders.len() >= LARGE_CROWD_BODIES {
+        {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
             const BLOCK: usize = 32;
             for (i, rows) in staged.chunks(BLOCK).enumerate() {
@@ -2100,15 +2120,14 @@ impl CrowdStep {
                     }
                 }
                 for change in rows.iter().flatten() {
-                    publish(change, colliders);
+                    colliders[change.handle].set_translation(change.position);
                 }
             }
-            return count;
         }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse", not(miri))))]
         for change in staged.iter().flatten() {
-            publish(change, colliders);
+            colliders[change.handle].set_translation(change.position);
         }
-        count
     }
 }
 

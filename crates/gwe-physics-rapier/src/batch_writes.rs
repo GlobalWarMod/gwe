@@ -619,13 +619,15 @@ fn check_filter_order(n: usize) {
             // A stable sparse batch may omit contained leaves. At the
             // threshold with escapes keep only enough to stay bulk.
             // Unknown topology must retain its conservative path.
+            let split_cases = (n >= LARGE_CROWD_BODIES)
+                .then_some([(4095, Some(n)), (4096, Some(n)), (4097, Some(n))]);
             for (size, stable) in [
                 (prefix - 1, Some(n)),
                 (prefix, Some(n)),
                 (prefix + 7, Some(n)),
                 (prefix + 7, None),
                 (prefix - 1, None),
-            ] {
+            ].into_iter().chain(split_cases.into_iter().flatten()) {
                 for (&h, &p) in handles.iter().zip(&positions).take(size) {
                     colliders[h].set_translation(p);
                 }
