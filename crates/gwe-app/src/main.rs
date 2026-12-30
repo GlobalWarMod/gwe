@@ -55,6 +55,7 @@ mod weather_app;
 mod weather_app_tests;
 mod hud_app;
 mod dialog_app;
+mod pda_app;
 mod console_app;
 mod console_host;
 mod cvars_app;
@@ -792,6 +793,7 @@ fn print_help() {
     println!("  --pipeline-cache on|off  disk Vulkan pipeline (PSO) cache pipeline_cache.bin (default: follows --shader-cache)");
     println!("  --sync-shaders / --no-sync-shaders / --sync-shaders-force  ignored for compatibility (game shaders are read-only)");
     println!("  --dump-bindings      print the input binding layout (controls.ltx format) and exit");
+    println!("  P opens the in-game PDA map and quest journal");
     println!("  --bind A=B           bind action A to B, e.g. jump=KeyJ, menu.ui_accept=F, jump=none (repeatable, saves appdata/controls.ltx)");
     println!("  --reset-bindings     restore the default binding layout and save appdata/controls.ltx");
     println!("  --no-audio           disable sound (audio is on by default)");
@@ -5134,11 +5136,9 @@ fn host_panels(st: &WindowedState) -> ui_router::HostPanels {
             .as_ref()
             .and_then(|ui| ui.hud())
             .is_some_and(|hud| hud.is_inventory_open()),
-        dialog: st
-            .ui_lua
-            .as_ref()
-            .and_then(|ui| ui.dialog())
-            .is_some_and(|dialog| dialog.is_open()),
+        dialog: st.ui_lua.as_ref().is_some_and(|ui| {
+            ui.pda_open() || ui.dialog().is_some_and(|dialog| dialog.is_open())
+        }),
     }
 }
 
@@ -6471,21 +6471,49 @@ fn run_windowed(
                             }
                         }
                     }
+                    if key == gwe_platform::Key::KeyP {
+                        if let Some(st) = state.as_deref_mut() {
+                            let pda_open = st.ui_lua.as_ref().is_some_and(|ui| ui.pda_open());
+                            if pda_open || (cfg.play && st.playing() && st.input.captured
+                                && !st.input_layer_open())
+                            {
+                                if pressed && !repeat {
+                                    if st.ui_lua.is_none() {
+                                        match ui_lua_app::LuaUiApp::load_overlay_only(
+                                            &cfg.root, &cfg.ui_lang, bindings.clone(), lazy_items.clone(),
+                                            lazy_inventory.clone(), lazy_actor.clone(), cvars_for_handler.clone(),
+                                        ) {
+                                            Ok(mut ui) => {
+                                                ui.set_user_scale(cfg.lua_ui_scale);
+                                                st.ui_lua = Some(ui);
+                                            }
+                                            Err(error) => log::warn!("PDA: UI pass not started: {error}"),
+                                        }
+                                    }
+                                    if let Some(ui) = st.ui_lua.as_mut() {
+                                        ui.toggle_pda();
+                                        route_input!(st.reconcile_input(wref, true));
+                                        wref.request_redraw();
+                                    }
+                                }
+                                return Flow::Continue;
+                            }
+                        }
+                    }
                     // HUD overlay (`--ui-hud`): Tab / I toggle the inventory
                     // panel, arrows / Enter / Space / Escape drive the open
                     // panel. Consumed keys never reach the Lua screen or the
                     // gameplay input.
                     if let Some(st) = state.as_deref_mut() {
-                        let dialog_active = st
-                            .ui_lua
-                            .as_ref()
-                            .map_or(false, |ui| ui.dialog().map_or(false, |d| d.is_open()));
+                        let dialog_active = host_panels(st).dialog;
                         let hud_active = host_panels(st).hud_inventory;
                         if hud_active || dialog_active {
                             let overlay_key = match key {
                                 k if hud_active && st.input.input.inventory_key(k) => Some(UiKey::Tab),
                                 gwe_platform::Key::ArrowUp => Some(UiKey::Up),
                                 gwe_platform::Key::ArrowDown => Some(UiKey::Down),
+                                gwe_platform::Key::ArrowLeft => Some(UiKey::Left),
+                                gwe_platform::Key::ArrowRight => Some(UiKey::Right),
                                 gwe_platform::Key::Enter => Some(UiKey::Enter),
                                 gwe_platform::Key::Space => Some(UiKey::Space),
                                 gwe_platform::Key::Escape => Some(UiKey::Escape),
@@ -7066,6 +7094,7 @@ fn run_windowed(
                         let modal = st.ui_lua.as_ref().map_or(false, |ui| {
                             ui.has_open_modal()
                                 || ui.save_menu_open()
+                                || ui.pda_open()
                                 || ui.dialog().map_or(false, |d| d.is_open())
                                 // Plan 75 M3: the open HUD inventory is a
                                 // blocking panel too: no quick save / load

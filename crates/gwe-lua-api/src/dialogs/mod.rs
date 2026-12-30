@@ -1644,6 +1644,7 @@ fn info_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult<Sc
 
 mod legacy_quests;
 mod quests;
+pub use quests::QuestJournalEntry;
 use quests::{quest_accept, quest_accept_catalog, quest_catalog, quest_finish, quest_journal};
 
 fn set_info_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
