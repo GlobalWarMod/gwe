@@ -160,8 +160,10 @@ pub(super) struct Components {
     // In encounter order. Only these edges need a second visit to look
     // up their final component after all unions have been applied.
     movable: Vec<(u32, u32)>,
-    // One bit per watch edge, in encounter order.
-    moving_masks: Vec<u64>,
+    // Each worker classifies both endpoints while their poses are hot.
+    // The ordered union can then skip fixed pairs without fetching two
+    // scattered movement flags again for every remaining edge.
+    moving_masks: Vec<[u64; 2]>,
     used: usize,
 }
 
@@ -203,8 +205,7 @@ impl Components {
         self.touched.clear();
         self.touched.resize(n.div_ceil(64), 0);
         self.movable.clear();
-        let mut visit = |(i, j)| {
-            let (a_moves, b_moves) = (writable(i), writable(j));
+        let mut visit = |(i, j), a_moves: bool, b_moves: bool| {
             // The residual workers read fixed pairs directly from watch.
             if !(a_moves | b_moves) {
                 return;
@@ -241,25 +242,29 @@ impl Components {
                 .map_init(
                     || gwe_profiler::tracy_zone!(rayon, "worker/contacts/classify"),
                     |_, pairs| {
-                        let mut mask = 0u64;
+                        let mut masks = [0u64; 2];
                         for (b, &(i, j)) in pairs.iter().enumerate() {
-                            mask |= u64::from(writable(i) | writable(j)) << b;
+                            masks[0] |= u64::from(writable(i)) << b;
+                            masks[1] |= u64::from(writable(j)) << b;
                         }
-                        mask
+                        masks
                     },
                 )
                 .collect_into_vec(&mut self.moving_masks);
             drop(_z);
-            for (word, &mask) in self.moving_masks.iter().enumerate() {
-                let mut pending = mask;
+            for (word, &[left, right]) in self.moving_masks.iter().enumerate() {
+                let mut pending = left | right;
                 while pending != 0 {
                     let k = word * 64 + pending.trailing_zeros() as usize;
+                    let bit = pending & pending.wrapping_neg();
                     pending &= pending - 1;
-                    visit(edges[k]);
+                    visit(edges[k], left & bit != 0, right & bit != 0);
                 }
             }
         } else {
-            edges.iter().copied().for_each(visit);
+            for &(i, j) in edges {
+                visit((i, j), writable(i), writable(j));
+            }
         }
         drop(union);
         let assign = gwe_profiler::zone!("contacts/components/assign");
@@ -387,7 +392,7 @@ fn fixed_pairs<'a>(
 // adjacent workers never visit the same edge, including a partial tail.
 fn fixed_from_masks<'a>(
     edges: &'a [(u32, u32)],
-    masks: &'a [u64],
+    masks: &'a [[u64; 2]],
     lane: usize,
     lanes: usize,
 ) -> impl Iterator<Item = (u32, u32)> + 'a {
@@ -395,7 +400,8 @@ fn fixed_from_masks<'a>(
     let words = masks.len() * lane / lanes..masks.len() * (lane + 1) / lanes;
     words.flat_map(move |word| {
         let start = 64 * word;
-        let mut fixed = !masks[word] & (u64::MAX >> (64 - (edges.len() - start).min(64)));
+        let [left, right] = masks[word];
+        let mut fixed = !(left | right) & (u64::MAX >> (64 - (edges.len() - start).min(64)));
         std::iter::from_fn(move || {
             if fixed == 0 {
                 return None;
@@ -815,6 +821,11 @@ mod tests {
             if len < 32_768 {
                 assert!(scratch.moving_masks.is_empty());
             } else {
+                for (idx, &(i, j)) in edges[..len].iter().enumerate() {
+                    let [left, right] = scratch.moving_masks[idx / 64];
+                    let bit = 1u64 << (idx % 64);
+                    assert_eq!((left & bit != 0, right & bit != 0), (moved[i as usize], moved[j as usize]));
+                }
                 for lanes in [1, 21, 96] {
                     let actual = (0..lanes).flat_map(|lane| {
                         fixed_from_masks(&edges[..len], &scratch.moving_masks, lane, lanes)
