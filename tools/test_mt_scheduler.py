@@ -1,10 +1,11 @@
 """Validate the Windows x64 process record parser without querying the OS."""
 
+import csv
 import io
 import struct
 import unittest
 
-from mt_scheduler import correlate, dispatch, joins, threads
+from mt_scheduler import capsules, correlate, dispatch, joins, threads
 
 
 def process(pid, states):
@@ -54,6 +55,20 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(result.getvalue().splitlines()[-1], "4,12,1,0,,,3,,0")
         with self.assertRaises(ValueError):
             joins([], io.StringIO())
+
+    def test_capsule_switches_and_partial_coverage(self):
+        line = ("capsule dispatch: step=5 blocks=4 covered=3 switches=3 flagged=2 "
+                "affected=1 max_ns=43 tid=4 worker=Some(0) clean_ns=24 last_ns=75 "
+                "last_tid=0 last_flagged=0 last_max_ns=0 reasons=3221225472 "
+                "preempted=0 quantum=1 interrupted=2 last_reasons=0")
+        out = io.StringIO()
+        capsules(["sim dispatch: tick=5", line], out)
+        row, = csv.DictReader(io.StringIO(out.getvalue()))
+        self.assertEqual((row["switches"], row["flagged"], row["preempted"]), ("3", "2", "0"))
+        self.assertEqual((row["worker"], row["last_tid"]), ("0", "0"))
+        for bad in ["", line.replace("covered=3", "covered=5"), "capsule dispatch: step=5"]:
+            with self.assertRaises(ValueError):
+                capsules([bad], io.StringIO())
 
     def test_malformed_record(self):
         valid = process(12, [1])
