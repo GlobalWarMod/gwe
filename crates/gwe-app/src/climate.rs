@@ -718,7 +718,7 @@ impl ClimateRuntime {
         let quality = cfg.ice_quality.max(u8::from(cfg.ice_support));
         let (ice_cm, ice_quality) = self.visible_ice(underground, quality);
         self.tracks.configure_ice(
-            ice_cm, thermal.air, ice_elapsed,
+            ice_cm, thermal.air, ice_elapsed * cfg.heat_exchange,
             if cfg.ice_support && cfg.freeze && !underground { cfg.ice_min_cm } else { 0. },
             cfg.ice_load_kg, cfg.ice_break_radius,
         );
