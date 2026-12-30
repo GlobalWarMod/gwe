@@ -4,6 +4,7 @@
 mod cloud_history;
 mod submission;
 mod water_mesh;
+mod snow_mesh;
 pub use submission::{PassGeometry, ResidentGeometry, SubmittedGeometry};
 
 use std::collections::HashMap;
@@ -933,6 +934,7 @@ mod lamp_blockers;
 /// GPU side of the world mesh (static level geometry) uploaded via
 /// [`Renderer::set_world`] / [`Renderer::set_world_batches`].
 struct WorldGpu {
+    snow_field: Option<Arc<crate::snow_field::SnowField>>,
     dynamic: rt_objects::Objects,
     rays: Option<(BindGroupLayout, BindGroup, u32)>,
     blockers: lamp_blockers::Blockers,
@@ -1791,6 +1793,7 @@ pub struct Renderer {
     sky_clock: crate::celestial::SkyClock,
     original_sky_day: Option<f32>,
     snow_cover: [f32; 2],
+    snow_mesh: snow_mesh::Layer,
     snow_tracks: crate::snow_tracks::SnowTracks,
     snow_track_buffer: Buffer,
     snow_visible: bool,
@@ -4976,6 +4979,7 @@ impl Renderer {
         sky_clock: Default::default(),
         original_sky_day: None,
         snow_cover: [0.; 2],
+        snow_mesh: Default::default(),
         snow_tracks: Default::default(),
         snow_track_buffer,
         snow_visible: false,
@@ -5762,7 +5766,19 @@ impl Renderer {
         self.env_visual_dirty = true;
         self.snow_tracks.set_cover(rain_cover.cloned());
         self.snow_visible = false;
+        self.snow_mesh.invalidate();
         self.world = Some(WorldGpu {
+            snow_field: rain_cover.filter(|_| !self.underground).map(|cover| {
+                let _z = gwe_profiler::zone!("render/snow_support");
+                // On authored levels the static lightmapped shell includes
+                // roads, paving and terrain. Keep small props and rocks on
+                // their existing coating instead of extruding detached caps.
+                let mapped = batches.iter().any(|b| b.lightmap_base_uv && b.lightmap != WORLD_NO_TEXTURE);
+                let ground: Vec<_> = batches.iter().copied()
+                    .filter(|b| !cover.is_foliage(b.index_start) && (!mapped || b.lightmap != WORLD_NO_TEXTURE))
+                    .collect();
+                Arc::new(crate::snow_field::SnowField::build_filtered(mesh, &ground, |t| dynamic.moving_triangle(t)))
+            }),
             dynamic_cover: Default::default(),
             blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps, &dynamic),
             dynamic,
@@ -6100,6 +6116,7 @@ impl Renderer {
         self.ray_lighting = None;
         self.water_contacts.fill([0., 0., 0., -10.]);
         self.world = None;
+        self.snow_mesh.invalidate();
         self.env_visual_dirty = true;
     }
 
@@ -6109,6 +6126,8 @@ impl Renderer {
             return Err(RhiError::Backend("incompatible staged world".into()));
         }
         std::mem::swap(&mut self.world, &mut staged.world);
+        self.snow_mesh.invalidate();
+        staged.snow_mesh.invalidate();
         staged.env_visual_dirty = true;
         std::mem::swap(&mut self.ray_lighting, &mut staged.ray_lighting);
         self.ray_history = None;
@@ -7441,6 +7460,8 @@ impl Renderer {
     }
 
     pub fn set_snow_cover(&mut self, cm: f32, quality: u8, through: f32, leaves: f32) {
+        // Surface colour saturates at 10 cm. Geometry uses the real depth.
+        self.snow_mesh.set_depth(cm, quality, through);
         let next = if quality == 0 && through == 0. && leaves == 0. {
             [0.; 2]
         } else {
@@ -10849,6 +10870,7 @@ impl Renderer {
         // streak vertices before the views are encoded (both are view
         // independent; the per-view uniforms are written in `encode_view`).
         self.prepare_frame_weather(frame_index);
+        self.prepare_snow_mesh();
         self.prepare_laser_dot();
         self.prepare_cutaway();
         // `high` water: frame-boundary commit / rebuild / retry of the
@@ -12167,7 +12189,7 @@ impl Renderer {
                     Some(list) => list.len() as u32,
                     None => world.batches.len() as u32,
                 };
-                n = n.saturating_add(draws);
+                n = n.saturating_add(draws + u32::from(self.snow_mesh.draws(view_index)));
             }
         }
         n = n.saturating_add(self.details.draw_calls(view_index));
@@ -12782,12 +12804,15 @@ impl Renderer {
         let Some(bg0) = world.view_bind_groups.get(view_index) else {
             return;
         };
-        pe.set_vertex_buffer(0, &world.vb, 0);
-        pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
         pe.set_bind_group(0, bg0, &[]);
         if let Some(sbg) = self.shadow_gpu.sample_bind_groups.get(self.shadow_source(view_index)) {
             pe.set_bind_group(2, sbg, &[]);
         }
+        if !transparent_pass {
+            self.snow_mesh.record(pe, view_index, bg0);
+        }
+        pe.set_vertex_buffer(0, &world.vb, 0);
+        pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
         // A view with a culled range list draws exactly its pass-partitioned
         // ranges (in the order the app sorted them); a view without one draws
         // every material batch. The pass partition was computed once when the
@@ -13041,6 +13066,7 @@ impl Renderer {
         let Some(bg0) = world.view_bind_groups.get(view_index) else {
             return;
         };
+        self.snow_mesh.record(pe, view_index, bg0);
         pe.set_pipeline(&pipes.world);
         pe.set_vertex_buffer(0, &world.vb, 0);
         pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);

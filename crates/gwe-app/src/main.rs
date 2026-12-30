@@ -4827,6 +4827,7 @@ fn run_headless(
         println!("{line}");
         log::info!("{line}");
     }
+    println!("{}", renderer.snow_mesh_summary());
     if let Some(line) = weather_rt.climate.summary() {
         println!("{line}");
         log::info!("{line}");

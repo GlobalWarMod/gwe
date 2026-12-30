@@ -38,6 +38,8 @@ pub mod weather_fx;
 pub mod weather_dynamic;
 pub mod world;
 pub mod rain_cover;
+mod snow_field;
+mod snow_grid;
 pub mod snow_tracks;
 pub mod weather_visual;
 mod world_ranges;

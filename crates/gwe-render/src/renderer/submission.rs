@@ -50,6 +50,7 @@ impl Renderer {
                     + w.index_count as u64 * 4,
                 texture_bytes: w.texture_bytes,
             };
+            self.snow_mesh.account(&mut out[0]);
             if let Some(surface) = w.water_mesh.gpu() {
                 out[0].vertices += surface.vertices as u64;
                 out[0].indices += surface.indices as u64;
@@ -97,6 +98,7 @@ impl PassGeometry {
             .as_ref()
             .is_some_and(|w| {
                 std::ptr::eq(&w.ib, buffer)
+                    || renderer.snow_mesh.owns(buffer)
                     || w.water_mesh.gpu().is_some_and(|s| std::ptr::eq(&s.ib, buffer))
             })
         {
