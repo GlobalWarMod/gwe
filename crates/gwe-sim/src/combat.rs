@@ -432,6 +432,7 @@ pub(crate) struct CombatCtx {
     los_chunks: Vec<LosChunk>,
     /// Reused target-search queue `(candidate since tick, agent index)`.
     acquire_reqs: Vec<(u64, u32)>,
+    alternate_los: Vec<AlternateLos>,
     /// Reused fire-confirmation queue `(weapon ready tick, agent index)`.
     fire_reqs: Vec<(u64, u32)>,
     timed_steps: Vec<Vec<TimedStep>>,
@@ -468,6 +469,7 @@ pub(crate) struct CombatCtx {
     listener_slots: Vec<u64>,
     // Per-block tactical candidates, refreshed after each volley.
     tactical_slots: Vec<Vec<usize>>,
+    reaction_slots: Vec<Vec<usize>>,
     // Hearing also requires a free LOS candidate. Keep this subset
     // through the volley so only the first eligible shot wins.
     hearing_slots: Vec<u64>,
@@ -691,6 +693,7 @@ impl CombatCtx {
             fire_detail_limit: COMBAT_FIRE_DETAIL_LIMIT,
             los_chunks: Vec::new(),
             acquire_reqs: Vec::new(),
+            alternate_los: Vec::new(),
             fire_reqs: Vec::new(),
             timed_steps: Vec::new(),
             heal_steps: Vec::new(),
@@ -714,6 +717,7 @@ impl CombatCtx {
             listener_blocks: Vec::new(),
             listener_slots: Vec::new(),
             tactical_slots: Vec::new(),
+            reaction_slots: Vec::new(),
             hearing_slots: Vec::new(),
             dense_hearing: false,
             scan_alive: vec![0u8; n],
@@ -1745,8 +1749,19 @@ impl WorldSim {
 
     // Reuse the stock domain's unambiguous in-range plan on acquisition
     // and after interruption. Never bypass healing, panic or explicit goals.
-    pub(super) fn combat_reactions(&mut self) {
-        for i in 0..self.agents.len() {
+    fn combat_reactions(&mut self, tick: u64) {
+        let _zone = gwe_profiler::zone!("combat/reactions");
+        let mut reactions = std::mem::take(&mut self.combat.reaction_slots);
+        // Reactions only write their own plan after the last shot.
+        // Index both sets in one pass, including maps without nav.
+        tactics::index_reservations(
+            &self.agents,
+            &self.brains,
+            tick,
+            &mut self.combat.tactical_slots,
+            &mut reactions,
+        );
+        for &i in reactions.iter().flatten() {
             let c = &self.agents[i].combat;
             let Some(t) = c.target.map(|t| t as usize) else {
                 continue;
@@ -1758,10 +1773,6 @@ impl WorldSim {
                     .brains
                     .tier(i)
                     .is_some_and(|tier| tier != Tier::Offline)
-                || !self
-                    .brains
-                    .brain(i)
-                    .is_some_and(|b| b.dirty && b.goal.is_none_or(|g| g == npc::GOAL_COMBAT))
                 || !self.combat_hostile(i, t)
                 || !self.agents[t].combat.alive
                 || self.combat_pos_dist(i, t) > self.combat.weapons[i].range
@@ -1796,6 +1807,7 @@ impl WorldSim {
             brain.plan.push(npc::ACT_FINISH_COMBAT);
             brain.dirty = false;
         }
+        self.combat.reaction_slots = reactions;
     }
 
     /// Perception phase: fact sync, staggered target validation/scan, budgeted LOS.
@@ -1960,6 +1972,52 @@ impl WorldSim {
         // A wall in front of the nearest hostile must not hide an exposed
         // neighbour indefinitely. Only spend unused search rays, never the
         // fire reserve. Preserve the order of the primary requests.
+        // Each blocked source can spend at most three more rays in a
+        // crowd. Reserve the worst case for a prefix, then give any saved
+        // rays to the serial tail. No speculative queries beyond quota.
+        let mut alternate = std::mem::take(&mut self.combat.alternate_los);
+        alternate.clear();
+        let capacity = (quota - used) / 3;
+        if capacity >= 16 && used >= 16 && crowd_parallel(n) {
+            for (&(_, i), &(t, (_, blocked))) in granted.iter().zip(&hits) {
+                if blocked {
+                    alternate.push(AlternateLos {
+                        source: i as usize,
+                        excluded: t,
+                        ..Default::default()
+                    });
+                    if alternate.len() == capacity {
+                        break;
+                    }
+                }
+            }
+            if alternate.len() < 16 {
+                alternate.clear();
+            } else {
+                let _zone = gwe_profiler::zone!("combat/alternate");
+                let nearest = self.combat.search.alternatives(positions, alive);
+                let weapons = &self.combat.weapons;
+                alternate.par_iter_mut().with_min_len(4).for_each_init(
+                    || gwe_profiler::tracy_zone!(rayon, "worker/combat/alternate"),
+                    |_, entry| {
+                        let i = entry.source;
+                        let options = nearest(agents, i, entry.excluded);
+                        for (out, next) in entry.rays.iter_mut().zip(options.into_iter().flatten()) {
+                            let j = next as usize;
+                            if Self::scan_distance(positions, i, j) > weapons[i].range {
+                                break;
+                            }
+                            let ray = combat_ray(physics, positions[i], positions[j]);
+                            *out = Some((next, ray));
+                            if !ray.1 {
+                                break;
+                            }
+                        }
+                    },
+                );
+            }
+        }
+        let mut prepared = alternate.iter();
         let mut extra = 0;
         for (&(_, i), (t, hit)) in granted.iter().zip(hits) {
             let i = i as usize;
@@ -1970,9 +2028,20 @@ impl WorldSim {
             self.agents[i].combat.los_candidate = None;
             self.agents[i].combat.candidate_since_tick = 0;
             if used + extra >= quota { continue; }
+            if let Some(entry) = prepared.next() {
+                debug_assert_eq!((entry.source, entry.excluded), (i, t));
+                for (next, ray) in entry.rays.into_iter().flatten() {
+                    extra += 1;
+                    if record_los(ray, counters) {
+                        self.combat_acquire(i, next as usize, tick, counters);
+                        break;
+                    }
+                }
+                continue;
+            }
             let alternatives = self.combat.search.alternatives(
-                &self.agents, &self.combat.pos, &self.combat.scan_alive, i, t,
-            );
+                &self.combat.pos, &self.combat.scan_alive,
+            )(&self.agents, i, t);
             for next in alternatives.into_iter().flatten() {
                 if used + extra >= quota { break; }
                 let j = next as usize;
@@ -1988,6 +2057,7 @@ impl WorldSim {
         self.combat.los_granted_acquire += extra as u64;
         self.combat.los_budget = self.combat.los_budget.saturating_sub(used + extra);
         drop(acquire_zone);
+        self.combat.alternate_los = alternate;
         self.combat.acquire_reqs = acq;
         // Wave 18C: refresh the ALife snapshot behind `gwe.alife.*` for Lua.
         self.combat_publish_alife();
@@ -2351,6 +2421,33 @@ impl WorldSim {
         fire_reqs.push((ready_tick, i as u32));
     }
 
+    // A volley sees one immutable world geometry and one position snapshot.
+    // Only batch a prefix that fits *both* budgets even if every ray is
+    // consumed. A later casualty can invalidate a result, never grant it.
+    fn volley_los(&self, requests: &[(u64, u32)], rays: &mut [Option<VolleyRay>]) {
+        let _zone = gwe_profiler::zone!("combat/volley_los");
+        let agents = &self.agents;
+        let pos = &self.combat.pos;
+        let physics = &self.physics;
+        rays.par_iter_mut()
+            .zip(requests)
+            .with_min_len(4)
+            .for_each_init(
+                || gwe_profiler::tracy_zone!(rayon, "worker/combat/volley_los"),
+                |_, (out, &(_, shooter))| {
+                    let i = shooter as usize;
+                    *out = agents[i].combat.target.and_then(|target| {
+                        let j = target as usize;
+                        (agents.get(j)?.combat.alive && Self::agents_hostile(agents, i, j))
+                            .then(|| VolleyRay {
+                                target: j,
+                                hit: combat_ray(physics, pos[i], pos[j]),
+                            })
+                    });
+                },
+            );
+    }
+
     /// Attempts one queued ready shot (fire-confirmation queue, plan 58 C1/C2).
     ///
     /// Returns `true` when an authoritative LOS ray was consumed. Damage is
@@ -2358,6 +2455,7 @@ impl WorldSim {
     /// earlier contact never replaces it.
     fn combat_fire_attempt(
         &mut self,
+        prepared: Option<VolleyRay>,
         i: usize,
         ready_tick: u64,
         tick: u64,
@@ -2424,7 +2522,12 @@ impl WorldSim {
             return false;
         }
         // Authoritative ray of this shot (its own quota / reserve).
-        let ray = combat_ray(&self.physics, self.combat.pos[i], self.combat.pos[t]);
+        // A panic / squad alert can invalidate a queued plan. Recheck
+        // everything above, and never apply a ray to a different target.
+        let ray = match prepared {
+            Some(ray) if ray.target == t => ray.hit,
+            _ => combat_ray(&self.physics, self.combat.pos[i], self.combat.pos[t]),
+        };
         if !record_los(ray, counters) {
             // Lost line of sight: give up this target.
             self.combat_drop_target(i, true);
@@ -3001,13 +3104,19 @@ impl WorldSim {
         }
         let mut granted = 0usize;
         let mut detailed = 0usize;
-        for &(ready_tick, iu) in fire_reqs.iter().take(detail_limit) {
+        let prefix = fire_reqs.len().min(detail_limit);
+        let mut rays = [None; COMBAT_FIRE_DETAIL_LIMIT];
+        if prefix >= 16 && prefix <= allowance && prefix <= rays.len() && crowd_parallel(n) {
+            self.volley_los(&fire_reqs[..prefix], &mut rays[..prefix]);
+        }
+        for &(ready_tick, iu) in &fire_reqs[..prefix] {
             if granted >= allowance {
                 break;
             }
             let i = iu as usize;
+            let prepared = rays.get(detailed).copied().flatten();
             detailed += 1;
-            if self.combat_fire_attempt(i, ready_tick, tick, counters) {
+            if self.combat_fire_attempt(prepared, i, ready_tick, tick, counters) {
                 granted += 1;
                 self.combat.los_granted_fire += 1;
             }
@@ -3670,6 +3779,19 @@ impl WorldSim {
     }
 }
 
+#[derive(Default)]
+struct AlternateLos {
+    source: usize,
+    excluded: u32,
+    rays: [Option<(u32, (bool, bool))>; 3],
+}
+
+#[derive(Clone, Copy)]
+struct VolleyRay {
+    target: usize,
+    hit: (bool, bool),
+}
+
 fn combat_ray<P: PhysicsWorld + ?Sized>(physics: &P, a: Vec3, b: Vec3) -> (bool, bool) {
     let origin = Vec3::new(a.x, a.y + 0.6, a.z);
     let target = Vec3::new(b.x, b.y + 0.6, b.z);
@@ -4180,6 +4302,49 @@ mod tests {
     }
 
     #[test]
+    fn crowd_volley_and_blocked_alternates_match_serial_order() {
+        if !combat_assets_available() {
+            return;
+        }
+        let run = |width| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(width).build().unwrap();
+            pool.install(|| {
+                let mut sim = tactical_test_world(CROWD_MIN + 1, true);
+                let y = sim.nav_y_offset;
+                for agent in &mut sim.agents {
+                    agent.combat.alive = false;
+                }
+                for target in [1, 3] {
+                    sim.agents[target].combat.alive = true;
+                }
+                place_agent(&mut sim, 1, 8., y, 2.);
+                place_agent(&mut sim, 3, 10., y, -2.);
+                let shooters = (0..96).step_by(2);
+                for i in shooters.clone() {
+                    place_agent(&mut sim, i, 0., y, 0.);
+                    sim.agents[i].combat.alive = true;
+                    sim.agents[i].combat.los_candidate = Some(1);
+                }
+                let mut scan = TickCounters::default();
+                sim.combat_sensors(0, &mut scan);
+                assert_eq!(!sim.combat.alternate_los.is_empty(), width > 1);
+                for i in shooters.clone() {
+                    assert_eq!(sim.agents[i].combat.target, Some(3));
+                    arm_fire_step(&mut sim, i, 3, 30, test_weapon(45., 100., 1., 1));
+                }
+                begin_combat_tick(&mut sim, 1);
+                let mut fire = TickCounters::default();
+                sim.combat_fire(1, &mut fire);
+                assert_eq!((fire.shots, fire.deaths, fire.combat_los), (1, 1, 1));
+                assert_eq!(sim.agents[0].combat.ammo, 29);
+                let ammo = shooters.map(|i| sim.agents[i].combat.ammo).collect::<Vec<_>>();
+                (scan.combat_los, scan.combat_los_blocked, scan.ray_hits, ammo, sim.combat.los_budget)
+            })
+        };
+        assert_eq!(run(1), run(4));
+    }
+
+    #[test]
     fn tactical_index_preserves_support_priority_and_drops_expired_slots() {
         if !combat_assets_available() {
             return;
@@ -4221,15 +4386,15 @@ mod tests {
         sim.combat_acquire(0, 1, 3, &mut TickCounters::default());
         let brain = sim.brains.brain_mut(0).unwrap();
         brain.ws.set_fact(npc::F_LOW_HP);
-        sim.combat_reactions();
+        sim.combat_reactions(sim.tick);
         assert!(sim.brains.brain(0).unwrap().dirty);
         let brain = sim.brains.brain_mut(0).unwrap();
         brain.ws.clear_fact(npc::F_LOW_HP);
         brain.goal = Some(npc::GOAL_PATROL);
-        sim.combat_reactions();
+        sim.combat_reactions(sim.tick);
         assert!(sim.brains.brain(0).unwrap().dirty);
         sim.brains.brain_mut(0).unwrap().goal = None;
-        sim.combat_reactions();
+        sim.combat_reactions(sim.tick);
         let brain = sim.brains.brain(0).unwrap();
         assert!(!brain.dirty);
         assert!(brain.plan.windows(2).any(|p| p == [npc::ACT_RELOAD, npc::ACT_FIRE]));
