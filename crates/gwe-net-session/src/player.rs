@@ -2757,7 +2757,19 @@ impl PlayerSystem {
         input: &PlayerInput,
         frame_dt: f32,
         paused: bool,
+        shared: Option<&mut RapierPhysicsWorld>,
+    ) -> Result<usize, String> {
+        self.apply_frame_observed(input, frame_dt, paused, shared, |_| {})
+    }
+
+    /// Calls the observer once per successful standalone fixed step.
+    pub fn apply_frame_observed(
+        &mut self,
+        input: &PlayerInput,
+        frame_dt: f32,
+        paused: bool,
         mut shared: Option<&mut RapierPhysicsWorld>,
+        mut committed: impl FnMut(&Self),
     ) -> Result<usize, String> {
         if paused {
             self.pending_jump = false;
@@ -2786,6 +2798,7 @@ impl PlayerSystem {
                 shared.as_deref_mut(),
                 true,
             )?;
+            committed(self);
         }
         if !paused {
             self.alpha = self.clock.alpha();

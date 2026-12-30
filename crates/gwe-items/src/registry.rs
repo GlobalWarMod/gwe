@@ -76,6 +76,7 @@ impl ItemKind {
             || token.starts_with("D_")
             || token.starts_with("TORCH")
             || token.starts_with("ARTEFACT")
+            || token == "SCRPTART"
             || token.starts_with("G_")
         {
             return Self::Item;
@@ -120,6 +121,17 @@ pub struct OutfitStats {
     /// Extra carrying capacity in kg (`additional_inventory_weight2` /
     /// `additional_inventory_weight`), when present.
     pub max_weight: Option<f32>,
+}
+
+/// Effects in normalized actor units (health, stamina, radiation, bleeding, satiety).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ConsumableEffects {
+    /// Changes applied once when a serving is consumed.
+    pub instant: [f64; 5],
+    /// Changes per second during the course.
+    pub per_second: [f64; 5],
+    /// Duration in fixed simulation ticks at 60 Hz.
+    pub ticks: u32,
 }
 
 /// One item definition.
@@ -218,6 +230,37 @@ impl ItemRegistry {
     /// The exact definition generation used by this registry, if loaded.
     pub fn configs(&self) -> Option<&Arc<ConfigDb>> {
         self.configs.as_ref()
+    }
+
+    /// Reads the treatment and nourishment keys from the resolved item section.
+    pub fn consumable(&self, section: &str) -> Option<ConsumableEffects> {
+        let item = self.get(section)?;
+        if item.kind != ItemKind::Item {
+            return None;
+        }
+        let configs = self.configs.as_ref()?;
+        let read = |key| configs.value(section, key)
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0);
+        let instant = [
+            read("eat_health"),
+            read("eat_power"),
+            read("eat_radiation"),
+            -read("eat_wounds_heal"),
+            read("eat_satiety"),
+        ];
+        let per_second = [
+            read("boost_health_restore"),
+            read("boost_power_restore"),
+            -read("boost_radiation_restore"),
+            -read("boost_bleeding_restore"),
+            read("boost_satiety_restore"),
+        ];
+        let ticks = (read("boost_time") * 60.0).ceil().clamp(0.0, f64::from(u32::MAX)) as u32;
+        (instant.iter().any(|&v| v != 0.0)
+            || ticks != 0 && per_second.iter().any(|&v| v != 0.0))
+            .then_some(ConsumableEffects { instant, per_second, ticks })
     }
 
     /// Builds the item index without reopening any configuration files.

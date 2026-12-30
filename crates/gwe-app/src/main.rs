@@ -23,6 +23,7 @@ mod details;
 mod free_cam;
 mod input_app;
 mod window_input;
+mod actor_environment;
 mod items_app;
 mod level;
 mod npc;
@@ -4164,6 +4165,7 @@ fn run_headless(
         if predicted {
             player_frame::receive_props(net.as_mut(), prop.as_mut(), player.as_mut())?;
         }
+        let environment = items.as_ref().filter(|_| net.is_none()).map(items_app::ItemsApp::environment);
         if let Some(pl) = player.as_mut().filter(|_| sim.is_none() || predicted) {
             pl.automate(automatic);
             let _z = gwe_profiler::zone!("frame/player");
@@ -4171,7 +4173,9 @@ fn run_headless(
             if let Some(deck) = &platform {
                 deck.frame(pl, &mut renderer, frames_done, fixed_dt)?;
             }
-            let result = player_frame::advance(pl, net.as_mut(), &pl_input, world_dt, false, shared);
+            let result = player_frame::advance_with_environment(
+                pl, net.as_mut(), &pl_input, world_dt, false, shared, environment.as_ref(),
+            );
             prop_steps = result.as_ref().copied().unwrap_or(0);
             if let Err(e) = result {
                 if stress.is_some() {
@@ -4191,6 +4195,7 @@ fn run_headless(
                 player: player.as_mut().filter(|_| !predicted),
                 host: net.as_mut().filter(|_| !predicted),
                 cull: cull.as_mut(),
+                environment: environment.as_ref(),
                 input: pl_input,
                 auto: automatic,
             };
@@ -7288,6 +7293,8 @@ fn run_windowed(
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
                     }
+                    let environment = st.items.as_ref().filter(|_| st.net.is_none())
+                        .map(items_app::ItemsApp::environment);
                     let scheduled = st.sim.is_some() && !predicted;
                     let mut moved = None;
                     if playing {
@@ -7304,7 +7311,9 @@ fn run_windowed(
                             pl.automate(owner_input.auto);
                             pl.player_clock_mut().set_output_cap(fps_cap);
                             let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
-                            match player_frame::advance(pl, st.net.as_mut(), &input, dt_raw, paused, shared) {
+                            match player_frame::advance_with_environment(
+                                pl, st.net.as_mut(), &input, dt_raw, paused, shared, environment.as_ref(),
+                            ) {
                                 Ok(n) => moved = Some(n),
                                 Err(e) => log::warn!("player move failed: {e}"),
                             }
@@ -7449,6 +7458,7 @@ fn run_windowed(
                                 player: st.player.as_mut().filter(|_| !predicted),
                                 host: net.as_mut().filter(|_| !predicted),
                                 cull: st.cull.as_mut(),
+                                environment: environment.as_ref(),
                                 input: owner_input.movement,
                                 auto: owner_input.auto,
                             };

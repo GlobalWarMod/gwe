@@ -440,8 +440,10 @@ fn load_dir(dir: &Path, inspect: Option<&mut dyn FnMut(&str, ConfigEvent<'_>)>) 
                 for group in GROUP_DIRS {
                     walk_dir(&assets, group, &mut ctx);
                 }
-                if assets.exists("trader.ltx") {
-                    load_file(&assets, &mut ctx, "trader.ltx", 0);
+                for file in ["misc/artefacts.ltx", "trader.ltx"] {
+                    if assets.exists(file) {
+                        load_file(&assets, &mut ctx, file, 0);
+                    }
                 }
             }
         }
