@@ -697,6 +697,16 @@ impl ItemsApp {
         visual_ids
     }
 
+    /// Picks up a level.spawn item in an offline world. Network replication
+    /// has no spawn ID for ordinary items, so a client cannot address this
+    /// local entry with an authoritative pickup intent.
+    pub fn take_offline_pickup(&mut self, index: usize, networked: bool) -> Option<Pickup> {
+        if networked || self.world.get(index)?.taken {
+            return None;
+        }
+        Some(self.take_pickup(index))
+    }
+
     pub fn take_pickup(&mut self, index: usize) -> Pickup {
         let section = self.world[index].section.clone();
         let count = self.world[index].count;
@@ -1108,6 +1118,27 @@ mod tests {
             visual_index: None,
             taken: false,
         }
+    }
+
+    #[test]
+    fn network_ordinary_pickup_leaves_the_bag_and_world_untouched() {
+        let mut app = ItemsApp::from_parts(
+            ItemRegistry::empty(),
+            vec![world_item(7, "bread", [0.; 3])],
+            &[(7, 42)],
+        );
+        assert!(app.take_offline_pickup(0, true).is_none());
+        assert_eq!(app.inventory().count("bread"), 0);
+        assert!(!app.world()[0].taken);
+        assert_eq!(app.taken(), 0);
+        assert!(app.hidden_visuals().is_empty());
+
+        let pickup = app.take_offline_pickup(0, false).unwrap();
+        assert_eq!(pickup.visual_ids, vec![42]);
+        assert_eq!(app.inventory().count("bread"), 1);
+        assert!(app.world()[0].taken);
+        assert!(app.hidden_visuals().contains(&42));
+        assert!(app.take_offline_pickup(0, false).is_none());
     }
 
     #[test]
