@@ -600,7 +600,13 @@ fn check_filter_order(n: usize) {
                 )
             });
             assert_eq!(counts, ColliderCounts { moved: n, escapes, valid: true });
-            assert!(crowd.staged[3..6].iter().all(Option::is_none));
+            assert_eq!(crowd.staged.active()[0].rows.len(), 3);
+            // The first three batch targets were superseded. No hole or
+            // duplicate may leak into the compact run or its escape list.
+            assert_eq!(crowd.staged.active()[1].rows.len(), COLLIDER_BLOCK.min(n) - 3);
+            let actual_escapes = crowd.staged.active().iter().flat_map(|b| &b.escapes);
+            assert!(actual_escapes.copied().eq(crowd.staged.updates()
+                .filter(|u| u.escaped == Some(true)).map(|u| u.handle)));
             if escapes == 0 {
                 // The required prefix counts actual publications, even
                 // across holes from edits that superseded their targets.
@@ -612,7 +618,7 @@ fn check_filter_order(n: usize) {
                 assert_eq!(edits, handles[..5]);
                 assert_eq!(copy[handles[n - 1]].position(), world.colliders[handles[n - 1]].position());
             }
-            assert!(crowd.staged.iter().flatten().map(|u| u.handle).eq(handles.iter().copied()));
+            assert!(crowd.staged.updates().map(|u| u.handle).eq(handles.iter().copied()));
             crowd.modified.clear();
             let moved = CrowdStep::publish_staged(
                 &crowd.staged, &mut colliders, &mut crowd.modified, 0, Some(n), counts,
@@ -642,12 +648,12 @@ fn check_filter_order(n: usize) {
                 for (&h, &p) in handles.iter().zip(&positions).take(size) {
                     colliders[h].set_translation(p);
                 }
-                let mut updates = Vec::new();
+                let mut updates = ColliderStaging::default();
                 let sparse = CrowdStep::stage_colliders(
                     &mut updates, &ids[..size], &[], &world.characters,
                     world.steps, tree, &colliders, params.prediction_distance() * 0.5,
                 );
-                let escaping: Vec<_> = updates.iter().flatten()
+                let escaping: Vec<_> = updates.updates()
                     .filter(|u| u.escaped == Some(true))
                     .map(|u| u.handle)
                     .collect();
@@ -681,8 +687,9 @@ fn check_filter_order(n: usize) {
                 &crowd.staged, &mut colliders, &mut none, 1, Some(n), empty,
             ), 0);
             assert!(none.is_empty());
-            assert_eq!(crowd.staged.len(), 1);
-            assert!(crowd.staged[0].is_none());
+            assert_eq!(crowd.staged.active().len(), 1);
+            assert_eq!(crowd.staged.updates().count(), 0);
+            assert!(crowd.staged.active()[0].escapes.is_empty());
         }
     }
 }
