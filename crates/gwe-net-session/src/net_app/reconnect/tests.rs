@@ -71,6 +71,7 @@ fn flat_server_players() -> super::super::players::ServerPlayers {
 
 fn peer_state(peer: PeerId, position: [f32; 3]) -> gwe_net::PlayerState {
     gwe_net::PlayerState {
+        gait_phase: None,
         peer,
         acked_seq: 0,
         position,
@@ -1290,7 +1291,7 @@ fn refused_player_spawn_keeps_no_client_record_and_a_retry_joins() {
         0,
         "no capsule reserved for the refused client"
     );
-    assert_eq!(PROTOCOL_VERSION, 7, "resumed intent boundary");
+    assert!(PROTOCOL_VERSION >= 7, "resumed intent boundary");
     carol.shutdown();
     pump_all(&mut host, &mut [&mut carol], |_| true);
 
@@ -1505,7 +1506,7 @@ fn resumed_client_input_continues_after_the_acknowledged_boundary() {
         host.server_players().unwrap().stats().inputs_accepted > accepted_before,
         "the resumed client's continued command numbers are accepted by the host"
     );
-    assert_eq!(PROTOCOL_VERSION, 7, "resumed intent boundary");
+    assert!(PROTOCOL_VERSION >= 7, "resumed intent boundary");
     alice2.shutdown();
     host.shutdown();
 }

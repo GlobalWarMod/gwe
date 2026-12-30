@@ -610,6 +610,11 @@ impl LayeredAnimator {
         self.base.seek(lib, time);
     }
 
+    /// Synchronizes the base gait to a normalized external cycle without restarting its fade.
+    pub fn sync_gait_phase(&mut self, lib: &AnimLibrary, phase: f32) {
+        self.base.sync_gait_phase(lib, phase);
+    }
+
     /// Selects the directional locomotion cycle of the base layer (plan
     /// 57/L5); the upper layer keeps its aim/action clips.
     pub fn set_direction(&mut self, lib: &AnimLibrary, direction: Option<LocomotionDirection>) {

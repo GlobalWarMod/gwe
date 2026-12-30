@@ -284,7 +284,7 @@ const BUILTIN_MESSAGES: &[BuiltinMessage] = &[
     (9, "rpc", Channel::ReliableOrdered, NetMessageDirection::Both, "rpc.v1", Some("validate_rpc_name"), MAX_RPC_ARGS),
     (10, "disconnect", Channel::ReliableOrdered, NetMessageDirection::Both, "disconnect.v1", None, 0),
     (11, "snapshot_ack", Channel::Unreliable, NetMessageDirection::ClientToServer, "snapshot_ack.v1", None, 0),
-    (12, "player_states", Channel::Unreliable, NetMessageDirection::ServerToClient, "player_states.v1", Some("PlayerStatesPacket::validate"), 0),
+    (12, "player_states", Channel::Unreliable, NetMessageDirection::ServerToClient, "player_states.v2", Some("PlayerStatesPacket::validate"), 0),
     // Gameplay intents and events (wave 22C).
     (13, "intent", Channel::ReliableOrdered, NetMessageDirection::ClientToServer, "intent.v1", Some("IntentPacket::validate"), 0),
     (14, "game_events", Channel::ReliableOrdered, NetMessageDirection::ServerToClient, "game_events.v1", Some("GameEventPacket::validate"), 0),

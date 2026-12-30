@@ -93,6 +93,19 @@ pub const PLAYER_FLAG_ALIVE: u32 = 1 << 0;
 /// `PlayerState::flags` bit: the capsule is grounded.
 pub const PLAYER_FLAG_GROUNDED: u32 = 1 << 1;
 
+const GAIT_PHASE_SCALE: f64 = 65_536.0;
+const GAIT_COUNTER_CYCLES: f64 = 65_536.0;
+
+fn encode_gait_phase(cycles: f64) -> u32 {
+    // Keep the all-ones value available for snapshots without an authoritative phase.
+    ((cycles.rem_euclid(GAIT_COUNTER_CYCLES) * GAIT_PHASE_SCALE) as u32)
+        .min(u32::MAX - 1)
+}
+
+fn phase_from_units(units: f64) -> f32 {
+    ((units / GAIT_PHASE_SCALE).rem_euclid(1.0) as f32).rem_euclid(1.0)
+}
+
 /// Plan 66 C2: wrapping-aware ordering of 32-bit input sequence numbers.
 ///
 /// The client numbers its commands continuously across a session resume and skips `0`
@@ -200,6 +213,7 @@ pub fn state_from_player_opt(
     }
     flags |= PLAYER_FLAG_ALIVE;
     PlayerState {
+        gait_phase: Some(encode_gait_phase(system.controller.gait_cycles_at(1.0))),
         peer,
         acked_seq,
         position: [feet.x, feet.y, feet.z],
@@ -1789,9 +1803,29 @@ fn apply_command_to_player(
 /// One buffered remote state sample.
 #[derive(Clone, Copy, Debug)]
 struct RemoteSample {
+    tick: Tick,
     ground_m: f64,
     at_ms: u64,
     state: PlayerState,
+}
+
+// Cycles advance only while walking on the ground. A wrapped delta across
+// the end of the counter is small, whereas a restart or backward correction
+// exceeds the physical cadence of the controller.
+fn gait_delta(a: &RemoteSample, b: &RemoteSample) -> Option<(u32, f64)> {
+    if !a.state.grounded || !b.state.grounded
+        || a.state.flags & b.state.flags & PLAYER_FLAG_ALIVE == 0
+    {
+        return None;
+    }
+    let from = a.state.gait_phase?;
+    let units = b.state.gait_phase?.wrapping_sub(from);
+    let elapsed = b.tick.raw().saturating_sub(a.tick.raw()) as f64 / f64::from(PLAYER_TICK_HZ);
+    // The controller caps cadence at 1.75 cycles/s. Allow for quantization
+    // and one phase tick at the boundary between the local/world clocks.
+    let max_units = (elapsed + f64::from(PLAYER_DT)) * 1.75 * GAIT_PHASE_SCALE + 2.0;
+    (elapsed > 0.0 && f64::from(units) <= max_units)
+        .then_some((from, f64::from(units)))
 }
 
 /// Remote network player rendered as a skinned actor (wave 22B; `gwe-app::sim_view`
@@ -1813,6 +1847,8 @@ pub struct RemoteActorView {
 pub struct RemotePlayerView {
     /// Horizontal arc length through grounded network samples in this track.
     pub ground_m: f64,
+    /// Authoritative normalized gait phase at this view's representation time.
+    pub gait_phase: Option<f32>,
     /// Remote peer.
     pub peer: PeerId,
     /// Interpolated feet position in meters.
@@ -2000,6 +2036,7 @@ impl RemotePlayers {
                 prev.ground_m + f64::from(dx.hypot(dz))
             });
             samples.push_back(RemoteSample {
+                tick: packet.tick,
                 ground_m,
                 at_ms: now_ms,
                 state,
@@ -2068,6 +2105,19 @@ impl RemotePlayers {
                 view.position[2] += delta.z;
                 if view.grounded && view.flags & PLAYER_FLAG_ALIVE != 0 {
                     view.ground_m += f64::from(delta.x.hypot(delta.z));
+                    if view.speed() > 0.0 {
+                        if let Some(prior) = samples.iter().rev().nth(1) {
+                            if let Some((from, units)) = gait_delta(prior, newest) {
+                                let elapsed = (newest.tick.raw() - prior.tick.raw()) as f64
+                                    / f64::from(PLAYER_TICK_HZ);
+                                let cadence = (units / elapsed).min(1.75 * GAIT_PHASE_SCALE);
+                                let future = f64::from(extrap_ms) / 1000.0;
+                                view.gait_phase = Some(phase_from_units(
+                                    f64::from(from) + units + cadence * future,
+                                ));
+                            }
+                        }
+                    }
                 }
                 view.extrapolated_ms = extrap_ms;
             }
@@ -2093,6 +2143,13 @@ impl RemotePlayers {
         };
         let mut view = view_from_state(peer, &b.state);
         view.ground_m = a.ground_m + (b.ground_m - a.ground_m) * f64::from(t);
+        if t < 1.0 {
+            view.gait_phase = if let Some((from, units)) = gait_delta(a, b) {
+                Some(phase_from_units(f64::from(from) + units * f64::from(t)))
+            } else {
+                a.state.gait_phase.map(|units| phase_from_units(f64::from(units)))
+            };
+        }
         for i in 0..3 {
             view.position[i] = a.state.position[i] + (b.state.position[i] - a.state.position[i]) * t;
             view.velocity[i] = a.state.velocity[i] + (b.state.velocity[i] - a.state.velocity[i]) * t;
@@ -2121,6 +2178,7 @@ impl Default for RemotePlayers {
 fn view_from_state(peer: PeerId, state: &PlayerState) -> RemotePlayerView {
     RemotePlayerView {
         ground_m: 0.,
+        gait_phase: state.gait_phase.map(|units| phase_from_units(f64::from(units))),
         peer,
         position: state.position,
         velocity: state.velocity,
@@ -2424,6 +2482,7 @@ mod tests {
 
         // Host state is included in the authoritative packet, sorted by peer.
         let host_state = PlayerState {
+            gait_phase: None,
             peer: PeerId::new(77), // forced to SERVER by set_host_state
             acked_seq: 0,
             position: [1.0, 0.0, 2.0],
@@ -2864,6 +2923,7 @@ mod tests {
 
     fn remote_state(peer: PeerId, x: f32, vx: f32, yaw: f32) -> PlayerState {
         PlayerState {
+            gait_phase: None,
             peer,
             acked_seq: 0,
             position: [x, 0.0, 0.0],
@@ -2877,6 +2937,65 @@ mod tests {
 
     fn player_packet(tick: u64, states: Vec<PlayerState>) -> PlayerStatesPacket {
         PlayerStatesPacket::new(Tick::new(tick), states)
+    }
+
+    #[test]
+    fn server_gait_phase_tracks_grounded_travel_and_freezes_at_takeoff() {
+        let mut server = server_players();
+        let peer = PeerId::FIRST_CLIENT;
+        server.add_peer(peer).unwrap();
+        server.step_n(6);
+        for seq in 1..=30 {
+            server.handle_input(peer, &InputPacket::new(vec![wire_cmd(seq, 1.0, 0.0, false)]));
+            server.step();
+        }
+        let moving = server.state_of(peer).unwrap();
+        assert!(moving.grounded);
+        let phase = moving.gait_phase.expect("server publishes authoritative gait");
+        assert!(phase > 0);
+        let bytes = NetMessage::PlayerStates(server.packet()).encode_envelope();
+        let NetMessage::PlayerStates(packet) = NetMessage::decode_envelope(&bytes).unwrap() else {
+            panic!("expected authoritative player packet");
+        };
+        let mut late_client = RemotePlayers::new();
+        late_client.on_states(&packet, PeerId::NONE, 1000);
+        assert_eq!(
+            late_client.sample(peer, 1000).unwrap().gait_phase,
+            Some(phase_from_units(f64::from(phase))),
+        );
+        server.handle_input(peer, &InputPacket::new(vec![wire_cmd(31, 1.0, 0.0, true)]));
+        server.step();
+        let jumping = server.state_of(peer).unwrap();
+        assert!(!jumping.grounded);
+        assert_eq!(jumping.gait_phase, Some(phase));
+    }
+
+    #[test]
+    fn remote_gait_wraps_through_loss_and_does_not_extrapolate_in_air() {
+        let mut players = RemotePlayers::new();
+        let peer = PeerId::FIRST_CLIENT;
+        let mut state = remote_state(peer, 0.0, 1.0, 0.0);
+        state.gait_phase = Some(encode_gait_phase(65_535.875));
+        players.on_states(&player_packet(1, vec![state]), PeerId::SERVER, 0);
+        state.position[0] = 0.2;
+        state.gait_phase = Some(encode_gait_phase(65_536.125));
+        players.on_states(&player_packet(16, vec![state]), PeerId::SERVER, 250);
+        // The intermediate packets are missing. Both normal cycle wrap and
+        // counter wrap travel forward through zero at the same sample.
+        assert_eq!(players.sample(peer, 225).unwrap().gait_phase, Some(0.0));
+        assert_eq!(players.sample(peer, 400).unwrap().gait_phase, Some(0.175));
+        assert_eq!(players.sample(peer, 5000).unwrap().gait_phase, Some(0.375));
+
+        state.grounded = false;
+        players.on_states(&player_packet(19, vec![state]), PeerId::SERVER, 300);
+        assert_eq!(players.sample(peer, 500).unwrap().gait_phase, Some(0.125));
+
+        // A new connection can reuse the same peer id and start a fresh phase.
+        state.flags |= 4;
+        state.grounded = true;
+        state.gait_phase = Some(0);
+        players.on_states(&player_packet(22, vec![state]), PeerId::SERVER, 350);
+        assert_eq!(players.sample(peer, 350).unwrap().gait_phase, Some(0.0));
     }
 
     #[test]
@@ -3420,6 +3539,7 @@ mod tests {
             peers: vec![SavedPeer {
                 peer,
                 state: PlayerState {
+                    gait_phase: None,
                     peer,
                     acked_seq: 7,
                     position: saved_feet,
@@ -4947,6 +5067,7 @@ mod tests {
             peers: vec![SavedPeer {
                 peer,
                 state: gwe_net::PlayerState {
+                    gait_phase: None,
                     peer,
                     acked_seq: 7,
                     position: resting,

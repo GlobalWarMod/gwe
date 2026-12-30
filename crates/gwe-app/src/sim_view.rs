@@ -1657,7 +1657,14 @@ impl SimNpcView {
                     }
                     actor.remote_ground_frame = contact;
                     actor.update_direction(lib, dt, step, prev_feet, feet);
-                    let _ = actor.sm.update_with_step(lib, &sig, dt, step);
+                    // The interpolator owns the incoming gait clock. Advance
+                    // transitions and non-gait clips in real time, then sample
+                    // the authoritative phase without replaying contacts.
+                    let stride = if view.gait_phase.is_some() { 0.0 } else { step };
+                    let _ = actor.sm.update_with_step(lib, &sig, dt, stride);
+                    if let Some(phase) = view.gait_phase {
+                        actor.sm.sync_gait_phase(lib, phase);
+                    }
                     let after_transitions = actor.sm.transitions();
                     if after_transitions > before_transitions {
                         transitions[actor.sm.state().index()] +=

@@ -517,11 +517,15 @@ impl InputPacket {
 /// (the server applied it); the client removes those from its pending input list and reconciles
 /// its prediction against `position`/`velocity`/`grounded`.
 ///
-/// Wire precision: `position` is the codec position (1/128 m, worst-case error 3.9 mm); `yaw` and
+/// Wire precision: `gait_phase` is a Q16.16 cycle counter (u32 LE), with
+/// `u32::MAX` reserved for unavailable phase data.
+/// `position` is the codec position (1/128 m, worst-case error 3.9 mm); `yaw` and
 /// `pitch` are `u16` per full turn (≤ 4.79e-5 rad); `velocity` is 3 × f32 LE; `grounded` one byte
 /// (`0`/`1`); `flags` a varint `u32`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerState {
+    /// Authoritative grounded gait cycles, in units of 1/65536 cycle.
+    pub gait_phase: Option<u32>,
     /// Player peer (`PeerId::SERVER` = the host player, `1..=0xFFFE` = clients).
     pub peer: PeerId,
     /// Last input command sequence number applied by the server for this peer (`0` = none yet).
@@ -577,6 +581,7 @@ impl PlayerState {
         w.write_angle(self.pitch);
         w.write_bool(self.grounded);
         w.write_varint_u32(self.flags);
+        w.write_u32_le(self.gait_phase.unwrap_or(u32::MAX));
     }
 
     fn decode(r: &mut NetReader<'_>) -> Result<Self, NetError> {
@@ -589,7 +594,9 @@ impl PlayerState {
         let pitch = r.read_angle()?;
         let grounded = r.read_bool()?;
         let flags = r.read_varint_u32()?;
+        let gait_phase = r.read_u32_le()?;
         Ok(Self {
+            gait_phase: (gait_phase != u32::MAX).then_some(gait_phase),
             peer,
             acked_seq,
             position,
@@ -1093,6 +1100,7 @@ mod tests {
 
     fn sample_player_state(peer: u16, seq: u32) -> PlayerState {
         PlayerState {
+            gait_phase: Some(0x0001_C000),
             peer: PeerId::new(peer),
             acked_seq: seq,
             position: [
@@ -1632,6 +1640,12 @@ mod tests {
 
     #[test]
     fn player_states_roundtrip_and_limits() {
+        let mut old_envelope = NetMessage::PlayerStates(sample_player_states()).encode_envelope();
+        old_envelope[0] = 7;
+        assert_eq!(
+            NetMessage::decode_envelope(&old_envelope),
+            Err(NetError::UnsupportedProtocol { found: 7, supported: PROTOCOL_VERSION }),
+        );
         let packet = sample_player_states();
         assert_eq!(packet.states.len(), 3);
         // Sorted ascending by peer (host = 0 first).
@@ -1657,6 +1671,7 @@ mod tests {
         }
         // Position quantization error is bounded.
         let raw = PlayerState {
+            gait_phase: None,
             peer: PeerId::new(3),
             acked_seq: 9,
             position: [1.2345, -7.65, 300.125],
@@ -1682,6 +1697,7 @@ mod tests {
                 assert!((s.pitch - raw.pitch).abs() <= crate::codec::ANGLE_MAX_ERROR_RADIANS + 1e-6);
                 assert_eq!(s.grounded, raw.grounded);
                 assert_eq!(s.flags, raw.flags);
+                assert_eq!(s.gait_phase, None);
             }
             other => panic!("unexpected {other:?}"),
         }
