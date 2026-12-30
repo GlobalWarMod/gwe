@@ -18,7 +18,7 @@ pub(crate) mod events;
 pub(crate) mod inventory;
 pub(crate) mod items;
 
-pub use actor::{ActorSnapshot, ActorState, SharedActor};
+pub use actor::{ActorSnapshot, ActorState, ConditionRates, SharedActor};
 pub use equipment::SharedEquipment;
 pub use events::EventValue;
 pub use inventory::SharedInventory;

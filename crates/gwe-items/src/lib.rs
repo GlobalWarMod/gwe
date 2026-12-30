@@ -51,6 +51,7 @@ pub use equipment::{
 };
 pub use inventory::{Inventory, InvEntry, ItemInstance};
 pub use registry::{
+    ConsumableEffects,
     ItemDef, ItemKind, ItemRegistry, OutfitStats, RegistryStats, WeaponStats,
 };
 pub use spawn_items::{

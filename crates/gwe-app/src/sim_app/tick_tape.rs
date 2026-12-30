@@ -36,6 +36,7 @@ fn replay(root: &str, fps: u32, perturb: bool) -> Vec<Commit> {
             player: Some(&mut pl),
             host: None,
             cull: None,
+            environment: None,
             auto: Some(true),
             input: Default::default(),
         };

@@ -67,6 +67,8 @@ pub struct ItemsApp {
     items: SharedItems,
     inventory: SharedInventory,
     actor: SharedActor,
+    fields: std::sync::Arc<crate::actor_environment::Fields>,
+    condition_rates: gwe_lua_api::ConditionRates,
     world: Vec<WorldItem>,
     /// Static visual ids per `spawn_id` (one per model part).
     visuals_by_spawn: HashMap<u32, Vec<u32>>,
@@ -91,6 +93,7 @@ impl ItemsApp {
     pub(crate) fn swap_level(&mut self, other: &mut Self) {
         use std::mem::swap;
         swap(&mut self.world, &mut other.world);
+        swap(&mut self.fields, &mut other.fields);
         swap(&mut self.visuals_by_spawn, &mut other.visuals_by_spawn);
         swap(&mut self.hidden_spawns, &mut other.hidden_spawns);
         swap(&mut self.hidden_visuals, &mut other.hidden_visuals);
@@ -102,6 +105,10 @@ impl ItemsApp {
     }
 
     fn base(registry: ItemRegistry, registry_ms: f64) -> Self {
+        let condition_rates = registry.configs().map_or_else(
+            gwe_lua_api::ConditionRates::default,
+            |configs| crate::actor_environment::condition_rates(configs),
+        );
         let items = SharedItems::new(registry);
         let inventory = SharedInventory::empty();
         let actor = SharedActor::new(
@@ -119,6 +126,8 @@ impl ItemsApp {
             items,
             inventory,
             actor,
+            fields: Default::default(),
+            condition_rates,
             world: Vec::new(),
             visuals_by_spawn: HashMap::new(),
             hidden_spawns: BTreeSet::new(),
@@ -205,6 +214,9 @@ impl ItemsApp {
     }
 
     fn install_spawn(&mut self, level: &str, spawn: SpawnFile) {
+        if let Some(configs) = self.items.registry().configs() {
+            self.fields = std::sync::Arc::new(crate::actor_environment::Fields::from_spawn(configs, &spawn));
+        }
         let checked = gwe_items::items_from_spawn_checked(&spawn.objects, self.items.registry());
         if !checked.issues.is_empty() || !checked.owned.is_empty() {
             log::warn!(
@@ -255,6 +267,14 @@ impl ItemsApp {
     /// Shared inventory + wallet handle (`gwe.inventory.*`).
     pub fn shared_inventory(&self) -> SharedInventory {
         self.inventory.clone()
+    }
+
+    pub(crate) fn environment(&self) -> crate::actor_environment::ActorEnvironment {
+        crate::actor_environment::ActorEnvironment {
+            fields: self.fields.clone(),
+            rates: self.condition_rates,
+            actor: self.actor.clone(),
+        }
     }
 
     /// Shared actor vitals handle (`gwe.actor.*`).
