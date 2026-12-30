@@ -32,6 +32,35 @@ where
     scoped_lanes(lanes, len.div_ceil(width * 3), process);
 }
 
+/// Record complete work units, including the last one if it is only a
+/// partial block. Keep samples in caller-owned scratch, off the worker heap.
+pub(crate) fn timed_lanes<I, F>(
+    lanes: I,
+    scratch: &mut Vec<Sample>,
+    names: [&'static str; METRICS],
+    process: F,
+) where
+    I: rayon::iter::IndexedParallelIterator,
+    F: Fn(I::Item) + Sync + Send,
+{
+    use rayon::prelude::*;
+    let clock = Dispatch::begin();
+    if clock.0.is_none() {
+        return for_each_lane(lanes, process);
+    }
+    let count = lanes.len();
+    if scratch.len() < count {
+        scratch.resize(count, Sample::default());
+    }
+    let samples = &mut scratch[..count];
+    for_each_lane(lanes.zip(samples.par_iter_mut()), |(item, sample)| {
+        let start = clock.now();
+        process(item);
+        *sample = clock.end(start);
+    });
+    clock.finish(samples.iter().copied(), names);
+}
+
 /// Keep the serial retry on any failed range. The scope publishes all
 /// writes before the final load, so the cancellation hint can be relaxed.
 pub(super) fn all_ranges<I, F>(ranges: I, large: bool, search: F) -> bool

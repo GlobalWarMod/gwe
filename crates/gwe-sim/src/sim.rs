@@ -3943,9 +3943,9 @@ impl WorldSim {
         {
             let _z = gwe_profiler::zone!("sim/commit");
             self.commit(&outcomes, &mut counters);
-            // Keep the large output allocation only while the crowd needs it.
+            // Keep initialized rows so dense movement workers can overwrite
+            // disjoint slices on the next step, even if the crowd shrinks.
             if outcomes.len() >= 32_768 {
-                outcomes.clear();
                 self.batch_outcomes = outcomes;
             }
         }
@@ -4583,11 +4583,11 @@ impl WorldSim {
         // Touch the large inline outcome buffer on the loading worker. The
         // live batch overwrites every row and never sees these sentinels.
         if ids.len() >= 32_768 && self.batch_outcomes.capacity() < ids.len() {
+            self.batch_outcomes.clear();
             self.batch_outcomes.extend(ids.iter().map(|&id| CharacterMoveOutcome::failed(
                 id, Vec3::ZERO, gwe_physics::PhysicsError::InvalidCharacter(id),
             )));
             std::hint::black_box(&self.batch_outcomes);
-            self.batch_outcomes.clear();
         }
         self.contacts.prime(&self.contact_agents, &self.contact_positions);
     }
