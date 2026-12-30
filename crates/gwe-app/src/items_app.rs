@@ -73,6 +73,8 @@ pub struct ItemsApp {
     load_cache: crate::actor_environment::LoadCache,
     world: Vec<WorldItem>,
     detector_profiles: BTreeMap<String, DetectorProfile>,
+    detector_cells: BTreeMap<(i32, i32), Vec<usize>>,
+    detector_scan: DetectorScan,
     /// Static visual ids per `spawn_id` (one per model part).
     visuals_by_spawn: HashMap<u32, Vec<u32>>,
     /// Stable hidden keys (plan 101A/S2): `spawn_id` of every taken world
@@ -90,6 +92,28 @@ pub struct ItemsApp {
     spawn_warning: Option<String>,
 }
 
+
+const DETECTOR_CELL_METRES: f32 = 16.0;
+const DETECTOR_SCAN_SECONDS: f32 = 0.125;
+
+fn detector_cell(x: f32, z: f32) -> (i32, i32) {
+    ((x / DETECTOR_CELL_METRES).floor() as i32, (z / DETECTOR_CELL_METRES).floor() as i32)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DetectorSignal {
+    target: usize,
+    pub distance: f32,
+    pub revealed: bool,
+    radius: f32,
+}
+
+#[derive(Default)]
+struct DetectorScan {
+    signal: Option<DetectorSignal>,
+    until_scan: f32,
+    until_beep: f32,
+}
 
 #[derive(Debug)]
 struct DetectorProfile {
@@ -126,6 +150,9 @@ impl ItemsApp {
     pub(crate) fn swap_level(&mut self, other: &mut Self) {
         use std::mem::swap;
         swap(&mut self.world, &mut other.world);
+        swap(&mut self.detector_cells, &mut other.detector_cells);
+        self.detector_scan = DetectorScan::default();
+        other.detector_scan = DetectorScan::default();
         swap(&mut self.fields, &mut other.fields);
         swap(&mut self.visuals_by_spawn, &mut other.visuals_by_spawn);
         swap(&mut self.hidden_spawns, &mut other.hidden_spawns);
@@ -170,6 +197,8 @@ impl ItemsApp {
             load_cache: Default::default(),
             world: Vec::new(),
             detector_profiles,
+            detector_cells: BTreeMap::new(),
+            detector_scan: DetectorScan::default(),
             visuals_by_spawn: HashMap::new(),
             hidden_spawns: BTreeSet::new(),
             hidden_visuals: BTreeSet::new(),
@@ -278,6 +307,7 @@ impl ItemsApp {
         self.spawn_items = world.len();
         self.spawn_with_visuals = world.iter().filter(|w| w.visual_index.is_some()).count();
         self.world = world;
+        self.rebuild_detector_index();
     }
 
     /// Short report line printed to the app summary and log.
@@ -461,14 +491,94 @@ impl ItemsApp {
         })
     }
 
-    /// Nearest detectable, untaken artefact within the equipped device's range.
-    pub(crate) fn detector_signal(&self, eye: [f32; 3]) -> Option<f32> {
+    fn rebuild_detector_index(&mut self) {
+        self.detector_scan = DetectorScan::default();
+        self.detector_cells.clear();
+        for (index, item) in self.world.iter().enumerate() {
+            if item.taken || !self.is_detector_target(&item.section) {
+                continue;
+            }
+            let [x, _, z] = item.position;
+            self.detector_cells.entry(detector_cell(x, z)).or_default().push(index);
+        }
+    }
+
+    fn is_detector_target(&self, section: &str) -> bool {
+        self.detector_profiles.values().any(|profile| profile.targets.contains(section))
+    }
+
+    fn detector_signal(&self, eye: [f32; 3]) -> Option<DetectorSignal> {
         let detector = self.equipped_detector()?;
         let eye = glam::Vec3::from_array(eye);
-        self.world.iter().filter(|item| !item.taken).filter_map(|item| {
-            let d2 = eye.distance_squared(glam::Vec3::from_array(item.position));
-            (d2 <= detector.radius * detector.radius && detector.targets.contains(&item.section)).then_some(d2)
-        }).min_by(f32::total_cmp).map(f32::sqrt)
+        let radius = detector.radius;
+        let (min_x, min_z) = detector_cell(eye.x - radius, eye.z - radius);
+        let (max_x, max_z) = detector_cell(eye.x + radius, eye.z + radius);
+        let mut nearest = None::<DetectorSignal>;
+        let mut visit = |indices: &[usize]| {
+            for &target in indices {
+                let item = &self.world[target];
+                if item.taken || !detector.targets.contains(&item.section) {
+                    continue;
+                }
+                let distance = eye.distance(glam::Vec3::from_array(item.position));
+                if distance <= radius && nearest.is_none_or(|current| {
+                    distance < current.distance || distance == current.distance && target < current.target
+                }) {
+                    nearest = Some(DetectorSignal {
+                        target, distance, radius, revealed: distance <= detector.reveal_radius,
+                    });
+                }
+            }
+        };
+        // Query occupied rows for large radii, bounded by the stored cells.
+        if i64::from(max_x) - i64::from(min_x) >= 128 {
+            for (&(_, z), indices) in self.detector_cells.range((min_x, i32::MIN)..=(max_x, i32::MAX)) {
+                if (min_z..=max_z).contains(&z) {
+                    visit(indices);
+                }
+            }
+        } else {
+            for x in min_x..=max_x {
+                for (_, indices) in self.detector_cells.range((x, min_z)..=(x, max_z)) {
+                    visit(indices);
+                }
+            }
+        }
+        nearest
+    }
+
+    /// The HUD reads a cached sample every frame. Spatial queries run at most
+    /// eight times per second while active and never catch up in a burst.
+    pub(crate) fn update_detector(
+        &mut self,
+        eye: Option<[f32; 3]>,
+        dt: f32,
+    ) -> (Option<DetectorSignal>, bool) {
+        let Some(eye) = eye.filter(|eye| eye.iter().all(|v| v.is_finite())) else {
+            self.detector_scan = DetectorScan::default();
+            return (None, false);
+        };
+        self.detector_scan.until_scan -= dt;
+        self.detector_scan.until_beep -= dt;
+        if self.detector_scan.until_scan <= 0.0 {
+            self.detector_scan.signal = if self.detector_cells.is_empty() || self.actor.snapshot().hp <= 0.0 {
+                None
+            } else {
+                self.detector_signal(eye)
+            };
+            self.detector_scan.until_scan = DETECTOR_SCAN_SECONDS;
+        }
+        let Some(signal) = self.detector_scan.signal else {
+            self.detector_scan.until_beep = 0.0;
+            return (None, false);
+        };
+        let period = 0.18 + (signal.distance / signal.radius) * 1.02;
+        self.detector_scan.until_beep = self.detector_scan.until_beep.min(period);
+        let beep = self.detector_scan.until_beep <= 0.0;
+        if beep {
+            self.detector_scan.until_beep = period;
+        }
+        (Some(signal), beep)
     }
 
     pub fn pickup_candidate(
@@ -517,7 +627,7 @@ impl ItemsApp {
                     continue;
                 }
             }
-            if use_detector && self.detector_profiles.values().any(|profile| profile.targets.contains(&item.section))
+            if use_detector && self.is_detector_target(&item.section)
                 && !detector.is_some_and(|profile| profile.targets.contains(&item.section)
                     && dx * dx + dy * dy + dz * dz <= profile.reveal_radius.powi(2))
             {
@@ -552,6 +662,9 @@ impl ItemsApp {
     }
 
     fn mark_taken(&mut self, index: usize) -> Vec<u32> {
+        if self.detector_scan.signal.is_some_and(|signal| signal.target == index) {
+            self.detector_scan = DetectorScan::default();
+        }
         let item = &mut self.world[index];
         item.taken = true;
         let spawn_id = item.spawn_id;
@@ -610,6 +723,7 @@ impl ItemsApp {
             }
             app.world.push(item);
         }
+        app.rebuild_detector_index();
         app.spawn_items = app.world.len();
         app.spawn_with_visuals = app.world.iter().filter(|w| w.visual_index.is_some()).count();
         app
@@ -718,6 +832,7 @@ impl ItemsApp {
             }
         }
         self.world = world;
+        self.rebuild_detector_index();
         self.hidden_spawns = hidden_spawns;
         self.hidden_visuals = hidden_visuals;
         self.taken = taken;
@@ -988,11 +1103,48 @@ mod tests {
         let equipment = gwe_lua_api::SharedEquipment::load_configs(root);
         app.inventory.add("detector_simple", 1);
         equipment.equip(&app.inventory, "detector_simple").unwrap();
-        assert_eq!(app.detector_signal([0., 0., 29.]), Some(30.));
+        assert_eq!(app.detector_signal([0., 0., 29.]).map(|signal| signal.distance), Some(30.));
         assert_eq!(app.detector_signal([0., 0., 29.1]), None);
         assert_eq!(app.pickup_candidate(eye, 0., None, None), Some(0));
         app.take_pickup(0);
         assert_eq!(app.detector_signal(eye), None);
+    }
+
+    #[test]
+    fn detector_samples_during_movement_and_clears_after_pickup() {
+        if !has_configs() { return; }
+        let root = Path::new(ROOT);
+        let mut app = ItemsApp::from_parts(
+            ItemRegistry::load(root),
+            vec![
+                world_item(10, "af_cristall", [0.0, 0.0, -16.01]),
+                world_item(11, "af_blood", [0.0, 0.0, 16.0]),
+                world_item(12, "medkit", [0.0, 0.0, 0.0]),
+            ],
+            &[],
+        );
+        let equipment = gwe_lua_api::SharedEquipment::load_configs(root);
+        app.inventory.add("detector_simple", 1);
+        equipment.equip(&app.inventory, "detector_simple").unwrap();
+
+        let (initial, beep) = app.update_detector(Some([0.0; 3]), 0.0);
+        let initial = initial.unwrap();
+        assert_eq!(initial.target, 1);
+        assert!(beep && !initial.revealed);
+        let moved = [0.0, 0.0, -15.0];
+        assert_eq!(app.update_detector(Some(moved), 0.05), (Some(initial), false));
+        let (near, _) = app.update_detector(Some(moved), 0.08);
+        let near = near.unwrap();
+        assert_eq!(near.target, 0);
+        assert!(near.revealed);
+        assert!((near.distance - 1.01).abs() < 0.001);
+
+        app.take_pickup(0);
+        assert_eq!(app.update_detector(Some(moved), 0.0), (None, false));
+        assert_eq!(app.update_detector(None, 0.0), (None, false));
+        assert!(app.update_detector(Some([0.0; 3]), 0.0).1);
+        equipment.unequip_slot(&app.inventory, 9).unwrap();
+        assert_eq!(app.update_detector(Some([0.0; 3]), 0.2), (None, false));
     }
 
     #[test]

@@ -282,6 +282,7 @@ pub struct HudApp {
     // ---- transient effects ----------------------------------------------
     flash: f32,
     popups: Vec<(String, f32)>,
+    detector_readout: Option<(u32, bool)>,
     // ---- gameplay observation -------------------------------------------
     last: Observed,
     first_sync: bool,
@@ -338,6 +339,7 @@ impl HudApp {
             pointer: None,
             flash: 0.0,
             popups: Vec::new(),
+            detector_readout: None,
             last: Observed::default(),
             first_sync: true,
             rebuild_pending: true,
@@ -610,8 +612,42 @@ impl HudApp {
         dirty
     }
 
-    pub(crate) fn detector_signal(&mut self, distance: f32) {
-        self.popup(format!("{distance:.1} m"));
+    pub(crate) fn set_detector_signal(&mut self, signal: Option<crate::items_app::DetectorSignal>) {
+        let readout = signal.map(|signal| ((signal.distance * 10.0).round() as u32, signal.revealed));
+        if self.detector_readout != readout {
+            self.detector_readout = readout;
+            self.mark_dirty();
+        }
+    }
+
+    fn build_detector_readout(&self, tree: &mut UiTree, root: gwe_ui::tree::NodeId) {
+        let Some((distance, revealed)) = self.detector_readout.filter(|_| !self.inventory_open) else {
+            return;
+        };
+        let panel = tree.view(
+            root,
+            NodeProps::new()
+                .anchor(Anchor::new(AnchorH::Right, AnchorV::Top).with_offset(24.0, 22.0))
+                .padding_xy(10.0, 4.0)
+                .background(Color::from_rgba8(12, 14, 19, 204))
+                .radius(4.0)
+                .pointer_events(false),
+        );
+        let color = if revealed {
+            Color::from_rgba8(170, 239, 177, 255)
+        } else {
+            Color::from_rgba8(242, 213, 139, 255)
+        };
+        tree.text(
+            panel,
+            format!("{}.{:01} m", distance / 10, distance % 10),
+            NodeProps::new()
+                .font_size(14.0)
+                .font_weight(700)
+                .text_color(color)
+                .text_wrap(TextWrap::NoWrap)
+                .pointer_events(false),
+        );
     }
 
     fn popup(&mut self, text: String) {
@@ -787,6 +823,7 @@ impl HudApp {
             }
         }
         self.build_net_badge(&mut tree, root);
+        self.build_detector_readout(&mut tree, root);
         let inv_nodes = if self.inventory_open {
             Some(build_inventory(&mut tree, root, &inv_model))
         } else {
