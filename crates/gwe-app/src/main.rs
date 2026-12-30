@@ -4030,7 +4030,7 @@ fn run_headless(
     } else {
         None
     };
-    let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root, cfg.no_audio, weapon.as_ref().map_or(&[], |w| w.shot_samples()));
+    let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root, cfg.no_audio, weapon.as_ref().map(weapon_app::WeaponApp::shot_samples));
     let start = Instant::now();
     let mut frames_done = 0u64;
     let mut motion = camera_motion::Motion::default();
@@ -5738,7 +5738,7 @@ fn run_windowed(
     let net_slot: Rc<RefCell<Option<net_app::NetSession>>> = Rc::new(RefCell::new(net));
     let net_for_handler = net_slot.clone();
     let audio_for_handler: Rc<RefCell<Option<audio_app::AudioApp>>> = Rc::new(RefCell::new(
-        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume, weapon_slot.borrow().as_ref().map_or(&[], |w| w.shot_samples())),
+        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume, weapon_slot.borrow().as_ref().map(weapon_app::WeaponApp::shot_samples)),
     ));
     // World save store shared by the console host and the clean-exit `--save`.
     let save_store_for_handler = Rc::new(RefCell::new(save_store));
