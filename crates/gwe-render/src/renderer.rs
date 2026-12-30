@@ -294,6 +294,79 @@ pub fn build_rain_vertices(out: &mut Vec<f32>, quads: u32, cam: [f32; 3], time: 
         }
     }
 }
+#[derive(Clone, Copy, Default)]
+struct Snowfall {
+    fraction: f32,
+    particles: f32,
+}
+
+impl Snowfall {
+    fn liquid_fraction(self) -> f32 {
+        1.0 - self.fraction
+    }
+
+    fn quad_counts(self, base_quads: u32, layers: u8) -> (u32, u32, u32) {
+        let (full_near, full_far) = rain_layer_quads(base_quads, layers);
+        let budget = full_near + full_far;
+        if self.fraction == 0.0 {
+            return (base_quads, budget, 0);
+        }
+        let liquid_base = (base_quads as f32 * self.liquid_fraction()).round() as u32;
+        let (near, far) = rain_layer_quads(liquid_base, layers);
+        let rain = near + far;
+        let snow = ((budget - rain) as f32 * self.particles).round() as u32;
+        (liquid_base, rain, snow)
+    }
+}
+
+fn append_snow_vertices(out: &mut Vec<f32>, quads: u32, eye: Vec3, time: f32, weather: &RainSettings) {
+    // Tile a world-space volume around each eye. Fading the tile edges keeps
+    // flakes stationary in world space when walking and hides the recycled copies.
+    let volume = Vec3::new(30.0, 18.0, 30.0);
+    let half = volume * 0.5;
+    let wind = if weather.wind_direction.is_finite() && weather.wind_velocity.is_finite() {
+        let (z, x) = weather.wind_direction.to_radians().sin_cos();
+        Vec3::new(x, 0.0, z) * (weather.wind_velocity.clamp(0.0, 20.0) * 0.07)
+    } else {
+        Vec3::ZERO
+    };
+    out.reserve(quads as usize * 4 * RAIN_VERTEX_FLOATS);
+    for i in 0..quads {
+        let speed = 0.55 + 0.85 * rain_hash(i, 22);
+        let life = volume.y / speed;
+        let age = (time + life * rain_hash(i, 23)).rem_euclid(life);
+        let phase = age / life;
+        let sway = time * (0.75 + 0.45 * rain_hash(i, 24)) + rain_hash(i, 25) * std::f32::consts::TAU;
+        let (sin, cos) = sway.sin_cos();
+        let world = Vec3::new(rain_hash(i, 26) * volume.x, -age * speed, rain_hash(i, 27) * volume.z)
+            + wind * age + Vec3::new(sin * 0.21, 0.04 * sin, cos * 0.17);
+        let offset = world - eye + half;
+        let local = Vec3::new(
+            offset.x.rem_euclid(volume.x),
+            offset.y.rem_euclid(volume.y),
+            offset.z.rem_euclid(volume.z),
+        ) - half;
+        let edge = (1.0 - (local.abs() / half).max_element()) * 4.0;
+        let birth = phase.min(1.0 - phase) * 22.0;
+        let near = (local.length() - 0.30) * 1.5;
+        let alpha = (0.60 + 0.35 * rain_hash(i, 28))
+            * edge.clamp(0.0, 1.0) * birth.clamp(0.0, 1.0) * near.clamp(0.0, 1.0);
+        let center = eye + local;
+        let normal = local.normalize_or_zero();
+        let normal = if normal == Vec3::ZERO { Vec3::Z } else { normal };
+        let axis = if normal.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+        let right = axis.cross(normal).normalize_or_zero();
+        let size = rain_hash(i, 29);
+        let radius = 0.020 + 0.047 * size * size;
+        let up = normal.cross(right) * radius;
+        let right = right * radius;
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let pos = center + right * (2.0 * u - 1.0) + up * (2.0 * v - 1.0);
+            out.extend_from_slice(&[pos.x, pos.y, pos.z, u - 2.0, v, 0.94, 0.97, 1.0, alpha]);
+        }
+    }
+}
+
 /// Size of the per-instance skinned uniform (`model: mat4` + `tint: vec4`).
 const SKIN_INSTANCE_UNIFORM_BYTES: u64 = 80;
 /// Stride of one per-instance record in the batched skinned instance storage
@@ -1804,6 +1877,7 @@ pub struct Renderer {
     rain_cover_fallback: BindGroup,
     /// Current rain parameters (`set_rain`).
     rain: RainSettings,
+    snowfall: Snowfall,
     /// Weather visual v2 settings (`set_weather_visual`): height fog, wet
     /// surfaces, second rain layer + gusts. Default = all off.
     weather_visual: WeatherVisualSettings,
@@ -4924,6 +4998,7 @@ impl Renderer {
         rain_cover_layout,
         rain_cover_fallback,
         rain: RainSettings::default(),
+        snowfall: Snowfall::default(),
         rain_gpu,
         weather_visual: WeatherVisualSettings::default(),
         env_visual_dirty: false,
@@ -8442,10 +8517,23 @@ impl Renderer {
     /// With `enabled == false` or `density <= 0` no rain vertices are built
     /// and the frame stays identical to a dry weather.
     pub fn set_rain(&mut self, settings: RainSettings) {
-        if self.rain != settings && self.sky_clock.controls.rain_dynamic_cover > 0. {
+        if self.rain != settings
+            && (self.sky_clock.controls.rain_dynamic_cover > 0. || self.snowfall.fraction > 0.)
+        {
             self.env_visual_dirty = true;
         }
         self.rain = settings;
+    }
+
+    /// Sets the snow share of the current precipitation and the fraction of
+    /// its particle budget to draw. Water splashes depend only on the phase.
+    pub fn set_snowfall(&mut self, fraction: f32, particles: f32) {
+        let fraction = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
+        let particles = if particles.is_finite() { particles.clamp(0.0, 1.0) } else { 0.0 };
+        if self.snowfall.fraction != fraction {
+            self.env_visual_dirty = true;
+        }
+        self.snowfall = Snowfall { fraction, particles };
     }
 
     /// Replace all moving rain blockers with current world-space collider
@@ -8527,7 +8615,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Number of rain quads uploaded for the current frame (`0` = no rain).
+    /// Number of rain and snow quads uploaded for the current frame.
     pub fn rain_quads(&self) -> u32 {
         self.rain_gpu.quads
     }
@@ -8602,7 +8690,8 @@ impl Renderer {
             packed[surface + 1] = controls.terrain_relief.clamp(0., 1.);
             packed[surface + 2] = controls.wet_patches.clamp(0., 1.);
             if self.rain.enabled && self.rain.density > 0. {
-                packed[surface + 3] = controls.rain_splashes.clamp(0., 1.) * self.rain.density.min(1.);
+                packed[surface + 3] = controls.rain_splashes.clamp(0., 1.) * self.rain.density.min(1.)
+                    * self.snowfall.liquid_fraction();
                 if controls.rain_slant > 0. && self.rain.wind_direction.is_finite() {
                     let wind = (self.rain.wind_velocity / 20.).clamp(0., 1.);
                     let slope = (10f32.to_radians() * wind).tan() * controls.rain_slant.min(1.);
@@ -8909,7 +8998,7 @@ impl Renderer {
     fn water_uniform_floats(&self) -> [f32; WATER_UNIFORM_FLOATS] {
         let s = self.sky_for_background().sanitized();
         let rain = if self.rain.enabled && !self.underground {
-            self.rain.density.clamp(0.0, 1.0)
+            self.rain.density.clamp(0.0, 1.0) * self.snowfall.liquid_fraction()
         } else {
             0.0
         };
@@ -9021,10 +9110,8 @@ impl Renderer {
         } else {
             0
         };
-        // Optional second (far veil) rain layer: the legacy single layer keeps
-        // its exact quad count; two layers add quads (near + far <= buffer cap).
-        let (near, far) = rain_layer_quads(base_quads, self.weather_visual.rain_layers);
-        let quads = near + far;
+        let (liquid_base, rain, snow) = self.snowfall.quad_counts(base_quads, self.weather_visual.rain_layers);
+        let quads = rain + snow;
         let max_bytes = RAIN_BUFFER_QUADS * 4 * RAIN_VERTEX_STRIDE as usize;
         let view_count = self.views.len().min(self.rain_gpu.vbs.len());
         {
@@ -9033,8 +9120,8 @@ impl Renderer {
                 let _rain = gwe_profiler::zone!("render/rain_vertices");
                 let share = self.visual_flags & VISUAL_RAIN_SHARE != 0;
                 let optic = self.has_optic_views();
-                // Streak vertices depend on the eye position, not orientation,
-                // FOV or target size. Only share a buffer written THIS frame.
+                // Particle vertices depend only on the eye position. Only
+                // share a buffer written this frame.
                 for vi in 0..view_count {
                     if optic && !self.view_active_at(vi, frame_index) {
                         self.rain_gpu.sources[vi] = usize::MAX;
@@ -9054,12 +9141,15 @@ impl Renderer {
                     let _upload = gwe_profiler::zone!("render/rain_view_upload");
                     build_rain_vertices_visual(
                         &mut rg.staging,
-                        base_quads,
+                        liquid_base,
                         eye.to_array(),
                         self.anim_time,
                         &self.rain,
                         &self.weather_visual,
                     );
+                    if snow > 0 {
+                        append_snow_vertices(&mut rg.staging, snow, eye, self.anim_time, &self.rain);
+                    }
                     let bytes = if share && cfg!(target_endian = "little") {
                         bytemuck::cast_slice::<f32, u8>(&rg.staging)
                     } else {
@@ -16775,6 +16865,89 @@ pub(crate) mod tests {
         }
         r.set_deferred(false).expect("back to forward");
         assert!(names(&r, "Primary").contains(&"Scene"));
+    }
+
+    #[test]
+    fn snowfall_shares_the_rain_budget_in_both_layer_modes() {
+        for layers in [1, 2] {
+            for density in [0.0, 0.1, 0.5, 1.0] {
+                let base = rain_quad_count(density);
+                let (near, far) = rain_layer_quads(base, layers);
+                let budget = near + far;
+                assert_eq!(Snowfall::default().quad_counts(base, layers), (base, budget, 0));
+                assert_eq!(Snowfall { fraction: 1.0, particles: 1.0 }.quad_counts(base, layers), (0, 0, budget));
+                let mixed = Snowfall { fraction: 0.5, particles: 1.0 };
+                let (liquid_base, rain, snow) = mixed.quad_counts(base, layers);
+                assert_eq!(rain + snow, budget);
+                assert!(rain.abs_diff(snow) <= 2);
+                assert!(budget as usize <= RAIN_BUFFER_QUADS);
+                assert_eq!(Snowfall { particles: 0.0, ..mixed }.quad_counts(base, layers), (liquid_base, rain, 0));
+                assert_eq!(Snowfall { particles: 0.5, ..mixed }.quad_counts(base, layers), (liquid_base, rain, snow.div_ceil(2)));
+            }
+        }
+    }
+
+    #[test]
+    fn snowfall_vertices_fall_deterministically_and_drift_with_wind() {
+        let weather = RainSettings { wind_velocity: 10.0, wind_direction: 0.0, ..Default::default() };
+        let calm = RainSettings { wind_velocity: 0.0, ..weather };
+        let eye = Vec3::new(1.0, 2.0, -3.0);
+        let mut frame = Vec::new();
+        let mut repeated = Vec::new();
+        let mut later = Vec::new();
+        let mut without_wind = Vec::new();
+        append_snow_vertices(&mut frame, 128, eye, 3.0, &weather);
+        append_snow_vertices(&mut repeated, 128, eye, 3.0, &weather);
+        append_snow_vertices(&mut later, 128, eye, 3.1, &weather);
+        append_snow_vertices(&mut without_wind, 128, eye, 3.0, &calm);
+        assert_eq!(frame, repeated);
+        assert_eq!(frame.len(), 128 * 4 * RAIN_VERTEX_FLOATS);
+        assert!(frame.iter().all(|v| v.is_finite()));
+        assert!(frame.chunks_exact(RAIN_VERTEX_FLOATS).all(|v| v[3] < 0.0));
+        assert!(frame.chunks_exact(RAIN_VERTEX_FLOATS).any(|v| v[8] > 0.5));
+        assert_ne!(frame, without_wind);
+        let center = |quad: &[f32]| {
+            (Vec3::from_slice(&quad[..3]) + Vec3::from_slice(&quad[3 * RAIN_VERTEX_FLOATS..])) * 0.5
+        };
+        let falling = frame.chunks_exact(4 * RAIN_VERTEX_FLOATS)
+            .zip(later.chunks_exact(4 * RAIN_VERTEX_FLOATS))
+            .filter(|&(a, b)| (0.04..0.15).contains(&(center(a).y - center(b).y)))
+            .count();
+        assert!(falling > 120);
+    }
+
+    #[test]
+    fn snowfall_upload_combines_both_phases_and_restores_legacy_rain() {
+        let _gpu = gpu_test_lock();
+        let Some((_, mut renderer)) = test_renderer() else { return };
+        renderer.set_rain(RainSettings { enabled: true, density: 1.0, ..Default::default() });
+        renderer.set_time(3.0);
+        renderer.prepare_frame_weather(0);
+        let legacy = renderer.rain_gpu.staging.clone();
+        assert_eq!(legacy.len(), RAIN_MAX_QUADS * 4 * RAIN_VERTEX_FLOATS);
+
+        renderer.set_snowfall(0.5, 1.0);
+        renderer.prepare_frame_weather(0);
+        let mixed = &renderer.rain_gpu.staging;
+        let half = legacy.len() / 2;
+        assert_eq!(mixed.len(), legacy.len());
+        assert_eq!(&mixed[..half], &legacy[..half]);
+        assert!(mixed[half..].chunks_exact(RAIN_VERTEX_FLOATS).all(|v| v[3] < 0.0));
+        assert_eq!(renderer.water_uniform_floats()[1], 0.5);
+
+        renderer.set_snowfall(0.5, 0.0);
+        renderer.prepare_frame_weather(0);
+        assert_eq!(renderer.rain_gpu.staging, legacy[..half]);
+        assert_eq!(renderer.water_uniform_floats()[1], 0.5);
+        renderer.set_snowfall(0.0, 1.0);
+        renderer.prepare_frame_weather(0);
+        assert_eq!(renderer.rain_gpu.staging, legacy);
+        assert_eq!(renderer.water_uniform_floats()[1], 1.0);
+
+        renderer.set_snowfall(1.0, 1.0);
+        renderer.set_underground(true);
+        renderer.prepare_frame_weather(0);
+        assert_eq!(renderer.rain_quads(), 0);
     }
 
     #[test]
