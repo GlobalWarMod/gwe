@@ -1335,6 +1335,7 @@ struct WaterGeneration {
     /// Optional primary-view HDR snapshot and SSR pipeline pair.
     ssr: bool,
     water_rt: bool,
+    water_rt_debug: bool,
     /// Shared binding counter (sky, water normal and G-buffer depth).
     bindings: u64,
 }
@@ -7528,6 +7529,10 @@ impl Renderer {
             && self.world.as_ref().is_some_and(|world| world.rays.is_some())
     }
 
+    fn water_rt_debug_requested(&self) -> bool {
+        self.sky_clock.controls.water_rt_debug >= 0.5 && self.water_rt_requested()
+    }
+
     fn water_ssr_for_view(&self, vi: usize) -> Option<&WaterSsrGpu> {
         if vi != PRIMARY_VIEW_INDEX {
             return None;
@@ -7639,6 +7644,7 @@ impl Renderer {
             deferred: self.deferred,
             ssr: self.water_ssr_requested(),
             water_rt: self.water_rt_requested(),
+            water_rt_debug: self.water_rt_debug_requested(),
             bindings: self.water_bindings_gen,
         }
     }
@@ -7649,6 +7655,7 @@ impl Renderer {
         generation.deferred == self.deferred
             && generation.ssr == self.water_ssr_requested()
             && generation.water_rt == self.water_rt_requested()
+            && generation.water_rt_debug == self.water_rt_debug_requested()
             && generation.bindings == self.water_bindings_gen
             && generation.sizes.len() == self.view_targets.len()
             && generation
@@ -7794,8 +7801,15 @@ impl Renderer {
             label: "water_high.wgsl".to_string(),
             // As in lighting_variant, use native WGSL for ray queries.
             source: if ray {
+                // Keep source classification out of the hot shader: even
+                // a uniform branch here increases register pressure.
+                let variant = if self.water_rt_debug_requested() {
+                    crate::water::VARS_WATER_RT_DEBUG
+                } else {
+                    crate::water::VARS_WATER_RT
+                };
                 let src = crate::shader_files::active_resolver()
-                    .load("water_high.wgsl", self.hdr, crate::water::VARS_WATER_RT)
+                    .load("water_high.wgsl", self.hdr, variant)
                     .map_err(RhiError::Backend)?;
                 rhi::ShaderSource::Wgsl(src)
             } else {
@@ -8909,10 +8923,7 @@ impl Renderer {
         out[45] = controls.water_impacts.clamp(0., 1.);
         if self.water_rt_requested() {
             if let Some((_, _, range)) = self.world.as_ref().and_then(|w| w.rays.as_ref()) {
-                // Keep the 256-byte uniform. Only the ray variant reads this
-                // component and its magnitude is the normal reflection weight.
-                let amount = controls.water_rt.clamp(0., 1.);
-                out[46] = if controls.water_rt_debug >= 0.5 { -amount } else { amount };
+                out[46] = controls.water_rt.clamp(0., 1.);
                 out[47] = (*range as f32).min(16.) * self.ray_budget.clamp(0., 1.);
             }
         }
