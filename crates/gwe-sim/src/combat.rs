@@ -1606,6 +1606,9 @@ impl WorldSim {
             if self.combat_is_healing(j) || self.combat_is_panicking(j) {
                 continue;
             }
+            if self.combat_pos_dist(j, attacker) > self.combat.weapons[j].range {
+                continue;
+            }
             self.combat.alert_budget -= 1;
             self.combat_acquire(j, attacker, tick, counters);
             alerted += 1;
@@ -1627,7 +1630,7 @@ impl WorldSim {
     }
 
     /// One gunshot noise event (`hear`): enemies within [`COMBAT_HEAR_RADIUS`]
-    /// without a target take the shooter as their next LOS candidate (they
+    /// without a target consider an in-range shooter for LOS (they
     /// still have to see it), and a `Hear` event is queued for Lua. At most
     /// [`COMBAT_HEAR_BUDGET`] noise events are processed per tick.
     fn combat_noise(&mut self, shooter: usize) {
@@ -1652,8 +1655,11 @@ impl WorldSim {
                 && cj.los_candidate.is_none()
                 && self.combat_hostile(j, shooter)
             {
-                self.agents[j].combat.los_candidate = Some(shooter as u32);
-                self.agents[j].combat.candidate_since_tick = tick;
+                // Keep distant shots audible without displacing a local sight query.
+                if self.combat_pos_dist(j, shooter) <= self.combat.weapons[j].range {
+                    self.agents[j].combat.los_candidate = Some(shooter as u32);
+                    self.agents[j].combat.candidate_since_tick = tick;
+                }
                 if let Some(word) = self.combat.hearing_slots.get_mut(j / 64) {
                     *word &= !(1 << (j % 64));
                 }
@@ -4088,6 +4094,18 @@ mod tests {
     }
 
     #[test]
+    fn blocked_nearest_does_not_mask_exposed_hostile() {
+        if !combat_assets_available() { return; }
+        let mut sim = tactical_test_world(4, true);
+        let y = sim.nav_y_offset;
+        place_agent(&mut sim, 1, 8., y, 2.);
+        place_agent(&mut sim, 3, 10., y, -2.);
+        begin_combat_tick(&mut sim, 0);
+        sim.combat_sensors(0, &mut TickCounters::default());
+        assert_eq!(sim.agents[0].combat.target, Some(3));
+    }
+
+    #[test]
     fn tactical_index_preserves_support_priority_and_drops_expired_slots() {
         if !combat_assets_available() {
             return;
@@ -4362,6 +4380,7 @@ mod tests {
             };
             assert!(fire.len() * 10 >= visible.len() * 9);
             assert!(stats(&mut fire)[0] <= 30);
+            assert!(stats(&mut fire)[1] <= if agents == 1000 { 90 } else { 45 });
             println!("contact n={agents} visible={} acquired={} shot={} same={same} dead_no_shot={dead} alive_no_shot={} acquire={:?} fire={:?}",
                 visible.len(),acquire.len(),fire.len(),visible.len()-dead-fire.len(),stats(&mut acquire),stats(&mut fire));
         }
