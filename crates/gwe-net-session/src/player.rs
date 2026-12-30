@@ -6783,6 +6783,157 @@ jump_speed = 1\n";
         ])
     }
 
+    struct ExitTestIce {
+        edge: f32,
+        height: f32,
+        takes_load: bool,
+        loadings: std::cell::Cell<u32>,
+    }
+
+    impl ExitTestIce {
+        fn new() -> Self {
+            Self { edge: -0.55, height: 1.02, takes_load: true, loadings: 0.into() }
+        }
+
+        fn closed(&self, z: f32) -> bool {
+            z <= self.edge
+        }
+    }
+
+    impl IceSurface for ExitTestIce {
+        fn surface(&self, _: f32, z: f32) -> Option<f32> {
+            self.closed(z).then_some(self.height)
+        }
+
+        fn contact(&self, feet: [f32; 3], down_speed: f32, dt: f32) -> Option<f32> {
+            assert!(approx(feet[1], self.height, 0.001));
+            assert_eq!(down_speed, 0.0);
+            assert_eq!(dt, FIXED_DT);
+            self.loadings.set(self.loadings.get() + 1);
+            (self.closed(feet[2]) && self.takes_load).then_some(self.height)
+        }
+    }
+
+    fn exit_test_player(world: &mut RapierPhysicsWorld) -> (PlayerController, CharacterId) {
+        let cfg = PlayerConfig::default();
+        test_player(world, Vec3::Y * (cfg.capsule_center_offset() + 0.06))
+    }
+
+    fn exit_test_input() -> PlayerInput {
+        PlayerInput { forward: 1.0, jump_held: true, ..Default::default() }
+    }
+
+    fn ice_exit_tick(
+        world: &mut RapierPhysicsWorld,
+        ctrl: &mut PlayerController,
+        character: CharacterId,
+        water: &WaterField,
+        ice: &ExitTestIce,
+        input: &PlayerInput,
+    ) -> Option<MoveOutcome> {
+        let outcome = swim::step_ice_exit(
+            ctrl, &mut RapierPlayerPhysics { world, character }, water, ice,
+            |_, z| ice.closed(z), input, FIXED_DT, [0.65, 1.15],
+        ).unwrap();
+        world.step(FIXED_DT);
+        outcome
+    }
+
+    #[test]
+    fn ice_exit_from_shallow_water_is_swept_and_loads_only_on_landing() {
+        let mut world = test_world();
+        let (mut ctrl, character) = exit_test_player(&mut world);
+        let ice = ExitTestIce::new();
+        let water = swim_test_water(ice.height);
+        let held = exit_test_input();
+        assert!(swim_tick(&mut ctrl, &mut world, character, &water, |_, z| ice.closed(z), &held, 1.2)
+            .is_none());
+
+        let no_jump = PlayerInput { jump_held: false, ..held };
+        let away = PlayerInput { forward: -1.0, ..held };
+        for input in [&no_jump, &away] {
+            assert!(ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, input).is_none());
+        }
+
+        let mut ticks = 0;
+        let mut previous = ctrl.player.position;
+        loop {
+            let input = if ticks == 0 { &held } else { &no_jump };
+            let out = ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, input)
+                .expect("continuous climb with a single press");
+            ticks += 1;
+            let feet = ctrl.player.position;
+            assert!(feet.distance(previous) < 0.09, "discontinuous climb at tick {ticks}");
+            assert!(feet.y >= previous.y - 0.0001);
+            if out.grounded {
+                break;
+            }
+            assert!(ticks < 60 && ctrl.swim.ice_exit.is_some());
+            assert_eq!(ice.loadings.get(), 0);
+            previous = feet;
+        }
+        assert!((38..=40).contains(&ticks));
+        assert!(ctrl.swim.ice_exit.is_none());
+        assert!(ctrl.player.grounded && world.character_grounded(character).unwrap());
+        assert!(ctrl.player.position.z <= ice.edge - ctrl.cfg.capsule_radius);
+        assert!(approx(ctrl.player.position.y, ice.height + PLAYER_CONTROLLER_OFFSET, 0.002));
+        assert_eq!(ice.loadings.get(), 1);
+        assert_eq!(ctrl.jump_buffer(), 0.0);
+        assert!(ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, &held).is_none());
+    }
+
+    #[test]
+    fn ice_exit_rejects_bridge_and_cancels_when_blocked_or_unsupported() {
+        let ice = ExitTestIce::new();
+        let water = swim_test_water(ice.height);
+        let mut world = test_world();
+        let (mut ctrl, character) = exit_test_player(&mut world);
+        add_static_box(&mut world, Vec3::new(0.0, 2.2, 0.0), Vec3::new(1.0, 0.05, 0.6));
+        world.step(FIXED_DT);
+        let held = exit_test_input();
+        assert!(ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, &held).is_none());
+        assert_eq!(ice.loadings.get(), 0);
+
+        for lose_ice in [false, true] {
+            let mut world = test_world();
+            let (mut ctrl, character) = exit_test_player(&mut world);
+            let mut ice = ExitTestIce::new();
+            assert!(ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, &held).is_some());
+            let feet = ctrl.player.position;
+            if lose_ice {
+                ice.edge = -3.0;
+            }
+            let input = if lose_ice { held } else { PlayerInput { forward: -1.0, ..held } };
+            assert!(ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, &input).is_none());
+            assert_eq!(ctrl.player.position, feet);
+            assert!(ctrl.swim.ice_exit.is_none() && ctrl.swim.exit_consumed);
+            assert_eq!(ctrl.player.velocity, Vec3::ZERO);
+            assert_eq!(world.character_state(character).unwrap().vertical_velocity, 0.0);
+            assert_eq!(ice.loadings.get(), 0);
+        }
+    }
+
+    #[test]
+    fn ice_exit_does_not_ground_player_when_rim_breaks_under_load() {
+        let mut world = test_world();
+        let (mut ctrl, character) = exit_test_player(&mut world);
+        let ice = ExitTestIce { takes_load: false, ..ExitTestIce::new() };
+        let water = swim_test_water(ice.height);
+        let held = exit_test_input();
+        for _ in 0..60 {
+            if ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, &held).is_none() {
+                break;
+            }
+            assert!(!ctrl.player.grounded);
+        }
+        assert_eq!(ice.loadings.get(), 1);
+        assert!(ctrl.swim.ice_exit.is_none() && ctrl.swim.exit_consumed);
+        assert!(!ctrl.player.grounded && !world.character_grounded(character).unwrap());
+        assert_eq!(ctrl.jump_buffer(), 0.0);
+        assert!(ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, &held).is_none());
+        assert_eq!(ice.loadings.get(), 1);
+    }
+
     #[test]
     fn swimming_respects_requested_depth_and_leaves_through_open_water() {
         let mut world = test_world();
