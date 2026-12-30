@@ -95,6 +95,18 @@ pub(crate) fn register(registry: &mut CVars) {
             "Surface snow: 0 hidden, 1 uniform, 2 patchy and detailed",
         ),
         (
+            "r_snow_canopy",
+            "0.68",
+            Float { min: 0., max: 1. },
+            "Visible depth under foliage relative to open ground",
+        ),
+        (
+            "r_snow_foliage",
+            "0.85",
+            Float { min: 0., max: 1. },
+            "Snow retained on leaf and branch cutouts",
+        ),
+        (
             "r_snow_particles",
             "1",
             Float { min: 0.0, max: 1.0 },
@@ -120,6 +132,8 @@ pub(crate) struct ClimateSettings {
     initial: f32,
     quality: u8,
     particles: f32,
+    canopy: f32,
+    foliage: f32,
 }
 impl ClimateSettings {
     pub(crate) fn read(reg: &CVars) -> Self {
@@ -142,6 +156,8 @@ impl ClimateSettings {
             initial: f("g_snow_initial", 0.),
             quality: reg.get_i32("r_snow_quality").unwrap_or(2) as u8,
             particles: f("r_snow_particles", 1.),
+            canopy: f("r_snow_canopy", 0.68),
+            foliage: f("r_snow_foliage", 0.85),
         }
     }
 }
@@ -209,7 +225,7 @@ impl ClimateRuntime {
             *self = Self::default();
             renderer.set_climate_day(None);
             renderer.set_snowfall(0., 1.);
-            renderer.set_snow_cover(0., 0);
+            renderer.set_snow_cover(0., 0, 0., 0.);
             return true;
         }
         self.seed = opts.dynamic.seed as u32;
@@ -275,6 +291,8 @@ impl ClimateRuntime {
                 self.snow.water_mm as f32
             },
             cfg.quality,
+            cfg.canopy,
+            cfg.foliage,
         );
         self.thermal = Some(thermal);
         if underground {
@@ -320,6 +338,8 @@ mod tests {
             ("g_snow_initial", "-1"),
             ("r_snow_quality", "3"),
             ("r_snow_particles", "1.1"),
+            ("r_snow_foliage", "-0.1"),
+            ("r_snow_canopy", "1.2"),
         ] {
             assert!(reg.set(k, v).is_err(), "{k}");
         }

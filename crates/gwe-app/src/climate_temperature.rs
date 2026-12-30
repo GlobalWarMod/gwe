@@ -203,13 +203,14 @@ mod tests {
         let mut climate = ClimateTemperature::default();
         let config = config();
         let start = climate.sample(0.0, 0.0, 0.0, true, config);
-        let end = climate.sample(365.0 - 0.0001, 24.0 - 0.001, 0.0, true, config);
+        // Compare consecutive clock ticks, not hours 3.6 seconds apart.
+        let end = climate.sample(365.0_f32.next_down(), 24.0_f32.next_down(), 0.0, true, config);
         assert_near(start.air, end.air);
         for (start, end) in start.season.into_iter().zip(end.season) {
             assert_near(start, end);
         }
         let midnight = climate.sample(123.0, 0.0, 0.0, true, config);
-        let before = climate.sample(123.0 - 0.0001, 24.0 - 0.001, 0.0, true, config);
+        let before = climate.sample(123.0_f32.next_down(), 24.0_f32.next_down(), 0.0, true, config);
         assert_near(midnight.air, before.air);
     }
 

@@ -74,12 +74,23 @@ pub struct RainCover {
     /// XZ grid origin, inverse cell size, and surface bias in metres.
     pub(crate) grid: [f32; 4],
     pub(crate) heights: Vec<f32>,
+    // Optional second plane excludes leaves, never solid roofs below them.
+    solid: Option<Vec<f32>>,
+    foliage_batches: Vec<u32>,
 }
 
 impl RainCover {
     pub fn from_triangles(
         bounds: [f32; 6],
         triangles: impl IntoIterator<Item = [[f32; 3]; 3]>,
+    ) -> Option<Self> {
+        Self::from_classified_triangles(bounds, triangles.into_iter().map(|t| (t, false)))
+    }
+
+    /// The boolean indicates foliage, not trunks, fences or glass.
+    pub fn from_classified_triangles(
+        bounds: [f32; 6],
+        triangles: impl IntoIterator<Item = ([[f32; 3]; 3], bool)>,
     ) -> Option<Self> {
         let origin = [bounds[0], bounds[2]];
         let span = [bounds[3] - origin[0], bounds[5] - origin[1]];
@@ -93,10 +104,12 @@ impl RainCover {
         let mut cover = Self {
             size,
             grid: [origin[0], origin[1], inv_cell, cell * 0.65],
+            solid: None,
+            foliage_batches: Vec::new(),
             heights: vec![NO_ROOF; (size[0] * size[1]) as usize],
         };
         let mut tests = 0;
-        for tri in triangles {
+        for (tri, foliage) in triangles {
             let [a, b, c] = tri.map(Vec3::from_array);
             let normal = (b - a).cross(c - a);
             if !normal.is_finite()
@@ -136,13 +149,30 @@ impl RainCover {
                     let v = (dx * (b.z - a.z) + dz * (a.x - b.x)) * inv_area;
                     if u >= -1e-5 && v >= -1e-5 && (u + v) <= 1.0 + 1e-5 {
                         let y = a.y + u * (b.y - a.y) + v * (c.y - a.y);
-                        let h = &mut cover.heights[(z * size[0] + x) as usize];
-                        *h = h.max(y);
+                        let slot = (z * size[0] + x) as usize;
+                        if foliage {
+                            if cover.solid.is_none() {
+                                cover.solid = Some(cover.heights.clone());
+                            }
+                        } else if let Some(solid) = &mut cover.solid {
+                            solid[slot] = solid[slot].max(y);
+                        }
+                        cover.heights[slot] = cover.heights[slot].max(y);
                     }
                 }
             }
         }
         cover.heights.iter().any(|&h| h > NO_ROOF).then_some(cover)
+    }
+
+    /// Start indices survive sorting opaque and cutout batches for upload.
+    pub fn set_foliage_batches(&mut self, mut starts: Vec<u32>) {
+        starts.sort_unstable();
+        self.foliage_batches = starts;
+    }
+
+    pub(crate) fn is_foliage(&self, start: u32) -> bool {
+        self.foliage_batches.binary_search(&start).is_ok()
     }
 
     pub fn dimensions(&self) -> [u32; 2] {
@@ -156,12 +186,13 @@ impl RainCover {
         use gwe_rhi::{BufferDesc, BufferUsage, Format, TextureDesc, TextureUsage};
         let size = cover.map_or([1, 1], |c| c.size);
         let heights = cover.map_or(&[NO_ROOF][..], |c| c.heights.as_slice());
-        let pixels: Vec<_> = heights.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let solid = cover.and_then(|c| c.solid.as_deref()).unwrap_or_default();
+        let pixels: Vec<_> = heights.iter().chain(solid).flat_map(|h| h.to_le_bytes()).collect();
         let texture = device.create_texture_with_data(
             &TextureDesc::new(
                 "rain-cover",
                 size[0],
-                size[1],
+                if solid.is_empty() { size[1] } else { size[1] * 2 },
                 Format::R32Float,
                 TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
             ),
@@ -172,9 +203,10 @@ impl RainCover {
             16,
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
-        let packed: Vec<_> = cover
-            .map_or([0.0; 4], |c| c.grid)
-            .iter()
+        let mut grid = cover.map_or([0.0; 4], |c| c.grid);
+        // Negative bias marks a stacked, two-plane atlas in rain_cover.wgsl.
+        if !solid.is_empty() { grid[3] = -grid[3]; }
+        let packed: Vec<_> = grid.iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
         device.write_buffer(&buffer, 0, &packed);
@@ -185,6 +217,19 @@ impl RainCover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canopy_does_not_replace_a_solid_roof_in_either_draw_order() {
+        let triangle = |y| [[0., y, 0.], [4., y, 0.], [0., y, 4.]];
+        for order in [[(triangle(3.), false), (triangle(8.), true)],
+                      [(triangle(8.), true), (triangle(3.), false)]] {
+            let grid = RainCover::from_classified_triangles([0.,0.,0.,4.,8.,4.], order).unwrap();
+            assert_eq!(grid.heights[0], 8.);
+            assert_eq!(grid.solid.unwrap()[0], 3.);
+        }
+        let no_leaves = RainCover::from_triangles([0.,0.,0.,4.,8.,4.], [triangle(3.)]).unwrap();
+        assert!(no_leaves.solid.is_none());
+    }
 
     #[test]
     fn moving_rain_cover_caps_nearest_and_replaces_the_snapshot() {

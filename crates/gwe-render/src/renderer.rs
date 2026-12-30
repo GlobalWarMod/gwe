@@ -5418,7 +5418,7 @@ impl Renderer {
             "world-white",
             &WorldTexture::rgba8(1, 1, vec![255, 255, 255, 255]),
         )?;
-        let mut material_map: HashMap<[u32; 13], u32> = HashMap::new();
+        let mut material_map: HashMap<[u32; 14], u32> = HashMap::new();
         let mut bump_materials = 0u32;
         let mut bump_encodings = [0u32; 3];
         let mut spec_materials = 0u32;
@@ -5442,7 +5442,9 @@ impl Renderer {
             };
             let blend_code = b.blend.code();
             // Every render-relevant material field, `water` (wave 20B) included.
-            let key: [u32; 13] = [
+            let foliage = rain_cover.is_some_and(|c| c.is_foliage(b.index_start));
+            let key: [u32; 14] = [
+                foliage as u32,
                 b.texture,
                 b.lightmap,
                 b.hemi,
@@ -5475,7 +5477,7 @@ impl Renderer {
                         b.bump_strength,
                         b.bump_encoding.code(),
                         b.gloss,
-                        0.0,
+                        if foliage { 1.0 } else { 0.0 },
                     ]
                     .iter()
                     .enumerate()
@@ -7388,11 +7390,14 @@ impl Renderer {
     }
 
     /// Only upload visually meaningful changes to the existing environment buffer.
-    pub fn set_snow_cover(&mut self, cm: f32, quality: u8) {
+    pub fn set_snow_cover(&mut self, cm: f32, quality: u8, through: f32, leaves: f32) {
         let next = if quality == 0 || !cm.is_finite() || cm < 0.005 {
             [0.; 2]
         } else {
-            [(cm.min(10.) * 100.).round() / 100., quality.min(2) as f32]
+            // Exact integer in a spare f32 lane. Two 8-bit gains and 2 bits of quality.
+            let unorm = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+            let controls = quality.min(2) as u32 | (unorm(through) << 2) | (unorm(leaves) << 10);
+            [(cm.min(10.) * 100.).round() / 100., controls as f32]
         };
         if self.snow_cover != next {
             self.snow_cover = next;
@@ -18628,13 +18633,14 @@ pub(crate) mod tests {
         for deferred in [false, true] {
             r.set_deferred(deferred).unwrap();
             r.set_world_batches(&mesh, &textures, &batches).unwrap();
-            r.set_snow_cover(8., 0);
+            r.set_snow_cover(8., 0, 0.7, 0.8);
             let dry = render_bytes(&mut r, &device, 2);
-            r.set_snow_cover(8., 1);
+            r.set_snow_cover(8., 1, 0.7, 0.8);
             let low = render_bytes(&mut r, &device, 2);
-            r.set_snow_cover(8., 2);
+            r.set_snow_cover(8., 2, 0.7, 0.8);
             let high = render_bytes(&mut r, &device, 2);
-            assert!(changed_pixels(&dry, &low) > 200);
+            let pixels = changed_pixels(&dry, &low);
+            assert!(pixels > 200, "changed={pixels}, deferred={deferred}, dry={} low={}", mean_lum(&dry), mean_lum(&low));
             assert!(changed_pixels(&low, &high) > 100);
             let mut sides = [0usize; 2];
             for (a, b) in dry.chunks_exact(128 * 4).zip(high.chunks_exact(128 * 4)) {
@@ -18645,7 +18651,7 @@ pub(crate) mod tests {
             r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&roof)).unwrap();
             assert!(render_bytes(&mut r, &device, 2) == dry);
             r.set_world_batches(&mesh, &textures, &batches).unwrap();
-            r.set_snow_cover(0., 2);
+            r.set_snow_cover(0., 2, 0.7, 0.8);
             assert!(render_bytes(&mut r, &device, 2) == dry);
         }
         r.set_climate_day(Some(200.));

@@ -205,6 +205,8 @@ const TRACKED_CVARS: &[&str] = &[
     "g_snow_rate",
     "g_snow_melt",
     "g_snow_initial",
+    "r_snow_canopy",
+    "r_snow_foliage",
     "r_snow_quality",
     "r_snow_particles",
     // Weather visual / dynamic
@@ -283,6 +285,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_temperature_override"
         | "g_ground_tau" | "g_rain_temperature"
         | "g_snow_rate" | "g_snow_melt"
+        | "r_snow_canopy" | "r_snow_foliage"
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
         | "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
