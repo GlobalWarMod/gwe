@@ -1942,15 +1942,14 @@ impl WorldSim {
             }
             self.agents[i].combat.los_candidate = None;
             self.agents[i].combat.candidate_since_tick = 0;
-            let mut tried = [t; 4];
-            for index in 1..tried.len() {
+            if used + extra >= quota { continue; }
+            let alternatives = self.combat.search.alternatives(
+                &self.agents, &self.combat.pos, &self.combat.scan_alive, i, t,
+            );
+            for next in alternatives.into_iter().flatten() {
                 if used + extra >= quota { break; }
-                let Some(next) = self.combat.search.alternate(
-                    &self.agents, &self.combat.pos, &self.combat.scan_alive, i, &tried[..index],
-                ) else { break };
                 let j = next as usize;
                 if self.combat_pos_dist(i, j) > self.combat.weapons[i].range { break; }
-                tried[index] = next;
                 extra += 1;
                 if record_los(combat_ray(&self.physics, self.combat.pos[i], self.combat.pos[j]), counters) {
                     self.combat_acquire(i, j, tick, counters);

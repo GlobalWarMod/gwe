@@ -76,17 +76,33 @@ impl Grid {
         i: usize,
         hostile: impl Fn(usize) -> bool,
     ) -> Option<u32> {
+        self.nearest_k::<1>(indexed, pos, alive, i, hostile)[0]
+    }
+
+    fn nearest_k<const K: usize>(
+        &self,
+        indexed: bool,
+        pos: &[Vec3],
+        alive: &[u8],
+        i: usize,
+        hostile: impl Fn(usize) -> bool,
+    ) -> [Option<u32>; K] {
         let own = pos[i];
-        let mut best = (f32::INFINITY, EMPTY);
-        let consider = |j: usize, best: &mut (f32, u32)| {
+        let mut best = [(f32::INFINITY, EMPTY); K];
+        let consider = |j: usize, best: &mut [(f32, u32); K]| {
             let p = pos[j];
             let dx = p.x - own.x;
             let dy = p.y - own.y;
             let dz = p.z - own.z;
             let d2 = dx * dx + dy * dy + dz * dz;
             let key = (d2, j as u32);
-            if d2 <= COMBAT_SENSE_RANGE * COMBAT_SENSE_RANGE && key < *best && hostile(j) {
-                *best = key;
+            if d2 <= COMBAT_SENSE_RANGE * COMBAT_SENSE_RANGE && key < best[K - 1] && hostile(j) {
+                let mut slot = K - 1;
+                while slot > 0 && key < best[slot - 1] {
+                    best[slot] = best[slot - 1];
+                    slot -= 1;
+                }
+                best[slot] = key;
             }
         };
         if !indexed {
@@ -98,7 +114,7 @@ impl Grid {
         } else {
             let (x, z) = cell(own);
             let (x, z) = (x - self.origin.0, z - self.origin.1);
-            let visit = |cx: i32, cz: i32, best: &mut (f32, u32)| {
+            let visit = |cx: i32, cz: i32, best: &mut [(f32, u32); K]| {
                 if cx as usize >= self.width || cz < 0 {
                     return;
                 }
@@ -124,12 +140,12 @@ impl Grid {
                 // Outside the visited square at least one axis is >= r cells
                 // away. Equality may still yield a lower slot.
                 let lower = r as f32 * SIDE;
-                if best.0 < lower * lower {
+                if best[K - 1].0 < lower * lower {
                     break;
                 }
             }
         }
-        (best.1 != EMPTY).then_some(best.1)
+        best.map(|(_, id)| (id != EMPTY).then_some(id))
     }
 }
 
@@ -174,13 +190,13 @@ impl Search {
         }
     }
 
-    pub(super) fn alternate(
+    pub(super) fn alternatives(
         &mut self, agents: &[AgentSim], pos: &[Vec3], alive: &[u8],
-        i: usize, excluded: &[u32],
-    ) -> Option<u32> {
+        i: usize, excluded: u32,
+    ) -> [Option<u32>; 6] {
         let indexed = self.ensure_grid(pos, alive);
-        self.grid.nearest(indexed, pos, alive, i, |j| {
-            !excluded.contains(&(j as u32)) && WorldSim::agents_hostile(agents, i, j)
+        self.grid.nearest_k(indexed, pos, alive, i, |j| {
+            excluded != j as u32 && WorldSim::agents_hostile(agents, i, j)
         })
     }
 
