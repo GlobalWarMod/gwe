@@ -614,6 +614,7 @@ mod tests {
         world.sync_network_character_proxies(
             &[(u32::from(peer.raw()), Vec3::new(4., 1., 0.))], 0.5, 0.3,
         ).unwrap();
+        world.step(1. / 60.);
         let wall_hit = world.cast_ray_excluding(origin, direction, 8., None, None);
         assert_eq!(wall_hit.body, Some(wall));
         host.apply_host_weapon_contacts(&world, &[FlightSegment {
@@ -622,6 +623,7 @@ mod tests {
         }]);
         assert_eq!(host.authority().peer_hp(peer), Some(100.));
         world.remove_body(wall).unwrap();
+        world.step(1. / 60.);
 
         let hit = world.cast_ray_excluding(origin, direction, 8., None, None);
         assert!(hit.character.is_some());
