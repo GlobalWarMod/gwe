@@ -47,6 +47,17 @@ fn auto_input(frame: u64) -> gwe_net_session::player::PlayerInput {
 
 #[test]
 fn dedicated_coop_factory_scenario_consistency() {
+    factory_coop(false);
+}
+
+#[test]
+#[ignore = "requires installed GW campaign XML and scripts"]
+fn dedicated_campaign_giver_death() {
+    assert!(real_assets());
+    factory_coop(true);
+}
+
+fn factory_coop(campaign: bool) {
     use gwe_net::{Intent, Tick};
     if !real_assets() {
         return;
@@ -57,6 +68,10 @@ fn dedicated_coop_factory_scenario_consistency() {
     options.sim.no_nav = true;
     options.sim.combat = true;
     options.demo_item = true;
+    if campaign {
+        options.sim.lua_module = Some("gwe_campaign".into());
+        options.sim.lua_tick_interval = 1;
+    }
     let mut server = DedicatedServer::start(&options).expect("start dedicated server");
     let addr = server.connect_addr().expect("connect addr");
     let identity = real_identity(level);
@@ -122,6 +137,19 @@ fn dedicated_coop_factory_scenario_consistency() {
         })
     };
     let (target_agent, shot_from) = shot.expect("factory agent with LOS from ~1 m");
+    let order = campaign.then(|| {
+        let sim = server.sim();
+        let (id, generation) = sim.agent_identity(target_agent).unwrap();
+        let api = &sim.lua().unwrap().api;
+        let d = api.dialogs();
+        d.bind_supply_giver(Some((level, id.into(), generation.into())), "stalker");
+        d.open("gwe_dynamic").unwrap();
+        let task = d.live_delivery().unwrap().0;
+        d.select(0).unwrap();
+        d.close();
+        assert!(d.quest_journal(None).iter().any(|q| q.id == task && q.stage == "active"));
+        (task, api.inventory().money())
+    });
     let target_pos = server
         .sim()
         .agent_position(target_agent)
@@ -311,6 +339,13 @@ fn dedicated_coop_factory_scenario_consistency() {
     let both_dead = |state: Option<gwe_net::ObjectState>| {
         state.map_or(true, |s| s.flags & replication::FLAG_ALIVE == 0 || s.hp <= 0.1)
     };
+    if let Some((task, money)) = order {
+        let api = &server.sim().lua().unwrap().api;
+        let journal = api.dialogs().quest_journal(None);
+        assert!(journal.iter().any(|q| q.id == task && q.stage == "failed"));
+        assert_eq!(api.inventory().money(), money);
+        eprintln!("dedicated campaign {task} failed after giver death, no payout");
+    }
     let summary = server.finish();
     eprintln!(
         "coop scenario ({} frames, {:.2} s): alice moved from spawn {:.2?} | alice {:?} repl {:?} | bob {:?} repl {:?} | target {} alice {:?} bob {:?} | summary joins={} leaves={} intents acc={} [fire={} pickup={}] dmg={:.1} kills={} events={} snapshots={} full={} tx={} B",
