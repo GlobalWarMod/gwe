@@ -1,5 +1,20 @@
 use super::*;
 
+#[cfg(feature = "parallel")]
+#[test]
+fn dense_motion_tail_distinguishes_queue_gaps_ties_and_block_time() {
+    assert_eq!(CrowdStep::motion_block(32_767, 24), 128);
+    assert_eq!(CrowdStep::motion_block(32_768, 4), 128);
+    assert_eq!(CrowdStep::motion_block(32_768, 8), 64);
+    // Last start need not be the last finish. A gap before a late
+    // block starts must not count towards time alone on the pool.
+    assert_eq!(CrowdStep::motion_tail(&[(2, 20), (10, 15)], 24), [18, 4, 10, 2, 18, 5]);
+    assert_eq!(CrowdStep::motion_tail(&[(1, 8), (17, 20)], 21), [7, 1, 17, 17, 3, 3]);
+    for samples in [[(3, 8), (4, 8)], [(4, 8), (3, 8)]] {
+        assert_eq!(CrowdStep::motion_tail(&samples, 8), [5, 0, 4, 3, 5, 0]);
+    }
+}
+
 #[test]
 fn capsule_velocity_matches_rapier_bits_across_rounding_boundaries() {
     use rapier3d::dynamics::RigidBodyPosition;
