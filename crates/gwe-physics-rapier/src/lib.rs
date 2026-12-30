@@ -3766,8 +3766,11 @@ impl RapierPhysicsWorld {
     /// grounded state and desired velocity again before using any result.
     #[doc(hidden)]
     pub fn warm_spawn_moves(&mut self, ids: &[CharacterId], dt: f32) {
-        if self.steps != 0 || !self.crowd.spawning || self.crowd.blocked
+        // index_terrain sets spawning during the terrain-only step. By the
+        // time the scene worker gets the roster that step has completed.
+        if self.steps != 1 || !self.crowd.spawning || self.crowd.blocked || self.crowd.pending
             || self.terrain.is_none() || !dt.is_finite() || dt <= 0.0 { return; }
+        let _zone = gwe_profiler::zone!("startup/rapier/spawn_moves");
         self.batch_computed.resize_with(ids.len(), || None);
         {
             let ctx = MoveCtx {
