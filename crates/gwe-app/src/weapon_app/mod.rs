@@ -325,9 +325,6 @@ impl WeaponApp {
     /// deadlines, pending commands or impacts from the superseded world.
     pub(crate) fn begin_world(&mut self, tick: u64, remainder: f64) -> Result<(), String> {
         let previous = &self.manager.shooters[self.shooter as usize];
-        let suppressed = registry.configs()
-            .and_then(|db| db.value(&setup.section, "silencer_status")) == Some("1");
-        let shot_samples = config::local_shot_samples(registry, &setup.section, suppressed);
         let mut manager = ShotManager::new(WEAPON_HZ);
         let shooter = manager
             .try_add_shooter_with(previous.id, previous.peer, None, previous.rng, previous.config)

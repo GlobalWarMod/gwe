@@ -5730,7 +5730,7 @@ fn run_windowed(
     let net_slot: Rc<RefCell<Option<net_app::NetSession>>> = Rc::new(RefCell::new(net));
     let net_for_handler = net_slot.clone();
     let audio_for_handler: Rc<RefCell<Option<audio_app::AudioApp>>> = Rc::new(RefCell::new(
-        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume, weapon.as_ref().map_or(&[], |w| w.shot_samples())),
+        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume, weapon_slot.borrow().as_ref().map_or(&[], |w| w.shot_samples())),
     ));
     // World save store shared by the console host and the clean-exit `--save`.
     let save_store_for_handler = Rc::new(RefCell::new(save_store));

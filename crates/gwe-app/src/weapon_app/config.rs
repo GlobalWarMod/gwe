@@ -161,7 +161,7 @@ pub(super) fn local_shot_samples(
 }
 
 pub(super) fn local_sample_path(value: &str) -> Option<String> {
-    let sample = value.split(',').next()?.trim().trim_matches('"').replace('\', "/");
+    let sample = value.split(',').next()?.trim().trim_matches('"').replace('\\', "/");
     if !sample.contains('/') || sample.split('/').any(|part| {
         part.is_empty() || part == "." || part == ".." || part.contains(':')
     }) {
