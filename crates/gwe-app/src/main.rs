@@ -54,6 +54,7 @@ mod diplomacy;
 mod territory;
 mod offline_routes;
 mod climate;
+mod ice;
 mod climate_clock;
 mod climate_temperature;
 mod weather_app;
@@ -4832,6 +4833,7 @@ fn run_headless(
         log::info!("{line}");
     }
     println!("{}", renderer.snow_mesh_summary());
+    println!("{}", renderer.water_ice_summary());
     if let Some(line) = weather_rt.climate.summary() {
         println!("{line}");
         log::info!("{line}");

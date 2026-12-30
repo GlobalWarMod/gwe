@@ -60,6 +60,15 @@ impl Ice {
         }
     }
 
+    /// Reference fraction at median nucleation noise in each thermal band.
+    /// This is a point diagnostic, never an estimate of lake area.
+    pub(crate) fn reference_cover(&self) -> [f32; 3] {
+        self.thickness_cm().map(|cm| {
+            let t = ((cm - 0.136) / 0.22).clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        })
+    }
+
     pub(crate) fn thickness_cm(&self) -> [f32; 3] {
         self.enthalpy
             .map(|heat| ((-heat).max(0.0) / ICE_LATENT_HEAT * 100.0) as f32)
@@ -154,6 +163,20 @@ mod tests {
     use super::*;
 
     const HOUR: f32 = 3600.0;
+
+    #[test]
+    fn coverage_does_not_jump_when_the_first_ice_forms() {
+        let mut ice = Ice::default();
+        ice.advance(HOUR, -15., 1., 0.);
+        assert!(ice.thickness_cm()[0] > 0.);
+        assert_eq!(ice.reference_cover(), [0.; 3]);
+        ice.advance(HOUR * 0.7, -15., 1., 0.);
+        let [near, mid, deep] = ice.reference_cover();
+        assert!(near > 0. && near < 1.);
+        assert_eq!([mid, deep], [0.; 2]);
+        ice.advance(HOUR * 24., -15., 1., 0.);
+        assert_eq!(ice.reference_cover(), [1.; 3]);
+    }
 
     #[test]
     fn cooling_precedes_freeze_in_depth_order_and_growth_slows() {

@@ -662,8 +662,9 @@ impl ClimateRuntime {
             use std::fmt::Write;
             let [shallow_c, middle_c, deep_c] = heat.ice.temperature_c();
             let [shallow_cm, middle_cm, deep_cm] = heat.ice.thickness_cm();
+            let [near, mid, deep] = heat.ice.reference_cover();
             let hours = now.elapsed / 3600.;
-            write!(summary, " water_shallow_c {shallow_c:.5} water_middle_c {middle_c:.5} water_deep_c {deep_c:.5} ice_shallow_cm {shallow_cm:.5} ice_middle_cm {middle_cm:.5} ice_deep_cm {deep_cm:.5} elapsed_hours {hours:.6}").unwrap();
+            write!(summary, " water_shallow_c {shallow_c:.5} water_middle_c {middle_c:.5} water_deep_c {deep_c:.5} ice_shallow_cm {shallow_cm:.5} ice_middle_cm {middle_cm:.5} ice_deep_cm {deep_cm:.5} ice_ref_shallow {near:.4} ice_ref_middle {mid:.4} ice_ref_deep {deep:.4} step_hours {hours:.6}").unwrap();
         }
         Some(summary)
     }
