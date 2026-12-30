@@ -4379,7 +4379,7 @@ mod tests {
             };
             assert!(fire.len() * 10 >= visible.len() * 9);
             assert!(stats(&mut fire)[0] <= 30);
-            assert!(stats(&mut fire)[1] <= if agents == 1000 { 90 } else { 45 });
+            assert!(stats(&mut fire)[1] <= if agents == 1000 { 50 } else { 35 });
             println!("contact n={agents} visible={} acquired={} shot={} same={same} dead_no_shot={dead} alive_no_shot={} acquire={:?} fire={:?}",
                 visible.len(),acquire.len(),fire.len(),visible.len()-dead-fire.len(),stats(&mut acquire),stats(&mut fire));
         }

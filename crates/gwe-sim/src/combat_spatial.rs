@@ -195,9 +195,17 @@ impl Search {
         i: usize, excluded: u32,
     ) -> [Option<u32>; 6] {
         let indexed = self.ensure_grid(pos, alive);
-        self.grid.nearest_k(indexed, pos, alive, i, |j| {
+        let hostile = |j: usize| {
             excluded != j as u32 && WorldSim::agents_hostile(agents, i, j)
-        })
+        };
+        // At crowd scale retain the original three-ray cap. Keep the same
+        // choices as three successive nearest queries, including slot ties.
+        if agents.len() >= CROWD_MIN {
+            let [a, b, c] = self.grid.nearest_k::<3>(indexed, pos, alive, i, hostile);
+            [a, b, c, None, None, None]
+        } else {
+            self.grid.nearest_k(indexed, pos, alive, i, hostile)
+        }
     }
 
     pub(super) fn solve(&mut self, agents: &[AgentSim], pos: &[Vec3], alive: &[u8]) {
@@ -262,6 +270,15 @@ mod tests {
             assert!(g.build(&q, &live));
             let nearest = |indexed| g.nearest(indexed, &q, &live, 0, |j| j != 0 && j != 5);
             assert_eq!(nearest(true), nearest(false));
+            let ranked = g.nearest_k::<6>(true, &q, &live, 0, |j| j != 0);
+            let mut reference = [None; 6];
+            for k in 0..reference.len() {
+                let next = g.nearest(false, &q, &live, 0, |j| {
+                    j != 0 && !reference[..k].contains(&Some(j as u32))
+                });
+                reference[k] = next;
+            }
+            assert_eq!(ranked, reference);
             if origin == 0. {
                 assert_eq!(nearest(true), Some(1));
             }
