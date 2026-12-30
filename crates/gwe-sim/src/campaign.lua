@@ -162,7 +162,7 @@ function campaign.on_load()
     install_tasks()
     gw_tasks.on_game_start()
     gwe.save.on_save(function(writer)
-        sync_orders()
+        -- Strict save hooks cannot query the host. The first restored tick reconciles the journal.
         local state = { gwe_actor_tasks = {} }
         for id, item in pairs(task_manager.get_task_manager().task_info) do
             if item.t and tasks[id] == item.t then

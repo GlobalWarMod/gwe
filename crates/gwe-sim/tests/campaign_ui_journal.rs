@@ -28,6 +28,9 @@ fn campaign_ui_journal_survives_sim_reload() {
     assert_eq!(id, "simulation_task_1");
     ui.select(0).unwrap();
     ui.close();
+    // Saving between UI acceptance and the next simulation tick is legal.
+    let early = sim.save_snapshot().unwrap();
+    sim.load_snapshot(&early).unwrap();
     for pass in 0..2 {
         if pass == 1 {
             let bytes = sim.save_snapshot().unwrap();
