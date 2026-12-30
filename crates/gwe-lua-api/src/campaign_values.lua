@@ -236,27 +236,26 @@ function packet:w_float(value) self:w_u32(float_to_bits(value)) end
 function packet:r_float() return bits_to_float(self:r_u32()) end
 
 -- X-Ray direction encoding: three sign bits and a folded octant triangle.
-local function single(n) return bits_to_float(float_to_bits(n)) end
 local function write_direction(self, v, scaled)
-  local x, y, z = single(v.x), single(v.y), single(v.z)
+  local x, y, z = float32(v.x), float32(v.y), float32(v.z)
   local magnitude = 1
   if scaled then
-    magnitude = single(math.sqrt(single(single(single(x*x) + single(y*y)) + single(z*z))))
+    magnitude = float32(math.sqrt(float32(float32(float32(x*x) + float32(y*y)) + float32(z*z))))
     assert(magnitude < math.huge, "invalid scaled direction")
     if magnitude <= 1e-7 then
       x, y, z, magnitude = 0, 0, 1, 0
     else
-      local inverse = single(1 / magnitude)
-      x, y, z = single(x*inverse), single(y*inverse), single(z*inverse)
+      local inverse = float32(1 / magnitude)
+      x, y, z = float32(x*inverse), float32(y*inverse), float32(z*inverse)
     end
   end
   local code = 0
   local ax, ay, az = math.abs(x), math.abs(y), math.abs(z)
-  local sum = single(single(ax + ay) + az)
+  local sum = float32(float32(ax + ay) + az)
   assert(sum < math.huge, "invalid packet direction")
   if math.max(ax, ay, az) >= 1e-7 then
-    local scale = single(126 / sum)
-    local u, v = math.floor(single(ax*scale)), math.floor(single(ay*scale))
+    local scale = float32(126 / sum)
+    local u, v = math.floor(float32(ax*scale)), math.floor(float32(ay*scale))
     if u >= 64 then u, v = 127-u, 127-v end
     code = u*128 + v + (x < 0 and 32768 or 0) + (y < 0 and 16384 or 0) + (z < 0 and 8192 or 0)
   end
