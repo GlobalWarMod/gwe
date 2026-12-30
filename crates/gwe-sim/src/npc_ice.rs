@@ -84,28 +84,36 @@ impl WorldSim {
         for sample in &self.npc_ice.samples {
             let index = sample.index;
             let Some(out) = outcomes.get_mut(index) else { continue };
-            if out.error.is_some() || !out.grounded {
+            if out.error.is_some() || (!out.grounded && !sample.through) {
                 continue;
             }
             let Some(state) = self.physics.character_resume_state(out.character) else { continue };
-            let Some(support) = state.support_y else {
-                self.npc_ice.through.remove(&index);
+            let before = sample.before;
+            // Confirm the actual support from the corrected capsule centre.
+            // For an ongoing fall also probe from the earlier height: the
+            // solid bed can still be within reach when the regular controller
+            // sees the liquid but refuses to snap back up to its surface.
+            let (origin, distance) = if let Some(support) = state.support_y {
+                (out.position, (out.position.y - support) + SUPPORT_EPS)
+            } else if sample.through {
+                let origin = Vec3::new(
+                    out.position.x, out.position.y.max(before.position.y), out.position.z,
+                );
+                (origin, rest + (origin.y - out.position.y) + SUPPORT_EPS)
+            } else {
                 continue;
             };
-            // Confirm the actual support from the corrected capsule centre.
-            // A bridge or prop masks the water directly below it.
-            let hit = self.physics.cast_ray_world(
-                out.position, -Vec3::Y, (out.position.y - support) + SUPPORT_EPS,
-            );
+            let hit = self.physics.cast_ray_world(origin, -Vec3::Y, distance);
             if !hit.body.is_some_and(|id| self.physics.is_liquid_sheet(id))
-                || (hit.point.y - support).abs() > SUPPORT_EPS
+                || state.support_y.is_some_and(|support| (hit.point.y - support).abs() > SUPPORT_EPS)
             {
-                self.npc_ice.through.remove(&index);
+                if out.grounded {
+                    self.npc_ice.through.remove(&index);
+                }
                 continue;
             }
-            let before = sample.before;
             let contact_margin = if sample.through { 0.001 } else { SUPPORT_EPS };
-            let from_above = before.position.y >= support + rest - contact_margin;
+            let from_above = before.position.y >= hit.point.y + rest - contact_margin;
             let down_speed = if before.grounded {
                 0.0
             } else {
@@ -114,7 +122,7 @@ impl WorldSim {
             if !sample.through && self.npc_ice.through.len() >= MAX_SAMPLES {
                 continue;
             }
-            if from_above && contact(hit.point, down_speed, self.dt) {
+            if out.grounded && from_above && contact(hit.point, down_speed, self.dt) {
                 self.npc_ice.through.remove(&index);
                 continue;
             }
@@ -126,14 +134,9 @@ impl WorldSim {
                 Vec3::new(out.position.x, before.position.y, out.position.z),
                 before.vertical_velocity, false, None,
             );
-            if self.physics.set_character_resume_state(out.character, &start).is_err() {
-                continue;
-            }
-            let movement = self.physics.with_liquid_passthrough(|physics| {
-                physics.move_character(out.character, Vec3::ZERO, self.dt)
-            });
-            let Ok(movement) = movement else {
-                let _ = self.physics.set_character_resume_state(out.character, &state);
+            let Ok(movement) = self.physics.replay_vertical_through_liquid(
+                out.character, start, self.dt,
+            ) else {
                 continue;
             };
             out.position = start.position + movement.translation;

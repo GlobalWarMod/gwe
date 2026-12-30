@@ -12201,7 +12201,7 @@ return mod
         let mut config = small_config(2, 0);
         config.root = assets.root.to_string_lossy().into_owned();
         config.no_nav = true;
-        let (x, y, z) = (0.0, 1.0, 0.0);
+        let (x, y, z) = (0.0, 0.7, 0.0);
         let mesh = CformMesh {
             version: 4,
             declared_verts: 4,
@@ -12259,7 +12259,7 @@ return mod
         for _ in 0..45 {
             sim.tick_with_npc_ice(2, &mut |_, _, _| false);
         }
-        assert!((sim.character_step_position(0).unwrap().y - (y - 1.0)).abs() < 0.001);
+        assert!(sim.character_step_position(0).unwrap().y.abs() < 0.001);
         assert!((sim.character_step_position(1).unwrap().y - (y + 1.0)).abs() < 0.001);
         assert!(sim.ecs_physics_max_error() < 0.001);
     }
