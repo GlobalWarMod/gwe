@@ -47,6 +47,7 @@ pub struct LevelAssets {
     pub collision: Option<(CformMesh, usize)>,
     pub registry: Option<gwe_items::ItemRegistry>,
     pub spawn: Option<gwe_alife::spawn::SpawnFile>,
+    pub(crate) npc_openable_doors: HashSet<u32>,
     /// Material textures, indexed by [`MaterialBatch::texture`].
     pub textures: Vec<WorldTexture>,
     /// Material draw ranges of [`LevelAssets::mesh`], one per base texture.
@@ -3070,6 +3071,11 @@ fn load_inner(
     let underground = std::fs::read(catalogue).is_ok_and(|data| {
         gwe_net_session::player::underground_map(&String::from_utf8_lossy(&data), &level_name)
     });
+    let npc_openable_doors = if opts.prop_doors {
+        crate::moving_prop::npc_openable_doors(&root, statics_stats.spawn.as_ref())
+    } else {
+        HashSet::new()
+    };
     Ok(LevelAssets {
         underground,
         indoor_lamps,
@@ -3079,6 +3085,7 @@ fn load_inner(
         collision,
         registry: Some(registry),
         spawn: statics_stats.spawn,
+        npc_openable_doors,
         textures,
         batches,
         visuals: visual_draws,

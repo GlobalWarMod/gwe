@@ -1532,6 +1532,7 @@ struct AgentSim {
     nav_retry_tick: u64,
     /// Steering target of the next move (`point` or the current path node).
     steer_target: Vec3,
+    waiting_for_door: Option<u64>,
     /// Smoothed XZ heading direction (zero when not walking).
     heading: Vec3,
     /// ALife squad this agent is bound to (online bubble composition).
@@ -2207,9 +2208,23 @@ struct SensorChunk {
 struct DoorPassage {
     min: [f32; 3],
     max: [f32; 3],
+    npc_openable: bool,
 }
 
 impl DoorPassage {
+    fn approaching(self, pos: Vec3, target: Vec3, y_offset: f32) -> bool {
+        const REACH: f32 = 1.7;
+        let min = Vec3::from_array(self.min);
+        let max = Vec3::from_array(self.max);
+        let nearest = pos.clamp(min, max);
+        let dx = pos.x - nearest.x;
+        let dz = pos.z - nearest.z;
+        self.npc_openable
+            && (pos.y - y_offset - min.y).abs() <= 1.5
+            && dx * dx + dz * dz <= REACH * REACH
+            && self.intersects(pos.to_array(), target.to_array(), 0.0)
+    }
+
     fn intersects(self, mut a: [f32; 3], mut b: [f32; 3], offset: f32) -> bool {
         a[1] += offset;
         b[1] += offset;
@@ -2591,6 +2606,7 @@ impl WorldSim {
                     nav_attempts: 0,
                     nav_retry_tick: 0,
                     steer_target: *pos,
+                    waiting_for_door: None,
                     heading: Vec3::ZERO,
                     squad: None,
                     speed: travel_speed,
@@ -3135,7 +3151,14 @@ impl WorldSim {
     /// doorway cuts crossing links, including links with both endpoints outside.
     /// Returns true only for a change to the obstacle set.
     pub fn set_door_passage(&mut self, id: u64, min: [f32; 3], max: [f32; 3], passable: bool) -> bool {
-        let door = DoorPassage { min, max };
+        self.set_interactive_door_passage(id, min, max, passable, false)
+    }
+
+    /// NPC-openable doors remain in the graph while their collider reserves the doorway.
+    pub fn set_interactive_door_passage(
+        &mut self, id: u64, min: [f32; 3], max: [f32; 3], passable: bool, npc_openable: bool,
+    ) -> bool {
+        let door = DoorPassage { min, max, npc_openable };
         if passable {
             if self.closed_doors.remove(&id).is_none() { return false; }
         } else {
@@ -3145,7 +3168,7 @@ impl WorldSim {
             if self.closed_doors.insert(id, door) == Some(door) { return false; }
         }
         self.nav_graph_revision = self.nav_graph_revision.wrapping_add(1);
-        if passable { return true; }
+        if passable || npc_openable { return true; }
         let Some(graph) = self.nav.as_ref() else { return true; };
         let mut requeue = Vec::new();
         for (index, agent) in self.agents.iter_mut().enumerate() {
@@ -3164,6 +3187,17 @@ impl WorldSim {
         }
         for index in requeue { self.queue_nav_request(index, 0); }
         true
+    }
+
+    /// Closed doors along the next segment of a live NPC route, in agent order.
+    pub fn npc_door_requests(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        self.agents.iter().enumerate().filter_map(|(slot, agent)| {
+            if agent.moving && agent.combat.alive && !agent.removed && !agent.path.is_empty() {
+                agent.waiting_for_door.map(|door| (door, slot))
+            } else {
+                None
+            }
+        })
     }
 
     /// Whether a `level.ai` navigation graph is loaded.
@@ -4388,6 +4422,7 @@ impl WorldSim {
         // update the separate steering mask, never perception's snapshot.
         let world = &self.world;
         let graph = follow.as_ref().and_then(|_| self.nav.as_ref());
+        let doors = &self.closed_doors;
         let y_offset = self.nav_y_offset;
         let positions = &self.combat.pos;
         let alive = &self.combat.steering_alive;
@@ -4428,7 +4463,7 @@ impl WorldSim {
                 let base = c * STEER_CHUNK;
                 let local = graph.map_or_else(Default::default, |graph| {
                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/nav/follow");
-                    Self::follow_chunk(graph, y_offset, pos, valid, base, ag_chunk)
+                    Self::follow_chunk(graph, doors, y_offset, pos, valid, base, ag_chunk)
                 });
                 for k in 0..ag_chunk.len() {
                     let i = base + k;
@@ -5057,7 +5092,9 @@ impl WorldSim {
                     if self.scheme_rt[i].scheme != Scheme::Walker {
                         counters.scheme_arrivals += 1;
                     }
-                } else if !commit_progress(&mut self.agents[i], out.translation, self.dt, now_tick) {
+                } else if self.agents[i].waiting_for_door.is_none()
+                    && !commit_progress(&mut self.agents[i], out.translation, self.dt, now_tick)
+                {
                     self.agents[i].stuck_ticks += 1;
                     let blocked_ticks = self.agents[i].stuck_ticks;
                     // A followed path blocked for a short window is usually a tight corner,
@@ -6923,6 +6960,7 @@ impl WorldSim {
     // only after every chunk has finished reading the old pending flags.
     fn follow_chunk(
         graph: &NavGraph,
+        doors: &std::collections::BTreeMap<u64, DoorPassage>,
         y_offset: f32,
         positions: &[CVec3],
         valid: &[u8],
@@ -6933,6 +6971,7 @@ impl WorldSim {
         let mut pending = 0u64;
         let mut resume = Vec::new();
         for (offset, agent) in agents.iter_mut().enumerate() {
+            agent.waiting_for_door = None;
             pending += u64::from(agent.nav_pending && !agent.removed);
             let i = base + offset;
             if !agent.moving {
@@ -6971,6 +7010,17 @@ impl WorldSim {
             agent.path_cursor = cursor;
             let node = graph.node_position(agent.path[cursor]);
             agent.steer_target = Vec3::new(node[0], node[1] + y_offset, node[2]);
+            if cursor > 0 && valid[i] != 0 && agent.combat.alive && !agent.removed {
+                let position = Vec3::new(pos.x, pos.y, pos.z);
+                agent.waiting_for_door = doors.iter().find_map(|(&id, door)| {
+                    door.approaching(position, agent.steer_target, y_offset).then_some(id)
+                });
+                if agent.waiting_for_door.is_some() {
+                    agent.steer_target = position;
+                    agent.heading = Vec3::ZERO;
+                    continue;
+                }
+            }
             // Intermediate leg (plan 58, D2): the path ends at a leg node that
             // is not the order's final goal node. Once the agent reaches it,
             // continue towards the same original goal.
@@ -7018,7 +7068,7 @@ impl WorldSim {
         let positions = &self.pos_buf;
         let valid = &self.pos_valid;
         let follow = |base: usize, agents: &mut [AgentSim]| {
-            Self::follow_chunk(graph, y_offset, positions, valid, base, agents)
+            Self::follow_chunk(graph, &self.closed_doors, y_offset, positions, valid, base, agents)
         };
         let paths = if crowd_parallel(self.agents.len()) {
             self.agents
@@ -7278,7 +7328,7 @@ impl WorldSim {
                 let Some(graph) = self.nav.as_ref() else {
                     break;
                 };
-                let results = if self.closed_doors.is_empty() {
+                let results = if self.closed_doors.values().all(|door| door.npc_openable) {
                     graph.find_paths_nodes_batch_with_options(
                         &self.nav_node_queries, self.nav_limits, &self.nav_options,
                     )
@@ -7290,7 +7340,7 @@ impl WorldSim {
                         |from, to| {
                             let a = graph.node_position(from);
                             let b = graph.node_position(to);
-                            doors.values().any(|d| d.intersects(a, b, offset))
+                            doors.values().any(|d| !d.npc_openable && d.intersects(a, b, offset))
                         },
                     )
                 };
@@ -12667,7 +12717,7 @@ return mod
             ([0., 0., 2.], &[0, 3]),
             ([2., 0., 2.], &[1, 2]),
         ]);
-        let door = DoorPassage { min: [0.9, 0., -0.5], max: [1.1, 2., 0.5] };
+        let door = DoorPassage { min: [0.9, 0., -0.5], max: [1.1, 2., 0.5], npc_openable: false };
         assert!(!door.intersects([0., 3., 0.], [2., 3., 0.], 0.9));
         for cap in [0, 4] {
             let paths = graph.find_paths_excluding_links(
@@ -12700,6 +12750,41 @@ return mod
         assert!(sim.set_door_passage(8, min, max, true));
         sim.collect_nav_queries(1, &mut counters);
         sim.solve_nav_queries(1, &mut counters);
+        assert_eq!(sim.agents[0].path, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn p115_npc_door_route_waits_and_resumes_on_physical_passage() {
+        if !level_available() { return; }
+        let mut sim = WorldSim::new(&small_config(4, 4)).unwrap();
+        install_synthetic_nav(&mut sim, graph_line3(), [0., 0., 0.]);
+        let min = [1., 0., -0.5];
+        let max = [1.1, 2., 0.5];
+        assert!(sim.set_interactive_door_passage(8, min, max, false, true));
+        let goal = Vec3::new(5., sim.nav_y_offset, 0.);
+        assert_eq!(sim.order_agent_to(0, goal, None, false, OrderSource::Lua), OrderOutcome::Applied);
+        let mut counters = TickCounters::default();
+        sim.begin_walk(0, &mut counters);
+        sim.collect_nav_queries(0, &mut counters);
+        sim.solve_nav_queries(0, &mut counters);
+        assert_eq!(sim.agents[0].path, vec![0, 1, 2]);
+        sim.nav_follow(&mut counters);
+        assert_eq!(sim.npc_door_requests().collect::<Vec<_>>(), vec![(8, 0)]);
+        assert_eq!(sim.agents[0].steer_target, Vec3::new(0., sim.nav_y_offset, 0.));
+
+        let door = sim.closed_doors[&8];
+        let upper = Vec3::new(0., sim.nav_y_offset + 3., 0.);
+        let across = Vec3::new(2.5, sim.nav_y_offset, 0.);
+        assert!(!door.approaching(upper, across + Vec3::Y * 3., sim.nav_y_offset));
+        assert!(!door.approaching(Vec3::new(0., sim.nav_y_offset, 0.), goal + Vec3::Z * 4., sim.nav_y_offset));
+        assert!(!DoorPassage { npc_openable: false, ..door }.approaching(
+            Vec3::new(0., sim.nav_y_offset, 0.), across, sim.nav_y_offset,
+        ));
+
+        assert!(sim.set_interactive_door_passage(8, min, max, true, true));
+        sim.nav_follow(&mut counters);
+        assert_eq!(sim.npc_door_requests().next(), None);
+        assert_eq!(sim.agents[0].steer_target, across);
         assert_eq!(sim.agents[0].path, vec![0, 1, 2]);
     }
 

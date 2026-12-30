@@ -149,6 +149,7 @@ impl WorldInput<'_> {
                     }
                 }
             }
+            prop.open_for_npcs(world);
             let world_ms = (u128::from(world.tick) * 1000 / u128::from(world.hz.max(1)))
                 .min(u128::from(u64::MAX)) as u64;
             prop.before_timed_tick(&mut world.physics, aim, self.actor, world_ms)?;

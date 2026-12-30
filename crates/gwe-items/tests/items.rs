@@ -127,6 +127,7 @@ fn items_from_spawn_filters_item_sections_only() {
         story_id: None,
         spawn_story_id: None,
         story_name: None,
+        door_ini: None,
     };
     let objects = vec![
         obj(1, "bread", [1.0, 2.0, 3.0]),
@@ -169,6 +170,7 @@ fn items_from_spawn_rejects_parented_ambiguous_and_duplicate_records() {
         story_id: None,
         spawn_story_id: None,
         story_name: None,
+        door_ini: None,
     };
     let objects = vec![
         // Free item: the only one that may become a world item.
