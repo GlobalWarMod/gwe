@@ -3420,7 +3420,6 @@ fn validate_combat_states(
     states: &[AgentCombat],
     tick: u64,
     panic_ticks: u64,
-    shock_ticks: u64,
     cover_ticks: u64,
     is_known_action: impl Fn(u32) -> bool,
 ) -> Result<(), String> {
