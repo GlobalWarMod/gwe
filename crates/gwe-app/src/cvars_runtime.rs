@@ -137,6 +137,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_rain_dynamic_cover",
     "r_cloud_rejection",
     "r_cloud_time_response",
+    "r_cloud_stop_stability",
     "r_water_rt",
     "r_water_reflection_fade",
     "r_cloud_structure",
@@ -296,7 +297,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_cloud_front_width" | "r_cloud_front_speed" | "r_cloud_front_offset"
         | "r_water_refraction" | "r_water_shallow" | "r_water_swell"
         | "r_water_displacement" | "r_water_rain_rings" | "r_water_rt_resolve" | "r_water_rt_debug"
-        | "r_rain_dynamic_cover" | "r_cloud_rejection" | "r_cloud_time_response"
+        | "r_rain_dynamic_cover" | "r_cloud_rejection" | "r_cloud_time_response" | "r_cloud_stop_stability"
         | "r_water_impacts" | "r_water_rt" | "r_water_reflection_fade" | "r_cloud_structure"
         | "r_cloud_scatter" | "r_cloud_temporal" | "r_sky_lut"
         | "r_sky_multiscatter" | "r_aerial_perspective" | "r_fog_volume"

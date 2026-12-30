@@ -130,6 +130,27 @@ impl CameraRecovery {
         if step < 1. { weight.powf(step) } else { weight }
     }
 
+    // A long first interval skips part of the recovery ramp. Restore the
+    // confidence of that missing phase without extending the recovery clock.
+    // Only the first stopped sample qualifies. Wind rejection and the shader's
+    // disocclusion checks still apply to the reprojected coordinates.
+    fn sample(&mut self, now: &Frame, prev: Option<&Frame>, rejection: f32, step: f32,
+              stability: f32) -> (f32, f32) {
+        let moving = self.remaining == f32::from(RECOVERY_FRAMES);
+        let weight = self.history_weight(now, prev, rejection, step);
+        let floor = self.confidence_floor();
+        if moving && self.remaining > 0. && self.remaining < f32::from(RECOVERY_FRAMES) {
+            // Leave ordinary 60 Hz clock jitter alone. At 30 Hz retain the
+            // usual stable-frame weight, never more.
+            let strength = ((step - 1.1) / 0.9).clamp(0., 1.) * stability.clamp(0., 1.);
+            return (
+                weight + (HISTORY_WEIGHT - weight) * strength,
+                floor + (1. - floor) * strength,
+            );
+        }
+        (weight, floor)
+    }
+
     fn confidence_floor(&self) -> f32 {
         if self.remaining >= f32::from(RECOVERY_FRAMES) {
             return 0.; // moving
@@ -318,8 +339,10 @@ impl Renderer {
             .and_then(|prev| now.wind_step(prev, response).map(|wind| (prev, wind)));
         let prev = previous.map(|(prev, _)| prev);
         let step = prev.map_or(1., |prev| now.cadence(prev, response));
-        data[16] = h.recovery.history_weight(&now, prev, rejection, step)
-            * controls.cloud_temporal.clamp(0., 1.);
+        let (weight, floor) = h.recovery.sample(
+            &now, prev, rejection, step, controls.cloud_stop_stability,
+        );
+        data[16] = weight * controls.cloud_temporal.clamp(0., 1.);
         if let Some((prev, (seconds, yaw))) = previous {
             let aspect = size.0 as f32 / size.1.max(1) as f32;
             let mut project = prev.camera.view_proj(aspect);
@@ -329,7 +352,7 @@ impl Renderer {
             }
             data[..16].copy_from_slice(&project.to_cols_array());
             data[17] = seconds;
-            data[23] = rejection * h.recovery.confidence_floor();
+            data[23] = rejection * floor;
             // A frozen view must keep accumulating across all eight march
             // phases, even if inverse projection has a small round-off error.
             if now.has_motion(prev) || now.wind != prev.wind {
@@ -362,6 +385,39 @@ mod tests {
             settings: CloudSettings::default(),
             controls: [0.; 5],
             wind: [0.; 2],
+        }
+    }
+
+    #[test]
+    fn long_first_stop_preserves_recovery_duration_and_respects_cuts() {
+        let a = frame(0);
+        let mut b = frame(1);
+        b.camera.position.x = 1.;
+        b.camera.target.x = 1.;
+        let mut recovery = CameraRecovery::default();
+        let prime = |r: &mut CameraRecovery| r.sample(&b, Some(&a), 1., 2., 1.);
+        assert_eq!(prime(&mut recovery), (HISTORY_WEIGHT, 0.));
+        let stopped = recovery.sample(&b, Some(&b), 1., 2., 1.);
+        assert_eq!(stopped, (HISTORY_WEIGHT, 1.));
+        assert_eq!(recovery.remaining, 6.);
+        let second = recovery.sample(&b, Some(&b), 1., 2., 1.);
+        assert!(second.1 < 1.);
+        for _ in 0..2 {
+            recovery.sample(&b, Some(&b), 1., 2., 1.);
+        }
+        assert_eq!(recovery.remaining, 0.);
+        prime(&mut recovery);
+        assert_eq!(recovery.sample(&b, None, 1., 2., 1.), (0., 0.));
+        for step in [0.5, 1., 1.05, 2., 4.] {
+            prime(&mut recovery);
+            let off = recovery.sample(&b, Some(&b), 1., step, 0.);
+            prime(&mut recovery);
+            let on = recovery.sample(&b, Some(&b), 1., step, 1.);
+            if step <= 1.1 {
+                assert_eq!(off, on);
+            } else {
+                assert!(on.0 > off.0 && on.1 > off.1);
+            }
         }
     }
 
