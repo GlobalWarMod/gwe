@@ -114,7 +114,7 @@ pub(super) fn step(
         neutral_y
     } else if steer > 0.0 {
         // The ascent action returns the eyes to the air without a takeoff.
-        neutral_y + EYE_ABOVE_WATER
+        (neutral_y + EYE_ABOVE_WATER).min(column.surface - ENTRY_SUBMERGENCE)
     } else {
         column
             .bottom
