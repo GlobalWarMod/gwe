@@ -1716,6 +1716,8 @@ pub struct Renderer {
     sky_cube_bound: bool,
     authored_sky: bool,
     sky_clock: crate::celestial::SkyClock,
+    original_sky_day: Option<f32>,
+    snow_cover: [f32; 2],
     sky_lut: crate::atmosphere::SkyLut,
     /// `true` while a weather clouds texture is bound (`sky_params.z`).
     clouds_bound: bool,
@@ -4886,6 +4888,8 @@ impl Renderer {
         sky_cube_bound: false,
         authored_sky: false,
         sky_clock: Default::default(),
+        original_sky_day: None,
+        snow_cover: [0.; 2],
         sky_lut: Default::default(),
         clouds_bound: false,
         last_pipeline_cache_save: std::time::Instant::now(),
@@ -7280,8 +7284,45 @@ impl Renderer {
 
     /// Night, twilight and weather-event controls applied to all views.
     pub fn set_sky_controls(&mut self, controls: crate::celestial::SkyControls) {
+        let day = self.sky_clock.controls.day;
         self.sky_clock.controls = controls;
+        if let Some(original) = &mut self.original_sky_day {
+            *original = controls.day;
+            self.sky_clock.controls.day = day;
+        }
         self.env_visual_dirty = true;
+    }
+
+    /// Keep a live edit to r_sky_day for when the seasonal clock releases it.
+    pub fn set_climate_day(&mut self, day: Option<f32>) {
+        let next = match day {
+            Some(day) => {
+                self.original_sky_day.get_or_insert(self.sky_clock.controls.day);
+                day
+            }
+            None => self.original_sky_day.take().unwrap_or(self.sky_clock.controls.day),
+        };
+        if self.sky_clock.controls.day != next {
+            self.sky_clock.controls.day = next;
+            self.env_visual_dirty = true;
+        }
+    }
+
+    pub fn is_underground(&self) -> bool {
+        self.underground
+    }
+
+    /// Only upload visually meaningful changes to the existing environment buffer.
+    pub fn set_snow_cover(&mut self, cm: f32, quality: u8) {
+        let next = if quality == 0 || !cm.is_finite() || cm < 0.005 {
+            [0.; 2]
+        } else {
+            [(cm.min(10.) * 100.).round() / 100., quality.min(2) as f32]
+        };
+        if self.snow_cover != next {
+            self.snow_cover = next;
+            self.env_visual_dirty = true;
+        }
     }
 
     /// While playing an event, pause the renderer's hourly weather override.
@@ -8621,6 +8662,10 @@ impl Renderer {
                     controls.rain_dynamic_cover,
                 );
             }
+        }
+        if !self.underground {
+            let slot = crate::weather_visual::DYNAMIC_COVER_START + 2;
+            packed[slot..slot + 2].copy_from_slice(&self.snow_cover);
         }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();

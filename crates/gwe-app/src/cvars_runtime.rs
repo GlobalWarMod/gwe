@@ -195,6 +195,18 @@ const TRACKED_CVARS: &[&str] = &[
     "r_weather_fx",
     "r_lightning",
     "r_flares",
+    "g_seasons",
+    "g_calendar_start_day",
+    "g_calendar_day_seconds",
+    "g_temperature_offset",
+    "g_temperature_override",
+    "g_ground_tau",
+    "g_rain_temperature",
+    "g_snow_rate",
+    "g_snow_melt",
+    "g_snow_initial",
+    "r_snow_quality",
+    "r_snow_particles",
     // Weather visual / dynamic
     "r_weather_visual",
     "r_weather_fog",
@@ -267,7 +279,12 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_cloud_density" | "r_cloud_opacity" | "r_cloud_shadow"
         | "r_cloud_shadow_strength" | "r_cloud_speed" | "r_cloud_scale"
         | "r_clouds_quality" | "r_weather_fx" | "r_lightning" | "r_flares" => ChangeKind::Weather,
-        "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
+        "g_seasons" | "g_calendar_start_day" | "g_calendar_day_seconds" | "g_temperature_offset"
+        | "g_temperature_override"
+        | "g_ground_tau" | "g_rain_temperature"
+        | "g_snow_rate" | "g_snow_melt"
+        | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
+        | "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
         | "r_weather_wet" | "r_weather_rain_layers" | "r_weather_gust"
         | "r_weather_gust_period" | "r_cloud_weather_blend" => ChangeKind::WeatherVisual,

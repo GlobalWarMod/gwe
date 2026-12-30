@@ -51,6 +51,9 @@ use gwe_headless::travel_policy;
 mod diplomacy;
 mod territory;
 mod offline_routes;
+mod climate;
+mod climate_clock;
+mod climate_temperature;
 mod weather_app;
 #[cfg(test)]
 mod weather_app_tests;
@@ -4291,6 +4294,7 @@ fn run_headless(
                 ui.lua_dialogs().advance_quest_clock(stamp.map(|(_, ms)| ms));
             }
             let dt_weather = weather_cursor.advance(stamp, fixed_dt);
+            weather_rt.climate.stamp = stamp;
             weather_rt.frame(
                 &mut renderer,
                 &cvars,
@@ -4759,6 +4763,10 @@ fn run_headless(
         log::info!("{line}");
     }
     weather_rt.sync_state(&cvars);
+    if let Some(line) = weather_rt.climate.summary() {
+        println!("{line}");
+        log::info!("{line}");
+    }
     {
         let ws = weather_rt.stats();
         if ws.samples_applied > 0 || ws.visual_updates > 0 {
@@ -7585,6 +7593,7 @@ fn run_windowed(
                             weather,
                             ..
                         } = st;
+                        weather.climate.stamp = stamp;
                         weather.frame(
                             renderer,
                             &cvars_for_handler,
