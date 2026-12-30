@@ -1607,6 +1607,7 @@ const COLLIDER_BLOCK: usize = 256;
 
 #[cfg(feature = "parallel")]
 struct ColliderBlock {
+    valid: bool,
     rows: Vec<ColliderUpdate>,
     escapes: Vec<ColliderHandle>,
 }
@@ -1624,6 +1625,7 @@ impl ColliderStaging {
         self.used = count;
         if self.blocks.len() < count {
             self.blocks.resize_with(count, || ColliderBlock {
+                valid: true,
                 rows: Vec::with_capacity(COLLIDER_BLOCK),
                 escapes: Vec::new(),
             });
@@ -2013,35 +2015,54 @@ impl CrowdStep {
         // owns disjoint output slots, including the final partial block.
         // Bound its size so another worker can steal the remaining blocks.
         let (direct, pending) = staged.prepare(edit_blocks + target_blocks).split_at_mut(edit_blocks);
-        edits.par_chunks(COLLIDER_BLOCK).zip(direct.par_iter_mut())
-            .map(|pair| (false, pair))
-            .chain(targets.par_chunks(COLLIDER_BLOCK).zip(pending.par_iter_mut())
-                .map(|pair| (true, pair)))
-            .with_max_len(1)
-            .map(|(target, (ids, block))| {
-                let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/stage_colliders");
-                block.rows.clear();
-                block.escapes.clear();
-                let mut valid = true;
-                for &id in ids {
-                    if let Some(update) = change(id, target) {
-                        if update.escaped == Some(true) {
-                            block.escapes.push(update.handle);
-                        }
-                        valid &= update.escaped.is_some();
-                        block.rows.push(update);
+        let fill = |target, ids: &[CharacterId], block: &mut ColliderBlock| {
+            let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/stage_colliders");
+            block.rows.clear();
+            block.escapes.clear();
+            block.valid = true;
+            for &id in ids {
+                if let Some(update) = change(id, target) {
+                    if update.escaped == Some(true) {
+                        block.escapes.push(update.handle);
+                    }
+                    block.valid &= update.escaped.is_some();
+                    block.rows.push(update);
+                }
+            }
+        };
+        let count = edit_blocks + target_blocks;
+        let width = rayon::current_num_threads();
+        if count >= 64 && width >= 4 {
+            // Do not wait on intermediate reductions while competing with
+            // body velocities. A single barrier publishes all output blocks.
+            let grain = count.div_ceil(width * 4);
+            rayon::in_place_scope(|scope| {
+                let fill = &fill;
+                for (target, ids, blocks) in [(false, edits, direct), (true, targets, pending)] {
+                    for (ids, out) in ids.chunks(COLLIDER_BLOCK * grain).zip(blocks.chunks_mut(grain)) {
+                        scope.spawn(move |_| {
+                            for (chunk, block) in ids.chunks(COLLIDER_BLOCK).zip(out) {
+                                fill(target, chunk, block);
+                            }
+                        });
                     }
                 }
-                ColliderCounts { moved: block.rows.len(), escapes: block.escapes.len(), valid }
-            })
-            .reduce(
-                || ColliderCounts::EMPTY,
-                |a, b| ColliderCounts {
-                    moved: a.moved + b.moved,
-                    escapes: a.escapes + b.escapes,
-                    valid: a.valid && b.valid,
-                },
-            )
+            });
+        } else {
+            edits.par_chunks(COLLIDER_BLOCK).zip(direct.par_iter_mut())
+                .map(|pair| (false, pair))
+                .chain(targets.par_chunks(COLLIDER_BLOCK).zip(pending.par_iter_mut())
+                    .map(|pair| (true, pair)))
+                .with_max_len(1)
+                .for_each(|(target, (ids, block))| fill(target, ids, block));
+        }
+        let mut counts = ColliderCounts::EMPTY;
+        for block in staged.active() {
+            counts.moved += block.rows.len();
+            counts.escapes += block.escapes.len();
+            counts.valid &= block.valid;
+        }
+        counts
     }
 
     // On large player steps the BVH branch has its own parallel preparation

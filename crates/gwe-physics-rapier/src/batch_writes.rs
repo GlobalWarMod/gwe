@@ -675,6 +675,29 @@ fn check_filter_order(n: usize) {
                     assert_eq!(colliders[h].position(), world.colliders[h].position());
                 }
             }
+            if n > LARGE_CROWD_BODIES && escapes == 1 {
+                // Invalid bounds force the unfiltered publication path. The
+                // flag must also be reset on the next (shorter) valid batch.
+                let invalid = pool.install(|| CrowdStep::stage_colliders(
+                    &mut crowd.staged, &[], &ids, &world.characters, world.steps,
+                    tree, &world.colliders, f32::INFINITY,
+                ));
+                // All world poses are current. Force a write in the final
+                // partial block instead of relying on the escape count.
+                assert_eq!(invalid, ColliderCounts::EMPTY);
+                let mut stale = world.colliders.clone();
+                stale[*handles.last().unwrap()].set_translation(Vector::ZERO);
+                let invalid = pool.install(|| CrowdStep::stage_colliders(
+                    &mut crowd.staged, &[], &ids, &world.characters, world.steps,
+                    tree, &stale, f32::INFINITY,
+                ));
+                assert_eq!(invalid, ColliderCounts { moved: 1, escapes: 0, valid: false });
+                let valid = pool.install(|| CrowdStep::stage_colliders(
+                    &mut crowd.staged, &[], &ids, &world.characters, world.steps,
+                    tree, &stale, params.prediction_distance() * 0.5,
+                ));
+                assert!(valid.valid);
+            }
             // Shrink the same staging buffer and overwrite a previously
             // occupied slot with an unchanged collider.
             let empty = CrowdStep::stage_colliders(
