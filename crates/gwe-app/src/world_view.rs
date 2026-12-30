@@ -62,6 +62,87 @@ pub struct AgentView {
 
 type History = Option<((u32, u32), u32)>;
 
+// Keep only the newest contact per NPC for short publication hiccups.
+const NPC_CONTACT_MAX_AGE: u64 = 6;
+// Approximate the contact cadence from achieved path at every animation LOD.
+const NPC_STEP_METRES: f32 = 0.75;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NpcContact {
+    index: u32,
+    pub tick: u64,
+    pub position: [f32; 3],
+    pub speed: f32,
+}
+
+fn collect_npc_contacts(view: &mut WorldView, previous: Option<&WorldView>) {
+    let _zone = gwe_profiler::zone!("world_view/npc_contacts");
+    let tick = view.header.tick;
+    let previous = previous.filter(|old| {
+        old.header.epoch == view.header.epoch && tick >= old.header.tick
+    });
+    let mut old_contacts = previous.into_iter().flat_map(|old| old.npc_contacts.iter()).peekable();
+    let tick_advanced = previous.is_none_or(|old| old.header.tick < tick);
+    let short_gap = previous.is_some_and(|old| (2..=NPC_CONTACT_MAX_AGE).contains(&(tick - old.header.tick)));
+    view.npc_contacts.clear();
+    // Same-tick presentation republishes alpha. Only visit rows with a queued contact.
+    if !tick_advanced {
+        for contact in old_contacts {
+            let Some((old, row)) = previous.and_then(|old| {
+                old.agent(contact.index as usize).zip(view.agent(contact.index as usize))
+            }) else {
+                continue;
+            };
+            if row.alive && row.grounded && row.identity == old.identity && row.pair.epoch == old.pair.epoch {
+                view.npc_contacts.push(*contact);
+            }
+        }
+        return;
+    }
+
+    for row in &view.agents {
+        if !row.alive || !row.grounded {
+            continue;
+        }
+        let pair = &row.pair;
+        let pos = pair.curr.position;
+        while old_contacts.peek().is_some_and(|contact| contact.index < row.index) {
+            old_contacts.next();
+        }
+        let retained = old_contacts.next_if(|contact| contact.index == row.index)
+            .filter(|contact| tick - contact.tick <= NPC_CONTACT_MAX_AGE);
+        let moving = pair.curr.tick == tick && pair.prev.tick.checked_add(1) == Some(tick)
+            && pair.actual_speed.is_finite() && pair.actual_speed >= 0.25
+            && pos.is_finite() && pair.curr.path.is_finite();
+        let old = if (short_gap && moving) || retained.is_some() {
+            previous.and_then(|old| old.agent(row.index as usize))
+                .filter(|old| old.alive && old.grounded && old.identity == row.identity && old.pair.epoch == pair.epoch)
+        } else {
+            None
+        };
+        // A short gap can hide a crossing from the last adjacent pair.
+        // Recover at most one contact at the current, supported position.
+        let before = if short_gap {
+            old.filter(|old| Some(old.pair.curr.tick) == previous.map(|view| view.header.tick))
+                .map_or(pair.prev.path, |old| old.pair.curr.path)
+        } else {
+            pair.prev.path
+        };
+        if moving && before.is_finite()
+            && (before / NPC_STEP_METRES).floor() < (pair.curr.path / NPC_STEP_METRES).floor()
+        {
+            view.npc_contacts.push(NpcContact {
+                index: row.index,
+                tick,
+                position: pos.to_array(),
+                speed: pair.actual_speed,
+            });
+        } else if let Some(contact) = retained.filter(|_| old.is_some()) {
+            view.npc_contacts.push(*contact);
+        }
+    }
+}
+
 fn sample(
     history: &mut History,
     index: usize,
@@ -230,6 +311,7 @@ pub struct WorldView {
     header: WorldHeader,
     captured_at: Option<Instant>,
     agents: Vec<AgentView>,
+    npc_contacts: Vec<NpcContact>,
 }
 
 impl WorldView {
@@ -268,6 +350,10 @@ impl WorldView {
     /// All agents of this version.
     pub fn agents(&self) -> &[AgentView] {
         &self.agents
+    }
+
+    pub(crate) fn npc_contacts(&self) -> &[NpcContact] {
+        &self.npc_contacts
     }
 }
 
@@ -408,6 +494,7 @@ impl WorldViewStore {
         F: FnOnce(&mut Vec<AgentView>, &mut [History], bool),
     {
         let current = self.published;
+        let previous = current.map(|i| self.slots[i].clone());
         let free = self.slots.iter_mut().enumerate().find_map(|(i, slot)| {
             if Some(i) == current {
                 return None;
@@ -442,11 +529,6 @@ impl WorldViewStore {
         let agents_grow = slot.agents.capacity() < count;
         fill(&mut slot.agents, &mut self.history, discontinuity);
         gwe_profiler::plot(
-            "world_view/payload_bytes",
-            (std::mem::size_of::<WorldHeader>() + std::mem::size_of_val(slot.agents.as_slice()))
-                as f64,
-        );
-        gwe_profiler::plot(
             "world_view/buffer_growths",
             (usize::from(history_grows) + usize::from(agents_grow)) as f64,
         );
@@ -460,6 +542,13 @@ impl WorldViewStore {
             slots: count,
             discontinuity,
         };
+        collect_npc_contacts(slot, previous.as_deref());
+        gwe_profiler::plot(
+            "world_view/payload_bytes",
+            (std::mem::size_of::<WorldHeader>()
+                + std::mem::size_of_val(slot.agents.as_slice())
+                + std::mem::size_of_val(slot.npc_contacts.as_slice())) as f64,
+        );
         self.previous = self.published.replace(next);
         *self.reader.0.lock().unwrap() = Some(self.slots[next].clone());
         self.published()

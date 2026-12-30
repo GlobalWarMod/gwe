@@ -91,6 +91,38 @@ impl PhysicsState {
         Self::read(bytes, None, true).map(drop)
     }
 
+    fn doors_only(&self) -> bool {
+        self.grenades.is_empty()
+            && self.props.values().all(|state| matches!(state, PropState::Door { .. }))
+    }
+
+    /// An empty archive means that the host has never visited this level.
+    pub fn encode_travel_doors(archive: Option<&[u8]>) -> Result<Vec<u8>, String> {
+        let mut bytes = b"DOR1".to_vec();
+        if let Some(archive) = archive {
+            if !Self::read(archive, None, false)?.doors_only() {
+                return Err("unsupported non-door travel physics".into());
+            }
+            bytes.extend_from_slice(archive);
+        }
+        Ok(bytes)
+    }
+
+    pub fn decode_travel_doors(bytes: &[u8], props: &Props) -> Result<Self, String> {
+        if !props.travel_doors_only() {
+            return Err("destination contains unsupported travel physics".into());
+        }
+        let bytes = bytes.strip_prefix(b"DOR1").ok_or("invalid travel door version")?;
+        if bytes.is_empty() {
+            return Ok(Self::default());
+        }
+        let state = Self::decode(bytes, props, false)?;
+        if !state.doors_only() {
+            return Err("unsupported non-door travel physics".into());
+        }
+        Ok(state)
+    }
+
     fn read(bytes: &[u8], props: Option<&Props>, has_actor: bool) -> Result<Self, String> {
         let mut r = Reader::new(bytes);
         let count = usize::from(r.u16().map_err(read_error)?);
@@ -135,6 +167,10 @@ impl PhysicsState {
 }
 
 impl Props {
+    pub fn travel_doors_only(&self) -> bool {
+        self.persistent() && self.bodies.iter().all(|body| body.door)
+    }
+
     // Doors keep their archived obstruction while the offline simulation catches up.
     // Dynamic bodies and their timers resume when the destination becomes active.
     pub fn stage_offline_doors(

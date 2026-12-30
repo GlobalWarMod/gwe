@@ -57,6 +57,13 @@ struct MapCatalog {
     layers: BTreeMap<Layer, MapLayer>,
     levels: BTreeMap<String, LevelArea>,
     targets: BTreeMap<String, TargetPoint>,
+    story_actors: BTreeMap<String, StoryActor>,
+}
+
+#[derive(PartialEq, Eq)]
+struct StoryActor {
+    home: String,
+    identity: (u32, u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -139,7 +146,7 @@ impl MapCatalog {
             ))
         })
         .collect();
-        let levels = document
+        let levels: BTreeMap<_, _> = document
             .section("level_maps_single")
             .into_iter()
             .flat_map(|section| section.items())
@@ -164,10 +171,44 @@ impl MapCatalog {
                 ))
             })
             .collect();
+        // Scenario data may explicitly associate a story ID with the stable
+        // campaign identity of an NPC: story_id = home_level, slot, generation.
+        // Spawn file indices and simulation slots have independent numbering.
+        let mut story_actors = BTreeMap::<String, Option<StoryActor>>::new();
+        if let Some(section) = document.section("pda_story_npcs") {
+            for (name, value) in section.items() {
+                let mut fields = value.split(',').map(str::trim);
+                let actor = (|| {
+                    let home = fields.next()?.to_ascii_lowercase();
+                    let id = fields.next()?.parse::<u32>().ok()?;
+                    let generation = fields.next()?.parse::<u32>().ok()?;
+                    (levels.contains_key(&home)
+                        && (id as usize) < gwe_headless::sim::MAX_SIM_AGENTS
+                        && generation != 0
+                        && fields.next().is_none())
+                    .then_some(StoryActor {
+                        home,
+                        identity: (id, generation),
+                    })
+                })();
+                story_actors
+                    .entry(name.to_ascii_lowercase())
+                    .and_modify(|previous| {
+                        if *previous != actor {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert(actor);
+            }
+        }
         Self {
             layers,
             levels,
             targets: BTreeMap::new(),
+            story_actors: story_actors
+                .into_iter()
+                .filter_map(|(name, actor)| actor.map(|actor| (name, actor)))
+                .collect(),
         }
     }
 
@@ -246,6 +287,10 @@ impl MapCatalog {
         self.targets.get(&target.to_ascii_lowercase())
     }
 
+    fn story_actor(&self, target: &str) -> Option<&StoryActor> {
+        self.story_actors.get(&target.to_ascii_lowercase())
+    }
+
     fn resolve_marker(
         &self,
         entry: &QuestJournalEntry,
@@ -255,15 +300,23 @@ impl MapCatalog {
             return None;
         }
         let target = entry.target.as_deref()?;
-        // Explicit NPC references use the campaign identity at the quest level.
-        // The target string is already part of the persisted quest record.
-        let Some(npc) = target.strip_prefix("npc:") else {
+        if matches!(target, "-" | "nil" | "never") {
+            return None;
+        }
+        let (home, identity) = if let Some(npc) = target.strip_prefix("npc:") {
+            // Explicit NPC references use the campaign identity at the quest level.
+            let (id, generation) = npc.split_once(':')?;
+            (
+                entry.level.as_deref()?,
+                (id.parse().ok()?, generation.parse().ok()?),
+            )
+        } else if let Some(actor) = self.story_actor(target) {
+            (actor.home.as_str(), actor.identity)
+        } else {
             return self.marker(entry).cloned();
         };
-        let (id, generation) = npc.split_once(':')?;
-        let identity = (id.parse().ok()?, generation.parse().ok()?);
         let world = world?;
-        let position = world.position(entry.level.as_deref()?, identity)?;
+        let position = world.position(home, identity)?;
         let [min_x, min_z, max_x, max_z] = self.levels.get(world.level)?.local_bounds?;
         if !(min_x..=max_x).contains(&position[0]) || !(min_z..=max_z).contains(&position[1]) {
             return None;
@@ -677,11 +730,9 @@ impl PdaApp {
             .and_then(Option::as_ref)
             .map(|point| point.level.as_str())
             .or_else(|| {
-                if entry
-                    .target
-                    .as_deref()
-                    .is_some_and(|target| target.starts_with("npc:"))
-                {
+                if entry.target.as_deref().is_some_and(|target| {
+                    target.starts_with("npc:") || self.catalog.story_actor(target).is_some()
+                }) {
                     None
                 } else {
                     entry.level.as_deref()
@@ -819,9 +870,20 @@ mod tests {
     fn live_quest_pin_tracks_committed_motion_and_hides_stale_identity() {
         let mut catalog = MapCatalog::from_document(&LtxDocument::parse(
             "[global_map]\nbound_rect = 0,0,100,100\n[level_maps_single]\nfactory =\n\
-             [factory]\nglobal_rect = 20,30,70,80\n",
+             [factory]\nglobal_rect = 20,30,70,80\n\
+             [pda_story_npcs]\nGuide = factory,1,3\n\
+             conflict = factory,1,3\nConflict = factory,1,4\n\
+             bad_generation = factory,1,0\nunknown_home = unknown,1,3\n",
         ));
         catalog.levels.get_mut("factory").unwrap().local_bounds = Some([0.0, 0.0, 50.0, 50.0]);
+        let spawn_point = catalog.project("factory", [5.0, 45.0]).unwrap();
+        catalog.targets.insert("guide".into(), spawn_point.clone());
+        catalog
+            .targets
+            .insert("unbound".into(), spawn_point.clone());
+        assert!(catalog.story_actor("conflict").is_none());
+        assert!(catalog.story_actor("bad_generation").is_none());
+        assert!(catalog.story_actor("unknown_home").is_none());
         let traffic = Traffic::default();
         let mut entry = QuestJournalEntry {
             id: "follow".into(),
@@ -861,6 +923,9 @@ mod tests {
         };
         publish(&mut store, 1, 3, true, 0.0, 50.0);
         assert_eq!(marker(&entry, &store).unwrap().uv, [0.2, 0.3]);
+        entry.target = Some("GUIDE".into());
+        entry.level = Some("accepted_elsewhere".into());
+        assert_eq!(marker(&entry, &store).unwrap().uv, [0.2, 0.3]);
         publish(&mut store, 2, 3, true, 20.0, 40.0);
         assert_eq!(marker(&entry, &store).unwrap().uv, [0.4, 0.4]);
         publish(&mut store, 3, 3, true, 60.0, 40.0);
@@ -869,7 +934,11 @@ mod tests {
         assert!(marker(&entry, &store).is_none());
         publish(&mut store, 5, 4, true, 20.0, 40.0);
         assert!(marker(&entry, &store).is_none());
+        assert!(catalog.resolve_marker(&entry, None).is_none());
+        entry.target = Some("unbound".into());
+        assert_eq!(marker(&entry, &store), Some(spawn_point));
         entry.target = Some("npc:1:4".into());
+        entry.level = Some("factory".into());
         assert!(marker(&entry, &store).is_some());
         entry.stage = "completed".into();
         assert!(marker(&entry, &store).is_none());

@@ -398,6 +398,7 @@ struct CombatTiming {
     approach_timeout_ticks: u64,
     /// Wave 18C: panic episode and cover sidestep durations in ticks.
     panic_ticks: u64,
+    shock_ticks: u64,
     cover_ticks: u64,
 }
 
@@ -676,6 +677,7 @@ impl CombatCtx {
             heal_safe_ticks: secs_to_ticks(COMBAT_HEAL_SAFE_SECS),
             approach_timeout_ticks: secs_to_ticks(COMBAT_APPROACH_TIMEOUT_SECS),
             panic_ticks: secs_to_ticks(COMBAT_PANIC_HOLD_SECS),
+            shock_ticks: secs_to_ticks(0.25),
             cover_ticks: secs_to_ticks(COMBAT_COVER_HOLD_SECS),
         };
         Ok(Self {
@@ -1550,17 +1552,27 @@ impl WorldSim {
 
     /// Panics on low hp or on a heavy single hit (see [`COMBAT_PANIC_HP`] /
     /// [`COMBAT_PANIC_HIT_DAMAGE`]): the agent gives up its target and flees
-    /// for [`COMBAT_PANIC_HOLD_SECS`] (velocity override in
+    /// for up to [`COMBAT_PANIC_HOLD_SECS`] (velocity override in
     /// [`Self::combat_velocity`]).
-    fn combat_maybe_panic(&mut self, victim: usize, damage: f32, tick: u64) {
-        if !self.agents[victim].combat.alive || self.combat_is_panicking(victim) {
+    fn combat_maybe_panic(&mut self, victim: usize, hp_before: f32, hp: f32, tick: u64) {
+        if !self.agents[victim].combat.alive {
             return;
         }
-        let hp = self.combat_hp(victim);
+        let full = self.combat.timing.panic_ticks;
+        let wounded = self.combat.heal_threshold.max(COMBAT_PANIC_HP);
+        // Briefly flinch on a heavy hit while fit. Crossing the wound
+        // threshold escalates once, without restarting on each later hit.
+        if self.combat_is_panicking(victim) {
+            if hp_before > wounded && hp <= wounded {
+                self.agents[victim].combat.panic_until_tick = tick.saturating_add(full);
+            }
+            return;
+        }
+        let damage = hp_before - hp;
         if hp > COMBAT_PANIC_HP && damage < COMBAT_PANIC_HIT_DAMAGE {
             return;
         }
-        let hold = self.combat.timing.panic_ticks;
+        let hold = if hp > wounded { self.combat.timing.shock_ticks } else { full };
         {
             let c = &mut self.agents[victim].combat;
             c.panic = true;
@@ -2164,7 +2176,7 @@ impl WorldSim {
         // a target — see the hostility check below and `combat_hostile`.
         self.agents[t].combat.last_attacker = Some(i as u32);
         // Wave 18C: panic on low hp / heavy hit, then the squad alarm.
-        self.combat_maybe_panic(t, hp_before - hp_after, tick);
+        self.combat_maybe_panic(t, hp_before, hp_after, tick);
         self.combat_squad_alert(i, t, tick, counters);
         let healing = self.combat_is_healing(t);
         if self.agents[t].combat.target.is_none() && !healing && self.combat_hostile(t, i) {
@@ -4257,6 +4269,27 @@ mod tests {
     }
 
     #[test]
+    fn heavy_hit_shock_escalates_once_on_wounding() {
+        if !combat_assets_available() { return; }
+        let mut sim = combat_test_world(2);
+        let full = sim.combat.timing.panic_ticks;
+        let shock = sim.combat.timing.shock_ticks;
+        assert!(shock > 1 && shock < full);
+        sim.combat_maybe_panic(0, 100., 99., 0);
+        assert!(!sim.combat_is_panicking(0));
+        sim.combat_maybe_panic(0, 99., 75., 0);
+        assert_eq!(sim.agents[0].combat.panic_until_tick, shock);
+        sim.tick = 1;
+        sim.combat_maybe_panic(0, 75., 15., 1);
+        assert_eq!(sim.agents[0].combat.panic_until_tick, 1 + full);
+        sim.tick = 2;
+        sim.combat_maybe_panic(0, 15., 10., 2);
+        assert_eq!(sim.agents[0].combat.panic_until_tick, 1 + full);
+        sim.tick = 1 + full;
+        assert!(!sim.combat_is_panicking(0));
+    }
+
+    #[test]
     fn blocked_nearest_does_not_mask_exposed_hostile() {
         if !combat_assets_available() { return; }
         let mut sim = tactical_test_world(4, true);
@@ -4560,12 +4593,28 @@ mod tests {
                 ..Default::default()
             });
             let start = sim.tick;
+            // Partition pre-shot time without changing the combat simulation.
+            let mut waits = vec![[0u64; 6]; agents];
             for _ in 0..600 {
+                let metrics = sim.combat.tactics_metrics.as_ref().unwrap();
+                for &(i, _) in &visible {
+                    let c = &sim.agents[i].combat;
+                    if !c.alive || metrics.first_contact[i].1.is_some() { continue; }
+                    let stage = if sim.combat_is_panicking(i) { 0 }
+                        else if sim.combat_is_healing(i) { 1 }
+                        else if c.maneuver.is_some() { 2 }
+                        else if let Some(t) = c.target {
+                            if sim.combat_pos_dist(i, t as usize) > sim.combat.weapons[i].range { 3 } else { 4 }
+                        } else { 5 };
+                    waits[i][stage] += 1;
+                }
                 sim.tick();
             }
             let m = sim.combat.tactics_metrics.take().unwrap();
             let mut acquire = Vec::new();
             let mut fire = Vec::new();
+            let mut uninterrupted = Vec::new();
+            let mut slow = [0usize; 6];
             let (mut dead, mut same) = (0, 0);
             for &(i, target) in &visible {
                 let (seen, shot) = m.first_contact[i];
@@ -4574,6 +4623,11 @@ mod tests {
                 }
                 if let Some((t, j)) = shot {
                     fire.push(t - start);
+                    if waits[i][..3] == [0, 0, 0] { uninterrupted.push(t - start); }
+                    if t - start >= 120 {
+                        let dominant = (0..6).max_by_key(|&k| waits[i][k]).unwrap();
+                        slow[dominant] += 1;
+                    }
                     same += usize::from(j == target);
                     assert!(seen.is_some_and(|s| s <= t));
                 } else if !sim.agents[i].combat.alive {
@@ -4584,9 +4638,11 @@ mod tests {
                 v.sort_unstable();
                 [50, 95, 99, 100].map(|p| v[(v.len() * p).div_ceil(100) - 1])
             };
+            println!("delay n={agents} >=120 panic/heal/maneuver/range/engaged/search={slow:?} uninterrupted={} stats={:?}", uninterrupted.len(), stats(&mut uninterrupted));
             assert!(fire.len() * 10 >= visible.len() * 9);
             assert!(stats(&mut fire)[0] <= 30);
             assert!(stats(&mut fire)[1] <= if agents == 1000 { 50 } else { 35 });
+            assert!(stats(&mut fire)[2] <= if agents == 1000 { 125 } else { 75 });
             println!("contact n={agents} visible={} acquired={} shot={} same={same} dead_no_shot={dead} alive_no_shot={} acquire={:?} fire={:?}",
                 visible.len(),acquire.len(),fire.len(),visible.len()-dead-fire.len(),stats(&mut acquire),stats(&mut fire));
         }

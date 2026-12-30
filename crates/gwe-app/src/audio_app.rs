@@ -114,8 +114,6 @@ impl FootstepCursor {
 
 const NPC_STEP_RADIUS: f32 = 12.0;
 const NPC_STEPS_PER_FRAME: usize = 4;
-// Approximate the contact cadence from achieved path at every animation LOD.
-const NPC_STEP_METRES: f32 = 0.75;
 
 #[derive(Clone, Copy)]
 struct NpcStep {
@@ -124,29 +122,22 @@ struct NpcStep {
     speed: f32,
 }
 
-fn nearby_npc_steps(world: &WorldView, listener: [f32; 3]) -> [NpcStep; NPC_STEPS_PER_FRAME] {
+fn nearby_npc_steps(
+    world: &WorldView,
+    after_tick: u64,
+    listener: [f32; 3],
+) -> [NpcStep; NPC_STEPS_PER_FRAME] {
     let mut steps = [NpcStep {
         position: [0.; 3],
         distance_sq: f32::INFINITY,
         speed: 0.,
     }; NPC_STEPS_PER_FRAME];
     let listener = glam::Vec3::from_array(listener);
-    let tick = world.header().tick;
-    for row in world.agents() {
-        let pair = &row.pair;
-        if !row.alive || !row.grounded
-            || !pair.actual_speed.is_finite() || pair.actual_speed < 0.25 || pair.curr.tick != tick
-            || pair.prev.tick.checked_add(1) != Some(tick)
-        {
+    for contact in world.npc_contacts() {
+        if contact.tick <= after_tick {
             continue;
         }
-        let before = (pair.prev.path / NPC_STEP_METRES).floor();
-        let after = (pair.curr.path / NPC_STEP_METRES).floor();
-        if !before.is_finite() || !after.is_finite() || before >= after {
-            continue;
-        }
-        let pos = pair.curr.position;
-        let position = glam::Vec3::new(pos.x, pos.y, pos.z);
+        let position = glam::Vec3::from_array(contact.position);
         let distance_sq = listener.distance_squared(position);
         if !distance_sq.is_finite() || distance_sq >= NPC_STEP_RADIUS * NPC_STEP_RADIUS {
             continue;
@@ -154,20 +145,20 @@ fn nearby_npc_steps(world: &WorldView, listener: [f32; 3]) -> [NpcStep; NPC_STEP
         let rank = steps.partition_point(|step| step.distance_sq <= distance_sq);
         if rank < steps.len() {
             steps.copy_within(rank..NPC_STEPS_PER_FRAME - 1, rank + 1);
-            steps[rank] = NpcStep { position: position.to_array(), distance_sq, speed: pair.actual_speed };
+            steps[rank] = NpcStep { position: contact.position, distance_sq, speed: contact.speed };
         }
     }
     steps
 }
 
-fn new_npc_step_tick(cursor: &mut Option<(u64, u64)>, world: Option<&WorldView>) -> bool {
+fn new_npc_step_tick(cursor: &mut Option<(u64, u64)>, world: Option<&WorldView>) -> Option<u64> {
     let stamp = world.map(|world| {
         let header = world.header();
         (header.epoch, header.tick)
     });
     let previous = std::mem::replace(cursor, stamp);
-    previous.zip(stamp).is_some_and(|((old_epoch, old_tick), (epoch, tick))| {
-        epoch == old_epoch && tick > old_tick
+    previous.zip(stamp).and_then(|((old_epoch, old_tick), (epoch, tick))| {
+        (epoch == old_epoch && tick > old_tick).then_some(old_tick)
     })
 }
 
@@ -423,9 +414,9 @@ impl AudioApp {
             None
         };
         self.present(player, footstep, sim_shots);
-        let fresh = new_npc_step_tick(&mut self.npc_step_tick, world);
-        if let Some(world) = world.filter(|_| fresh && !paused && !self.detach_pending) {
-            for step in nearby_npc_steps(world, self.listener.position) {
+        let after_tick = new_npc_step_tick(&mut self.npc_step_tick, world);
+        if let Some((world, after_tick)) = world.zip(after_tick).filter(|_| !paused && !self.detach_pending) {
+            for step in nearby_npc_steps(world, after_tick, self.listener.position) {
                 if step.distance_sq.is_finite() {
                     self.director.play_positional_footstep(step.speed, step.position, NPC_STEP_RADIUS);
                 }
@@ -538,7 +529,7 @@ mod tests {
         let mut world = WorldViewStore::new(1);
         let mut cursor = None;
         let first = world.publish(9, 0., 0, |_| None);
-        assert!(!new_npc_step_tick(&mut cursor, Some(first)));
+        assert_eq!(new_npc_step_tick(&mut cursor, Some(first)), None);
         let positions = [9., -2., 4., 1., 5., 30., 0., 0., 0.];
         let view = world.publish(10, 0., positions.len(), |i| {
             let mut row = AgentView {
@@ -557,12 +548,62 @@ mod tests {
             row.pair.curr.position.x = positions[i];
             Some(row)
         });
-        assert!(new_npc_step_tick(&mut cursor, Some(view)));
-        assert_eq!(nearby_npc_steps(view, [0.; 3]).map(|s| s.position[0]), [1., -2., 4., 5.]);
-        assert!(!new_npc_step_tick(&mut cursor, Some(view)));
+        assert_eq!(new_npc_step_tick(&mut cursor, Some(view)), Some(9));
+        assert_eq!(nearby_npc_steps(view, 9, [0.; 3]).map(|s| s.position[0]), [1., -2., 4., 5.]);
+        assert_eq!(new_npc_step_tick(&mut cursor, Some(view)), None);
         world.begin_epoch(2);
         let next = world.publish(11, 0., 0, |_| None);
-        assert!(!new_npc_step_tick(&mut cursor, Some(next)));
+        assert_eq!(new_npc_step_tick(&mut cursor, Some(next)), None);
+    }
+
+    #[test]
+    fn npc_steps_survive_a_short_publication_gap_and_a_missed_render_frame() {
+        use crate::world_view::{AgentView, WorldViewStore};
+
+        let mut world = WorldViewStore::new(1);
+        let reader = world.reader();
+        let mut cursor = None;
+        let row = |index, tick, before, after, motion_epoch| {
+            let mut agent = AgentView {
+                identity: (index as u32, 0),
+                alive: true,
+                grounded: true,
+                ..Default::default()
+            };
+            agent.pair.actual_speed = 2.;
+            agent.pair.epoch = motion_epoch;
+            agent.pair.prev.tick = tick - 1;
+            agent.pair.prev.path = before;
+            agent.pair.curr.tick = tick;
+            agent.pair.curr.path = after;
+            Some(agent)
+        };
+        world.publish(8, 0., 2, |i| row(i, 8, 0.70, 0.71, 0));
+        let first = reader.pin(1).unwrap();
+        world.publish(9, 0., 2, |i| row(i, 9, 0.71, 0.72, 0));
+        let second = reader.pin(1).unwrap();
+        let view = world.publish(10, 0., 2, |i| row(i, 10, 0.72, 0.74, 0));
+        assert_eq!(new_npc_step_tick(&mut cursor, Some(view)), None);
+        // Both reusable slots are pinned. The crossing at tick 11 is lost.
+        let skipped = world.publish(11, 0., 2, |i| row(i, 11, 0.74, 0.76, 0));
+        assert_eq!(skipped.header().tick, 10);
+        drop(first);
+        drop(second);
+
+        let recovered = world.publish(12, 0., 2, |i| row(i, 12, 0.76, 0.78, i as u32));
+        assert_eq!(recovered.npc_contacts().len(), 1, "motion reset cannot inherit a step");
+        let missed_frame = world.publish(13, 0., 2, |i| row(i, 13, 0.78, 0.80, i as u32));
+        let after = new_npc_step_tick(&mut cursor, Some(missed_frame)).unwrap();
+        assert_eq!(after, 10);
+        assert_eq!(nearby_npc_steps(missed_frame, after, [0.; 3]).iter()
+            .filter(|step| step.distance_sq.is_finite()).count(), 1);
+        assert_eq!(new_npc_step_tick(&mut cursor, Some(missed_frame)), None);
+
+        let repeated = world.publish(13, 0.5, 2, |i| row(i, 13, 0.78, 0.80, i as u32));
+        assert_eq!(repeated.npc_contacts().len(), 1);
+        assert_eq!(new_npc_step_tick(&mut cursor, Some(repeated)), None);
+        let expired = world.publish(19, 0., 2, |i| row(i, 19, 0.81, 0.82, i as u32));
+        assert!(expired.npc_contacts().is_empty());
     }
 
     #[test]

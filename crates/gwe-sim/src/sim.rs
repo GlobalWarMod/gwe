@@ -4551,11 +4551,13 @@ impl WorldSim {
                 let (ra, rb) = r.split_at_mut(cut);
                 let (pa, pb) = p.split_at_mut(cut);
                 ((lo, mid, ra, pa), Some((mid, hi, rb, pb)))
-            }).for_each(|(block, _, rows, poses)| {
+            }).for_each(|(lo, hi, rows, poses)| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/collect");
-                let start = block * BLOCK;
+                // Rayon may stop splitting before reaching a single block.
+                // Fill the entire source range owned by these output slices.
+                let start = lo * BLOCK;
                 let mut dst = 0;
-                for i in start..(start + BLOCK).min(n) {
+                for i in start..(hi * BLOCK).min(n) {
                     let row = sample(i);
                     if row.agent != usize::MAX {
                         rows[dst] = row;
@@ -11362,6 +11364,25 @@ return mod
             nav_budget_us: 0,
             ..SimConfig::default()
         }
+    }
+
+    #[test]
+    #[ignore = "requires GWE_ROOT and Factory, exercises multi-block contact tasks"]
+    fn factory_contact_blocks_cover_sparse_tail_on_two_workers() {
+        let root = std::env::var("GWE_ROOT").unwrap();
+        let count = 32_768 + 17;
+        let mut sim = WorldSim::new(&level_config(&root, "factory", count)).unwrap();
+        assert_eq!(sim.agent_count(), count);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        pool.install(|| {
+            for removed in [None, Some(1), Some(2048)] {
+                if let Some(i) = removed { assert!(sim.remove_agent(i)); }
+                sim.tick();
+                let actual = sim.contact_agents.iter().map(|a| a.agent);
+                let expected = (0..count).filter(|&i| !sim.agents[i].removed);
+                assert!(actual.eq(expected), "each live slot must occur once, in source order");
+            }
+        });
     }
 
     /// Plan 55 N1: labx8 with 5 000 / 10 000 agents (more than the 3 656
