@@ -7641,9 +7641,10 @@ fn run_windowed(
                                             if !net.claim_local_grenade(candidate.spawn_id) {
                                                 return None;
                                             }
+                                            return Some(app.take_pickup(index));
                                         }
                                     }
-                                    Some(app.take_pickup(index))
+                                    app.take_offline_pickup(index, st.net.is_some())
                                 })()
                             }
                             _ => None,
