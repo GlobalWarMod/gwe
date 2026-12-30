@@ -223,6 +223,7 @@ impl WorldSim {
                     #[cfg(test)]
                     if let Some(metrics) = &mut self.combat.tactics_metrics {
                         metrics.completed += 1;
+                        metrics.flank_arrivals += 1;
                     }
                     self.combat_clear_maneuver(i);
                     continue;

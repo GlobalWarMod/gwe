@@ -590,6 +590,8 @@ pub(super) struct TacticsMetrics {
     first_contact: Vec<(Option<u64>, Option<(u64, usize)>)>,
     assigned: u64,
     completed: u64,
+    held_fire: u64,
+    flank_arrivals: u64,
 }
 
 /// SplitMix64 finalizer.
@@ -2575,6 +2577,10 @@ impl WorldSim {
             return true;
         }
         if self.squad_fire_unsafe(i, t) {
+            #[cfg(test)]
+            if let Some(metrics) = &mut self.combat.tactics_metrics {
+                metrics.held_fire += 1;
+            }
             // The LOS ray consumed quota, but the queued action can retry.
             return true;
         }
@@ -4522,6 +4528,7 @@ mod tests {
                     *count += 1;
                 }
             }
+            sim.combat.tactics_metrics = Some(TacticsMetrics::default());
             let mut elapsed = Vec::new();
             for _ in 0..240 {
                 let t = std::time::Instant::now();
@@ -4530,7 +4537,8 @@ mod tests {
             }
             elapsed.sort_unstable();
             let counts = sim.zone_tactics_counts();
-            println!("zone mode={mode:?} p50_us={} p95_us={} groups_pairs_rejected_committed={counts:?}",elapsed[119],elapsed[227]);
+            let m = sim.combat.tactics_metrics.as_ref().unwrap();
+            println!("zone mode={mode:?} p50_us={} p95_us={} groups_pairs_rejected_committed={counts:?} held_fire={} flank_arrivals={}",elapsed[119],elapsed[227],m.held_fire,m.flank_arrivals);
             let state = (sim.snapshot(),sim.agents.iter().map(|a| (a.combat.alive,a.combat.target,a.combat.ammo)).collect::<Vec<_>>());
             match mode {
                 Mode::Off => {assert_eq!(counts,[0;4]); reference=Some(state);}
