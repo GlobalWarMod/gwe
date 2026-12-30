@@ -36,11 +36,19 @@ pub(crate) fn advance_with_environment(
             if let Some(world) = player.physics_world_mut(shared.as_deref_mut()) {
                 world.clear_network_character_proxies().map_err(|error| error.to_string())?;
             }
-            player.apply_frame_observed(input, raw_dt, paused, shared, |player| {
-                if let Some(environment) = environment {
-                    environment.step(player);
-                }
-            })
+            player.apply_frame_filtered(
+                input, raw_dt, paused, shared,
+                |player, input| {
+                    if let Some(environment) = environment {
+                        environment.filter_input(player, input);
+                    }
+                },
+                |player| {
+                    if let Some(environment) = environment {
+                        environment.step(player);
+                    }
+                },
+            )
         }
     }
 }
@@ -103,7 +111,11 @@ impl WorldInput<'_> {
             }
             let _zone = gwe_profiler::zone!("player/fixed_step");
             let input = self.auto.map_or(self.input, |charged| crate::net_auto_input(tick, charged));
-            pl.step_world_input(input, &mut world.physics)?;
+            pl.step_world_input_filtered(input, &mut world.physics, |player, input| {
+                if let Some(environment) = self.environment {
+                    environment.filter_input(player, input);
+                }
+            })?;
             self.input.jump = false;
             self.input.jump_release = false;
         }
