@@ -1966,6 +1966,10 @@ mod tests {
         let expected = [
             ("g_water_freeze", "1"),
             ("g_ice_heat_exchange", "1.5"),
+            ("g_ice_support", "1"),
+            ("g_ice_min_cm", "8"),
+            ("g_ice_load_kg", "120"),
+            ("g_ice_break_radius", "0.8"),
             ("g_water_initial_c", "4"),
             (crate::climate::SNOW_STATE, state.as_str()),
         ];
@@ -1979,11 +1983,24 @@ mod tests {
         for (name, value) in expected {
             assert!(pairs.iter().any(|(k, v)| k == name && v == value), "{name}");
         }
+        // Combine the largest footprint history with eight levels of damage.
+        let mut full = format!("{};i1:", state.replacen("v2;", "v3;", 1));
+        for level in 0..8 {
+            for i in 0..16 {
+                let x = (i as f32 * 2.).to_bits();
+                full.push_str(&format!("{level:016x}{x:08x}000000003f8000003f800000"));
+            }
+        }
+        cvars_app::lock(&registry).set(crate::climate::SNOW_STATE, &full).unwrap();
+        let pairs = decode_weather(&encode_weather(&registry).unwrap()).unwrap();
+        assert!(pairs.iter().any(|(k, v)| k == crate::climate::SNOW_STATE && v == &full));
         for invalid in [
             format!("v2;10;-5.25;1234.125;{marks};4"),
             format!("v2;10;-5.25;1234.125;{marks};31;{}", ice.snapshot()),
             format!("v2;10;-5.25;1234.125;{marks};4;v1,0,NaN,0"),
             format!("{state};extra"),
+            format!("{};i1:invalid", state.replacen("v2;", "v3;", 1)),
+            format!("{};", state.replacen("v2;", "v3;", 1)),
         ] {
             assert!(validate_weather_value(crate::climate::SNOW_STATE, &invalid).is_err());
         }

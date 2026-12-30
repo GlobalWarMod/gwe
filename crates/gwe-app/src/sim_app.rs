@@ -174,6 +174,19 @@ impl SimRuntime {
         campaign: bool,
         prepared: Option<(&gwe_assets_xray::CformMesh, usize)>,
     ) -> Result<Self, String> {
+        Self::new_with_cform_and_ice(root, level, agents, combat, alife, campaign, prepared, false)
+    }
+
+    pub fn new_with_cform_and_ice(
+        root: &str,
+        level: &str,
+        agents: usize,
+        combat: bool,
+        alife: bool,
+        campaign: bool,
+        prepared: Option<(&gwe_assets_xray::CformMesh, usize)>,
+        prepare_ice: bool,
+    ) -> Result<Self, String> {
         let _z = gwe_profiler::zone!("sim/build");
         let cfg = SimConfig {
             root: root.to_owned(),
@@ -192,7 +205,7 @@ impl SimRuntime {
             nav_budget_us: 0,
             ..SimConfig::default()
         };
-        let mut sim = WorldSim::new_with_cform(&cfg, prepared).map_err(|e| format!("world sim: {e}"))?;
+        let mut sim = WorldSim::new_with_cform_and_ice(&cfg, prepared, prepare_ice).map_err(|e| format!("world sim: {e}"))?;
         crate::pda_app::populate_residents(root, level, &mut sim)?;
         Ok(Self {
             sim,

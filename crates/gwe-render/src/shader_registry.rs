@@ -64,6 +64,7 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("scene", true),
     ("scene_gbuffer", false),
     ("scope_material", false),
+    ("seasonal_leaves", false),
     ("shadow", false),
     ("shadow_alpha", false),
     ("shadow_alpha_skinned", false),
@@ -91,6 +92,7 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("water_depth_copy", false),
     ("water_high", true),
     ("water_ice", false),
+    ("water_ice_contact", false),
     ("water_sky", false),
     ("water_xray", true),
     ("world", true),
@@ -153,9 +155,9 @@ impl ShaderSourceRegistry {
                 *stem,
                 "cloud_sky_functions" | "local_volume" | "ray_gather" | "ray_indirect"
                 | "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover"
-                | "models_lense_scope" | "models_scope_glass" | "scope_material"
+                | "models_lense_scope" | "models_scope_glass" | "scope_material" | "seasonal_leaves"
                 | "snow_mesh" | "snow_mesh_gbuffer" | "snow_mesh_surface"
-                | "terrain_detail" | "water_ice" | "water_sky" | "sky_moon" | "sky_stars" | "sky_twilight"
+                | "terrain_detail" | "water_ice_contact" | "water_ice" | "water_sky" | "sky_moon" | "sky_stars" | "sky_twilight"
             ) {
                 priority += 1;
             }
@@ -344,9 +346,11 @@ mod tests {
         assert!(!reg.lookup("rain_cover").unwrap().hdr);
         let priority = |name| reg.registry().get_entry(&canonical_shader_name(name)).unwrap().order.order;
         assert_eq!(priority("rain_cover"), priority("rain"));
+        assert_eq!(priority("seasonal_leaves"), priority("scene_gbuffer"));
         assert_eq!(priority("terrain_detail"), priority("sky_sampling"));
         assert_eq!(priority("cloud_sky_functions"), priority("cloud_sky"));
         assert_eq!(priority("water_sky"), priority("water_high"));
+        assert_eq!(priority("water_ice_contact"), priority("water_high"));
         assert_eq!(priority("water_ice"), priority("water_high"));
         assert_eq!(priority("scene"), 12);
         assert_eq!(priority("world_gbuffer"), 35);

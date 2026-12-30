@@ -450,6 +450,8 @@ impl Preprocessor<'_> {
             // V3 adds water bindings. Shared shaders must still load as
             // plain WGSL comments on builds predating these resources.
             let line = line.trim_start().strip_prefix("// @gwe-v3 ").unwrap_or(line);
+            // V4 extends the ice uniform with snow and bounded fracture data.
+            let line = line.trim_start().strip_prefix("// @gwe-v4 ").unwrap_or(line);
             let active = conds.last().map(|f| f.active).unwrap_or(true);
             let trimmed = line.trim_start();
             // Optional layout extensions are plain comments to older engines
@@ -769,6 +771,8 @@ mod tests {
             assert!(src.contains("fn ice_layer("));
             assert!(src.contains("let sheet = ice_layer("));
             assert!(!src.contains("// @gwe-v3"));
+            assert!(!src.contains("// @gwe-v4"));
+            assert!(src.contains("marks: array<vec4<f32>, 16>"));
         }
     }
 

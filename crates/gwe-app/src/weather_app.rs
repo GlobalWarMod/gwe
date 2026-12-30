@@ -475,6 +475,11 @@ impl WeatherRuntime {
         self.last_state_transitions = transitions;
     }
 
+    pub fn prepare_local_ice(&mut self, cvars: &SharedCVars, underground: bool) {
+        self.consume_pending_load(cvars);
+        self.climate.prime_ice(cvars, underground);
+    }
+
     /// Collects a one-shot load restore published by `save_app::load` for this
     /// runtime's cvar registry since the last frame. Loads that happened
     /// before this runtime was created are covered by the initial cvar

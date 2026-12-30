@@ -896,6 +896,89 @@ pub trait PlayerPhysics {
     }
 }
 
+trait IceSurface {
+    fn surface(&self, x: f32, z: f32) -> Option<f32>;
+    fn contact(&self, feet: [f32; 3], down_speed: f32, dt: f32) -> Option<f32>;
+}
+
+impl IceSurface for gwe_render::snow_tracks::SnowTracks {
+    fn surface(&self, x: f32, z: f32) -> Option<f32> {
+        self.ice_surface(x, z)
+    }
+
+    fn contact(&self, feet: [f32; 3], down_speed: f32, dt: f32) -> Option<f32> {
+        self.ice_contact(feet, down_speed, dt)
+    }
+}
+
+struct IceMove<'a> {
+    ice: &'a dyn IceSurface,
+    vertical_speed: f32,
+}
+
+impl IceMove<'_> {
+    fn resolve(
+        &self,
+        plan: &PreparedMove,
+        outcome: &mut MoveOutcome,
+        physics: &mut dyn PlayerPhysics,
+        cfg: &PlayerConfig,
+    ) {
+        let offset = cfg.capsule_center_offset();
+        let start = plan.start_center.y - offset;
+        let feet = outcome.position - Vec3::Y * offset;
+        let mut surface = None;
+        let mut loaded = false;
+        let mut support = None;
+        let down_speed = if plan.was_grounded { 0. } else { (-self.vertical_speed).max(0.) };
+        if !plan.jumped && (plan.was_grounded || self.vertical_speed <= 0.) {
+            surface = self.ice.surface(feet.x, feet.z);
+            if let Some(y) = surface {
+                let top = y + PLAYER_CONTROLLER_OFFSET;
+                let drop = if plan.was_grounded {
+                    plan.rise_budget
+                } else {
+                    down_speed * plan.dt
+                };
+                let reachable = start - drop;
+                // Ground snap can lower the capsule farther than this tick's
+                // fall or step allowance. Check the allowance as well as the
+                // pose after solid collision and step assistance.
+                if start >= y && reachable <= top + 0.001 && feet.y <= top + 0.001 {
+                    let mut center = outcome.position;
+                    center.y = top + offset;
+                    let shift = center - outcome.position;
+                    if shift.length_squared() <= 1.0e-8
+                        || physics.capsule_clear(outcome.position, shift, cfg.capsule_half_height, cfg.capsule_radius)
+                    {
+                        loaded = true;
+                        if let Some(y) = self.ice.contact([feet.x, y, feet.z], down_speed, plan.dt) {
+                            center.y = y + PLAYER_CONTROLLER_OFFSET + offset;
+                            if physics.place_center(center, true).is_ok() {
+                                outcome.position = center;
+                                outcome.velocity = (center - plan.before_center) / plan.dt;
+                                outcome.grounded = true;
+                                support = Some(y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if trace_ice_steps() {
+            eprintln!(
+                "ice step x={:.4} z={:.4} feet_before={:.4} feet_after={:.4} feet={:.4} down_speed={:.3} surface={surface:?} loaded={loaded} support={support:?} grounded={}",
+                feet.x, feet.z, start, feet.y, outcome.position.y - offset, down_speed, outcome.grounded
+            );
+        }
+    }
+}
+
+fn trace_ice_steps() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var("GWE_TRACE_STEPS").as_deref() == Ok("1"))
+}
+
 /// Pure player controller: holds the player state and the tuning, applies
 /// input each step through a [`PlayerPhysics`] backend.
 #[derive(Clone, Debug)]
@@ -1279,7 +1362,28 @@ impl PlayerController {
         let _z = gwe_profiler::zone!("player/move");
         let plan = self.prepare_move(input, dt, physics, speed_scale)?;
         let outcome = physics.move_character(plan.hv, dt)?;
-        Ok(self.finish_move(plan, outcome, physics))
+        Ok(self.finish_move(plan, outcome, physics, None))
+    }
+
+    fn apply_ice(
+        &mut self,
+        input: &PlayerInput,
+        dt: f32,
+        scale: f32,
+        world: &mut RapierPhysicsWorld,
+        character: CharacterId,
+        ice: Option<&dyn IceSurface>,
+    ) -> Result<MoveOutcome, String> {
+        let mut back = RapierPlayerPhysics { world, character };
+        let Some(ice) = ice else {
+            return self.apply_scaled(input, dt, &mut back, scale);
+        };
+        let _z = gwe_profiler::zone!("player/move");
+        let plan = self.prepare_move(input, dt, &mut back, scale)?;
+        let vertical_speed = back.world.character_state(character)
+            .ok_or("missing player capsule")?.vertical_velocity + self.cfg.gravity * dt;
+        let outcome = back.move_character(plan.hv, dt)?;
+        Ok(self.finish_move(plan, outcome, &mut back, Some(IceMove { ice, vertical_speed })))
     }
 
     fn prepare_move(
@@ -1479,6 +1583,7 @@ impl PlayerController {
         plan: PreparedMove,
         mut outcome: MoveOutcome,
         physics: &mut dyn PlayerPhysics,
+        ice: Option<IceMove<'_>>,
     ) -> MoveOutcome {
         let PreparedMove {
             hv, before_center, start_center, dir, adv, dt, rise_budget, pre_lift,
@@ -1688,6 +1793,9 @@ impl PlayerController {
             // arc): keep treating it as grounded while the controller has no
             // contact yet.
             outcome.grounded = true;
+        }
+        if let Some(ice) = ice {
+            ice.resolve(&plan, &mut outcome, physics, &self.cfg);
         }
         // One agreed support result for the tick (plan 55/C2): the controller
         // flag, the backend character state (which the next jump asks) and
@@ -1987,7 +2095,7 @@ pub fn load_level_physics_with_foliage(
     level: &str,
     cfg: &PlayerConfig,
 ) -> Result<(RapierPhysicsWorld, FoliageField), String> {
-    level_physics(root_path, level, cfg, None)
+    level_physics(root_path, level, cfg, None, false)
 }
 
 fn level_physics(
@@ -1995,6 +2103,7 @@ fn level_physics(
     level: &str,
     cfg: &PlayerConfig,
     prepared: Option<&CformMesh>,
+    prepare_ice: bool,
 ) -> Result<(RapierPhysicsWorld, FoliageField), String> {
     let _z = gwe_profiler::zone!("player/load_level");
     let root = AssetRoot::open(root_path).map_err(|e| format!("asset root: {e}"))?;
@@ -2017,6 +2126,8 @@ fn level_physics(
     let veg = classify_cform(mesh, materials.as_ref());
     let mut trimesh = build_cform_trimesh(mesh, &veg.solid_faces);
     gwe_sim::spawn_collision::append_with_materials(&root, level, &mut trimesh, materials.as_ref());
+    let liquid = prepare_ice.then(|| materials.as_ref()
+        .map_or_else(Default::default, |table| trimesh.split_passable_water(table)));
     let (solid_verts, indices) = (trimesh.vertices, trimesh.indices);
     if indices.is_empty() {
         return Err(format!("cform '{vpath}': no valid triangles"));
@@ -2032,6 +2143,9 @@ fn level_physics(
                 .with_material(0.9, 0.0),
         )
         .map_err(|e| format!("trimesh body rejected: {e}"))?;
+    if let Some(liquid) = liquid {
+        gwe_sim::spawn_collision::install_liquid_sheet(&mut world, liquid, materials.as_ref())?;
+    }
     if let Some(table) = materials {
         world.set_triangle_materials(
             level_body,
@@ -2624,8 +2738,21 @@ impl PlayerSystem {
         water: WaterField,
         prepared: Option<&CformMesh>,
     ) -> Result<Self, String> {
+        Self::new_standalone_with_ice(root_path, level, cfg, focus, water, prepared, false)
+    }
+
+    /// Opt in to separating the liquid sheets at offline level construction.
+    pub fn new_standalone_with_ice(
+        root_path: &str,
+        level: &str,
+        cfg: PlayerConfig,
+        focus: ViewFocus,
+        water: WaterField,
+        prepared: Option<&CformMesh>,
+        prepare_ice: bool,
+    ) -> Result<Self, String> {
         let cfg = cfg.validated(ProfileSource::Session)?;
-        let (mut world, foliage) = level_physics(root_path, level, &cfg, prepared)?;
+        let (mut world, foliage) = level_physics(root_path, level, &cfg, prepared, prepare_ice)?;
         let mut sys = match underground_focus(root_path, level) {
             Some(interior) => spawn_player(&mut world, &cfg, interior)
                 .or_else(|_| spawn_player(&mut world, &cfg, focus))?,
@@ -2768,7 +2895,7 @@ impl PlayerSystem {
         shared: Option<&mut RapierPhysicsWorld>,
         sample_steps: bool,
     ) -> Result<MoveOutcome, String> {
-        let out = self.apply_once(input, dt, shared, sample_steps)?;
+        let out = self.apply_once(input, dt, shared, sample_steps, false)?;
         self.reset_single_clock();
         Ok(out)
     }
@@ -2812,13 +2939,25 @@ impl PlayerSystem {
     /// Filters local intent after consuming the latched jump edge.
     pub fn step_world_input_filtered(
         &mut self,
+        input: PlayerInput,
+        physics: &mut RapierPhysicsWorld,
+        filter: impl FnOnce(&mut Self, &mut PlayerInput),
+    ) -> Result<(), String> {
+        self.step_world_input_in_environment(input, physics, false, filter)
+    }
+
+    /// The offline world can use the level's local ice state. The host and
+    /// peer movement must keep the same collision rules.
+    pub fn step_world_input_in_environment(
+        &mut self,
         mut input: PlayerInput,
         physics: &mut RapierPhysicsWorld,
+        local_ice: bool,
         filter: impl FnOnce(&mut Self, &mut PlayerInput),
     ) -> Result<(), String> {
         input.jump |= std::mem::take(&mut self.pending_jump);
         filter(self, &mut input);
-        self.apply_once(&input, crate::player_clock::FIXED_DT, Some(physics), true)?;
+        self.apply_once(&input, crate::player_clock::FIXED_DT, Some(physics), true, local_ice)?;
         Ok(())
     }
 
@@ -2894,6 +3033,7 @@ impl PlayerSystem {
                 &step_input,
                 crate::player_clock::FIXED_DT,
                 shared.as_deref_mut(),
+                true,
                 true,
             )?;
             committed(self);
@@ -3154,7 +3294,7 @@ impl PlayerSystem {
             position: from_p(outcome.position),
             velocity: from_p(outcome.velocity),
             grounded: outcome.grounded,
-        }, &mut physics);
+        }, &mut physics, None);
         self.reset_single_clock();
         Ok(())
     }
@@ -3196,21 +3336,31 @@ impl PlayerSystem {
         dt: f32,
         shared: Option<&mut RapierPhysicsWorld>,
         sample_steps: bool,
+        local_ice: bool,
     ) -> Result<MoveOutcome, String> {
         let character = self.character;
         let feet = self.controller.player.position;
         let scale = self.environment_scale();
         let world = shared.or(self.own_world.as_mut())
             .ok_or_else(|| "player has no physics world".to_string())?;
-        let mut back = RapierPlayerPhysics { world, character };
-        let outcome = self.controller.apply_scaled(input, dt, &mut back, scale)?;
+        let liquid_passthrough = self.snow.as_ref()
+            .filter(|snow| local_ice && world.local_ice_ready() && snow.ice_enabled());
+        let outcome = if let Some(snow) = liquid_passthrough {
+            let ice = snow.ice_active().then_some(snow as &dyn IceSurface);
+            world.with_liquid_passthrough(|world| {
+                self.controller.apply_ice(input, dt, scale, world, character, ice)
+            })?
+        } else {
+            let mut back = RapierPlayerPhysics { world, character };
+            self.controller.apply_scaled(input, dt, &mut back, scale)?
+        };
         let [before, after] = self.controller.gait_cycles;
         let contact = (after * 2.0) as u64;
         if contact > (before * 2.0) as u64 {
             let at = ((contact as f64 * 0.5 - before) / (after - before)) as f32;
             let position = feet.lerp(self.controller.player.position, at);
             if sample_steps {
-                self.step_materials[contact as usize & 1] = back.world.footstep_material(to_p(position));
+                self.step_materials[contact as usize & 1] = world.footstep_material(to_p(position));
             }
             let side = contact as usize & 1;
             self.step_snow[side] = self.snow.as_ref().filter(|_| self.on_snow())
@@ -4371,6 +4521,128 @@ mod tests {
 
     fn capsule_center(ctrl: &PlayerController) -> Vec3 {
         ctrl.player.position + Vec3::new(0.0, ctrl.cfg.capsule_center_offset(), 0.0)
+    }
+
+    #[derive(Default)]
+    struct TestIce {
+        loadings: std::cell::Cell<u32>,
+        impact: std::cell::Cell<f32>,
+        broken: std::cell::Cell<bool>,
+    }
+
+    impl IceSurface for TestIce {
+        fn surface(&self, _: f32, _: f32) -> Option<f32> {
+            Some(0.)
+        }
+
+        fn contact(&self, feet: [f32; 3], down_speed: f32, dt: f32) -> Option<f32> {
+            assert_eq!(feet[1], 0.);
+            assert_eq!(dt, FIXED_DT);
+            self.loadings.set(self.loadings.get() + 1);
+            self.impact.set(down_speed);
+            (!self.broken.get()).then_some(0.)
+        }
+    }
+
+    fn ice_world(feet: f32) -> (RapierPhysicsWorld, PlayerController, CharacterId) {
+        let cfg = PlayerConfig::default();
+        let mut world = RapierPhysicsWorld::with_gravity(PVec3::new(0., cfg.gravity, 0.));
+        add_static_box(&mut world, Vec3::new(0., -1.5, 0.), Vec3::new(20., 0.5, 20.));
+        let water = world.add_body(&BodyDesc::static_body(flat_ground_shape())).unwrap();
+        world.mark_liquid_sheet(water).unwrap();
+        let (ctrl, character) = test_player(&mut world, Vec3::Y * (feet + cfg.capsule_center_offset()));
+        world.step(FIXED_DT);
+        (world, ctrl, character)
+    }
+
+    fn ice_tick(
+        world: &mut RapierPhysicsWorld,
+        ctrl: &mut PlayerController,
+        character: CharacterId,
+        input: &PlayerInput,
+        ice: &TestIce,
+    ) {
+        let loadings = ice.loadings.get();
+        world.with_liquid_passthrough(|world| {
+            ctrl.apply_ice(input, FIXED_DT, 1., world, character, Some(ice)).unwrap();
+        });
+        assert!(ice.loadings.get() <= loadings + 1);
+        world.step(FIXED_DT);
+    }
+
+    #[test]
+    fn local_ice_supports_landing_walking_and_jumping_then_breaks() {
+        let (mut world, mut ctrl, id) = ice_world(0.65);
+        let ice = TestIce::default();
+        let idle = PlayerInput::default();
+        for _ in 0..60 {
+            ice_tick(&mut world, &mut ctrl, id, &idle, &ice);
+            if ctrl.player.grounded {
+                break;
+            }
+        }
+        assert!(ctrl.player.grounded);
+        assert!(ice.impact.get() > 2.);
+        assert!(approx(ctrl.player.position.y, PLAYER_CONTROLLER_OFFSET, 1.0e-4));
+
+        let walk = PlayerInput { forward: 1., ..idle };
+        for _ in 0..30 {
+            ice_tick(&mut world, &mut ctrl, id, &walk, &ice);
+            assert!(ctrl.player.grounded);
+            assert!(approx(ctrl.player.position.y, PLAYER_CONTROLLER_OFFSET, 1.0e-4));
+        }
+        assert!(ctrl.player.position.z < -0.5);
+        let contacts_before_jump = ice.loadings.get();
+        let jump = PlayerInput { jump: true, ..idle };
+        ice_tick(&mut world, &mut ctrl, id, &jump, &ice);
+        assert!(!ctrl.player.grounded && ctrl.player.velocity.y > 0.);
+        assert_eq!(ice.loadings.get(), contacts_before_jump);
+        for _ in 0..120 {
+            ice_tick(&mut world, &mut ctrl, id, &idle, &ice);
+            if ctrl.player.grounded {
+                break;
+            }
+        }
+        assert!(ctrl.player.grounded);
+        assert!(approx(ctrl.player.position.y, PLAYER_CONTROLLER_OFFSET, 1.0e-4));
+
+        ice.broken.set(true);
+        ice_tick(&mut world, &mut ctrl, id, &idle, &ice);
+        assert!(!ctrl.player.grounded);
+        for _ in 0..15 {
+            ice_tick(&mut world, &mut ctrl, id, &idle, &ice);
+        }
+        assert!(ctrl.player.position.y < -0.15);
+        let underwater_loadings = ice.loadings.get();
+        ice.broken.set(false);
+        for _ in 0..90 {
+            ice_tick(&mut world, &mut ctrl, id, &idle, &ice);
+        }
+        assert_eq!(ice.loadings.get(), underwater_loadings);
+        assert!(ctrl.player.grounded);
+        assert!(approx(ctrl.player.position.y, -1. + PLAYER_CONTROLLER_OFFSET, 0.03));
+    }
+
+    #[test]
+    fn ice_load_skips_a_bridge_and_normal_queries_still_see_liquid() {
+        let (mut world, mut ctrl, id) = ice_world(0.9);
+        let ice = TestIce::default();
+        let idle = PlayerInput::default();
+        // This overhead deck keeps the player on solid geometry above the ice.
+        add_static_box(&mut world, Vec3::new(0., 0.48, 0.), Vec3::new(2., 0.23, 2.));
+        world.step(FIXED_DT);
+        for _ in 0..60 {
+            ice_tick(&mut world, &mut ctrl, id, &idle, &ice);
+        }
+        assert!(ctrl.player.grounded && ctrl.player.position.y > 0.7);
+        assert_eq!(ice.loadings.get(), 0);
+
+        let origin = PVec3::new(5., 1., 0.);
+        let ray = |world: &RapierPhysicsWorld| world.cast_ray_world(origin, -PVec3::Y, 3.);
+        assert!(approx(ray(&world).point.y, 0., 1.0e-4));
+        let through = world.with_liquid_passthrough(|world| ray(world));
+        assert!(approx(through.point.y, -1., 1.0e-4));
+        assert!(approx(ray(&world).point.y, 0., 1.0e-4));
     }
 
     #[test]

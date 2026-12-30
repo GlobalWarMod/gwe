@@ -80,6 +80,9 @@ pub struct RainCover {
     foliage_batches: Vec<u32>,
     // Chamfer distance from the edge of authored water, one byte per cell.
     shore: Option<std::sync::Arc<Vec<u8>>>,
+    // First wet cell of each run of equal surface height. Dry cells are
+    // rejected by the distance field, so flat ponds need only one entry.
+    water_runs: std::sync::Arc<Vec<(u32, f32)>>,
 }
 
 impl RainCover {
@@ -119,6 +122,7 @@ impl RainCover {
             grid: [origin[0], origin[1], inv_cell, cell * 0.65],
             solid: None,
             shore: None,
+            water_runs: Default::default(),
             foliage_batches: Vec::new(),
             heights: Default::default(),
         };
@@ -189,6 +193,17 @@ impl RainCover {
                 if y <= NO_ROOF || (0.025..1.0).contains(&(top - y)) { 0 } else { 255 }
             }).collect();
             shore_distance(&mut field, size[0] as usize);
+            let mut runs = Vec::new();
+            for (i, (&y, d)) in levels.iter().zip(&mut field).enumerate() {
+                if *d == 0 { continue; }
+                if runs.last().map(|&(_, prev)| prev) != Some(y) {
+                    runs.push((i as u32, y));
+                }
+                // Encode shelter in bit 0 without allocating another map.
+                // The remaining seven bits have a resolution of 1/8 cell.
+                *d = (*d & !1) | u8::from(tops[i] > y + cover.grid[3]);
+            }
+            cover.water_runs = runs.into();
             cover.shore = Some(field.into());
         }
         cover.heights = heights.into();
@@ -226,6 +241,31 @@ impl RainCover {
 
     pub fn dimensions(&self) -> [u32; 2] {
         self.size
+    }
+
+    /// Highest authored water plane and distance inland from the water's
+    /// edge in metres. Match the four taps in water_ice.wgsl at cell centres.
+    pub fn water_surface(&self, x: f32, z: f32) -> Option<(f32, f32)> {
+        let field = self.shore.as_ref()?;
+        let [ox, oz, inv, _] = self.grid;
+        let [w, h] = self.size;
+        let (u, v) = ((x - ox) * inv, (z - oz) * inv);
+        if !(0.0..w as f32).contains(&u) || !(0.0..h as f32).contains(&v) {
+            return None;
+        }
+        let idx = v as u32 * w + u as u32;
+        if field[idx as usize] == 0 { return None; }
+        let n = self.water_runs.partition_point(|&(start, _)| start <= idx);
+        let y = self.water_runs[n.checked_sub(1)?].1;
+        let (u, v) = (u - 0.5, v - 0.5);
+        if u < 0. || v < 0. || u >= (w - 1) as f32 || v >= (h - 1) as f32 {
+            return Some((y, 2.6));
+        }
+        let i = (v as u32 * w + u as u32) as usize;
+        let get = |j: usize| f32::from(field[j] & !1);
+        let row = |j| get(j) + u.fract() * (get(j + 1) - get(j));
+        let cells = (row(i) + v.fract() * (row(i + w as usize) - row(i))) / 16.;
+        Some((y, (cells - 0.5).max(0.) / inv))
     }
 
     pub fn shore_bytes(&self) -> usize {
@@ -324,6 +364,21 @@ mod tests {
     }
 
     #[test]
+    fn water_surface_tracks_disjoint_heights_and_interpolates_shore() {
+        let tri = |x, y| ([[x, y, 0.], [x + 4., y, 0.], [x, y, 4.]], false, true);
+        let c = RainCover::from_surface_triangles(
+            [0., -5., 0., 10., 4., 4.], [tri(5., -3.), tri(0., 0.15)]
+        ).unwrap();
+        assert_eq!(c.water_surface(0.5, 0.5).unwrap().0, 0.15);
+        assert_eq!(c.water_surface(5.25, 0.75), Some((-3., 0.25)));
+        assert_eq!(c.water_surface(5.50, 0.75), Some((-3., 0.50)));
+        for x in [-1., 4.75, 10., f32::NAN] {
+            assert_eq!(c.water_surface(x, 0.75), None);
+        }
+        assert_eq!(c.shore.unwrap()[0] & 1, 0);
+    }
+
+    #[test]
     fn ramp_cuts_the_shore_but_a_bridge_preserves_the_channel() {
         let tri = |y| [[0., y, 0.], [6., y, 0.], [0., y, 6.]];
         for (y, wet) in [(0.2, false), (2., true)] {
@@ -332,6 +387,7 @@ mod tests {
             for order in [[solid, water], [water, solid]] {
                 let c = RainCover::from_surface_triangles([0.,0.,0.,3.,5.,3.], order).unwrap();
                 assert_eq!(c.shore_bytes(), 36);
+                assert_eq!(c.water_surface(0.75, 0.75).map(|p| p.0), wet.then_some(0.));
                 assert_eq!(c.shore.unwrap()[0] == 255, wet);
                 assert_eq!(c.heights[0], y);
             }

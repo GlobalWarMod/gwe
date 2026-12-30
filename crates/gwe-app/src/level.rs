@@ -34,6 +34,8 @@ mod texture_read;
 /// Everything the renderer needs for one real level, already decoded on CPU.
 pub struct LevelAssets {
     pub level_name: String,
+    /// Shared by lighting and local collision preparation, including level travel.
+    pub underground: bool,
     pub mesh: WorldMesh,
     pub indoor_lamps: Vec<[f32; 8]>,
     /// Primary (largest decoded) material texture; the single-texture fallback
@@ -892,6 +894,18 @@ fn blend_mode_of_shader(shader_name: &str) -> WorldBlendMode {
         "glow" | "lightplanes" => WorldBlendMode::Additive,
         _ => WorldBlendMode::Opaque,
     }
+}
+
+/// Explicit base maps for living deciduous leaf-wave cards.
+fn is_seasonal_leaf_texture(texture: &str) -> bool {
+    let path = texture.replace('\\', "/").to_ascii_lowercase();
+    let path = path.strip_prefix("textures/").unwrap_or(&path);
+    let path = path.strip_suffix(".dds").unwrap_or(path);
+    matches!(
+        path,
+        "trees/trees_dub" | "trees/trees_orex" | "trees/trees_vetkagreen1"
+            | "trees/trees_vetkagreen3" | "trees/trees_vetkagreen5"
+    )
 }
 
 /// Material spec of one visual: the base texture, optional static lightmap
@@ -2544,6 +2558,7 @@ fn load_inner(
                 specular,
                 gloss,
                 water,
+                seasonal_leaves,
             ) = if identity.is_empty() {
                 (
                     stub_texture_index(&mut textures, &mut stub, stub_file.as_ref()),
@@ -2558,6 +2573,7 @@ fn load_inner(
                     WorldBumpEncoding::Rgb,
                     0.0,
                     8.0,
+                    false,
                     false,
                 )
             } else {
@@ -2616,6 +2632,7 @@ fn load_inner(
                     specular,
                     m.gloss,
                     m.water,
+                    m.foliage && is_seasonal_leaf_texture(&m.base),
                 )
             };
             let batch_index = batches.len() as u16;
@@ -2640,6 +2657,7 @@ fn load_inner(
                 specular,
                 gloss,
                 water,
+                seasonal_leaves,
             });
             if water {
                 water_batches += 1;
@@ -3048,7 +3066,12 @@ fn load_inner(
     budget.check(ram, vram)?;
     report.push(format!("memory: world geometry={geometry} textures={texture_bytes} cform={collision_bytes} ram={ram}/{} vram={vram}/{} cpu_gpu_payload_overlap={}",
         budget.ram, budget.vram, ram - collision_bytes + vram));
+    let catalogue = std::path::Path::new(root_path).join("gamedata/configs/game_maps_single.ltx");
+    let underground = std::fs::read(catalogue).is_ok_and(|data| {
+        gwe_net_session::player::underground_map(&String::from_utf8_lossy(&data), &level_name)
+    });
     Ok(LevelAssets {
+        underground,
         indoor_lamps,
         level_name,
         mesh,
@@ -4078,6 +4101,29 @@ mod tests {
     }
 
     #[test]
+    fn seasonal_leaf_textures_exclude_non_deciduous_factory_cards() {
+        for name in [
+            r"trees\trees_dub",
+            "textures/trees/trees_orex.dds",
+            r"Textures\Trees\TREES_VETKAGREEN3.DDS",
+        ] {
+            assert!(is_seasonal_leaf_texture(name), "{name}");
+        }
+        for name in [
+            r"trees\trees_elka",
+            r"trees\trees_kamysh_cop",
+            r"trees\trees_sosna_low",
+            r"trees\trees_vetkabig",
+            r"trees\trees_vetkasux2",
+            r"trees\trees_dub_dry",
+            r"trees\trees_dub_bark",
+            r"other\trees_dub",
+        ] {
+            assert!(!is_seasonal_leaf_texture(name), "{name}");
+        }
+    }
+
+    #[test]
     fn blend_modes_classify_xray_shaders() {
         use WorldBlendMode::*;
         for (name, want) in [
@@ -4218,9 +4264,13 @@ mod tests {
         assert!(detail > 0, "{name}: no detail batches");
         assert!(blends[1] > 0, "{name}: no alpha-test batches");
         assert!(blends[2] > 0, "{name}: no alpha-blend batches");
+        assert_eq!(a.underground, name == "labx8", "{name}: wrong climate for physics");
         if name == "factory" {
             assert!(blends[3] > 0, "factory: no additive (glow) batches");
             assert!(lm_base > 0, "factory: no terrain (base-UV lightmap) batches");
+            assert!(a.batches.iter().any(|b| b.seasonal_leaves));
+            assert!(a.batches.iter().filter(|b| b.seasonal_leaves)
+                .all(|b| b.blend == WorldBlendMode::AlphaTest));
         }
     }
 

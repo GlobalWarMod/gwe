@@ -366,6 +366,9 @@ struct Config {
     amb_lumscale: f32,
     /// `--cvar name=value` arguments (repeatable, applied with `set_from_cli`).
     cvars: Vec<String>,
+    /// Separate passable water only for offline worlds. Build it on slot
+    /// load too, since the slot's gameplay settings arrive after world setup.
+    prepare_local_ice: bool,
     /// `--exec <cmd; cmd>` / `--exec <file>`: console lines run at start-up
     /// after init (windowed and headless; results logged).
     exec: Vec<String>,
@@ -577,6 +580,7 @@ impl Default for Config {
             sun_lumscale: 1.0,
             amb_lumscale: 1.0,
             cvars: Vec::new(),
+            prepare_local_ice: false,
             exec: Vec::new(),
             net_host: false,
             net_connect: None,
@@ -3353,9 +3357,7 @@ fn upload_scene(
     let quota = startup::mib("GWE_UPLOAD_MIB", 64)?;
     let mut budget = startup::Upload::new(cancel, quota);
     if let Some(level) = assets {
-        let catalogue = std::path::Path::new(&cfg.root).join("gamedata/configs/game_maps_single.ltx");
-        let underground = std::fs::read(catalogue)
-            .is_ok_and(|data| gwe_net_session::player::underground_map(&String::from_utf8_lossy(&data), &level.level_name));
+        let underground = level.underground;
         renderer.set_underground(underground);
         if underground {
             renderer.set_indoor_lamps(&level.indoor_lamps);
@@ -4210,6 +4212,9 @@ fn run_headless(
             player_frame::receive_props(net.as_mut(), prop.as_mut(), player.as_mut(), items.as_ref().map(items_app::ItemsApp::actor))?;
         }
         let environment = items.as_ref().filter(|_| net.is_none()).map(items_app::ItemsApp::environment);
+        if cfg.prepare_local_ice {
+            weather_rt.prepare_local_ice(&cvars, renderer.is_underground());
+        }
         if let Some(pl) = player.as_mut().filter(|_| sim.is_none() || predicted) {
             pl.automate(automatic);
             let _z = gwe_profiler::zone!("frame/player");
@@ -7429,6 +7434,9 @@ fn run_windowed(
                     owner_input.step_length = step_length;
                     owner_input.tape = cfg.net_auto_move;
                     owner_input.camera_motion = cfg.camera_motion.is_some() && st.camera_override.is_none();
+                    if cfg.prepare_local_ice {
+                        st.weather.prepare_local_ice(&cvars_for_handler, st.renderer.is_underground());
+                    }
                     let player_zone = gwe_profiler::zone!("frame/player");
                     let predicted = st.net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
                     if predicted {
@@ -9271,6 +9279,8 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             },
         }
     }
+    cfg.prepare_local_ice = cfg.play && !cfg.net_host && cfg.net_connect.is_none()
+        && (cfg.load.is_some() || cvars_app::lock(&cvars).get_bool("g_ice_support").unwrap_or(false));
     let actual_level: Option<String> = assets.as_ref().map(|a| a.level_name.clone());
     let mut save_store = save_app::SaveStore::new(&cfg.root, actual_level.as_deref());
     save_store.require_components(cfg.sim, cfg.play);
@@ -9283,6 +9293,8 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
         match &assets {
             Some(a) => {
                 let level = a.level_name.clone();
+                // Underground maps never freeze. Keep the single terrain BVH for the crowd.
+                let prepare_ice = cfg.prepare_local_ice && !a.underground;
                 let focus = a.focus;
                 if cfg.sim {
                     let load = cfg.clone();
@@ -9293,7 +9305,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                         // Leave plain headless benchmarks free of unrelated disk reads.
                         let prefetch = !load.headless || load.load.is_some() || load.save.is_some();
                         let mut result = save_app::identity::build_sim(&mut save_store, prefetch, || {
-                            sim_app::SimRuntime::new_with_cform(
+                            sim_app::SimRuntime::new_with_cform_and_ice(
                                 &load.root,
                                 &sim_level,
                                 load.sim_agents,
@@ -9301,6 +9313,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                                 load.travel_alife,
                                 load.lua_campaign,
                                 prepared.as_ref().map(|(mesh, bytes)| (mesh, *bytes)),
+                                prepare_ice,
                             )
                         });
                         if let Ok(rt) = &mut result {
@@ -9365,9 +9378,10 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                             let level = level.clone();
                             let water = a.water.clone();
                             startup_step!(startup.run("physics", move |_| {
-                                player::PlayerSystem::new_standalone_with_cform(
+                                player::PlayerSystem::new_standalone_with_ice(
                                     &root, &level, pcfg, focus, water,
                                     source.as_ref().map(|(mesh, _)| mesh),
+                                    prepare_ice,
                                 )
                             }))
                         }

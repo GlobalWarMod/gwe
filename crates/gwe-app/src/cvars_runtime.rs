@@ -198,6 +198,11 @@ const TRACKED_CVARS: &[&str] = &[
     "g_seasons",
     "g_water_freeze",
     "g_ice_heat_exchange",
+    "g_ice_support",
+    "g_ice_min_cm",
+    "g_ice_load_kg",
+    "g_ice_break_radius",
+    "r_ice_snow",
     "g_water_initial_c",
     "g_calendar_start_day",
     "g_calendar_day_seconds",
@@ -217,6 +222,8 @@ const TRACKED_CVARS: &[&str] = &[
     "snd_snow_steps",
     "r_snow_canopy",
     "r_snow_foliage",
+    "r_season_foliage",
+    "r_season_foliage_strength",
     "r_snow_quality",
     "r_snow_mesh",
     "r_snow_mesh_height",
@@ -301,12 +308,13 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_temperature_override"
         | "g_ground_tau" | "g_rain_temperature"
         | "g_snow_rate" | "g_snow_melt"
-        | "r_snow_canopy" | "r_snow_foliage"
+        | "r_snow_canopy" | "r_snow_foliage" | "r_season_foliage" | "r_season_foliage_strength"
         | "g_snow_history" | "g_snow_npc_radius" | "g_snow_npc_budget"
         | "g_snow_compaction" | "g_snow_slowdown" | "r_snow_tracks" | "snd_snow_steps"
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
         | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
         | "r_snow_mesh_budget_kib" | "g_water_freeze" | "g_ice_heat_exchange"
+        | "g_ice_support" | "g_ice_min_cm" | "g_ice_load_kg" | "g_ice_break_radius" | "r_ice_snow"
         | "g_water_initial_c" | "r_ice_quality" | "r_cold_breath"
         | "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
@@ -841,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn snow_mesh_and_ice_changes_refresh_the_live_weather_settings() {
+    fn climate_changes_refresh_the_live_weather_settings() {
         let registry = cvars_app::new_registry();
         let mut runtime = RuntimeCvars::new(&registry);
         for (name, value) in [
@@ -851,9 +859,16 @@ mod tests {
             ("r_snow_mesh_budget_kib", "64"),
             ("g_water_freeze", "1"),
             ("g_ice_heat_exchange", "20"),
+            ("g_ice_support", "1"),
+            ("g_ice_min_cm", "8"),
+            ("g_ice_load_kg", "120"),
+            ("g_ice_break_radius", "0.8"),
+            ("r_ice_snow", "0.5"),
             ("g_water_initial_c", "0"),
             ("r_ice_quality", "0"),
             ("r_cold_breath", "0.5"),
+            ("r_season_foliage", "0"),
+            ("r_season_foliage_strength", "0.5"),
         ] {
             assert_eq!(classify_change(name), ChangeKind::WeatherVisual);
             cvars_app::lock(&registry).set(name, value).unwrap();

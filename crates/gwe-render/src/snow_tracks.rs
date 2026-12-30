@@ -1,5 +1,6 @@
 //! Bounded local snow compaction. Physics writes once per step, the renderer
 //! consumes a quantized snapshot. No per-step mesh, texture or draw call.
+use crate::ice_support::IceSupport;
 use crate::rain_cover::RainCover;
 use std::collections::BTreeMap;
 use std::sync::{
@@ -40,11 +41,12 @@ struct Shared {
     active: AtomicBool,
     travelled: AtomicBool,
     state: Mutex<State>,
+    ice: IceSupport,
 }
 
 #[derive(Default)]
 struct State {
-    cover: Option<RainCover>,
+    cover: Option<Arc<RainCover>>,
     submerged: Option<Box<dyn Fn([f32; 3]) -> bool + Send>>,
     stamps: Vec<Stamp>,
     pages: BTreeMap<Page, Vec<usize>>,
@@ -285,6 +287,7 @@ impl SnowTracks {
                 (acc ^ u64::from(b)).wrapping_mul(0x100000001b3)
             });
         s.dirty = true;
+        self.0.ice.set_level(s.level);
     }
 
     /// Reuse the level's static water grid without coupling the renderer to the session crate.
@@ -300,7 +303,8 @@ impl SnowTracks {
 
     pub(crate) fn set_cover(&self, cover: Option<RainCover>) {
         let mut s = self.lock();
-        s.cover = cover;
+        s.cover = cover.map(Arc::new);
+        self.0.ice.change_scene(s.level, s.cover.clone());
         s.clear();
         s.dirty = true;
     }
@@ -313,6 +317,8 @@ impl SnowTracks {
         std::mem::swap(&mut current.cover, &mut target.cover);
         std::mem::swap(&mut current.submerged, &mut target.submerged);
         std::mem::swap(&mut current.level, &mut target.level);
+        self.0.ice.change_scene(current.level, current.cover.clone());
+        staged.0.ice.change_scene(target.level, target.cover.clone());
         current.previous.clear();
         target.previous.clear();
         self.0.travelled.store(true, Ordering::Release);
@@ -321,8 +327,66 @@ impl SnowTracks {
         self.0.active.store(false, Ordering::Release);
     }
 
+    pub fn travel_pending(&self) -> bool {
+        self.0.travelled.load(Ordering::Acquire)
+    }
+
     pub fn take_travel(&self) -> bool {
         self.0.travelled.swap(false, Ordering::AcqRel)
+    }
+
+    /// Set thickness in the three thermal bands and advance repairs in game time.
+    pub fn configure_ice(
+        &self,
+        cm: [f32; 3],
+        air_c: f32,
+        elapsed_game_s: f32,
+        min_cm: f32,
+        load_kg: f32,
+        radius: f32,
+    ) {
+        self.0.ice.configure(cm, air_c, elapsed_game_s, min_cm, load_kg, radius);
+    }
+
+    pub fn ice_active(&self) -> bool {
+        self.0.ice.active()
+    }
+
+    /// The feature can filter the base liquid collision even when the water is thawed.
+    pub fn ice_enabled(&self) -> bool {
+        self.0.ice.enabled()
+    }
+
+    /// Candidate water plane for the controller's downward sweep.
+    pub fn ice_surface(&self, x: f32, z: f32) -> Option<f32> {
+        self.0.ice.surface(x, z)
+    }
+
+    /// Commit a confirmed downward or resting contact at the water plane.
+    /// Returns the absolute height of the support if the ice holds.
+    pub fn ice_contact(&self, feet: [f32; 3], down_speed: f32, dt: f32) -> Option<f32> {
+        self.0.ice.contact(feet, down_speed, dt)
+    }
+
+    /// Current level's [world X, world Z, radius in metres, damage] for rendering.
+    pub fn ice_damage(&self) -> Vec<[f32; 4]> {
+        self.0.ice.damage()
+    }
+
+    pub fn reset_ice(&self) {
+        self.0.ice.clear();
+    }
+
+    pub fn ice_snapshot(&self) -> String {
+        self.0.ice.snapshot()
+    }
+
+    pub fn valid_ice_snapshot(src: &str) -> bool {
+        IceSupport::valid_snapshot(src)
+    }
+
+    pub fn restore_ice(&self, src: &str) -> bool {
+        self.0.ice.restore(src)
     }
 
     pub fn configure(&self, depth: f32, cfg: TrackConfig, reset: bool) {

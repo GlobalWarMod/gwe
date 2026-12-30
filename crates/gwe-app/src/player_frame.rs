@@ -116,7 +116,7 @@ impl WorldInput<'_> {
             }
             let _zone = gwe_profiler::zone!("player/fixed_step");
             let input = self.auto.map_or(self.input, |charged| crate::net_auto_input(tick, charged));
-            pl.step_world_input_filtered(input, &mut world.physics, |player, input| {
+            pl.step_world_input_in_environment(input, &mut world.physics, self.host.is_none(), |player, input| {
                 if let Some(environment) = self.environment {
                     environment.filter_input(player, input);
                 }

@@ -239,6 +239,7 @@ impl Local {
         let name = &a.level_name;
         let root = &cfg.root;
         let bytes = a.payload_bytes();
+        let prepare_ice = cfg.prepare_local_ice && !a.underground;
         let saved = archive.map(|data| parts(name, data)).transpose()?;
         if saved
             .as_ref()
@@ -247,7 +248,7 @@ impl Local {
             return Err("level simulation mode mismatch".into());
         }
         let mut sim = if cfg.sim {
-            let build = || SimRuntime::new_with_cform(
+            let build = || SimRuntime::new_with_cform_and_ice(
                 root,
                 name,
                 cfg.sim_agents,
@@ -255,6 +256,7 @@ impl Local {
                 cfg.travel_alife,
                 cfg.lua_campaign,
                 a.collision.as_ref().map(|(m, b)| (m, *b)),
+                prepare_ice,
             );
             // Only construction uses the speculative pool. Prime contacts on
             // the live pool: its width determines row and scratch capacity.
@@ -291,13 +293,14 @@ impl Local {
                 rt.sim.foliage.clone(),
                 a.water.clone(),
             )?,
-            None => PlayerSystem::new_standalone_with_cform(
+            None => PlayerSystem::new_standalone_with_ice(
                 root,
                 name,
                 pc,
                 focus,
                 a.water.clone(),
                 a.collision.as_ref().map(|(m, _)| m),
+                prepare_ice,
             )?,
         };
         let mut items = ItemsApp::install(root, Some(name), &a.static_visuals, registry, spawn);

@@ -48,6 +48,11 @@ use crate::shadow::{
 };
 use crate::shader_files::{shader_source, VARS_NONE, VARS_SHADOW_1, VARS_SHADOW_2, VARS_SKY};
 use crate::shaders::{LIGHT_UNIFORM_BYTES, WATER_UNIFORM_BYTES};
+
+// Three thermal bands, surface controls and at most 16 local fractures.
+const ICE_MARKS: usize = 16;
+const ICE_FLOATS: usize = 8 + 4 * ICE_MARKS;
+const ICE_BYTES: u64 = (ICE_FLOATS * 4) as u64;
 use crate::sky::{
     pack_sky_uniform_ex, SkySettings, WeatherDay, SKY_UNIFORM_BYTES, SKY_UNIFORM_FLOATS,
 };
@@ -945,6 +950,8 @@ struct WorldGpu {
     ib: Buffer,
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
     _rain_cover_grid: Buffer,
+    // Keep queued uniform writes alive until the first submitted frame.
+    _shore: Option<(gwe_rhi::TextureResource, Buffer)>,
     rain_cover_group: BindGroup,
     dynamic_cover: crate::rain_cover::DynamicCover,
     vertex_count: u32,
@@ -1635,6 +1642,9 @@ pub struct Renderer {
     /// Group 1 of the world pipeline: per-material textures (base, lightmap,
     /// detail), samplers and the material uniform.
     world_texture_layout: BindGroupLayout,
+    seasonal_leaves_uniform: Buffer,
+    unseasonal_leaves_uniform: Buffer,
+    seasonal_leaves: [f32; 4],
     /// World geometry pipeline (opaque + alpha-test): same lighting as
     /// `scene_pipeline`, double sided (X-Ray level geometry is D3D9-compiled
     /// and its winding is not re-validated), per-material bind group in
@@ -1839,6 +1849,8 @@ pub struct Renderer {
     ice_uniform: Buffer,
     water_ice: [f32; 4],
     uploaded_ice: [f32; 4],
+    ice_surface: [f32; ICE_FLOATS - 4],
+    uploaded_surface: [f32; ICE_FLOATS - 4],
     /// `true` = draw water materials with the water shader (`--no-water`
     /// switches it off: water falls back to the plain alpha-blend pipeline).
     water_enabled: bool,
@@ -2204,7 +2216,7 @@ fn make_water_bind_group(
                 resource: BindingResource::UniformBuffer {
                     buffer: ice_uniform.clone(),
                     offset: 0,
-                    size: 16,
+                    size: ICE_BYTES,
                 },
             },
             BindGroupEntry {
@@ -2650,6 +2662,11 @@ impl Renderer {
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::UniformBuffer,
                 },
+                BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
             ],
         })?;
         // Skinned instances: binding 0 = instance uniform (model + tint),
@@ -2978,6 +2995,17 @@ impl Renderer {
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
         device.write_buffer(&cutaway_uniform, 0, &[0u8; CUTAWAY_UNIFORM_BYTES as usize]);
+        let leaf_uniform = |label| {
+            let buffer = device.create_buffer(&BufferDesc::new(
+                label,
+                16,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            device.write_buffer(&buffer, 0, &[0; 16]);
+            Ok::<_, RhiError>(buffer)
+        };
+        let seasonal_leaves_uniform = leaf_uniform("seasonal-leaves")?;
+        let unseasonal_leaves_uniform = leaf_uniform("unseasonal-leaves")?;
         // UI viewport uniform: physical pixel size of the Primary target.
         let ui_uniform = device.create_buffer(&BufferDesc::new(
             "ui-viewport",
@@ -4086,9 +4114,9 @@ impl Renderer {
         ))?;
         device.write_buffer(&water_uniform, 0, &[0u8; WATER_UNIFORM_BYTES as usize]);
         let ice_uniform = device.create_buffer(&BufferDesc::new(
-            "water-ice", 16, BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            "water-ice", ICE_BYTES, BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
-        device.write_buffer(&ice_uniform, 0, &[0; 16]);
+        device.write_buffer(&ice_uniform, 0, &[0; ICE_BYTES as usize]);
         let water_bind_group = make_water_bind_group(
             &*device, &water_layout, &water_uniform, &ice_uniform, &world_lmap_sampler, &world_sampler,
             &water_fallback, &water_normal_fallback, &water_fallback,
@@ -4893,6 +4921,9 @@ impl Renderer {
             scene_pipeline,
             world_layout,
             world_texture_layout,
+            seasonal_leaves_uniform,
+            unseasonal_leaves_uniform,
+            seasonal_leaves: [0.; 4],
             world_pipeline,
             world_blend_pipeline,
             world_additive_pipeline,
@@ -5026,6 +5057,8 @@ impl Renderer {
         ice_uniform,
         water_ice: [0.; 4],
         uploaded_ice: [0.; 4],
+        ice_surface: [0.; ICE_FLOATS - 4],
+        uploaded_surface: [0.; ICE_FLOATS - 4],
         water_enabled: false,
         water_ssr: false,
         water_contacts: [[0., 0., 0., -10.]; 4],
@@ -5468,7 +5501,7 @@ impl Renderer {
             "world-white",
             &WorldTexture::rgba8(1, 1, vec![255, 255, 255, 255]),
         )?;
-        let mut material_map: HashMap<[u32; 14], u32> = HashMap::new();
+        let mut material_map: HashMap<[u32; 15], u32> = HashMap::new();
         let mut bump_materials = 0u32;
         let mut bump_encodings = [0u32; 3];
         let mut spec_materials = 0u32;
@@ -5493,7 +5526,9 @@ impl Renderer {
             let blend_code = b.blend.code();
             // Every render-relevant material field, `water` (wave 20B) included.
             let foliage = rain_cover.is_some_and(|c| c.is_foliage(b.index_start));
-            let key: [u32; 14] = [
+            let seasonal = b.seasonal_leaves && b.blend == WorldBlendMode::AlphaTest;
+            let key: [u32; 15] = [
+                seasonal as u32,
                 foliage as u32,
                 b.texture,
                 b.lightmap,
@@ -5629,6 +5664,18 @@ impl Renderer {
                                     buffer: self.snow_track_buffer.clone(),
                                     offset: 0,
                                     size: crate::snow_tracks::GPU_BYTES as u64,
+                                },
+                            },
+                            BindGroupEntry {
+                                binding: 12,
+                                resource: BindingResource::UniformBuffer {
+                                    buffer: if seasonal {
+                                        self.seasonal_leaves_uniform.clone()
+                                    } else {
+                                        self.unseasonal_leaves_uniform.clone()
+                                    },
+                                    offset: 0,
+                                    size: 16,
                                 },
                             },
                         ],
@@ -5827,6 +5874,7 @@ impl Renderer {
             vb,
             ib,
             _rain_cover_grid: rain_cover_grid,
+            _shore: shore,
             rain_cover_group,
             vertex_count: stats.vertices,
             index_count: stats.indices,
@@ -6168,6 +6216,9 @@ impl Renderer {
         self.ray_history = None;
         // World bind groups reference the buffer allocated by their original renderer.
         std::mem::swap(&mut self.snow_track_buffer, &mut staged.snow_track_buffer);
+        std::mem::swap(&mut self.seasonal_leaves_uniform, &mut staged.seasonal_leaves_uniform);
+        std::mem::swap(&mut self.unseasonal_leaves_uniform, &mut staged.unseasonal_leaves_uniform);
+        std::mem::swap(&mut self.seasonal_leaves, &mut staged.seasonal_leaves);
         self.snow_tracks.exchange_cover(&staged.snow_tracks);
         self.snow_visible = false;
         staged.snow_visible = false;
@@ -7494,6 +7545,21 @@ impl Renderer {
         }
     }
 
+    /// Apply visual weights from the calendar's winter, spring, summer and autumn.
+    pub fn set_seasonal_leaves(&mut self, season: [f32; 4], strength: f32) {
+        let [winter, spring, _, autumn] = season;
+        let next = [
+            spring * strength,
+            autumn * strength,
+            winter * strength,
+            (0.25 * winter + 0.06 * autumn) * strength,
+        ];
+        if self.seasonal_leaves != next {
+            self.seasonal_leaves = next;
+            write_uniform_f32(&*self.device, &self.seasonal_leaves_uniform, &next, &mut [0; 16]);
+        }
+    }
+
     pub fn set_snow_cover(&mut self, cm: f32, quality: u8, through: f32, leaves: f32) {
         // Surface colour saturates at 10 cm. Geometry uses the real depth.
         self.snow_mesh.set_depth(cm, quality, through);
@@ -8458,7 +8524,7 @@ impl Renderer {
                         resource: BindingResource::UniformBuffer {
                             buffer: self.ice_uniform.clone(),
                             offset: 0,
-                            size: 16,
+                            size: ICE_BYTES,
                         },
                     },
                     BindGroupEntry {
@@ -9171,9 +9237,29 @@ impl Renderer {
         };
     }
 
+    /// Only upload changed controls and local contacts. No per-hole bindings.
+    pub fn set_ice_surface(&mut self, snow_cm: f32, marks: &[[f32; 4]]) {
+        let surface = &mut self.ice_surface;
+        surface.fill(0.);
+        if snow_cm.is_finite() {
+            surface[0] = snow_cm.clamp(0., 100.);
+        }
+        let mut count = 0;
+        for &[x, z, radius, damage] in marks.iter().take(ICE_MARKS) {
+            if x.is_finite() && z.is_finite() && (0.01..=10.).contains(&radius)
+                && (0.0..=1.).contains(&damage) && damage > 0.
+            {
+                count += 1;
+                surface[4 * count..4 * count + 4].copy_from_slice(&[x, z, radius, damage]);
+            }
+        }
+        surface[1] = count as f32;
+    }
+
     pub fn water_ice_summary(&self) -> String {
         let [near, mid, far, quality] = self.uploaded_ice;
-        format!("ice draw: quality {quality} shore_cm {near:.4} middle_cm {mid:.4} deep_cm {far:.4}")
+        format!("ice draw: quality {quality} shore_cm {near:.4} middle_cm {mid:.4} deep_cm {far:.4} snow_cm {:.3} damage_sites {:.0}",
+                self.uploaded_surface[0], self.uploaded_surface[1])
     }
 
     /// Packs the per-frame `WaterUniform` (16 `vec4` = 256 bytes):
@@ -9299,9 +9385,18 @@ impl Renderer {
             } else {
                 self.water_ice
             };
-            if ice != self.uploaded_ice {
-                write_uniform_f32(&*device, &self.ice_uniform, &ice, &mut scratch[..16]);
+            let mut surface = if ice[3] > 0. { self.ice_surface } else { [0.; ICE_FLOATS - 4] };
+            if surface[0] > 0. && self.snow_visible {
+                surface[2] = 1.;
+            }
+            if ice != self.uploaded_ice || surface != self.uploaded_surface {
+                let mut values = [0.; ICE_FLOATS];
+                values[..4].copy_from_slice(&ice);
+                values[4..].copy_from_slice(&surface);
+                let mut bytes = [0; ICE_BYTES as usize];
+                write_uniform_f32(&*device, &self.ice_uniform, &values, &mut bytes);
                 self.uploaded_ice = ice;
+                self.uploaded_surface = surface;
             }
         }
         let base_quads = if self.rain.enabled && !self.underground {
@@ -13893,6 +13988,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn seasonal_leaves_change_only_profiled_cutouts_in_both_world_passes() {
+        if !crate::shader_files::canonical_shader_dir().join("seasonal_leaves.wgsl").is_file() {
+            return;
+        }
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.set_shadows(ShadowSettings::default());
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 1., 4.), Vec3::Y, 60.);
+        let (mesh, _, mut batches) = test_world();
+        let textures = [solid_texture([72, 152, 40, 255])];
+        for batch in &mut batches {
+            batch.texture = 0;
+            batch.blend = WorldBlendMode::AlphaTest;
+        }
+        batches[0].seasonal_leaves = true;
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_seasonal_leaves([0., 0., 1., 0.], 1.);
+            let summer = render_bytes(&mut r, &device, 2);
+            r.set_seasonal_leaves([0., 0., 0., 1.], 1.);
+            let autumn = render_bytes(&mut r, &device, 2);
+            let mut changed = 0;
+            for (i, (a, b)) in summer.chunks_exact(4).zip(autumn.chunks_exact(4)).enumerate() {
+                if a != b {
+                    assert!(i % 128 < 64, "unprofiled cutout changed");
+                    changed += 1;
+                }
+            }
+            assert!(changed > 32, "seasonal colour absent, deferred={deferred}");
+
+            r.set_seasonal_leaves([0., 0., 0., 1.], 0.);
+            let disabled = render_bytes(&mut r, &device, 2);
+            assert!(disabled == summer, "zero strength must restore the summer cutout");
+        }
+    }
+
+    #[test]
     fn terrain_modes_preserve_primary_cutaway_and_legacy_detail() {
         let detail = VISUAL_TERRAIN_DETAIL;
         let variation = VISUAL_TERRAIN_VARIATION;
@@ -17684,6 +17820,15 @@ pub(crate) mod tests {
                 let frozen = render_scene_bytes(&mut r, &device, 2);
                 assert!(frozen != clear, "{mode:?} quality {quality}");
                 assert_eq!(r.uploaded_ice, [8., 8., 8., quality as f32]);
+                r.set_ice_surface(12., &[]);
+                let snow = render_scene_bytes(&mut r, &device, 2);
+                assert!(snow != frozen, "missing snow in {mode:?}");
+                r.set_ice_surface(12., &[[0., 0., 8., 1.]; 20]);
+                let broken = render_scene_bytes(&mut r, &device, 2);
+                assert_eq!(r.uploaded_surface[1], ICE_MARKS as f32);
+                assert!(broken != snow, "missing hole in {mode:?}");
+                r.set_ice_surface(f32::NAN, &[[1., 1., f32::NAN, 1.]]);
+                assert!(frozen == render_scene_bytes(&mut r, &device, 2));
             }
             r.set_water_ice([0.; 3], 2);
             assert!(clear == render_scene_bytes(&mut r, &device, 2));

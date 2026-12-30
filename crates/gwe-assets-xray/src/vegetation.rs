@@ -589,6 +589,48 @@ pub struct CformTrimesh {
 }
 
 impl CformTrimesh {
+    /// Separates authored, passable liquid faces for an offline player
+    /// query filter. Other liquid materials (for example, wet floor tiles)
+    /// and extra collision from spawn objects remain part of the solid mesh.
+    pub fn split_passable_water(&mut self, materials: &GameMaterials) -> Self {
+        const PASSABLE_LIQUID: u32 = (1 << 7) | (1 << 9);
+        let ids: Vec<_> = materials.materials.iter().filter_map(|m| {
+            let leaf = m.name.rsplit(['\\', '/']).next().unwrap_or(&m.name);
+            (m.id <= u32::from(CFORM_MATERIAL_ID_MAX)
+                && m.flags & PASSABLE_LIQUID == PASSABLE_LIQUID
+                && (leaf.eq_ignore_ascii_case("water") || leaf.eq_ignore_ascii_case("water_radiation")))
+                .then_some(m.id as u16)
+        }).collect();
+        let mut water = Self::default();
+        if ids.is_empty() {
+            return water;
+        }
+        let mut remap = std::collections::HashMap::new();
+        let mut solid = 0;
+        for i in 0..self.indices.len() {
+            let surface = self.surfaces[i];
+            let triangle = self.indices[i];
+            if surface.face != u32::MAX && ids.contains(&surface.material) {
+                let compact = triangle.map(|source| {
+                    *remap.entry(source).or_insert_with(|| {
+                        let index = water.vertices.len() as u32;
+                        water.vertices.push(self.vertices[source as usize]);
+                        index
+                    })
+                });
+                water.indices.push(compact);
+                water.surfaces.push(surface);
+            } else {
+                self.indices[solid] = triangle;
+                self.surfaces[solid] = surface;
+                solid += 1;
+            }
+        }
+        self.indices.truncate(solid);
+        self.surfaces.truncate(solid);
+        water
+    }
+
     /// Number of triangles in the trimesh.
     pub fn triangle_count(&self) -> usize {
         self.indices.len()
@@ -1089,6 +1131,33 @@ impl FoliageField {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn splits_only_passable_water_faces_and_preserves_material_mapping() {
+        let materials = GameMaterials {
+            materials: vec![
+                GameMaterial { id: 11, name: r"materials\water".into(), flags: (1 << 7) | (1 << 9) },
+                GameMaterial { id: 12, name: r"materials\flooring_tile".into(), flags: 1 << 9 },
+                GameMaterial { id: 13, name: r"materials\water_radiation".into(), flags: 1 << 9 },
+            ],
+        };
+        let surface = |face, material| CformSurface {
+            face, material, sector: 0, suppress_shadows: false, suppress_wm: false,
+        };
+        let mut mesh = CformTrimesh {
+            vertices: vec![[0., -1., 0.], [1., 0., 0.], [0., 0., 1.], [0., 0., 0.]],
+            indices: vec![[0, 1, 2], [3, 1, 2], [2, 1, 0], [1, 3, 0]],
+            surfaces: vec![surface(0, 12), surface(1, 11), surface(2, 13), surface(u32::MAX, 11)],
+            ..Default::default()
+        };
+        let water_triangle = mesh.triangle(1);
+        let water = mesh.split_passable_water(&materials);
+        assert_eq!(water.triangle(0), water_triangle);
+        assert_eq!(water.indices, [[0, 1, 2]]);
+        assert_eq!(water.surfaces, [surface(1, 11)]);
+        assert_eq!(mesh.indices, [[0, 1, 2], [2, 1, 0], [1, 3, 0]]);
+        assert_eq!(mesh.surfaces, [surface(0, 12), surface(2, 13), surface(u32::MAX, 11)]);
+    }
+
     use super::*;
     use crate::level::CformFace;
 

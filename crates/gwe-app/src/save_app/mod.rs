@@ -222,6 +222,7 @@ pub const WEATHER_CVARS: &[&str] = &[
     "g_snow_history", "g_snow_npc_radius", "g_snow_npc_budget",
     "g_snow_rate", "g_snow_melt", "g_snow_initial", "g_snow_compaction", "g_snow_slowdown",
     "g_water_freeze", "g_ice_heat_exchange", "g_water_initial_c",
+    "g_ice_support", "g_ice_min_cm", "g_ice_load_kg", "g_ice_break_radius",
     crate::climate::SNOW_STATE,
 ];
 

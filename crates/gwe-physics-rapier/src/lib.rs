@@ -524,6 +524,7 @@ struct MoveCtx<'a> {
     guard_walk: bool,
     probes: Option<&'a TerrainProbes>,
     terrain: Option<&'a BroadPhaseBvh>,
+    ignored_liquid: Option<ColliderHandle>,
     mesh: Option<WalkMesh<'a>>,
     dispatcher: &'a dyn QueryDispatcher,
     bodies: &'a RigidBodySet,
@@ -575,12 +576,11 @@ const RISE_EPS: f32 = 1.0e-3;
 impl MoveCtx<'_> {
     /// Builds a query pipeline that ignores the character's own kinematic body.
     fn pipeline(&self, exclude: RigidBodyHandle) -> QueryPipeline<'_> {
-        self.broad_phase.as_query_pipeline(
-            self.dispatcher,
-            self.bodies,
-            self.colliders,
-            QueryFilter::default().groups(GAMEPLAY_GROUPS).exclude_rigid_body(exclude),
-        )
+        let mut filter = QueryFilter::default().groups(GAMEPLAY_GROUPS).exclude_rigid_body(exclude);
+        if let Some(liquid) = self.ignored_liquid {
+            filter = filter.exclude_collider(liquid);
+        }
+        self.broad_phase.as_query_pipeline(self.dispatcher, self.bodies, self.colliders, filter)
     }
 
     /// Like [`Self::pipeline`], with an extra collider predicate (used by the ground
@@ -1507,6 +1507,9 @@ pub struct RapierPhysicsWorld {
     // characters. Full controllers, shots and player snapshots use the full BVH.
     guard_walk: bool,
     terrain: Option<Box<BroadPhaseBvh>>,
+    liquid: Option<ColliderHandle>,
+    ignore_liquid: bool,
+    local_ice_ready: bool,
     terrain_probes: TerrainProbes,
     narrow_phase: NarrowPhase,
     bodies: RigidBodySet,
@@ -2806,6 +2809,9 @@ impl RapierPhysicsWorld {
             broad_phase: BroadPhaseBvh::new(),
             guard_walk: false,
             terrain: None,
+            liquid: None,
+            ignore_liquid: false,
+            local_ice_ready: false,
             terrain_probes: TerrainProbes::default(),
             narrow_phase: NarrowPhase::new(),
             bodies: RigidBodySet::new(),
@@ -3155,6 +3161,7 @@ impl RapierPhysicsWorld {
             guard_walk: self.guard_walk,
             probes: self.cache_movement().then_some(&self.terrain_probes),
             terrain: self.terrain.as_deref(),
+            ignored_liquid: self.ignored_liquid(),
             mesh: WalkMesh::get(&self.colliders, self.walk_mesh_handle()),
             dispatcher: self.narrow_phase.query_dispatcher(),
             bodies: &self.bodies,
@@ -3164,6 +3171,32 @@ impl RapierPhysicsWorld {
             gravity: self.gravity,
             bodies_by_id: &self.bodies_by_id,
         }
+    }
+
+    /// Marks the separate CFORM liquid sheet. It remains a normal collider
+    /// except during explicitly scoped local movement queries.
+    pub fn mark_liquid_sheet(&mut self, id: BodyId) -> Result<(), PhysicsError> {
+        self.liquid = Some(self.bodies_by_id.get(&id).ok_or(PhysicsError::InvalidBody(id))?.collider);
+        Ok(())
+    }
+
+    pub fn enable_local_ice(&mut self) {
+        self.local_ice_ready = true;
+    }
+
+    pub fn local_ice_ready(&self) -> bool {
+        self.local_ice_ready
+    }
+
+    fn ignored_liquid(&self) -> Option<ColliderHandle> {
+        if self.ignore_liquid { self.liquid } else { None }
+    }
+
+    pub fn with_liquid_passthrough<T>(&mut self, step: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.ignore_liquid, true);
+        let result = step(self);
+        self.ignore_liquid = previous;
+        result
     }
 
     fn cast_ray_with_filter(
@@ -3257,6 +3290,9 @@ impl RapierPhysicsWorld {
             if let Some(ch) = self.character(id) {
                 filter = filter.exclude_rigid_body(ch.body);
             }
+        }
+        if let Some(liquid) = self.ignored_liquid() {
+            filter = filter.exclude_collider(liquid);
         }
         let solid = |_: ColliderHandle, collider: &Collider| !collider.is_sensor();
         let queries = self.query_pipeline(filter.predicate(&solid));
@@ -3539,6 +3575,9 @@ impl PhysicsWorld for RapierPhysicsWorld {
         }
         self.body_id_by_handle.remove(&entry.handle);
         self.triangle_surfaces.remove(&entry.collider);
+        if self.liquid == Some(entry.collider) {
+            self.liquid = None;
+        }
         self.collider_body.remove(&entry.collider);
         // Read the edges before Rapier drops them along with the body.
         if !self.joints.is_empty() {
@@ -4164,6 +4203,13 @@ impl PhysicsWorld for RapierPhysicsWorld {
         let characters = &self.collider_character;
         let skip_characters =
             |handle: ColliderHandle, _: &Collider| !characters.contains_key(&handle);
+        if let Some(liquid) = self.ignored_liquid() {
+            return self.cast_ray_with_filter(
+                &self.broad_phase, origin, direction, max_distance,
+                QueryFilter::default().groups(GAMEPLAY_GROUPS)
+                    .exclude_collider(liquid).predicate(&skip_characters),
+            );
+        }
         let query = || self.cast_ray_with_filter(
             self.terrain.as_deref().unwrap_or(&self.broad_phase),
             origin,
@@ -4254,6 +4300,7 @@ impl RapierPhysicsWorld {
                 guard_walk: self.guard_walk,
                 probes: self.cache_movement().then_some(&self.terrain_probes),
                 terrain: self.terrain.as_deref(),
+                ignored_liquid: None,
                 mesh: WalkMesh::get(&self.colliders, self.walk_mesh_handle()),
                 dispatcher: self.narrow_phase.query_dispatcher(),
                 bodies: &self.bodies,
@@ -4411,6 +4458,7 @@ impl RapierPhysicsWorld {
                 guard_walk: self.guard_walk,
                 probes: self.cache_movement().then_some(&self.terrain_probes),
                 terrain: self.terrain.as_deref(),
+                ignored_liquid: None,
                 mesh: WalkMesh::get(&self.colliders, self.walk_mesh_handle()),
                 dispatcher: self.narrow_phase.query_dispatcher(),
                 bodies: &self.bodies,

@@ -69,6 +69,7 @@ fn room() -> LevelAssets {
     LevelAssets {
         indoor_lamps: Vec::new(),
         level_name: "testlevel".into(),
+        underground: false,
         batches: vec![MaterialBatch {
             index_count: mesh.indices.len() as u32,
             ..Default::default()
@@ -545,10 +546,12 @@ fn check_route(device: Arc<dyn gwe_rhi::Device>, level: &str) {
                 cache.shadow_applied = false;
             }
             ctx.update(&mut r);
-            assert!(ctx
-                .views
-                .iter()
-                .all(|v| v.applied && v.shadow_applied && !v.shadow_failed));
+            for (vi, v) in ctx.views.iter().enumerate() {
+                let shared = r.uses_primary_shadows(vi);
+                assert!(v.applied && !v.shadow_failed, "{label}: view {vi}");
+                assert_eq!(v.shadow_applied, !shared, "{label}: view {vi} shadow source");
+                assert_eq!(v.shadow_cascades, if shared { 0 } else { 2 }, "{label}: view {vi}");
+            }
             let actual = capture(&mut r, &probe);
             compare(
                 &expected,

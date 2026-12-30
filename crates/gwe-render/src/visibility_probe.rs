@@ -211,7 +211,9 @@ impl VisibilityProbe {
         let read = |t: &TextureResource| device.read_texture(t.texture()).map(|v| v.data);
         let mut views = Vec::new();
         for (vi, (ids, depth)) in self.targets.iter().enumerate() {
-            let shadows = renderer.shadow_gpu.cascade_textures[vi]
+            // A covered scope samples the primary cascades. Its own allocation
+            // can still hold an older frame or have never been rendered.
+            let shadows = renderer.shadow_gpu.cascade_textures[renderer.shadow_source(vi)]
                 .iter()
                 .map(read)
                 .collect::<Result<Vec<_>, _>>()?;
