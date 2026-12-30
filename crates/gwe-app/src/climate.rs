@@ -839,6 +839,8 @@ mod tests {
             ("r_snow_quality", "3"),
             ("r_snow_particles", "1.1"),
             ("r_snow_foliage", "-0.1"),
+            ("r_season_foliage_strength", "-0.01"),
+            ("r_season_foliage_strength", "1.01"),
             ("r_snow_canopy", "1.2"),
         ] {
             assert!(reg.set(k, v).is_err(), "{k}");
@@ -847,8 +849,9 @@ mod tests {
         reg.set("g_seasons", "1").unwrap();
         reg.set("g_temperature_override", "-5").unwrap();
         let live = crate::weather_app::WeatherRuntimeCvars::from_cvars(&reg).climate;
-        assert!(live.enabled);
+        assert!(live.enabled && live.seasonal_leaves);
         assert_eq!(live.override_c, Some(-5.));
+        assert_eq!(live.seasonal_leaves_strength, 1.);
     }
 
     #[test]

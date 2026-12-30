@@ -4094,6 +4094,29 @@ mod tests {
     }
 
     #[test]
+    fn seasonal_leaf_textures_exclude_non_deciduous_factory_cards() {
+        for name in [
+            r"trees\trees_dub",
+            "textures/trees/trees_orex.dds",
+            r"Textures\Trees\TREES_VETKAGREEN3.DDS",
+        ] {
+            assert!(is_seasonal_leaf_texture(name), "{name}");
+        }
+        for name in [
+            r"trees\trees_elka",
+            r"trees\trees_kamysh_cop",
+            r"trees\trees_sosna_low",
+            r"trees\trees_vetkabig",
+            r"trees\trees_vetkasux2",
+            r"trees\trees_dub_dry",
+            r"trees\trees_dub_bark",
+            r"other\trees_dub",
+        ] {
+            assert!(!is_seasonal_leaf_texture(name), "{name}");
+        }
+    }
+
+    #[test]
     fn blend_modes_classify_xray_shaders() {
         use WorldBlendMode::*;
         for (name, want) in [
@@ -4237,6 +4260,9 @@ mod tests {
         if name == "factory" {
             assert!(blends[3] > 0, "factory: no additive (glow) batches");
             assert!(lm_base > 0, "factory: no terrain (base-UV lightmap) batches");
+            assert!(a.batches.iter().any(|b| b.seasonal_leaves));
+            assert!(a.batches.iter().filter(|b| b.seasonal_leaves)
+                .all(|b| b.blend == WorldBlendMode::AlphaTest));
         }
     }
 

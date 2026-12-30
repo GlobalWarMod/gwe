@@ -13985,6 +13985,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn seasonal_leaves_change_only_profiled_cutouts_in_both_world_passes() {
+        if !crate::shader_files::canonical_shader_dir().join("seasonal_leaves.wgsl").is_file() {
+            return;
+        }
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        r.set_shadows(ShadowSettings::default());
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 1., 4.), Vec3::Y, 60.);
+        let (mesh, _, mut batches) = test_world();
+        let textures = [solid_texture([72, 152, 40, 255])];
+        for batch in &mut batches {
+            batch.texture = 0;
+            batch.blend = WorldBlendMode::AlphaTest;
+        }
+        batches[0].seasonal_leaves = true;
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_seasonal_leaves([0., 0., 1., 0.], 1.);
+            let summer = render_bytes(&mut r, &device, 2);
+            r.set_seasonal_leaves([0., 0., 0., 1.], 1.);
+            let autumn = render_bytes(&mut r, &device, 2);
+            let mut changed = 0;
+            for (i, (a, b)) in summer.chunks_exact(4).zip(autumn.chunks_exact(4)).enumerate() {
+                if a != b {
+                    assert!(i % 128 < 64, "unprofiled cutout changed");
+                    changed += 1;
+                }
+            }
+            assert!(changed > 32, "seasonal colour absent, deferred={deferred}");
+
+            r.set_seasonal_leaves([0., 0., 0., 1.], 0.);
+            let disabled = render_bytes(&mut r, &device, 2);
+            assert!(disabled == summer, "zero strength must restore the summer cutout");
+        }
+    }
+
+    #[test]
     fn terrain_modes_preserve_primary_cutaway_and_legacy_detail() {
         let detail = VISUAL_TERRAIN_DETAIL;
         let variation = VISUAL_TERRAIN_VARIATION;
