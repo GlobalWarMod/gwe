@@ -489,7 +489,7 @@ fn translated_capsule_bounds_match_parry_at_leaf_boundaries() {
 #[test]
 fn crowd_filter_keeps_escaping_leaves_in_request_order() {
     // Exercise both sides of the conservative padding threshold.
-    for n in [546, 547, 2_051, 8_203] {
+    for n in [546, 547, 2_051, 8_203, LARGE_CROWD_BODIES + 17] {
         check_filter_order(n);
     }
 }

@@ -2069,15 +2069,44 @@ impl CrowdStep {
         } else {
             count
         };
-        for change in staged.iter().flatten() {
+        let mut publish = |change: &ColliderUpdate, colliders: &mut ColliderSet| {
             colliders[change.handle].set_translation(change.position);
             if change.escaped != Some(true) {
                 if padding == 0 {
-                    continue;
+                    return;
                 }
                 padding -= 1;
             }
             modified.push(change.handle);
+        };
+        // Writes must stay ordered, but the next block's scattered collider
+        // poses can be fetched while publishing the current block. Use
+        // shared indexing for hints: IndexMut itself records a modification.
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
+        if colliders.len() >= LARGE_CROWD_BODIES {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            const BLOCK: usize = 32;
+            for (i, rows) in staged.chunks(BLOCK).enumerate() {
+                let start = (i + 1) * BLOCK;
+                if let Some(next) = staged.get(start..) {
+                    for change in next.iter().take(BLOCK).flatten() {
+                        let co = &colliders[change.handle];
+                        // SAFETY: SSE is enabled. Both addresses point into
+                        // a live collider, and prefetch does not write to it.
+                        unsafe {
+                            _mm_prefetch(std::ptr::from_ref(co).cast(), _MM_HINT_T0);
+                            _mm_prefetch(std::ptr::from_ref(co.position()).cast(), _MM_HINT_T0);
+                        }
+                    }
+                }
+                for change in rows.iter().flatten() {
+                    publish(change, colliders);
+                }
+            }
+            return count;
+        }
+        for change in staged.iter().flatten() {
+            publish(change, colliders);
         }
         count
     }
