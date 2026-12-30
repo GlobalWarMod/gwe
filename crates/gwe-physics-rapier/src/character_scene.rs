@@ -13,6 +13,7 @@ struct Blocker {
     platform: Option<(BodyId, BodyKind)>,
     character: Option<CharacterId>,
     sensor: bool,
+    liquid: bool,
     materials: Option<Arc<TriangleMaterials>>,
 }
 
@@ -23,6 +24,7 @@ pub struct CharacterScene {
     desc: CharacterControllerDesc,
     center: Vec3,
     blockers: Vec<Blocker>,
+    local_ice_ready: bool,
 }
 
 impl RapierPhysicsWorld {
@@ -45,6 +47,7 @@ impl RapierPhysicsWorld {
                 }),
                 character: self.collider_character.get(&handle).copied(),
                 sensor: co.is_sensor(),
+                liquid: self.liquid == Some(handle),
                 materials: self.triangle_surfaces.get(&handle).cloned(),
             })
             .collect();
@@ -53,6 +56,7 @@ impl RapierPhysicsWorld {
             desc: entry.desc.clone(),
             center: from_vec(entry.position),
             blockers,
+            local_ice_ready: self.local_ice_ready,
         })
     }
 }
@@ -66,6 +70,7 @@ impl CharacterScene {
     ) -> Result<(RapierPhysicsWorld, CharacterId, Vec3), PhysicsError> {
         let _zone = gwe_profiler::zone!("mt6/player/build_queries");
         let mut world = RapierPhysicsWorld::with_gravity(self.gravity);
+        world.local_ice_ready = self.local_ice_ready;
         let id = world.create_character(&self.desc)?;
         world.set_character_resume_state(id, state)?;
         // Do not insert the moving player in the BVH. Its casts start from
@@ -86,6 +91,9 @@ impl CharacterScene {
                 world.collider_body.insert(handle, body);
                 world.query_platforms.insert(body, (kind, handle));
                 world.next_body_id = world.next_body_id.max(body.0 + 1);
+            }
+            if b.liquid {
+                world.liquid = Some(handle);
             }
             if let Some(materials) = b.materials {
                 world.triangle_surfaces.insert(handle, materials);

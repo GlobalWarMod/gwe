@@ -2229,6 +2229,15 @@ impl WorldSim {
         config: &SimConfig,
         prepared: Option<(&CformMesh, usize)>,
     ) -> Result<Self, String> {
+        Self::new_with_cform_and_ice(config, prepared, false)
+    }
+
+    /// Builds the offline world's liquid query geometry when requested.
+    pub fn new_with_cform_and_ice(
+        config: &SimConfig,
+        prepared: Option<(&CformMesh, usize)>,
+        prepare_ice: bool,
+    ) -> Result<Self, String> {
         if config.agents == 0 {
             return Err("--agents must be greater than zero".to_owned());
         }
@@ -2325,7 +2334,7 @@ impl WorldSim {
         // in `gamemtl.xr`) are kept out of the physics trimesh so agents and the
         // player walk through bushes; a voxel field of those cards stays for the
         // "walking through foliage" slowdown.
-        let (verts, indices, foliage, surfaces, materials) = {
+        let (verts, indices, foliage, surfaces, materials, liquid) = {
             let _z = gwe_profiler::zone!("sim/load_trimesh");
             let t = Instant::now();
             // Plan 55 G2: "no table" / "table parsed" / "table unreadable" stay
@@ -2384,17 +2393,20 @@ impl WorldSim {
                     trimesh.rejected.samples
                 );
             }
-            let solid_verts = trimesh.vertices;
-            let tris = trimesh.indices;
-            let verts: Vec<Vec3> = solid_verts
+            let verts: Vec<Vec3> = trimesh.vertices
                 .iter()
                 .map(|v| Vec3::new(v[0], v[1], v[2]))
                 .collect();
+            // The authored geometry is the same regardless of how its faces
+            // are grouped for Rapier queries.
+            build.geometry_revision = geometry_revision(&verts, &trimesh.indices);
+            let liquid = prepare_ice.then(|| parsed.as_ref()
+                .map_or_else(Default::default, |table| trimesh.split_passable_water(table)));
+            let tris = trimesh.indices;
             let field = FoliageField::from_cform(mesh, &veg.foliage_faces, FOLIAGE_MARGIN);
             build.geometry_mode = "game";
-            build.geometry_revision = geometry_revision(&verts, &tris);
             build.trimesh_prep_ms = ms(t);
-            (verts, tris, field, trimesh.surfaces, parsed)
+            (verts, tris, field, trimesh.surfaces, parsed, liquid)
         };
         build.tris_used = indices.len();
         build.verts_used = verts.len();
@@ -2412,6 +2424,9 @@ impl WorldSim {
                     .with_material(0.9, 0.0),
             )
             .map_err(|e| format!("trimesh body rejected: {e}"))?;
+        if let Some(liquid) = liquid {
+            crate::spawn_collision::install_liquid_sheet(&mut physics, liquid, materials.as_ref())?;
+        }
         if let Some(table) = materials {
             physics.set_triangle_materials(
                 level_body,
