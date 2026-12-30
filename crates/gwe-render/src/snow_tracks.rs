@@ -33,6 +33,15 @@ impl SnowFooting {
     }
 }
 
+/// Copy the controls once per simulation tick. No CVar reads inside the contact loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WaterMotion {
+    pub swim: Option<[f32; 3]>,
+    pub npc_kg: f32,
+    pub npc_budget: usize,
+    pub prop_scale: f32,
+}
+
 #[derive(Default, Clone)]
 pub struct SnowTracks(Arc<Shared>);
 
@@ -42,6 +51,8 @@ struct Shared {
     travelled: AtomicBool,
     state: Mutex<State>,
     ice: IceSupport,
+    water_motion: Mutex<WaterMotion>,
+    water_enabled: AtomicBool,
 }
 
 #[derive(Default)]
@@ -365,7 +376,40 @@ impl SnowTracks {
     /// Commit a confirmed downward or resting contact at the water plane.
     /// Returns the absolute height of the support if the ice holds.
     pub fn ice_contact(&self, feet: [f32; 3], down_speed: f32, dt: f32) -> Option<f32> {
-        self.0.ice.contact(feet, down_speed, dt)
+        self.0.ice.contact(feet, down_speed, dt, None)
+    }
+
+    pub fn ice_contact_mass(&self, feet: [f32; 3], down_speed: f32, dt: f32, kg: f32) -> Option<f32> {
+        self.0.ice.contact(feet, down_speed, dt, Some(kg))
+    }
+
+    /// Authored water plane including open water before the first freezing tick.
+    pub fn water_height_at(&self, x: f32, z: f32) -> Option<f32> {
+        self.lock().cover.as_ref()?.water_surface(x, z).map(|p| p.0)
+    }
+
+    pub fn ice_closed(&self, x: f32, z: f32) -> bool {
+        self.0.ice.closed(x, z)
+    }
+
+    pub fn configure_water_motion(&self, cfg: WaterMotion) {
+        let enabled = cfg != WaterMotion::default();
+        if !enabled && !self.0.water_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        *self.0.water_motion.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
+        self.0.water_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub fn water_motion(&self) -> WaterMotion {
+        if !self.0.water_enabled.load(Ordering::Acquire) {
+            return WaterMotion::default();
+        }
+        *self.0.water_motion.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn swim_settings(&self) -> Option<[f32; 3]> {
+        self.water_motion().swim
     }
 
     /// Current level's [world X, world Z, radius in metres, damage] for rendering.

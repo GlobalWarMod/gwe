@@ -27,6 +27,7 @@
 //! any number of threads (each character only reads the world and mutates its own state).
 
 mod character_scene;
+mod liquid_props;
 pub use character_scene::CharacterScene;
 
 use std::collections::HashMap;
