@@ -118,6 +118,7 @@ fn sample_authority() -> SavedAuthority {
                 peer: PeerId::new(1),
                 joined: true,
                 alive: true,
+                hp: 100.,
                 armed: true,
                 ammo: 29,
                 reload_until_ms: 0,
@@ -130,6 +131,7 @@ fn sample_authority() -> SavedAuthority {
                 peer: PeerId::new(2),
                 joined: true,
                 alive: false,
+                hp: 0.,
                 armed: false,
                 ammo: 0,
                 reload_until_ms: 502_000,
@@ -459,4 +461,19 @@ fn validate_items_is_linear_on_a_full_store() {
         validate_items(&too_many).unwrap_err(),
         "items: 65537 items exceed the limit of 65536"
     );
+}
+#[test]
+fn intent_health_roundtrip_and_legacy_defaults() {
+    let mut state = sample_authority();
+    let legacy = encode_intents_section(&state).unwrap();
+    assert_eq!(&legacy[..4], &1u32.to_le_bytes());
+    assert_eq!(decode_intents_section(&legacy).unwrap(), state);
+    state.peers[0].hp = 62.5;
+    let bytes = encode_intents_section(&state).unwrap();
+    assert_eq!(&bytes[..4], &2u32.to_le_bytes());
+    assert_eq!(decode_intents_section(&bytes).unwrap(), state);
+    for invalid in [0., f32::NAN, 101.] {
+        state.peers[0].hp = invalid;
+        assert!(encode_intents_section(&state).is_err());
+    }
 }

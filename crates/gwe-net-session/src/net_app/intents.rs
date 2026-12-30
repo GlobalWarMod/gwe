@@ -775,6 +775,7 @@ impl ServerAuthority {
                 peer,
                 joined: actions.joined,
                 alive: actions.alive,
+                hp: actions.hp,
                 armed: actions.armed,
                 ammo: actions.ammo,
                 reload_until_ms: actions.reload_until_ms,
@@ -819,7 +820,7 @@ impl ServerAuthority {
                 PeerActions {
                     joined: entry.joined,
                     alive: entry.alive,
-                    hp: if entry.alive { 100. } else { 0. },
+                    hp: entry.hp,
                     armed: entry.armed,
                     ammo: entry.ammo,
                     reload_until_ms,
