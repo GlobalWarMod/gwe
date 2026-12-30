@@ -4598,13 +4598,27 @@ impl RapierPhysicsWorld {
                             .zip(outcomes.chunks_mut(block))
                             .zip(self.crowd.decisions.chunks_mut(block));
                         let resolve = &resolve;
+                        let workers = rayon::current_num_threads().min(samples.len());
                         #[cfg(windows)]
-                        let mut dispatch = self.crowd.worker_dispatch.prepare(samples.len());
+                        let dispatch = self.crowd.worker_dispatch.prepare(samples.len());
+                        #[cfg(not(windows))]
+                        let dispatch = std::iter::repeat(());
+                        // A worker claims one disjoint block at a time. Only
+                        // advance the slice iterators under the lock. A slow
+                        // cast cannot hold up the remaining unclaimed work.
+                        let jobs = blocks.zip(samples.iter_mut()).zip(dispatch).map(
+                            |((((((slots, reqs), chars), out), flags), time), probe)| {
+                                (slots, reqs, chars, out, flags, time, probe)
+                            },
+                        );
+                        let pending = std::sync::Mutex::new(jobs);
                         rayon::in_place_scope(|scope| {
-                            for (((((slots, reqs), chars), out), flags), time) in blocks.zip(samples.iter_mut()) {
-                                #[cfg(windows)]
-                                let probe = dispatch.next().unwrap();
-                                scope.spawn(move |_| {
+                            for _ in 0..workers {
+                                scope.spawn(|_| loop {
+                                    let next = pending.lock().unwrap().next();
+                                    let Some((slots, reqs, chars, out, flags, time, _probe)) = next else {
+                                        break;
+                                    };
                                     let begin = elapsed();
                                     let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense");
                                     let len = slots.len();
@@ -4614,7 +4628,7 @@ impl RapierPhysicsWorld {
                                         }
                                     };
                                     #[cfg(windows)]
-                                    if let Some(probe) = probe {
+                                    if let Some(probe) = _probe {
                                         probe.measure(len, run);
                                     } else {
                                         run(0..len);
@@ -4625,13 +4639,11 @@ impl RapierPhysicsWorld {
                                 });
                             }
                         });
+                        drop(pending);
                         if start.is_some() {
                             let tail = CrowdStep::motion_tail(samples, elapsed());
                             #[cfg(windows)]
-                            {
-                                drop(dispatch);
-                                self.crowd.worker_dispatch.record(self.steps, samples);
-                            }
+                            self.crowd.worker_dispatch.record(self.steps, samples);
                             let names = [
                                 "mt/capsules/longest_ms",
                                 "mt/capsules/join_tail_ms",
