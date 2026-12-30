@@ -9,6 +9,9 @@ const HISTORY_WEIGHT: f32 = 0.84;
 // makes a stationary sky pulse, especially when motion ends on a thin rim.
 const STOP_HISTORY_WEIGHT: f32 = 0.78;
 const RECOVERY_FRAMES: u8 = 8;
+// One reprojection cannot track the evolving detail octave exactly. Limit
+// repeated resampling during a gust, while leaving steady advection alone.
+const CHANGING_WIND_RETENTION: f32 = 0.75;
 
 struct Frame {
     camera: crate::Camera,
@@ -322,7 +325,7 @@ impl Renderer {
             let mut project = prev.camera.view_proj(aspect);
             if now.wind != prev.wind {
                 project *= Mat4::from_rotation_y(yaw);
-                data[16] *= response;
+                data[16] *= response * CHANGING_WIND_RETENTION;
             }
             data[..16].copy_from_slice(&project.to_cols_array());
             data[17] = seconds;
@@ -545,6 +548,78 @@ mod tests {
             assert!(now.follows(prev));
             assert_eq!(recovery.history_weight(now, Some(prev), 1., 1.), HISTORY_WEIGHT);
         }
+    }
+
+    #[test]
+    fn cloud_history_reduces_flicker_during_a_gust_at_mixed_frame_rates() {
+        use crate::clouds::{CloudProfileKind, CloudProfiles};
+        use crate::renderer::tests::{decode_f16_rgba_to_u8, gpu_test_lock, test_device};
+
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(
+            device.clone(),
+            RendererConfig {
+                width: 257,
+                height: 145,
+                surface_format: None,
+                hdr: true,
+            },
+        )
+        .unwrap();
+        r.set_sky(SkySettings::default());
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS | VISUAL_CLOUD_VOLUME, 60);
+        r.set_clouds(
+            CloudSettings { quality: CloudQuality::High, ..Default::default() },
+            CloudProfiles::by_kind(CloudProfileKind::Mixed),
+        );
+        let mut sequence = |response| {
+            let mut controls = r.sky_clock.controls;
+            controls.cloud_structure = 1.;
+            controls.cloud_scatter = 1.;
+            controls.cloud_temporal = 1.;
+            controls.cloud_rejection = 1.;
+            controls.cloud_time_response = response;
+            r.set_sky_controls(controls);
+            if let Some(h) = &mut r.cloud_history {
+                h.last = None;
+            }
+            let mut time = 0_f32;
+            let mut previous = Vec::new();
+            let mut total = 0_u64;
+            // Two complete jitter cycles keep both trials on identical phases.
+            for frame in 0..16 {
+                let x = time.min(0.1) * 100.;
+                let eye = Vec3::new(x, 100., 0.);
+                r.views_mut()[0].camera = crate::Camera::look_at(
+                    eye, eye + Vec3::new(x * 0.01, 0.6, 1.), 16.,
+                );
+                r.set_time(1. + time);
+                r.set_rain(RainSettings {
+                    wind_velocity: 8. + 12. * time,
+                    wind_direction: (359.7 + 2. * time).rem_euclid(360.),
+                    ..Default::default()
+                });
+                r.frame(None).unwrap();
+                device.poll(frame >= 7);
+                if frame >= 7 {
+                    let h = r.cloud_history.as_ref().unwrap();
+                    let data = device.read_texture(h.targets[h.write].texture()).unwrap();
+                    let now = decode_f16_rgba_to_u8(
+                        &data.data, h.size.0.div_ceil(2), h.size.1.div_ceil(2),
+                    );
+                    total += now.iter().zip(&previous)
+                        .map(|(x, y)| u64::from(x.abs_diff(*y))).sum::<u64>();
+                    previous = now;
+                }
+                time += 1. / [120., 30., 120., 60.][frame % 4];
+            }
+            total
+        };
+        let before = sequence(0.);
+        let after = sequence(1.);
+        eprintln!("cloud gust RGBA change over eight intervals {before} -> {after}");
+        assert!(after > 0 && after < before, "gust change {before} -> {after}");
     }
 
     #[test]
