@@ -405,6 +405,48 @@ fn startup_slice(elapsed: Duration, tick: u64, hz: u32, starting: &mut bool) -> 
     elapsed
 }
 
+// Isolated scheduler stalls can leave five or six steps due when only
+// four fit in a batch. Keep at most two periods on the wall-time cursor,
+// then pay them back through the normal fixed clock. Exhaust the allowance
+// after three deferrals until we are back to a single due tick.
+#[derive(Default)]
+struct Recovery {
+    consecutive: u8,
+    deferrals: u64,
+    peak: Duration,
+    pending: Duration,
+}
+
+impl Recovery {
+    fn slice(&mut self, elapsed: Duration, late: Duration, hz: u32) -> Duration {
+        let step = 1. / f64::from(hz);
+        let batch = sim_app::MAX_STEPS_PER_FRAME as f64 * step;
+        self.pending = Duration::ZERO;
+        if late.as_secs_f64() < step {
+            self.consecutive = 0;
+        }
+        if late.as_secs_f64() < batch || self.consecutive >= 3 {
+            return elapsed;
+        }
+        // Never bypass the fixed clock's stall clamp, or turn sustained
+        // overload into unbounded input latency. Relative to the first
+        // deadline, 3.5 periods give exactly four ticks including prior
+        // remainder and keep f32 conversion away from a tick boundary.
+        let extra = late - Duration::from_secs_f64(batch - 0.5 * step);
+        if elapsed.as_secs_f64() > gwe_core::fixed_clock::MAX_FRAME_DT
+            || extra.as_secs_f64() > 2. * step
+        {
+            self.consecutive = 3;
+            return elapsed;
+        }
+        self.consecutive += 1;
+        self.deferrals += 1;
+        self.pending = extra;
+        self.peak = self.peak.max(extra);
+        elapsed - extra
+    }
+}
+
 impl World {
     fn frame(
         &self,
@@ -463,6 +505,7 @@ impl World {
         let began = self.time;
         let mut starting = self.rt.ticks() == 0;
         let mut peak_carry = Duration::ZERO;
+        let mut recovery = Recovery::default();
         // Hold the first ten observations until shutdown. Logging between
         // steps would add its own latency to the cold-start backlog.
         let metrics = gwe_profiler::mode().collects_metrics();
@@ -495,11 +538,17 @@ impl World {
             }
             let _cycle = gwe_profiler::zone!("mt6/owner");
             let elapsed = now - self.time;
-            let slice = startup_slice(elapsed, self.rt.ticks(), self.rt.hz, &mut starting);
+            let slice = if starting {
+                startup_slice(elapsed, self.rt.ticks(), self.rt.hz, &mut starting)
+            } else {
+                recovery.slice(elapsed, now - due, self.rt.hz)
+            };
             self.time += slice;
             let carry = now - self.time;
-            peak_carry = peak_carry.max(carry);
-            gwe_profiler::plot("mt6/startup_carry_ms", carry.as_secs_f64() * 1000.);
+            let startup = carry.saturating_sub(recovery.pending);
+            peak_carry = peak_carry.max(startup);
+            gwe_profiler::plot("mt6/startup_carry_ms", startup.as_secs_f64() * 1000.);
+            gwe_profiler::plot("mt6/recovery_ms", recovery.pending.as_secs_f64() * 1000.);
             let batch = self.rt.schedule_frame(slice.as_secs_f32(), false);
             if batch.steps == 0 {
                 continue;
@@ -642,6 +691,11 @@ impl World {
         println!(
             "mt6 startup: peak_carry_ms={:.3}",
             peak_carry.as_secs_f64() * 1000.
+        );
+        println!(
+            "mt6 recovery: deferrals={} peak_ms={:.3} pending_ms={:.3}",
+            recovery.deferrals, recovery.peak.as_secs_f64() * 1000.,
+            recovery.pending.as_secs_f64() * 1000.
         );
         history.report();
         for (tick, start, step, physics, backlog, dropped) in cold {
@@ -1052,6 +1106,59 @@ mod tests {
             let dt = Duration::from_millis(ms);
             assert_eq!(startup_slice(dt, tick, 60, &mut active), dt);
             assert!(!active);
+        }
+    }
+
+    #[test]
+    fn short_stalls_are_repaid_in_order_with_the_original_clock_remainder() {
+        for hz in [30, 60, 120] {
+            for fraction in [0., 0.5, 0.99999] {
+                let mut clock = FixedClock::new(hz, 4);
+                let mut recovery = Recovery::default();
+                let step = 1. / f64::from(hz);
+                clock.restore(100, fraction * step);
+                let mut cursor = Duration::ZERO;
+                let mut ticks = Vec::new();
+                for periods in [5.4, 7.7, 10.1, 11.25] {
+                    let elapsed = Duration::from_secs_f64(periods * step) - cursor;
+                    let due = Duration::from_secs_f64(step - clock.remainder());
+                    if elapsed < due {
+                        continue;
+                    }
+                    let slice = recovery.slice(elapsed, elapsed - due, hz);
+                    cursor += slice;
+                    let plan = clock.schedule(slice.as_secs_f32(), PausePolicy::Run);
+                    assert!(plan.steps <= 4);
+                    assert_eq!(plan.lost_time(), 0.);
+                    ticks.extend(plan.ticks());
+                }
+                assert_eq!(recovery.deferrals, 1);
+                assert!(recovery.peak.as_secs_f64() <= 2. * step);
+                assert_eq!(recovery.pending, Duration::ZERO);
+                assert_eq!(ticks, (101..=clock.tick()).collect::<Vec<_>>());
+                let advanced = ticks.len() as f64 * step + clock.remainder();
+                assert!((advanced - (11.25 + fraction) * step).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn sustained_overload_and_hitches_still_reach_the_drop_counters() {
+        let mut r = Recovery::default();
+        let dt = Duration::from_millis(94);
+        let late = Duration::from_millis(80);
+        for _ in 0..3 {
+            assert!(r.slice(dt, late, 60) < dt);
+        }
+        assert_eq!(r.slice(dt, late, 60), dt);
+        assert!(FixedClock::new(60, 4).schedule(dt.as_secs_f32(), PausePolicy::Run).dropped_steps > 0);
+        r.slice(Duration::from_millis(17), Duration::ZERO, 60);
+        assert!(r.slice(dt, late, 60) < dt);
+        for ms in [140, 400] {
+            let stall = Duration::from_millis(ms);
+            let mut r = Recovery::default();
+            assert_eq!(r.slice(stall, stall - Duration::from_millis(16), 60), stall);
+            assert_eq!(r.pending, Duration::ZERO);
         }
     }
 
