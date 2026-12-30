@@ -882,7 +882,7 @@ impl MoveCtx<'_> {
             // step may not raise the support above `max_step_height`.
             if step_h > 0.0 && desc.slide && state.grounded {
                 let need = dist - fan.travel;
-                if let Some(stepped) = self.try_step_up(
+                let step = || self.try_step_up(
                     step_queries,
                     pos,
                     up,
@@ -895,7 +895,23 @@ impl MoveCtx<'_> {
                     desc.min_step_width,
                     cos_climb,
                     base_support,
-                ) {
+                );
+                // A blocked fan can recur across ticks, including a rejected
+                // step. With one fixed terrain collider both query filters
+                // see the same geometry. Cache the entire clearance test.
+                let stepped = if let Some(probes) = self.probes {
+                    terrain_query(
+                        &probes.steps,
+                        [
+                            pos.x, pos.y, pos.z, up.x, up.y, up.z, dir.x, dir.y, dir.z,
+                            need, hh, r, o, step_h, desc.min_step_width, cos_climb, base_support,
+                        ],
+                        step,
+                    )
+                } else {
+                    step()
+                };
+                if let Some(stepped) = stepped {
                     translation += stepped - pos;
                     pos = stepped;
                     break;
@@ -2704,6 +2720,7 @@ struct TerrainProbes {
     // probes. Movement and contact checks evict only their own rows.
     walk: ProbeSlots<bool, 5, 2>,
     fans: ProbeSlots<FanHit, 15, 2>,
+    steps: ProbeSlots<Option<Vector>, 17>,
     rays: ProbeSlots<RaycastResult, 7, 2>,
     ground: ProbeSlots<Option<(f32, Vector, ColliderHandle, bool)>, 7, 2>,
 }
@@ -2759,6 +2776,7 @@ impl TerrainProbes {
     fn prepare_walk(&self) {
         prepare_probes(&self.ground);
         prepare_probes(&self.fans);
+        prepare_probes(&self.steps);
         prepare_probes(&self.walk);
     }
 }
@@ -4913,11 +4931,13 @@ mod stage4_contacts {
         }
         assert!(world.terrain_probes.walk.get().is_some());
         assert!(world.terrain_probes.fans.get().is_some());
+        assert!(world.terrain_probes.steps.get().is_some());
         assert!(world.terrain_probes.ground.get().is_some());
         world.add_body(&BodyDesc::dynamic(ColliderShape::sphere(0.2))).unwrap();
         assert!(world.move_ctx().probes.is_none());
         assert!(world.terrain_probes.walk.get().is_none());
         assert!(world.terrain_probes.fans.get().is_none());
+        assert!(world.terrain_probes.steps.get().is_none());
         assert!(world.terrain_probes.ground.get().is_none());
     }
 
