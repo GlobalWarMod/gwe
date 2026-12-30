@@ -33,10 +33,44 @@ impl Frame {
             || (self.time != old.time && self.settings.speed_scale > 0.)
     }
 
-    fn camera_is_moving(&self, old: &Self) -> bool {
+    // Express elapsed visual time in nominal 60 Hz samples. A stopped clock
+    // keeps the original eight-phase sequence for captures and pause screens.
+    fn cadence(&self, old: &Self, response: f32) -> f32 {
+        let dt = self.time - old.time;
+        if dt <= 0. || response == 0. {
+            return 1.;
+        }
+        let frames = (dt * 60.).clamp(0.25, 4.);
+        1. + response * (frames - 1.)
+    }
+
+    // Cloud UVs are projected onto the current wind basis. Map that basis
+    // into the previous one and account for BOTH velocities in speed*time.
+    // The existing shader multiplies the effective seconds by the current
+    // speed and each deck's parallax term. No new texture or uniform is needed.
+    fn wind_step(&self, old: &Self, response: f32) -> Option<(f32, f32)> {
+        let dt = self.time - old.time;
+        if self.wind == old.wind {
+            return Some((dt, 0.));
+        }
+        if response <= 0. || !self.wind.iter().chain(&old.wind).all(|x| x.is_finite()) {
+            return None;
+        }
+        let wind = |f: &Frame| CloudWeather::from_weather(f.wind[0], f.wind[1]);
+        let (a, b) = (wind(old), wind(self));
+        let (u, v) = (glam::Vec2::from(a.wind_dir), glam::Vec2::from(b.wind_dir));
+        let yaw = u.perp_dot(v).atan2(u.dot(v));
+        // Use the time difference directly when speeds coincide. Subtracting
+        // two large products loses subframe drift late in a session.
+        let seconds = dt + old.time * ((b.wind_speed - a.wind_speed) / b.wind_speed);
+        let metres = seconds * b.wind_speed * self.settings.speed_scale;
+        (yaw.abs() <= 2.5_f32.to_radians() && metres.abs() <= 24.).then_some((seconds, yaw))
+    }
+
+    fn camera_is_moving(&self, old: &Self, step: f32) -> bool {
         // The chord for a 0.1-degree change avoids relying on dot products near 1.
-        let angular_threshold = 2. * 0.05_f32.to_radians().sin();
-        self.camera.position.distance_squared(old.camera.position) >= 0.02_f32.powi(2)
+        let angular_threshold = 2. * 0.05_f32.to_radians().sin() * step;
+        self.camera.position.distance_squared(old.camera.position) >= (0.02 * step).powi(2)
             || self.forward().distance_squared(old.forward()) >= angular_threshold.powi(2)
             || self
                 .camera
@@ -44,7 +78,7 @@ impl Frame {
                 .normalize_or_zero()
                 .distance_squared(old.camera.up.normalize_or_zero())
                 >= angular_threshold.powi(2)
-            || (self.camera.fov_y_deg - old.camera.fov_y_deg).abs() >= 0.1
+            || (self.camera.fov_y_deg - old.camera.fov_y_deg).abs() >= 0.1 * step
     }
 
     fn follows(&self, old: &Self) -> bool {
@@ -52,7 +86,6 @@ impl Frame {
             && self.kind == old.kind
             && self.settings == old.settings
             && self.controls == old.controls
-            && self.wind == old.wind
             && (0.0..=0.25).contains(&(self.time - old.time))
             && self.camera.position.distance(old.camera.position) < 24.
             && (self.camera.fov_y_deg - old.camera.fov_y_deg).abs() < 5.
@@ -62,13 +95,13 @@ impl Frame {
 
 #[derive(Default)]
 struct CameraRecovery {
-    remaining: u8,
+    remaining: f32,
     // Preserve pixel centres even after the ramp, until the next cut.
     moved: bool,
 }
 
 impl CameraRecovery {
-    fn history_weight(&mut self, now: &Frame, prev: Option<&Frame>, rejection: f32) -> f32 {
+    fn history_weight(&mut self, now: &Frame, prev: Option<&Frame>, rejection: f32, step: f32) -> f32 {
         let Some(prev) = prev else {
             *self = Self::default();
             return 0.;
@@ -77,20 +110,28 @@ impl CameraRecovery {
             *self = Self::default();
             return HISTORY_WEIGHT;
         }
-        if now.camera_is_moving(prev) {
+        let weight = if now.camera_is_moving(prev, step) {
             self.moved = true;
-            self.remaining = RECOVERY_FRAMES;
-            return HISTORY_WEIGHT;
+            self.remaining = f32::from(RECOVERY_FRAMES);
+            HISTORY_WEIGHT
+        } else if self.remaining > 0. {
+            self.remaining = (self.remaining - step).max(0.);
+            let progress = 1. - self.confidence_floor();
+            let residual = 1. - progress * progress * (3. - 2. * progress);
+            HISTORY_WEIGHT - (HISTORY_WEIGHT - STOP_HISTORY_WEIGHT) * residual * rejection
+        } else {
+            HISTORY_WEIGHT
+        };
+        // At high refresh two short samples must not age history as much as
+        // two full intervals. A stall must never amplify a single noisy phase.
+        if step < 1. { weight.powf(step) } else { weight }
+    }
+
+    fn confidence_floor(&self) -> f32 {
+        if self.remaining >= f32::from(RECOVERY_FRAMES) {
+            return 0.; // moving
         }
-        if self.remaining == 0 {
-            return HISTORY_WEIGHT;
-        }
-        let progress = (RECOVERY_FRAMES - self.remaining) as f32 / (RECOVERY_FRAMES - 1) as f32;
-        self.remaining -= 1;
-        // Fade out the small extra contribution over one complete jitter
-        // cycle, with zero slope at both ends of the transition.
-        let residual = 1. - progress * progress * (3. - 2. * progress);
-        HISTORY_WEIGHT - (HISTORY_WEIGHT - STOP_HISTORY_WEIGHT) * residual * rejection
+        (self.remaining / f32::from(RECOVERY_FRAMES - 1)).min(1.)
     }
 }
 
@@ -268,23 +309,27 @@ impl Renderer {
             wind: [self.rain.wind_velocity, self.rain.wind_direction],
         };
         let mut data = [0.0; 24];
-        let prev = h.last.as_ref().filter(|prev| now.follows(prev));
         let rejection = controls.cloud_rejection.clamp(0., 1.);
-        data[16] = h.recovery.history_weight(&now, prev, rejection)
+        let response = rejection * controls.cloud_time_response.clamp(0., 1.);
+        let previous = h.last.as_ref().filter(|prev| now.follows(prev))
+            .and_then(|prev| now.wind_step(prev, response).map(|wind| (prev, wind)));
+        let prev = previous.map(|(prev, _)| prev);
+        let step = prev.map_or(1., |prev| now.cadence(prev, response));
+        data[16] = h.recovery.history_weight(&now, prev, rejection, step)
             * controls.cloud_temporal.clamp(0., 1.);
-        if let Some(prev) = prev {
+        if let Some((prev, (seconds, yaw))) = previous {
             let aspect = size.0 as f32 / size.1.max(1) as f32;
-            data[..16].copy_from_slice(&prev.camera.view_proj(aspect).to_cols_array());
-            data[17] = now.time - prev.time;
-            // Only a stopped camera gets a temporary floor on history
-            // confidence. A moving or invalid frame never receives it.
-            if h.recovery.remaining > 0 && h.recovery.remaining < RECOVERY_FRAMES {
-                data[23] = rejection * f32::from(h.recovery.remaining)
-                    / f32::from(RECOVERY_FRAMES - 1);
+            let mut project = prev.camera.view_proj(aspect);
+            if now.wind != prev.wind {
+                project *= Mat4::from_rotation_y(yaw);
+                data[16] *= response;
             }
+            data[..16].copy_from_slice(&project.to_cols_array());
+            data[17] = seconds;
+            data[23] = rejection * h.recovery.confidence_floor();
             // A frozen view must keep accumulating across all eight march
             // phases, even if inverse projection has a small round-off error.
-            if now.has_motion(prev) {
+            if now.has_motion(prev) || now.wind != prev.wind {
                 data[21] = rejection;
             } else if h.recovery.moved {
                 data[22] = rejection;
@@ -318,6 +363,65 @@ mod tests {
     }
 
     #[test]
+    fn cloud_time_response_handles_variable_frame_rates_and_pause() {
+        let start = frame(0);
+        let mut next = frame(1);
+        assert_eq!(next.cadence(&start, 1.), 1.);
+        next.time += 1. / 120.;
+        let half = next.cadence(&start, 1.);
+        assert!((half - 0.5).abs() < 1e-5);
+        assert_eq!(next.cadence(&start, 0.), 1.);
+        let mut recovery = CameraRecovery::default();
+        let short = recovery.history_weight(&next, Some(&start), 1., half);
+        assert!((short * short - HISTORY_WEIGHT).abs() < 1e-5);
+        next.camera.position.x = 0.014;
+        next.camera.target.x = 0.014;
+        assert!(next.camera_is_moving(&start, half));
+        assert!(!next.camera_is_moving(&start, 1.));
+        for steps in [vec![0.5; 16], vec![1.; 8], vec![2.; 4], vec![0.5, 2., 1., 0.5, 2., 2.]] {
+            let mut r = CameraRecovery::default();
+            r.history_weight(&next, Some(&start), 1., half);
+            for step in steps {
+                assert!(r.remaining > 0.);
+                let weight = r.history_weight(&next, Some(&next), 1., step);
+                assert!((0.779..=1.).contains(&weight));
+            }
+            assert_eq!(r.remaining, 0.);
+            assert_eq!(r.confidence_floor(), 0.);
+        }
+    }
+
+    #[test]
+    fn cloud_wind_step_preserves_layer_coordinates_when_heading_wraps() {
+        let mut old = frame(1);
+        old.wind = [10., 359.];
+        let mut now = frame(2);
+        now.time += 1. / 30.;
+        now.wind = [13., 1.];
+        assert!(now.wind_step(&old, 0.).is_none());
+        let (dt, yaw) = now.wind_step(&old, 1.).unwrap();
+        assert!((yaw.to_degrees() - 2.).abs() < 0.001);
+        let drift = |f: &Frame| {
+            let w = CloudWeather::from_weather(f.wind[0], f.wind[1]);
+            Vec3::new(w.wind_dir[0], 0., w.wind_dir[1]) * w.wind_speed
+        };
+        let rotate = Mat4::from_rotation_y(yaw);
+        for layer in [0.25, 1., 1.8] {
+            let point = Vec3::new(120., 940., 85.);
+            let old_point = rotate.transform_point3(point - drift(&now) * (dt * layer));
+            let expected = rotate.transform_point3(point - drift(&now) * (now.time * layer))
+                + drift(&old) * (old.time * layer);
+            assert!(old_point.distance(expected) < 0.0001);
+        }
+        now.wind[1] = 45.;
+        assert!(now.wind_step(&old, 1.).is_none());
+        now.wind[1] = 1.;
+        now.time += 300.;
+        old.time += 300.;
+        assert!(now.wind_step(&old, 1.).is_none());
+    }
+
+    #[test]
     fn history_rejects_cuts_skips_and_clock_resets() {
         let old = frame(3);
         assert!(frame(4).follows(&old));
@@ -336,8 +440,8 @@ mod tests {
         assert!(!next.has_motion(&old));
         next.time += 0.125;
         assert!(next.follows(&old) && next.has_motion(&old));
-        next.wind[1] = 90.;
-        assert!(!next.follows(&old));
+        next.wind = [10., 90.];
+        assert!(next.wind_step(&old, 1.).is_none());
         let mut frozen = frame(3);
         frozen.settings.speed_scale = 0.;
         let mut next = frame(4);
@@ -359,7 +463,7 @@ mod tests {
         moving.camera.target.x = 0.035;
         let mut recovery = CameraRecovery::default();
         assert_eq!(
-            recovery.history_weight(&moving, Some(&before), 1.),
+            recovery.history_weight(&moving, Some(&before), 1., 1.),
             HISTORY_WEIGHT
         );
 
@@ -369,7 +473,7 @@ mod tests {
             let mut stopped = frame(5 + offset);
             stopped.camera = old.camera;
             assert!(stopped.follows(&old) && !stopped.has_motion(&old));
-            let weight = recovery.history_weight(&stopped, Some(&old), 1.);
+            let weight = recovery.history_weight(&stopped, Some(&old), 1., 1.);
             assert!((last_weight..=HISTORY_WEIGHT).contains(&weight));
             if offset == 0 {
                 assert!((weight - STOP_HISTORY_WEIGHT).abs() < 1e-6);
@@ -397,23 +501,23 @@ mod tests {
         for rejection in [0., 0.5, 1.] {
             let mut recovery = CameraRecovery::default();
             assert_eq!(
-                recovery.history_weight(&moving, Some(&before), rejection),
+                recovery.history_weight(&moving, Some(&before), rejection, 1.),
                 HISTORY_WEIGHT
             );
             let expected = HISTORY_WEIGHT * (1. - rejection) + STOP_HISTORY_WEIGHT * rejection;
-            let actual = recovery.history_weight(&stopped, Some(&moving), rejection);
+            let actual = recovery.history_weight(&stopped, Some(&moving), rejection, 1.);
             assert!((actual - expected).abs() < 1e-6);
         }
 
         let mut recovery = CameraRecovery::default();
-        recovery.history_weight(&moving, Some(&before), 1.);
+        recovery.history_weight(&moving, Some(&before), 1., 1.);
         let cut = frame(4);
         let previous = Some(&moving).filter(|prev| cut.follows(prev));
         assert!(recovery.moved);
-        assert_eq!(recovery.history_weight(&cut, previous, 1.), 0.);
+        assert_eq!(recovery.history_weight(&cut, previous, 1., 1.), 0.);
         assert!(!recovery.moved);
         assert_eq!(
-            recovery.history_weight(&frame(5), Some(&cut), 1.),
+            recovery.history_weight(&frame(5), Some(&cut), 1., 1.),
             HISTORY_WEIGHT
         );
     }
@@ -439,7 +543,7 @@ mod tests {
             (&stopped, &jitter),
         ] {
             assert!(now.follows(prev));
-            assert_eq!(recovery.history_weight(now, Some(prev), 1.), HISTORY_WEIGHT);
+            assert_eq!(recovery.history_weight(now, Some(prev), 1., 1.), HISTORY_WEIGHT);
         }
     }
 
