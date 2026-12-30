@@ -1872,6 +1872,25 @@ impl CrowdStep {
     // Each character owns a centred, unrotated Y capsule. Its controller
     // stores the exact same shape as the Rapier collider. Test the final
     // pose against the immutable BVH before any collider is published.
+    // Translate the ordered endpoints first, then apply radius and margin
+    // in separate operations to match Parry at floating-point boundaries.
+    #[inline]
+    fn capsule_bounds(
+        shape: &Capsule,
+        position: Vector,
+        margin: f32,
+    ) -> rapier3d::parry::bounding_volume::Aabb {
+        use rapier3d::parry::bounding_volume::{Aabb, BoundingVolume};
+
+        debug_assert!(shape.segment.a.y <= shape.segment.b.y);
+        let radius = Vector::splat(shape.radius);
+        Aabb::new(
+            (position + shape.segment.a) - radius,
+            (position + shape.segment.b) + radius,
+        )
+        .loosened(margin)
+    }
+
     fn stage_colliders(
         staged: &mut Vec<Option<ColliderUpdate>>,
         edits: &[CharacterId],
@@ -1882,7 +1901,6 @@ impl CrowdStep {
         colliders: &ColliderSet,
         prediction: f32,
     ) -> ColliderCounts {
-        use rapier3d::parry::bounding_volume::BoundingVolume;
         use rayon::prelude::*;
 
         let _filter = gwe_profiler::zone!("phys/rapier/query_filter");
@@ -1909,8 +1927,9 @@ impl CrowdStep {
                     debug_assert_eq!(co.parent(), Some(ch.body));
                     debug_assert_eq!(co.position_wrt_parent(), Some(&Pose::IDENTITY));
                     debug_assert_eq!(co.position().rotation, Rotation::IDENTITY);
-                    let bounds = ch.shape.aabb(&Pose::from_translation(ch.position))
-                        .loosened(co.contact_skin() + prediction);
+                    let bounds = Self::capsule_bounds(
+                        &ch.shape, ch.position, co.contact_skin() + prediction,
+                    );
                     let escaped = (bounds.mins.is_finite() && bounds.maxs.is_finite()).then(|| {
                         !tree.leaf_node(ch.collider.into_raw_parts().0)
                             .is_some_and(|node| node.contains_aabb(&bounds))
@@ -1995,11 +2014,14 @@ impl CrowdStep {
         // by dropping contained leaves. Use the actual, unchanged tree
         // size for that decision. If no leaf escapes, both paths would
         // leave every leaf untouched, even above the threshold.
-        let minimum = colliders.len().div_ceil(16);
-        let sparse = stable_leaves.is_some_and(|n| escapes == 0 || count < n.div_ceil(16));
+        let minimum = stable_leaves.unwrap_or_else(|| colliders.len()).div_ceil(16);
+        gwe_profiler::plot("phys/rapier/query_escapes", escapes as f64);
+        let sparse = stable_leaves.is_some() && (escapes == 0 || count < minimum);
         let mut padding = if valid && sparse {
             required_prefix
-        } else if valid && count >= minimum + 512 {
+        } else if valid && (stable_leaves.is_some() || count >= minimum + 512) {
+            // With a known tree size even a partial batch just above
+            // the threshold can omit every excess contained leaf.
             // Always forward the initial direct edits (e.g. the player),
             // even if the crowd alone already fills the bulk update.
             minimum.saturating_sub(escapes).max(required_prefix)

@@ -34,14 +34,28 @@ impl Maneuver {
 // Support can change during shot confirmation. Take the snapshot after
 // the last shot and before invalidating any existing reservations. Each
 // chunk retains increasing slot order, independent of pool width.
-fn index_reservations(agents: &[AgentSim], tick: u64, chunks: &mut Vec<Vec<usize>>) {
+pub(super) fn index_reservations(
+    agents: &[AgentSim],
+    brains: &BrainSet,
+    tick: u64,
+    chunks: &mut Vec<Vec<usize>>,
+    reactions: &mut Vec<Vec<usize>>,
+) {
     let _zone = gwe_profiler::zone!("combat/tactics/index");
     chunks.resize_with(agents.len().div_ceil(CROWD_CHUNK), Vec::new);
-    let fill = |(block, slots): (usize, &mut Vec<usize>)| {
+    reactions.resize_with(chunks.len(), Vec::new);
+    let fill = |(block, (slots, dirty)): (usize, (&mut Vec<usize>, &mut Vec<usize>))| {
+        dirty.clear();
         let start = block * CROWD_CHUNK;
         slots.clear();
         for (i, agent) in agents[start..(start + CROWD_CHUNK).min(agents.len())].iter().enumerate() {
             let state = &agent.combat;
+            if state.target.is_some()
+                && brains.brain(start + i)
+                    .is_some_and(|b| b.dirty && b.goal.is_none_or(|g| g == npc::GOAL_COMBAT))
+            {
+                dirty.push(start + i);
+            }
             if state.maneuver.is_some()
                 || (tick < state.supporting_until && agent.squad.is_some() && state.target.is_some())
             {
@@ -50,12 +64,12 @@ fn index_reservations(agents: &[AgentSim], tick: u64, chunks: &mut Vec<Vec<usize
         }
     };
     if crowd_parallel(agents.len()) {
-        chunks.par_iter_mut().enumerate().for_each(|part| {
+        chunks.par_iter_mut().zip(reactions).enumerate().for_each(|part| {
             let _zone = gwe_profiler::tracy_zone!(rayon, "worker/combat/tactics_index");
             fill(part);
         });
     } else {
-        chunks.iter_mut().enumerate().for_each(fill);
+        chunks.iter_mut().zip(reactions).enumerate().for_each(fill);
     }
 }
 
@@ -139,13 +153,13 @@ impl WorldSim {
     }
 
     pub(in crate::sim) fn combat_tactics(&mut self, tick: u64, counters: &mut TickCounters) {
+        self.combat_reactions(tick);
         if self.nav.is_none() || self.agents.is_empty() {
             return;
         }
 
         let _zone = gwe_profiler::zone!("combat/tactics");
         let mut active = std::mem::take(&mut self.combat.tactical_slots);
-        index_reservations(&self.agents, tick, &mut active);
         // A position is reserved by one agent. Validate old reservations before
         // allocating new ones, in stable slot order.
         let mut reserved = BTreeSet::new();
