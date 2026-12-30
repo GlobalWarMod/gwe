@@ -177,6 +177,10 @@ pub(super) struct LifeState {
 }
 
 impl LifeState {
+    pub(super) fn dog_matches(&self, slot: usize, generation: u32) -> bool {
+        self.dogs.get(&slot).is_some_and(|(g, _)| *g == generation)
+    }
+
     pub(super) fn is_dog(&self, slot: usize) -> bool {
         self.dogs.contains_key(&slot)
     }
@@ -452,10 +456,8 @@ impl WorldSim {
     }
 
     pub fn agent_is_dog(&self, slot: usize) -> bool {
-        self.life.dogs.get(&slot).is_some_and(|(g, _)| {
-            self.agents
-                .get(slot)
-                .is_some_and(|agent| !agent.removed && agent.generation == *g)
+        self.agents.get(slot).is_some_and(|agent| {
+            !agent.removed && self.life.dog_matches(slot, agent.generation)
         })
     }
 

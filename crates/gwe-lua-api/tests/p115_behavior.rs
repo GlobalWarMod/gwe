@@ -20,6 +20,9 @@ fn check_args(module: &str, body: &str, args: &str) {
     )
     .unwrap();
     api.load_global_script("_g").unwrap();
+    if module == "sim_garrison_pack" {
+        api.load_script_namespace("sim_squad").unwrap();
+    }
     api.load_script_namespace(module).unwrap();
     api.eval(body).unwrap();
 }
@@ -61,7 +64,27 @@ fn p115_garrison_changes_owner() {
         sim_squad.create_squad = function() return squad end
         utils.debug_obj_name = tostring
         utils.squad_debug_desc = tostring
-        local count = sim_garrison_pack.spawn_for_order_from_meta(smart,nil,nil,nil,"stalker",true)
+        local next_base = {id=32}
+        local reached, assigned = 0, 0
+        function next_base:on_reach_target(s)
+            assert(s == squad and s.faction=="stalker" and #SIMBOARD.smarts[31].meta==0)
+            reached=reached+1
+        end
+        function squad:squad_members() local done=false return function() if not done then done=true return {object={id=42}} end end end
+        function SIMBOARD:setup_squad_and_group(member)
+            assert(member.id==42)
+            assigned=assigned+1
+        end
+        IsSmart=function(v) return v==smart or v==next_base end
+        IsLeaderSquad=function() return false end
+        sim_squad.alife_object=function(id) if id==32 then return next_base end end
+        sim_squad.get_follow_target=function() return nil end
+        sim_smart.already_captured_smarts={[31]=true}
+        squad.current_target_id=31
+        local count = sim_garrison_pack.spawn_for_order_from_meta(smart,32,nil,"One","stalker",true)
+        assert(not sim_smart.already_captured_smarts[31] and reached==1 and assigned==1)
+        assert(squad.current_target_id==32 and squad.assigned_target_id==32 and squad.latest_target_id==32)
+        assert(sim_tables.registered_squads.stalker[5].target==32)
         assert(count==1 and squad.faction=="stalker")
         local reg = sim_tables.registered_squads
         assert(reg.stalker[5]==squad and not reg.duty[5])

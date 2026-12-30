@@ -2661,6 +2661,18 @@ impl WorldSim {
         });
     }
 
+    // The projected danger cone behind a mutant is finite even for a rifle.
+    // Keep the immediate segment's capsule test separate from this cone.
+    fn mutant_backstop(length: f32, along: f32, lateral_sq: f32, dy: f32, range: f32) -> bool {
+        if length < 0.1 || along < length || dy.abs() >= 2.5 {
+            return false;
+        }
+        let radius = (along * (0.95 / length.max(3.) + 0.015)).min(3.5);
+        lateral_sq <= radius * radius
+            && along * along + lateral_sq <= range.min(length + 20.).powi(2)
+            && (along - length).powi(2) + lateral_sq <= 21. * 21.
+    }
+
     // Query the same frozen positions used by the authoritative LOS ray.
     // NPCs hold fire without changing the damage rules for stray projectiles.
     fn blocked_lane_side(&mut self, shooter: usize, target: usize) -> Option<i8> {
@@ -2683,12 +2695,12 @@ impl WorldSim {
         }
         let length = length_sq.sqrt();
         let limit = if mutant {
-            (self.combat.weapons[shooter].range / length).max(1.0)
+            (self.combat.weapons[shooter].range.min(length + 20.) / length).max(1.0)
         } else {
             1.0
         };
         let end = from + line * limit;
-        let margin = Vec3::splat(0.45);
+        let margin = if mutant { Vec3::splat(3.5) } else { Vec3::new(0.45, 1.2, 0.45) };
         let mut blocked = None;
         let mut behind = None;
         self.combat.search.visit_box(
@@ -2700,26 +2712,33 @@ impl WorldSim {
                 }
                 let offset = positions[i] - from;
                 let t = offset.dot(line) / length_sq;
-                if t <= 0.0 || t >= limit {
+                if t <= 0.0 || t > limit || (!mutant && t >= 1.) {
                     return;
                 }
                 let d = offset - t * line;
-                if d.x * d.x + d.z * d.z > 0.45 * 0.45 || !(-1.2..=0.6).contains(&d.y) {
+                if t >= 1. {
+                    if self.life.dog_matches(i, agents[i].generation) || !Self::mutant_backstop(
+                        length, t * length, d.length_squared(), positions[i].y - to.y,
+                        self.combat.weapons[shooter].range,
+                    ) {
+                        return;
+                    }
+                } else if d.x * d.x + d.z * d.z > 0.45 * 0.45 || !(-1.2..=0.6).contains(&d.y) {
                     return;
                 }
                 let cross = line.x * d.z - line.z * d.x;
                 let side = if cross > 0.0 { -1 } else if cross < 0.0 { 1 } else { 0 };
                 if t < 1.0 {
                     blocked.get_or_insert(side);
-                } else if behind.is_none_or(|(nearest, _)| t < nearest) {
-                    behind = Some((t, side));
+                } else if behind.is_none_or(|(nearest, _, _)| t < nearest) {
+                    behind = Some((t, side, positions[i]));
                 }
             },
         );
         if blocked.is_none() {
-            if let Some((t, side)) = behind {
+            if let Some((_, side, ally)) = behind {
                 // A solid surface behind the target can shield the ally.
-                if !combat_ray(&self.physics, from, from + t * line).1 {
+                if !combat_ray(&self.physics, from, ally).1 {
                     self.combat.mutant_support_metrics.held_fire_behind += 1;
                     blocked = Some(side);
                 }
@@ -4949,6 +4968,17 @@ mod tests {
         assert!(sim.combat_velocity(0, Vec3::ZERO).z > 0.);
         sim.tick = 4;
         assert_eq!(sim.combat_velocity(0, Vec3::ZERO).z, 0.);
+    }
+
+    #[test]
+    fn zone_mutant_cone_respects_floor_distance_and_weapon_range() {
+        let covers = WorldSim::mutant_backstop;
+        assert!(covers(8., 14., 1., 0., 80.));
+        assert!(!covers(8., 14., 4., 0., 80.));
+        assert!(!covers(8., 14., 0., 2.5, 80.));
+        assert!(!covers(8., 14., 0., 0., 12.));
+        assert!(!covers(8., 28.1, 0., 0., 80.));
+        assert!(!covers(8., 7., 0., 0., 80.));
     }
 
     #[test]

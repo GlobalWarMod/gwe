@@ -7,6 +7,8 @@ use gwe_render::WORLD_VERTEX_FLOATS as STRIDE;
 use std::{collections::{BTreeMap, HashSet}, ops::Range};
 use gwe_assets::{ltx::LtxDocument, AssetRoot};
 
+#[cfg(test)]
+mod route_test;
 mod grenades;
 mod water;
 mod network;
