@@ -23,7 +23,24 @@ end
 function methods:add_complete_func(name) self.complete_func = name end
 function methods:add_fail_func(name) self.fail_func = name end
 local task_meta = { __index = methods }
+local actor_rank, actor_reputation = 0, 0
 local function install_tasks()
+    function db.actor:character_rank() return actor_rank end
+    function db.actor:set_character_rank(value)
+        assert(type(value) == "number" and value == value and math.abs(value) < math.huge)
+        actor_rank = math.modf(value)
+    end
+    function db.actor:change_character_rank(delta)
+        self:set_character_rank(actor_rank + delta)
+    end
+    function db.actor:character_reputation() return actor_reputation end
+    function db.actor:set_character_reputation(value)
+        assert(type(value) == "number" and value == value and math.abs(value) < math.huge)
+        actor_reputation = math.modf(value)
+    end
+    function db.actor:change_character_reputation(delta)
+        self:set_character_reputation(actor_reputation + delta)
+    end
     _G.task = { storyline = 0, additional = 1, insignificant = 2, fail = 0, in_progress = 1, completed = 2 }
     _G.CGameTask = function() return setmetatable({}, task_meta) end
     function db.actor:get_task(id) return tasks[id] end
@@ -98,6 +115,8 @@ function campaign.apply_loaded()
         assert(type(entry) == "table" and entry.id == id, "invalid actor task")
         setmetatable(entry, task_meta)
     end
+    db.actor:set_character_rank(state.gwe_actor_rank or 0)
+    db.actor:set_character_reputation(state.gwe_actor_reputation or 0)
     active_id = state.gwe_active_task
     assert(not active_id or tasks[active_id], "missing selected task")
     task_manager.get_task_manager().task_info = {}
@@ -171,6 +190,8 @@ function campaign.on_load()
                 state.gwe_actor_tasks[id] = copy
             end
         end
+        state.gwe_actor_rank = actor_rank
+        state.gwe_actor_reputation = actor_reputation
         if tasks[active_id] and state.gwe_actor_tasks[active_id] then state.gwe_active_task = active_id end
         task_manager.save_state(state)
         dispatch("save_state", state)
@@ -186,7 +207,21 @@ function campaign.on_load()
         if campaign.ticks % math.max(1, math.ceil(100 / __campaign_tick_ms)) == 0 then
             sync_orders()
         end
-        task_manager.get_task_manager():update()
+        local tm = task_manager.get_task_manager()
+        tm:update()
+        -- Legacy callbacks own the payout only for script-managed quests.
+        local defense = tm.task_info.faction_base_defense
+        if defense and defense.t and not defense.t.gwe_order then
+            local result = defense.last_check_task
+            if result == "complete" or result == "fail" then
+                local entry = defense.t
+                task_manager.task_callback(entry, result == "complete" and task.completed or task.fail)
+                if tasks[entry.id] == entry then
+                    tasks[entry.id] = nil
+                    if active_id == entry.id then active_id = nil end
+                end
+            end
+        end
         campaign.ticks = campaign.ticks + 1
         dispatch("actor_on_update", db.actor, __campaign_tick_ms)
         if campaign.ticks == 1 or campaign.ticks % math.max(1, math.ceil(1000 / __campaign_tick_ms)) == 0 then

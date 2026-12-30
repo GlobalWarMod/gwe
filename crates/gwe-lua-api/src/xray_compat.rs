@@ -638,9 +638,11 @@ sound_object = setmetatable({
 
 
 -- `alife()` is an engine export in X-Ray; the ALife object/registry bindings are
--- a W2 item (`gwe.alife.object(id)`, `spawn`, `release`), so the stub answers
--- `nil` to every call it knows about and has no other fields.
+-- a W2 item. Only actor info portions have an authoritative backing store.
 local alife_stub = {}
+function alife_stub:has_info(id, name)
+  return id == 0 and db ~= nil and db.actor ~= nil and db.actor:has_info(name) or false
+end
 function alife_stub:object() return nil end
 function alife_stub:actor() return nil end
 function alife_stub:release() end
