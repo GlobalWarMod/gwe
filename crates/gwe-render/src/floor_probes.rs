@@ -23,6 +23,40 @@ pub(super) struct FloorProbes {
     lighting: Vec<Lighting>,
 }
 
+// Scoped to one uploaded world. Cache only the packed probe component,
+// never the instance tint. Aliasing a slot costs a lookup, not precision.
+#[derive(Default)]
+pub(super) struct ProbeCache(Vec<ProbeEntry>);
+
+#[derive(Clone, Copy)]
+struct ProbeEntry {
+    pos: Vec3,
+    sunlight: Vec3,
+    packed: f32,
+}
+
+impl ProbeCache {
+    const SLOTS: usize = 1024;
+
+    fn sample(&mut self, pos: Vec3, sunlight: Vec3, sample: impl FnOnce() -> f32) -> f32 {
+        if self.0.is_empty() {
+            self.0.resize(Self::SLOTS, ProbeEntry {
+                pos: Vec3::NAN,
+                sunlight: Vec3::ZERO,
+                packed: 0.,
+            });
+        }
+        let bits = pos.x.to_bits().rotate_left(11) ^ pos.z.to_bits().rotate_left(23)
+            ^ pos.y.to_bits();
+        let slot = (bits.wrapping_mul(0x9e37_79b9) >> (32 - Self::SLOTS.trailing_zeros())) as usize;
+        let entry = &mut self.0[slot];
+        if entry.pos != pos || entry.sunlight != sunlight {
+            *entry = ProbeEntry { pos, sunlight, packed: sample() };
+        }
+        entry.packed
+    }
+}
+
 struct Face {
     vertices: [Index; 3],
 }
@@ -534,9 +568,20 @@ impl FloorProbes {
     pub(super) fn tint(
         &self,
         pos: Vec3,
+        tint: [f32; 4],
+        env: &crate::Environment,
+        underground: bool,
+    ) -> [f32; 4] {
+        self.tint_with_cache(pos, tint, env, underground, None)
+    }
+
+    pub(super) fn tint_with_cache(
+        &self,
+        pos: Vec3,
         mut tint: [f32; 4],
         env: &crate::Environment,
         underground: bool,
+        cache: Option<&mut ProbeCache>,
     ) -> [f32; 4] {
         // Match write_env_uniform without suppressing baked floor lighting.
         let sunlight = if underground {
@@ -545,11 +590,15 @@ impl FloorProbes {
             let incidence = Vec3::from_array(env.sun_dir).normalize_or_zero().y.max(0.);
             Vec3::from_array(env.sun_color) * (env.sun_intensity.max(0.) * incidence)
         };
-        let [r, g, b] = self
-            .sample(pos, sunlight)
-            .to_array()
-            .map(|x| (x.clamp(0., 1.) * 255.).round() as u32);
-        tint[3] = -((r | (g << 8) | (b << 16)) as f32);
+        let sample = || {
+            let [r, g, b] = self.sample(pos, sunlight).to_array()
+                .map(|x| (x.clamp(0., 1.) * 255.).round() as u32);
+            -((r | (g << 8) | (b << 16)) as f32)
+        };
+        tint[3] = match cache {
+            Some(cache) => cache.sample(pos, sunlight, sample),
+            None => sample(),
+        };
         tint
     }
 }
@@ -806,6 +855,25 @@ mod tests {
     }
 
     #[test]
+    fn floor_probe_cache_is_exact_bounded_and_world_local() {
+        let mut cache = ProbeCache::default();
+        let sun = Vec3::Y;
+        let pos = Vec3::new(0.5, 0., -8.);
+        assert_eq!(cache.sample(pos, sun, || -9.), -9.);
+        assert_eq!(cache.sample(pos, sun, || panic!("exact repeat")), -9.);
+        assert_eq!(cache.sample(pos, Vec3::ZERO, || -5.), -5.);
+        assert_eq!(cache.sample(pos + Vec3::Y * 0.00001, Vec3::ZERO, || -1.), -1.);
+        for i in 0..4096 {
+            let p = pos + Vec3::X * (i as f32 + 1.);
+            assert_eq!(cache.sample(p, sun, || -(i as f32)), -(i as f32));
+        }
+        assert_eq!(cache.0.len(), ProbeCache::SLOTS);
+        assert!(cache.0.len() * size_of::<ProbeEntry>() <= 32 * 1024);
+        let mut next_world = ProbeCache::default();
+        assert_eq!(next_world.sample(pos, sun, || -11.), -11.);
+    }
+
+    #[test]
     fn floor_probes_follow_sun_and_material_only_on_exposed_surfaces() {
         let mut mesh = WorldMesh::default();
         for (x, z) in [(-2., -2.), (2., -2.), (0., 2.)] {
@@ -839,6 +907,14 @@ mod tests {
             ..Default::default()
         };
         let open = sample(2);
+        let mut cache = ProbeCache::default();
+        for (indoor, rgb) in [(false, 0.5), (false, 1.), (true, 0.2), (false, 0.8)] {
+            let color = [rgb, 0., 0.4, 1.];
+            assert_eq!(
+                open.tint_with_cache(Vec3::ZERO, color, &sun, indoor, Some(&mut cache)),
+                open.tint(Vec3::ZERO, color, &sun, indoor),
+            );
+        }
         let tint = |env| open.tint(Vec3::ZERO, [1.; 4], &env, false)[3];
         assert_eq!(tint(sun), -128.);
         assert_eq!(open.tint(Vec3::ZERO, [1.; 4], &sun, true)[3], 0.);

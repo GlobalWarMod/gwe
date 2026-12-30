@@ -60,6 +60,7 @@ pub(super) const VISUAL_SWITCHES: &[(&str, bool, &str)] = &[
     ("r_sky_clear", true, "Replace painted weather clouds with a clear sky outside legacy mode"),
     ("r_water_clouds", true, "Reflect procedural clouds on X-Ray and high water"),
     ("r_encode_primary_inline", false, "Record Primary on the caller while workers record other views"),
+    ("r_floor_probe_cache", true, "Reuse exact static floor lighting at unchanged NPC positions"),
 ];
 
 pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[

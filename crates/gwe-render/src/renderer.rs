@@ -825,13 +825,15 @@ const VISUAL_CLOUD_VOLUME: u32 = 1 << 13;
 const VISUAL_SKY_CLEAR: u32 = 1 << 14;
 const VISUAL_WATER_CLOUDS: u32 = 1 << 15;
 const VISUAL_ENCODE_PRIMARY: u32 = 1 << 16;
+const VISUAL_PROBE_CACHE: u32 = 1 << 17;
 const DEFAULT_VISUAL_FLAGS: u32 = 1
     | VISUAL_RT_NPC
     | VISUAL_TERRAIN_DETAIL
     | VISUAL_SKY_HORIZON
     | VISUAL_CLOUD_RELIEF
     | VISUAL_SKY_CLEAR
-    | VISUAL_WATER_CLOUDS;
+    | VISUAL_WATER_CLOUDS
+    | VISUAL_PROBE_CACHE;
 
 // Only world shaders consume these values. Keep primary views above the
 // cutaway threshold (0.5) and terrain detail within [0, 1]. Quarter steps
@@ -858,6 +860,7 @@ struct WorldGpu {
     rays: Option<(BindGroupLayout, BindGroup, u32)>,
     blockers: lamp_blockers::Blockers,
     floor_probes: Option<FloorProbes>,
+    probe_cache: floor_probes::ProbeCache,
     vb: Buffer,
     ib: Buffer,
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
@@ -2247,6 +2250,7 @@ impl Renderer {
     /// Bit 14 removes painted clouds from the weather sky and water reflections.
     /// Bit 15 reflects the procedural cloud layers on water.
     /// Bit 16 records the primary view on the caller alongside secondary workers.
+    /// Bit 17 reuses exact floor probe hits in the skinned batch.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps, self.frame_index);
         let previous = self.visual_flags;
@@ -2255,8 +2259,8 @@ impl Renderer {
             return;
         }
         self.visual_flags = flags;
-        if changed == VISUAL_ENCODE_PRIMARY {
-            // Scheduling alone does not invalidate temporal samples or RT budgets.
+        if changed & !(VISUAL_ENCODE_PRIMARY | VISUAL_PROBE_CACHE) == 0 {
+            // CPU-only changes preserve temporal samples and RT budgets.
             return;
         }
         self.ray_controller.reset_guard(self.frame_index);
@@ -5639,6 +5643,7 @@ impl Renderer {
             blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps, &dynamic),
             dynamic,
             rays,
+            probe_cache: Default::default(),
             floor_probes: if self.floor_probes {
                 FloorProbes::build(mesh, textures, batches)
             } else {
@@ -7012,15 +7017,19 @@ impl Renderer {
             pal_stage.clear();
             inst_stage.reserve(n * SKIN_INSTANCE_FLOATS);
             pal_stage.reserve(n * bones * SKIN_MATRIX_FLOATS);
+            let cache_enabled = self.visual_flags & VISUAL_PROBE_CACHE != 0;
             for inst in instances {
                 let model: &[f32; 16] = inst.model.as_ref();
                 inst_stage.extend_from_slice(model);
-                inst_stage.extend_from_slice(&skin_tint(
-                    self.world.as_ref(),
-                    &self.environment,
-                    inst,
-                    self.underground,
-                ));
+                let tint = match self.world.as_mut() {
+                    Some(WorldGpu { floor_probes: Some(probes), probe_cache, .. }) =>
+                        probes.tint_with_cache(
+                            inst.model.w_axis.truncate(), inst.tint, &self.environment,
+                            self.underground, cache_enabled.then_some(probe_cache),
+                        ),
+                    _ => skin_tint(None, &self.environment, inst, self.underground),
+                };
+                inst_stage.extend_from_slice(&tint);
                 let skin = inst.skin;
                 let have = skin.len().min(bones);
                 if have > 0 {
