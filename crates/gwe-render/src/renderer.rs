@@ -826,6 +826,7 @@ const VISUAL_SKY_CLEAR: u32 = 1 << 14;
 const VISUAL_WATER_CLOUDS: u32 = 1 << 15;
 const VISUAL_ENCODE_PRIMARY: u32 = 1 << 16;
 const VISUAL_PROBE_CACHE: u32 = 1 << 17;
+const VISUAL_RAIN_SHARE: u32 = 1 << 18;
 const DEFAULT_VISUAL_FLAGS: u32 = 1
     | VISUAL_RT_NPC
     | VISUAL_TERRAIN_DETAIL
@@ -833,7 +834,8 @@ const DEFAULT_VISUAL_FLAGS: u32 = 1
     | VISUAL_CLOUD_RELIEF
     | VISUAL_SKY_CLEAR
     | VISUAL_WATER_CLOUDS
-    | VISUAL_PROBE_CACHE;
+    | VISUAL_PROBE_CACHE
+    | VISUAL_RAIN_SHARE;
 
 // Only world shaders consume these values. Keep primary views above the
 // cutaway threshold (0.5) and terrain detail within [0, 1]. Quarter steps
@@ -1100,6 +1102,8 @@ struct CloudsGpu {
 /// the built-in procedural fallback, and the per-view uniforms
 /// (`RainUniform`: view_proj + params).
 struct RainGpu {
+    /// Frame-local index of the actual vertex buffer for each view.
+    sources: Vec<usize>,
     /// Per-view vertex buffers (`views[vi]` owns `vbs[vi]`).
     vbs: Vec<Buffer>,
     ib: Buffer,
@@ -2251,6 +2255,7 @@ impl Renderer {
     /// Bit 15 reflects the procedural cloud layers on water.
     /// Bit 16 records the primary view on the caller alongside secondary workers.
     /// Bit 17 reuses exact floor probe hits in the skinned batch.
+    /// Bit 18 shares rain buffers between views with identical eye positions.
     pub fn set_visual_options(&mut self, flags: u32, target_fps: u32) {
         self.ray_controller.set_target(target_fps, self.frame_index);
         let previous = self.visual_flags;
@@ -2259,7 +2264,7 @@ impl Renderer {
             return;
         }
         self.visual_flags = flags;
-        if changed & !(VISUAL_ENCODE_PRIMARY | VISUAL_PROBE_CACHE) == 0 {
+        if changed & !(VISUAL_ENCODE_PRIMARY | VISUAL_PROBE_CACHE | VISUAL_RAIN_SHARE) == 0 {
             // CPU-only changes preserve temporal samples and RT budgets.
             return;
         }
@@ -4577,6 +4582,7 @@ impl Renderer {
         let laser_dot_gpu = make_dot()?;
         let lens_dot_gpu = optic_views.then(make_dot).transpose()?;
         let rain_gpu = RainGpu {
+            sources: (0..rain_vbs.len()).collect(),
             vbs: rain_vbs,
             ib: rain_ib,
             texture: rain_streak_tex.clone(),
@@ -9012,36 +9018,47 @@ impl Renderer {
         {
             self.rain_gpu.quads = quads;
             if quads > 0 {
-                // One streak cloud per view: every view builds its own vertices
-                // around its own camera (`encode_view` draws `vbs[view_index]`),
-                // so ScopeLens / RearView get rain inside their frustum. With
-                // the default settings this is byte-identical to the legacy
-                // single-layer buffer.
+                let _rain = gwe_profiler::zone!("render/rain_vertices");
+                let share = self.visual_flags & VISUAL_RAIN_SHARE != 0;
+                let optic = self.has_optic_views();
+                // Streak vertices depend on the eye position, not orientation,
+                // FOV or target size. Only share a buffer written THIS frame.
                 for vi in 0..view_count {
-                    if self.has_optic_views() && !self.view_active_at(vi, frame_index) {
+                    if optic && !self.view_active_at(vi, frame_index) {
+                        self.rain_gpu.sources[vi] = usize::MAX;
                         continue;
                     }
+                    let eye = self.views[vi].camera.position;
                     let rg = &mut self.rain_gpu;
-                    let cam = self
-                        .views
-                        .get(vi)
-                        .map(|v| v.camera.position.to_array())
-                        .unwrap_or([0.0, 0.0, 0.0]);
+                    if share {
+                        if let Some(owner) = (0..vi).find(|&j| {
+                            rg.sources[j] == j && self.views[j].camera.position == eye
+                        }) {
+                            rg.sources[vi] = owner;
+                            continue;
+                        }
+                    }
+                    rg.sources[vi] = vi;
+                    let _upload = gwe_profiler::zone!("render/rain_view_upload");
                     build_rain_vertices_visual(
                         &mut rg.staging,
                         base_quads,
-                        cam,
+                        eye.to_array(),
                         self.anim_time,
                         &self.rain,
                         &self.weather_visual,
                     );
-                    rg.staging_bytes.clear();
-                    rg.staging_bytes.reserve(rg.staging.len() * 4);
-                    for v in &rg.staging {
-                        rg.staging_bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                    let len = rg.staging_bytes.len().min(max_bytes);
-                    self.device.write_buffer(&rg.vbs[vi], 0, &rg.staging_bytes[..len]);
+                    let bytes = if share && cfg!(target_endian = "little") {
+                        bytemuck::cast_slice::<f32, u8>(&rg.staging)
+                    } else {
+                        rg.staging_bytes.clear();
+                        rg.staging_bytes.reserve(rg.staging.len() * 4);
+                        for v in &rg.staging {
+                            rg.staging_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                        &rg.staging_bytes[..]
+                    };
+                    self.device.write_buffer(&rg.vbs[vi], 0, &bytes[..bytes.len().min(max_bytes)]);
                 }
             }
         }
@@ -13051,9 +13068,9 @@ impl Renderer {
         let Some(bg) = self.rain_gpu.bind_groups.get(view_index) else {
             return;
         };
-        // Per-view vertex buffer: the streak cloud is built around this view's
-        // own camera, so ScopeLens / RearView draw rain where their rays are.
-        let Some(vb) = self.rain_gpu.vbs.get(view_index) else {
+        // Projection and cover bindings remain per-view even for a shared VB.
+        let Some(vb) = self.rain_gpu.sources.get(view_index)
+            .and_then(|&owner| self.rain_gpu.vbs.get(owner)) else {
             return;
         };
         pe.set_pipeline(&self.rain_pipeline);
@@ -17746,6 +17763,47 @@ pub(crate) mod tests {
         r.set_rain_texture(Some(&broken)).expect("invalid -> fallback");
         assert!(r.rain_texture_is_fallback(), "invalid texture falls back");
         assert_eq!(render_bytes(&mut r, &device, 2), fallback_img);
+    }
+
+    #[test]
+    fn rain_shares_only_current_coincident_eyes_and_matches_separate_uploads() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else { return };
+        r.set_rain(RainSettings { enabled: true, density: 0.85, wind_velocity: 12.,
+            ..Default::default() });
+        r.set_time(1.5);
+        let eye = r.views[0].camera.position;
+        for v in &mut r.views[1..] {
+            let dir = v.camera.target - v.camera.position;
+            v.camera.position = eye;
+            v.camera.target = eye + dir;
+        }
+        let read = |r: &mut Renderer| {
+            // RearView renders every other frame.
+            for _ in 0..2 {
+                r.frame(None).unwrap();
+                device.poll(false);
+            }
+            device.poll(true);
+            r.view_targets.iter().map(|t| {
+                device.read_texture(t.texture.texture()).unwrap().data
+            }).collect::<Vec<_>>()
+        };
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS & !VISUAL_RAIN_SHARE, 60);
+        let legacy = read(&mut r);
+        assert_eq!(r.rain_gpu.sources, [0, 1, 2]);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS, 60);
+        let shared = read(&mut r);
+        assert_eq!(r.rain_gpu.sources, [0, 0, 0]);
+        assert!(shared == legacy);
+        r.views[1].camera.position.x += 0.001;
+        let split = read(&mut r);
+        assert_eq!(r.rain_gpu.sources, [0, 1, 0]);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS & !VISUAL_RAIN_SHARE, 60);
+        assert!(split == read(&mut r));
+        r.set_underground(true);
+        r.frame(None).unwrap();
+        assert_eq!(r.rain_gpu.quads, 0);
     }
 
     #[test]
