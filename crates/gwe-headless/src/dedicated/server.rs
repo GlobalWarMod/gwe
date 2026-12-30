@@ -742,6 +742,14 @@ impl DedicatedServer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn durable_test_checkpoint(&self) {
+        let timeout = Duration::from_secs(30);
+        let write = self.submit_snapshot(SaveKind::Autosave, timeout).unwrap();
+        let receipt = self.writer.as_ref().unwrap().wait_timeout(write.id, timeout);
+        write.complete(receipt).unwrap();
+    }
+
     fn submit_snapshot(&self, kind: SaveKind, timeout: Duration) -> Result<PendingWrite, String> {
         let started = Instant::now();
         let writer = self.writer.as_ref().ok_or("save writer unavailable")?;

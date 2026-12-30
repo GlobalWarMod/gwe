@@ -54,3 +54,5 @@ log = "0.4"
 [target.'cfg(unix)'.dependencies]
 # SIGINT/SIGTERM clean shutdown of the dedicated server loop.
 libc = "0.2"
+[dev-dependencies]
+gwe-save = { path = "../gwe-save", features = ["commit-probe"] }

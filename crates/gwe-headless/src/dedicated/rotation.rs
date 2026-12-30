@@ -248,6 +248,8 @@ impl Rotation {
         } else {
             None
         };
+        #[cfg(test)]
+        crash_boundary("prepared");
         session.travel_finish(Some(p.players))?;
         host.identity = p.map.identity().clone();
         host.level = self.cfg.level.clone();
@@ -290,6 +292,18 @@ impl Rotation {
             now.elapsed().as_secs_f64() * 1000.,
             self.started.elapsed().as_secs_f64() * 1000.
         ));
+        #[cfg(test)]
+        {
+            crash_boundary("installed");
+            if std::env::var("GWE_TEST_CRASH_PHASE").as_deref() == Ok("publishing") {
+                host.writer.as_ref().unwrap().set_precommit_probe(|| crash_boundary("publishing"));
+                host.durable_test_checkpoint();
+            }
+            if std::env::var("GWE_TEST_CRASH_PHASE").as_deref() == Ok("published") {
+                host.durable_test_checkpoint();
+                crash_boundary("published");
+            }
+        }
         self.next_tick = host.ticks + u64::from(host.settings.tick_rate) * 2;
         Ok(self.route.len() > 0)
     }
@@ -379,4 +393,14 @@ fn dedicated_route_campaign_sections() {
     assert!(unpack(&section, [3; 16]).is_err());
     section.bytes.clear();
     assert!(unpack(&section, [3; 16]).is_err());
+}
+
+#[cfg(test)]
+fn crash_boundary(phase: &str) {
+    if std::env::var("GWE_TEST_CRASH_PHASE").as_deref() == Ok(phase) {
+        let root = std::env::var("GWE_TEST_CRASH_PROFILE").unwrap();
+        std::fs::write(std::path::Path::new(&root).join("ready"), phase).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        panic!("parent did not kill dedicated worker");
+    }
 }

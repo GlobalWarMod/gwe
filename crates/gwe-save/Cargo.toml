@@ -8,3 +8,6 @@ description = "GWE save core: GWESAVE\\0 container, atomic slots, byte writer/re
 [dependencies]
 gwe-profiler = { path = "../gwe-profiler" }
 gwe-registry = { path = "../gwe-registry" }
+
+[features]
+commit-probe = []
