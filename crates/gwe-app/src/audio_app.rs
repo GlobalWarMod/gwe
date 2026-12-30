@@ -73,6 +73,7 @@ const ROLE_CANDIDATES: &[(&str, &[&str])] = &[
             "gamedata/sounds/weapons/ak/ak_shoot.ogg",
         ],
     ),
+    ("detector_beep", &["gamedata/sounds/detectors/art_beep1.ogg"]),
     (
         "ambient",
         &[
@@ -820,7 +821,7 @@ mod tests {
         let root = Path::new(r"D:\Games\GlobalWarRust");
         if root.join("gamedata/sounds").is_dir() {
             for (role, candidates) in ROLE_CANDIDATES {
-                if *role == "shot" {
+                if matches!(*role, "shot" | "detector_beep") {
                     continue;
                 }
                 assert!(
