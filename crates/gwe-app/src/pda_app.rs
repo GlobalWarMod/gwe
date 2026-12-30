@@ -1093,12 +1093,13 @@ mod tests {
         let mut sim = gwe_headless::sim::WorldSim::new(&gwe_headless::sim::SimConfig {
             root: root.clone(), level: "factory".into(), agents: 4, ..Default::default()
         }).unwrap();
+        let assets = AssetRoot::open(Path::new(&root)).unwrap();
         let mut catalog = MapCatalog::default();
-        for (i, name) in ["lead", "guard"].into_iter().enumerate() {
-            catalog.story_actors.insert(name.into(), StoryActor {
-                home: "factory".into(), identity: sim.agent_identity(i).unwrap(),
-            });
-        }
+        let file = "story_id,home_level,slot,generation\nlead,factory,0,1\nguard,factory,1,1";
+        catalog.parse_story_actors(file, &assets).unwrap();
+        assert!(catalog.story_actor("lead").is_some());
+        assert!(catalog.levels.is_empty());
+        assert!(catalog.parse_story_actors(&file.replace("factory", "../factory"), &assets).is_err());
         let source = "story_id,patrol\nlead,escort:follow\nguard,escort:watch";
         assert!(catalog.assign_residents(&source.replace("watch", "unknown"), "factory", &mut sim, &root).is_err());
         catalog.assign_residents(source, "factory", &mut sim, &root).unwrap();

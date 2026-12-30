@@ -473,14 +473,15 @@ mod tests {
     fn escort_follow_watch_and_snapshot() {
         let mut sim = room("movement", false);
         let before = sim.character_position(0).unwrap();
-        let player = before + Vec3::X * 12.0;
+        // Spawn points are the floor vertices. Move toward its interior.
+        let player = Vec3::new(0.0, before.y, 0.0);
         sim.set_escort_player(8, Some(player.to_array()));
         assert!(sim.set_escort_order(0, Some(EscortOrder::Follow(8))));
         for _ in 0..90 {
             sim.tick();
         }
         let current = sim.character_position(0).unwrap();
-        assert!(current.x > before.x + 1.0, "{before:?} -> {current:?}");
+        assert!(current.distance(player) < before.distance(player) - 1.0, "{before:?} -> {current:?}");
         assert!(sim.escort_counts()[0] > 0);
         assert!(sim.set_escort_order(0, Some(EscortOrder::Watch(8))));
         for _ in 0..30 {

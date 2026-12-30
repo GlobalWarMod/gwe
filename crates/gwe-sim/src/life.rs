@@ -1020,6 +1020,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires installed Factory, ALife and dog assets"]
+    fn p115_factory_confirmed_bite_and_support() {
+        let root = std::env::var("GWE_ROOT").unwrap();
+        let mut sim = WorldSim::new(&SimConfig {
+            root: root.clone(), level: "factory".into(), agents: 7, combat: true,
+            plan_budget_us: 0, nav_budget_us: 0, ..Default::default()
+        }).unwrap();
+        let mut policy = gwe_configs::zone_tactics::Policy::parse(
+            include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60,
+        ).unwrap();
+        policy.mode = gwe_configs::zone_tactics::Mode::Combat;
+        sim.combat.zone_policy = Some(policy);
+        let base = sim.agent_position(0).unwrap();
+        for slot in [1, 3, 5] {
+            assert!(sim.remove_agent(slot));
+        }
+        for (slot, x) in [(2, 1.1), (4, -4.0), (6, -6.0)] {
+            assert!(sim.remove_agent(slot));
+            assert!(sim.respawn_agent(slot, Some(Vec3::new(base.x + x, base.y, base.z))));
+        }
+        sim.assign_civilian(2, None).unwrap();
+        sim.assign_hunting_dog(0, DogProfile::load_dog_cute(&root).unwrap()).unwrap();
+        assert!(!sim.alife_slot_live(0));
+        for _ in 0..156 {
+            sim.tick();
+        }
+        let m = sim.mutant_support_metrics();
+        assert!(m.threats > 0 && m.assigned > 0 && m.held_fire_behind > 0, "{m:?}");
+    }
+
+    #[test]
     fn zone_mutant_help_observes_and_recruits_only_in_combat() {
         use gwe_configs::zone_tactics::Mode;
 

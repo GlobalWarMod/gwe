@@ -6176,7 +6176,9 @@ impl WorldSim {
         let Some(agent) = self.agents.get(slot) else {
             return false;
         };
-        if agent.removed || !agent.combat.alive {
+        // The generic ALife bridge binds human combatants. A hunting dog
+        // cannot receive the squad's patrol order or lead its fire team.
+        if agent.removed || !agent.combat.alive || self.agent_is_dog(slot) {
             return false;
         }
         self.world
