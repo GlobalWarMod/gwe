@@ -164,6 +164,20 @@ impl MapCatalog {
                 || route.contains(',') || route.is_empty() {
                 return Err(format!("invalid, duplicate or stale resident {name}"));
             }
+            if let Some(mode) = route.strip_prefix("escort:") {
+                use gwe_headless::sim::EscortOrder;
+                // The local campaign actor is player 0. Network clients cannot
+                // select another peer by editing a local patrol row.
+                let order = match mode {
+                    "follow" => EscortOrder::Follow(0),
+                    "watch" => EscortOrder::Watch(0),
+                    _ => return Err(format!("invalid escort order for {name}")),
+                };
+                if !sim.set_escort_order(slot, Some(order)) {
+                    return Err(format!("escort unavailable for {name}"));
+                }
+                continue;
+            }
             if let Some(prey) = route.strip_prefix("dog:") {
                 if prey.trim() == "*" {
                     dogs.push((slot, None));
@@ -1067,6 +1081,29 @@ fn pin(
 mod tests {
     use super::*;
     use crate::world_view::{AgentView, WorldViewStore};
+
+    #[test]
+    #[ignore = "requires Factory assets"]
+    fn p115_escort_resident_bindings() {
+        let root = std::env::var("GWE_ROOT").unwrap();
+        let mut sim = gwe_headless::sim::WorldSim::new(&gwe_headless::sim::SimConfig {
+            root: root.clone(), level: "factory".into(), agents: 4, ..Default::default()
+        }).unwrap();
+        let mut catalog = MapCatalog::default();
+        for (i, name) in ["lead", "guard"].into_iter().enumerate() {
+            catalog.story_actors.insert(name.into(), StoryActor {
+                home: "factory".into(), identity: sim.agent_identity(i).unwrap(),
+            });
+        }
+        let source = "story_id,patrol\nlead,escort:follow\nguard,escort:watch";
+        assert!(catalog.assign_residents(&source.replace("watch", "unknown"), "factory", &mut sim, &root).is_err());
+        catalog.assign_residents(source, "factory", &mut sim, &root).unwrap();
+        assert!(sim.has_escorts());
+        assert!(sim.set_escort_order(0, None));
+        assert!(sim.has_escorts());
+        assert!(sim.set_escort_order(1, None));
+        assert!(!sim.has_escorts());
+    }
 
     #[test]
     #[ignore = "requires Factory assets"]

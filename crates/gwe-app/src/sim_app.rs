@@ -659,6 +659,12 @@ impl SimRuntime {
                     self.sim.last_contact_report().residual_pairs)
             },
             {
+                let [routes, holds, contacts] = self.sim.escort_counts();
+                let m = self.sim.mutant_support_metrics();
+                format!("sim support: escort_routes={routes} holds={holds} contacts={contacts} threats={} candidates={} assigned={} held_fire_behind={} expired={}",
+                    m.threats, m.candidates, m.assigned, m.held_fire_behind, m.expired)
+            },
+            {
                 let [scheduled, pairs, rejected, flanks] = self.sim.zone_tactics_counts();
                 format!("sim tactics: scheduled={scheduled} pairs={pairs} rejected={rejected} flanks={flanks}")
             },
