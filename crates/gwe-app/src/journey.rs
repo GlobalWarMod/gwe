@@ -89,7 +89,7 @@ pub(crate) fn validate_archive(name: &str, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn network_door_snapshot(store: &SaveStore, level: &str) -> Result<Vec<u8>, String> {
+fn network_prop_snapshot(store: &SaveStore, level: &str) -> Result<Vec<u8>, String> {
     let record = store.atlas().get(level).map(|data| parts(level, data)).transpose()?;
     let physics = match record {
         Some(record) if !record.ragdolls.is_empty() => {
@@ -98,7 +98,13 @@ fn network_door_snapshot(store: &SaveStore, level: &str) -> Result<Vec<u8>, Stri
         Some(record) if !record.physics.is_empty() => Some(record.physics),
         _ => None,
     };
-    PhysicsState::encode_travel_doors(physics)
+    // Empty destination archives use the map's authored placements.
+    let mut payload = b"PHY1".to_vec();
+    if let Some(bytes) = physics {
+        PhysicsState::validate_archive(bytes)?;
+        payload.extend_from_slice(bytes);
+    }
+    Ok(payload)
 }
 
 struct PhysicsRecord {
@@ -206,7 +212,7 @@ pub struct Local {
     sim: Option<SimRuntime>,
     props: Option<Props>,
     physics: StagedPhysics,
-    network_doors_staged: bool,
+    network_props_staged: bool,
     player: PlayerSystem,
     tracker: Tracker,
     items: ItemsApp,
@@ -311,10 +317,11 @@ impl Local {
         }
 
         let net_map = if cfg.net_host || cfg.net_connect.is_some() {
-            Some(crate::net_app::session_map(
+            let map = crate::net_app::session_map(
                 root,
                 &crate::net_app::WorldMap::ready(name),
-            )?)
+            )?;
+            Some(if props.is_some() { map.with_props() } else { map })
         } else {
             None
         };
@@ -336,7 +343,7 @@ impl Local {
             sim,
             props,
             physics,
-            network_doors_staged: false,
+            network_props_staged: false,
             player,
             tracker,
             items,
@@ -534,8 +541,8 @@ impl Journey {
                 self.networked = a.net.is_some();
                 if let Some(net) = a.net.as_mut().filter(|_| !client) {
                     let result = match a.props.as_ref() {
-                        Some(props) if props.travel_doors_only() => {
-                            network_door_snapshot(a.store, &dest.level).and_then(|bytes| {
+                        Some(props) if props.persistent() => {
+                            network_prop_snapshot(a.store, &dest.level).and_then(|bytes| {
                                 net.travel_begin_with_physics(&dest.level, gate, bytes)
                             })
                         }
@@ -687,14 +694,23 @@ impl Journey {
                 let has_props = local.props.is_some();
                 let mut prepare_arrival = |physics: Option<&[u8]>| {
                     if let Some(bytes) = physics {
-                        let props = local.props.as_mut().ok_or("missing destination doors")?;
-                        let rt = local.sim.as_mut().ok_or("missing destination simulation")?;
-                        let state = PhysicsState::decode_travel_doors(bytes, props)?;
-                        props.restore_state(&mut rt.sim.physics, state, None)?;
-                        props.sync_passages(&mut rt.sim);
-                        // Publish new colliders to arrival queries in the staged world.
-                        rt.sim.physics.step(1. / 60.);
-                        local.network_doors_staged = true;
+                        let props = local.props.as_mut().ok_or("missing destination props")?;
+                        let bytes = bytes.strip_prefix(b"PHY1").ok_or("invalid travel prop version")?;
+                        let state = if bytes.is_empty() { PhysicsState::default() }
+                            else { PhysicsState::decode(bytes, props, false)? };
+                        if client {
+                            let world = local.player.physics_world_mut(None).ok_or("missing client prediction world")?;
+                            props.restore_state(world, state, None)?;
+                            props.install_network_colliders(world)?;
+                        } else {
+                            let rt = local.sim.as_mut().ok_or("missing destination simulation")?;
+                            props.restore_state(&mut rt.sim.physics, state, None)?;
+                            props.sync_passages(&mut rt.sim);
+                            rt.sim.physics.step(1. / 60.);
+                            let server = local.server.as_mut().ok_or("missing authoritative world")?;
+                            props.sync_server_colliders(&rt.sim.physics, server.world_mut())?;
+                        }
+                        local.network_props_staged = true;
                     }
                     local.player.arrive(
                         local.sim.as_mut().map(|rt| &mut rt.sim.physics),
@@ -888,7 +904,7 @@ impl Journey {
             if let (Some(source), Some(target)) = (a.sim.as_ref(), next.sim.as_mut()) {
                 target.sim.align_travel_clock(&source.sim)?;
             }
-            if let (false, Some(props)) = (next.network_doors_staged, next.props.as_mut()) {
+            if let (false, Some(props)) = (next.network_props_staged, next.props.as_mut()) {
                 let rt = next.sim.as_mut().ok_or("missing staged simulation")?;
                 std::mem::take(&mut next.physics).restore(props, rt, &items.shared_actor())?;
             }

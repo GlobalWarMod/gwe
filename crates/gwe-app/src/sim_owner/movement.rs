@@ -62,6 +62,10 @@ impl Pose {
         Ok(())
     }
 
+    pub(super) fn listener_position(&self) -> [f32; 3] {
+        self.listener.listener_pose().position
+    }
+
     fn present(&self, frame: &mut Frame) {
         let age = self.at.elapsed().as_secs_f64();
         let alpha = ((age + self.remainder) / STEP).min(1.) as f32;

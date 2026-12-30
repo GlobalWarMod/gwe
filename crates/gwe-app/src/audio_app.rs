@@ -34,7 +34,7 @@ use gwe_sound::{
 };
 
 use crate::player::PlayerSystem;
-use crate::world_view::WorldView;
+use crate::world_view::{WorldView, NPC_STEP_RADIUS};
 
 /// Maximum number of simultaneous voices (matches the audio engine budget).
 pub const MAX_VOICES: usize = 32;
@@ -95,6 +95,10 @@ pub fn player_state(player: &PlayerSystem) -> PlayerState {
     }
 }
 
+pub(crate) fn listener_position(player: &PlayerSystem) -> [f32; 3] {
+    player_state(player).listener_pose().position
+}
+
 #[derive(Default)]
 struct FootstepCursor {
     contact: Option<(u64, u64)>,
@@ -112,7 +116,6 @@ impl FootstepCursor {
     }
 }
 
-const NPC_STEP_RADIUS: f32 = 12.0;
 const NPC_STEPS_PER_FRAME: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -120,6 +123,8 @@ struct NpcStep {
     position: [f32; 3],
     distance_sq: f32,
     speed: f32,
+    tick: u64,
+    material: Option<u16>,
 }
 
 fn nearby_npc_steps(
@@ -131,21 +136,27 @@ fn nearby_npc_steps(
         position: [0.; 3],
         distance_sq: f32::INFINITY,
         speed: 0.,
+        tick: 0,
+        material: None,
     }; NPC_STEPS_PER_FRAME];
     let listener = glam::Vec3::from_array(listener);
     for contact in world.npc_contacts() {
         if contact.tick <= after_tick {
             continue;
         }
-        let position = glam::Vec3::from_array(contact.position);
-        let distance_sq = listener.distance_squared(position);
-        if !distance_sq.is_finite() || distance_sq >= NPC_STEP_RADIUS * NPC_STEP_RADIUS {
+        let Some(distance_sq) = contact.audible_distance_sq(listener) else {
             continue;
-        }
+        };
         let rank = steps.partition_point(|step| step.distance_sq <= distance_sq);
         if rank < steps.len() {
             steps.copy_within(rank..NPC_STEPS_PER_FRAME - 1, rank + 1);
-            steps[rank] = NpcStep { position: contact.position, distance_sq, speed: contact.speed };
+            steps[rank] = NpcStep {
+                position: contact.position,
+                distance_sq,
+                speed: contact.speed,
+                tick: contact.tick,
+                material: contact.material,
+            };
         }
     }
     steps
@@ -209,6 +220,7 @@ pub struct AudioApp {
     detach_pending: bool,
     steps: HashMap<u16, ActorSteps>,
     previous_step: Option<SoundId>,
+    previous_npc_step: Option<SoundId>,
     trace_steps: bool,
     /// Chosen role -> file lines (logged at start, repeated in the summary).
     role_lines: Vec<String>,
@@ -362,6 +374,7 @@ impl AudioApp {
             detach_pending: false,
             steps,
             previous_step: None,
+            previous_npc_step: None,
             trace_steps: Self::trace_enabled(),
             role_lines,
             fallback,
@@ -376,6 +389,7 @@ impl AudioApp {
         self.footstep_cursor = FootstepCursor::default();
         self.npc_step_tick = None;
         self.previous_step = None;
+        self.previous_npc_step = None;
         self.listener = ListenerPose::default();
         self.detach_pending = !self.director.detach_sources();
     }
@@ -418,7 +432,17 @@ impl AudioApp {
         if let Some((world, after_tick)) = world.zip(after_tick).filter(|_| !paused && !self.detach_pending) {
             for step in nearby_npc_steps(world, after_tick, self.listener.position) {
                 if step.distance_sq.is_finite() {
-                    self.director.play_positional_footstep(step.speed, step.position, NPC_STEP_RADIUS);
+                    let sample = step.material
+                        .and_then(|material| self.steps.get(&material))
+                        .and_then(|list| {
+                            step_sample(list, self.director.bank(), step.tick, self.previous_npc_step)
+                        })
+                        .map(|(id, _)| id);
+                    if self.director.play_positional_step_sound(
+                        step.speed, step.position, NPC_STEP_RADIUS, sample,
+                    ) {
+                        self.previous_npc_step = sample;
+                    }
                 }
             }
         }

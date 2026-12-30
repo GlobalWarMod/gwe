@@ -4430,11 +4430,29 @@ mod tests {
             let start = sim.tick;
             // Partition pre-shot time without changing the combat simulation.
             let mut waits = vec![[0u64; 6]; agents];
+            // Independently follow the initial hostile up to the actual shot.
+            // These oracle rays are test-only, outside the mass tick timing run.
+            let mut continuous = vec![true; agents];
+            let mut switched = vec![false; agents];
+            let mut reacquired = vec![None; agents];
+            let mut in_view = vec![true; agents];
             for _ in 0..600 {
                 let metrics = sim.combat.tactics_metrics.as_ref().unwrap();
-                for &(i, _) in &visible {
+                for &(i, original) in &visible {
                     let c = &sim.agents[i].combat;
                     if !c.alive || metrics.first_contact[i].1.is_some() { continue; }
+                    let point = |slot| {
+                        let p = sim.agent_position(slot).unwrap();
+                        Vec3::new(p.x, p.y, p.z)
+                    };
+                    let (eye, goal) = (point(i), point(original));
+                    let seen = sim.agents[original].combat.alive
+                        && (eye - goal).length() <= COMBAT_SENSE_RANGE.min(sim.combat.weapons[i].range)
+                        && !combat_ray(&sim.physics, eye, goal).1;
+                    if seen && !in_view[i] { reacquired[i] = Some(sim.tick); }
+                    continuous[i] &= seen;
+                    in_view[i] = seen;
+                    switched[i] |= c.target.is_some_and(|id| id as usize != original);
                     let stage = if sim.combat_is_panicking(i) { 0 }
                         else if sim.combat_is_healing(i) { 1 }
                         else if c.maneuver.is_some() { 2 }
@@ -4449,6 +4467,9 @@ mod tests {
             let mut acquire = Vec::new();
             let mut fire = Vec::new();
             let mut uninterrupted = Vec::new();
+            let mut clear = Vec::new();
+            let mut repeat = Vec::new();
+            let mut tails = [0; 3];
             let mut slow = [0usize; 6];
             let (mut dead, mut same) = (0, 0);
             for &(i, target) in &visible {
@@ -4458,6 +4479,13 @@ mod tests {
                 }
                 if let Some((t, j)) = shot {
                     fire.push(t - start);
+                    if j == target && continuous[i] && !switched[i] { clear.push(t - start); }
+                    if j == target && in_view[i] {
+                        if let Some(again) = reacquired[i] { repeat.push(t - again); }
+                    }
+                    if t - start >= 120 {
+                        tails[if !continuous[i] { 0 } else if switched[i] || j != target { 1 } else { 2 }] += 1;
+                    }
                     if waits[i][..3] == [0, 0, 0] { uninterrupted.push(t - start); }
                     if t - start >= 120 {
                         let dominant = (0..6).max_by_key(|&k| waits[i][k]).unwrap();
@@ -4473,6 +4501,10 @@ mod tests {
                 v.sort_unstable();
                 [50, 95, 99, 100].map(|p| v[(v.len() * p).div_ceil(100) - 1])
             };
+            assert!(!clear.is_empty());
+            let again = (!repeat.is_empty()).then(|| stats(&mut repeat));
+            println!("visibility n={agents} continuous={} stats={:?} reappeared={} stats={again:?} slow_lost_switched_clear={tails:?}",
+                clear.len(), stats(&mut clear), repeat.len());
             println!("delay n={agents} >=120 panic/heal/maneuver/range/engaged/search={slow:?} uninterrupted={} stats={:?}", uninterrupted.len(), stats(&mut uninterrupted));
             assert!(fire.len() * 10 >= visible.len() * 9);
             assert!(stats(&mut fire)[0] <= 30);

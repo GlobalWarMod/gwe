@@ -23,6 +23,35 @@ pub(crate) fn advance(
     }
 }
 
+pub fn receive_props(
+    net: Option<&mut NetSession>,
+    props: Option<&mut crate::moving_prop::Props>,
+    player: Option<&mut PlayerSystem>,
+) -> Result<(), String> {
+    let (Some(net), Some(props), Some(player)) = (net, props, player) else { return Ok(()) };
+    let world = player.physics_world_mut(None).ok_or("missing client prediction world")?;
+    if let Some(data) = net.take_props() {
+        props.apply_network_state(world, &data)?;
+    }
+    Ok(())
+}
+
+pub fn render_props(
+    props: &mut crate::moving_prop::Props,
+    renderer: &mut gwe_render::Renderer,
+    player: Option<&mut PlayerSystem>,
+    sim: Option<&mut crate::sim_app::SimRuntime>,
+    steps: usize,
+    predicted: bool,
+) -> Result<(), String> {
+    if predicted {
+        let world = player.and_then(|pl| pl.physics_world(None)).ok_or("missing client prediction world")?;
+        props.update_network(renderer, world)
+    } else {
+        props.update(renderer, player, sim, steps)
+    }
+}
+
 /// Borrowed only for one schedule. Zero-step frames retain edges. Catch-up
 /// frames consume them once, with a different pose for each world step.
 pub(crate) struct WorldInput<'a> {
@@ -51,7 +80,21 @@ impl WorldInput<'_> {
         }
         if let Some(prop) = &mut self.prop {
             let aim = self.player.as_deref().map(crate::weapon_app::aim_from_player);
+            if let Some(host) = self.host.as_mut() {
+                while let Some(peer) = host.take_prop_interact() {
+                    let Some(state) = host.prop_peer_state(peer) else { continue };
+                    let Some(player) = self.player.as_ref() else { continue };
+                    let mut origin = state.position;
+                    origin[1] += player.controller.cfg.eye_height;
+                    let direction = crate::player::look_dir(state.yaw, state.pitch).to_array();
+                    prop.interact_remote_door(&world.physics, crate::weapon_app::WeaponAim { origin, direction });
+                }
+            }
             prop.before_tick(&mut world.physics, aim)?;
+            if let Some(host) = self.host.as_mut() {
+                let target = host.prop_world_mut().ok_or("missing network player collision world")?;
+                prop.sync_server_colliders(&world.physics, target)?;
+            }
             prop.sync_passages(world);
             prop.apply_blasts(world);
         }
@@ -64,10 +107,20 @@ impl WorldInput<'_> {
 
     pub fn after(&mut self, world: &mut gwe_headless::sim::WorldSim) {
         if let Some(prop) = &mut self.prop {
-            prop.after_tick(world);
+            if self.host.is_none() {
+                prop.after_tick(world);
+            }
         }
         if let Some(host) = self.host.as_mut() {
             host.commit_world_tick(world);
+            // Complete poses at 20 Hz. A later update also repairs a missed frame.
+            if let Some(prop) = self.prop.as_deref() {
+                if host.joined_count() != 0 && host.travel_target().is_none() && world.tick % world.hz.div_ceil(20).max(1) as u64 == 0 {
+                    if let Err(error) = prop.encode_network_state(&world.physics).and_then(|b| host.send_props(&b)) {
+                        log::warn!("network props: {error}");
+                    }
+                }
+            }
         }
     }
 }

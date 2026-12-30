@@ -66,6 +66,8 @@ type History = Option<((u32, u32), u32)>;
 const NPC_CONTACT_MAX_AGE: u64 = 6;
 // Approximate the contact cadence from achieved path at every animation LOD.
 const NPC_STEP_METRES: f32 = 0.75;
+pub(crate) const NPC_STEP_RADIUS: f32 = 12.0;
+const NPC_MATERIAL_PROBES_PER_PUBLICATION: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NpcContact {
@@ -73,9 +75,22 @@ pub(crate) struct NpcContact {
     pub tick: u64,
     pub position: [f32; 3],
     pub speed: f32,
+    pub material: Option<u16>,
 }
 
-fn collect_npc_contacts(view: &mut WorldView, previous: Option<&WorldView>) {
+impl NpcContact {
+    pub(crate) fn audible_distance_sq(&self, listener: glam::Vec3) -> Option<f32> {
+        let distance_sq = listener.distance_squared(glam::Vec3::from_array(self.position));
+        (distance_sq < NPC_STEP_RADIUS * NPC_STEP_RADIUS).then_some(distance_sq)
+    }
+}
+
+fn collect_npc_contacts(
+    view: &mut WorldView,
+    previous: Option<&WorldView>,
+    listener: Option<[f32; 3]>,
+    mut material_at_contact: impl FnMut(usize) -> Option<u16>,
+) {
     let _zone = gwe_profiler::zone!("world_view/npc_contacts");
     let tick = view.header.tick;
     let previous = previous.filter(|old| {
@@ -100,6 +115,8 @@ fn collect_npc_contacts(view: &mut WorldView, previous: Option<&WorldView>) {
         return;
     }
 
+    let listener = listener.map(glam::Vec3::from_array);
+    let mut probes = [(f32::INFINITY, 0); NPC_MATERIAL_PROBES_PER_PUBLICATION];
     for row in &view.agents {
         if !row.alive || !row.grounded {
             continue;
@@ -131,15 +148,30 @@ fn collect_npc_contacts(view: &mut WorldView, previous: Option<&WorldView>) {
         if moving && before.is_finite()
             && (before / NPC_STEP_METRES).floor() < (pair.curr.path / NPC_STEP_METRES).floor()
         {
-            view.npc_contacts.push(NpcContact {
+            let contact = NpcContact {
                 index: row.index,
                 tick,
                 position: pos.to_array(),
                 speed: pair.actual_speed,
-            });
+                material: None,
+            };
+            if let Some(distance_sq) =
+                listener.and_then(|listener| contact.audible_distance_sq(listener))
+            {
+                let rank = probes.partition_point(|probe| probe.0 <= distance_sq);
+                if rank < probes.len() {
+                    probes.copy_within(rank..NPC_MATERIAL_PROBES_PER_PUBLICATION - 1, rank + 1);
+                    probes[rank] = (distance_sq, view.npc_contacts.len());
+                }
+            }
+            view.npc_contacts.push(contact);
         } else if let Some(contact) = retained.filter(|_| old.is_some()) {
             view.npc_contacts.push(*contact);
         }
+    }
+    for (_, index) in probes.into_iter().take_while(|probe| probe.0.is_finite()) {
+        let contact = &mut view.npc_contacts[index];
+        contact.material = material_at_contact(contact.index as usize);
     }
 }
 
@@ -476,7 +508,7 @@ impl WorldViewStore {
     where
         F: FnMut(usize) -> Option<AgentView>,
     {
-        self.publish_version(tick, alpha, count, 0.0, false, |dst, keys, reset| {
+        self.publish_version(tick, alpha, count, None, None, |dst, keys, reset| {
             gather_serial(dst, keys, reset, agent)
         })
     }
@@ -486,8 +518,8 @@ impl WorldViewStore {
         tick: u64,
         alpha: f32,
         count: usize,
-        dt: f32,
-        combat: bool,
+        sim: Option<&WorldSim>,
+        listener: Option<[f32; 3]>,
         fill: F,
     ) -> &WorldView
     where
@@ -537,12 +569,14 @@ impl WorldViewStore {
             tick,
             seq,
             alpha,
-            dt,
-            combat,
+            dt: sim.map_or(0.0, |sim| sim.dt),
+            combat: sim.is_some_and(WorldSim::combat_enabled),
             slots: count,
             discontinuity,
         };
-        collect_npc_contacts(slot, previous.as_deref());
+        collect_npc_contacts(slot, previous.as_deref(), listener, |index| {
+            sim.and_then(|sim| sim.character_step_material(index))
+        });
         gwe_profiler::plot(
             "world_view/payload_bytes",
             (std::mem::size_of::<WorldHeader>()
@@ -556,11 +590,21 @@ impl WorldViewStore {
 
     /// Gather all local NPC animation and visibility inputs after the tick.
     pub fn publish_world(&mut self, sim: &WorldSim, alpha: f32) -> &WorldView {
+        self.publish_world_with_listener(sim, alpha, None)
+    }
+
+    /// Gather the world and sample materials for new contacts near the listener.
+    pub fn publish_world_with_listener(
+        &mut self,
+        sim: &WorldSim,
+        alpha: f32,
+        listener: Option<[f32; 3]>,
+    ) -> &WorldView {
         let _z = gwe_profiler::zone!("sim/publish_world");
         let tick = sim.tick;
         let count = sim.agent_count();
         let combat = sim.combat_enabled();
-        self.publish_version(tick, alpha, count, sim.dt, combat, |dst, keys, reset| {
+        self.publish_version(tick, alpha, count, Some(sim), listener, |dst, keys, reset| {
             let read = |index| {
                 // A removed slot has no snapshot pair.
                 let pair = sim.agent_snapshot_pair(index)?;
@@ -610,6 +654,64 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn retained_npc_contact_keeps_the_material_sampled_at_its_crossing() {
+        let mut store = WorldViewStore::new(1);
+        let row = |tick, before, after| {
+            let mut agent = agent_view(tick - 1, tick, 0.0, 0);
+            agent.alive = true;
+            agent.grounded = true;
+            agent.pair.actual_speed = 2.0;
+            agent.pair.prev.path = before;
+            agent.pair.curr.path = after;
+            Some(agent)
+        };
+        let first = store.publish(10, 0.0, 1, |_| row(10, 0.74, 0.76));
+        let mut contact = first.clone();
+        collect_npc_contacts(&mut contact, None, Some([0.; 3]), |index| {
+            assert_eq!(index, 0);
+            Some(17)
+        });
+        assert_eq!(contact.npc_contacts()[0].material, Some(17));
+        let mut next = store.publish(11, 0.0, 1, |_| row(11, 0.76, 0.78)).clone();
+        collect_npc_contacts(&mut next, Some(&contact), Some([0.; 3]), |_| panic!("no new contact"));
+        assert_eq!(next.npc_contacts()[0].material, Some(17));
+        assert_eq!(next.npc_contacts()[0].tick, 10);
+    }
+
+    #[test]
+    fn npc_material_probes_pick_only_the_nearest_audible_contacts_within_budget() {
+        let positions = [10., 5., 22., 9., 4., 0., 3., -2., 7., 8., 2., 1., 12., -12., 6.];
+        let mut store = WorldViewStore::new(1);
+        let mut view = store
+            .publish(10, 0.0, positions.len(), |index| {
+                let mut agent = agent_view(9, 10, positions[index], 0);
+                agent.alive = true;
+                agent.grounded = true;
+                agent.pair.actual_speed = 2.0;
+                agent.pair.prev.path = 0.74;
+                agent.pair.curr.path = 0.76;
+                Some(agent)
+            })
+            .clone();
+        let mut probed = Vec::new();
+        collect_npc_contacts(&mut view, None, Some([0.; 3]), |index| {
+            probed.push(index);
+            Some(index as u16)
+        });
+        let expected = [5, 11, 7, 10, 6, 4, 1, 14];
+        assert_eq!(probed, expected);
+        assert_eq!(view.npc_contacts().len(), positions.len());
+        for contact in view.npc_contacts() {
+            let material = expected.contains(&(contact.index as usize)).then_some(contact.index as u16);
+            assert_eq!(contact.material, material);
+        }
+
+        collect_npc_contacts(&mut view, None, Some([34., 0., 0.]), |_| panic!("at or beyond radius"));
+        assert!(view.npc_contacts().iter().all(|contact| contact.material.is_none()));
+        collect_npc_contacts(&mut view, None, None, |_| panic!("missing listener"));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::{
 };
 
 use gwe_alife::{GameGraph, SpawnFile};
-use gwe_assets::{ltx::LtxDocument, AssetRoot};
+use gwe_assets::{ltx::LtxDocument, AssetError, AssetRoot};
 use gwe_lua_api::{QuestJournalEntry, SharedDialogs};
 use gwe_ui::{
     Anchor, Color, Dimension, LayoutEngine, NodeId, NodeProps, PointerButton, Rect, TextShaper,
@@ -17,6 +17,7 @@ use gwe_ui_xray::StringTable;
 use crate::{transit::Traffic, world_view::WorldView};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const STORY_ACTORS_PATH: &str = "configs/pda_story_npcs.csv";
 const PANEL: Color = Color::rgba(0.055, 0.075, 0.065, 0.98);
 const CARD: Color = Color::rgba(0.10, 0.13, 0.105, 1.0);
 const LINE: Color = Color::rgba(0.28, 0.36, 0.28, 1.0);
@@ -66,6 +67,28 @@ struct StoryActor {
     identity: (u32, u32),
 }
 
+impl StoryActor {
+    fn parse<'a>(
+        mut fields: impl Iterator<Item = &'a str>,
+        levels: &BTreeMap<String, LevelArea>,
+    ) -> Result<Self, &'static str> {
+        let home = fields.next().ok_or("missing home level")?.to_ascii_lowercase();
+        if !levels.contains_key(&home) {
+            return Err("home level has no PDA map area");
+        }
+        let id = fields.next().and_then(|value| value.parse::<u32>().ok())
+            .filter(|&id| (id as usize) < gwe_headless::sim::MAX_SIM_AGENTS)
+            .ok_or("invalid simulation slot")?;
+        let generation = fields.next().and_then(|value| value.parse::<u32>().ok())
+            .filter(|&generation| generation != 0)
+            .ok_or("invalid generation")?;
+        if fields.next().is_some() {
+            return Err("unexpected extra column");
+        }
+        Ok(Self { home, identity: (id, generation) })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct TargetPoint {
     level: String,
@@ -110,6 +133,9 @@ impl MapCatalog {
         let root = AssetRoot::open(path)?;
         let document = LtxDocument::load(&root, "configs/game_maps_single.ltx")?;
         let mut catalog = Self::from_document(&document);
+        if let Err(error) = catalog.load_story_actors(&root) {
+            log::warn!("PDA story bindings in {STORY_ACTORS_PATH}: {error}");
+        }
         for (name, area) in &mut catalog.levels {
             let Ok(level) = LtxDocument::load(&root, &format!("levels/{name}/level.ltx")) else {
                 continue;
@@ -177,20 +203,7 @@ impl MapCatalog {
         let mut story_actors = BTreeMap::<String, Option<StoryActor>>::new();
         if let Some(section) = document.section("pda_story_npcs") {
             for (name, value) in section.items() {
-                let mut fields = value.split(',').map(str::trim);
-                let actor = (|| {
-                    let home = fields.next()?.to_ascii_lowercase();
-                    let id = fields.next()?.parse::<u32>().ok()?;
-                    let generation = fields.next()?.parse::<u32>().ok()?;
-                    (levels.contains_key(&home)
-                        && (id as usize) < gwe_headless::sim::MAX_SIM_AGENTS
-                        && generation != 0
-                        && fields.next().is_none())
-                    .then_some(StoryActor {
-                        home,
-                        identity: (id, generation),
-                    })
-                })();
+                let actor = StoryActor::parse(value.split(',').map(str::trim), &levels).ok();
                 story_actors
                     .entry(name.to_ascii_lowercase())
                     .and_modify(|previous| {
@@ -210,6 +223,43 @@ impl MapCatalog {
                 .filter_map(|(name, actor)| actor.map(|actor| (name, actor)))
                 .collect(),
         }
+    }
+
+    fn load_story_actors(&mut self, root: &AssetRoot) -> Result<(), String> {
+        let source = match root.read_text(STORY_ACTORS_PATH) {
+            Ok(source) => source,
+            Err(AssetError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        let lines = source.lines().enumerate().map(|(index, line)| (index + 1, line.trim()));
+        let mut rows = lines.filter(|(_, line)| !line.is_empty() && !line.starts_with('#'));
+        let Some((header_line, header)) = rows.next() else {
+            return Err("missing header story_id,home_level,slot,generation".into());
+        };
+        if !header.split(',').map(str::trim).eq(["story_id", "home_level", "slot", "generation"]) {
+            return Err(format!("line {header_line}: expected story_id,home_level,slot,generation"));
+        }
+
+        let mut actors = BTreeMap::new();
+        for (line, row) in rows {
+            let mut fields = row.split(',').map(str::trim);
+            let name = fields.next().unwrap_or_default();
+            let key = name.to_ascii_lowercase();
+            if name.is_empty()
+                || matches!(key.as_str(), "-" | "nil" | "never")
+                || key.starts_with("npc:")
+                || name.contains(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '"')
+            {
+                return Err(format!("line {line}: invalid story ID"));
+            }
+            let actor = StoryActor::parse(fields, &self.levels)
+                .map_err(|error| format!("line {line}, {name}: {error}"))?;
+            if actors.insert(key, actor).is_some() {
+                return Err(format!("line {line}, {name}: duplicate story ID"));
+            }
+        }
+        self.story_actors = actors;
+        Ok(())
     }
 
     fn load_targets(&mut self, root: &AssetRoot) -> Result<(), Box<dyn std::error::Error>> {
@@ -865,6 +915,44 @@ fn pin(
 mod tests {
     use super::*;
     use crate::world_view::{AgentView, WorldViewStore};
+
+    #[test]
+    fn campaign_story_file_validates_all_rows_before_replacing_inline_bindings() {
+        let path = std::env::temp_dir().join(format!("gwe-pda-story-{}", std::process::id()));
+        std::fs::create_dir_all(path.join("configs")).unwrap();
+        let file = path.join(STORY_ACTORS_PATH);
+        std::fs::write(path.join("configs/game_maps_single.ltx"),
+            "[level_maps_single]\nfactory =\n[factory]\nglobal_rect = 20,30,70,80\n\
+             [pda_story_npcs]\nlegacy = factory,2,1\n",
+        ).unwrap();
+        let catalog = MapCatalog::load(&path).unwrap();
+        assert!(catalog.story_actor("legacy").is_some());
+
+        let header = "story_id,home_level,slot,generation";
+        std::fs::write(&file, format!("{header}\n# campaign export\nGUIDE,Factory,1,3\n")).unwrap();
+        let mut catalog = MapCatalog::load(&path).unwrap();
+        assert_eq!(catalog.story_actor("guide").unwrap().identity, (1, 3));
+        assert!(catalog.story_actor("legacy").is_none());
+        let root = AssetRoot::open(&path).unwrap();
+        for (row, reason) in [
+            ("new,missing,1,3", "home level"),
+            ("new,factory,4294967295,3", "simulation slot"),
+            ("new,factory,1,0", "generation"),
+            ("new,factory,1,3,extra", "extra column"),
+            ("New,factory,1,3", "duplicate story ID"),
+            ("npc:1:3,factory,1,3", "invalid story ID"),
+        ] {
+            std::fs::write(&file, format!("{header}\nnew,factory,1,3\n{row}\n")).unwrap();
+            let error = catalog.load_story_actors(&root).unwrap_err();
+            assert!(error.contains("line 3") && error.contains(reason), "{error}");
+            assert!(catalog.story_actor("new").is_none());
+            assert!(catalog.story_actor("guide").is_some());
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(path.join("configs/game_maps_single.ltx")).unwrap();
+        std::fs::remove_dir(path.join("configs")).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
 
     #[test]
     fn live_quest_pin_tracks_committed_motion_and_hides_stale_identity() {

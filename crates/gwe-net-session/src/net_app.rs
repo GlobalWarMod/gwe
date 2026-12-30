@@ -62,6 +62,8 @@ use std::time::Instant;
 pub mod discovery;
 pub mod intents;
 pub mod players;
+mod props;
+pub use props::MAX_PROP_SNAPSHOT_BYTES;
 mod travel;
 pub mod reconnect;
 pub mod server_save;
@@ -751,9 +753,16 @@ pub struct SessionMap {
     identity: LevelIdentity,
     profile: WorldDataProfile,
     test_scene: bool,
+    props: bool,
 }
 
 impl SessionMap {
+    /// Require interactive prop replication in this world's network handshake.
+    pub fn with_props(mut self) -> Self {
+        self.props = true;
+        self
+    }
+
     /// Include world data in the existing handshake field, keeping save
     /// fingerprints independent from the negotiated network profile.
     pub fn network_identity(&self) -> LevelIdentity {
@@ -763,6 +772,12 @@ impl SessionMap {
             hash.update(b"gwe-network-world-v1");
             hash.update(&identity.configs_hash.to_le_bytes());
             hash.update(&self.profile.combined_hash().to_le_bytes());
+            identity.configs_hash = hash.finish();
+        }
+        if self.props {
+            let mut hash = Fnv1a64::new();
+            hash.update(b"gwe-network-props-v1");
+            hash.update(&identity.configs_hash.to_le_bytes());
             identity.configs_hash = hash.finish();
         }
         identity
@@ -815,6 +830,7 @@ pub fn session_map(root: &str, world: &WorldMap) -> Result<SessionMap, String> {
             identity: LevelIdentity::test_scene(),
             profile: WorldDataProfile::empty(),
             test_scene: true,
+            props: false,
         }),
         WorldMap::Ready { level } => {
             let data = GameDataRoot::resolve(root);
@@ -826,6 +842,7 @@ pub fn session_map(root: &str, world: &WorldMap) -> Result<SessionMap, String> {
                 identity,
                 profile,
                 test_scene: false,
+                props: false,
             })
         }
     }
@@ -860,6 +877,7 @@ pub fn validate_map_identity(
                 identity: expected,
                 profile: WorldDataProfile::empty(),
                 test_scene: true,
+                props: false,
             })
         }
         WorldMap::Ready { level } => {
@@ -900,6 +918,7 @@ pub fn validate_map_identity(
                 identity: identity.clone(),
                 profile,
                 test_scene: false,
+                props: false,
             })
         }
     }
@@ -1063,6 +1082,7 @@ struct PendingClient {
 /// Active host/client session driven by the frame loop (`poll` every frame).
 pub struct NetSession {
     travel: travel::Travel,
+    props: props::PropStream,
     role: NetRole,
     name: String,
     identity: LevelIdentity,
@@ -1218,6 +1238,7 @@ impl NetSession {
                 host_rep.set_max_payload(payload_limit);
                 let mut session = Self {
                     travel: travel::Travel::default(),
+                    props: props::PropStream::default(),
                     role: NetRole::Host,
                     name: name.clone(),
                     identity: cfg.identity,
@@ -1287,6 +1308,7 @@ impl NetSession {
                 host_rep.set_max_payload(payload_limit);
                 let mut session = Self {
                     travel: travel::Travel::default(),
+                    props: props::PropStream::default(),
                     role: NetRole::Client,
                     name: name.clone(),
                     identity: cfg.identity,
@@ -2040,6 +2062,7 @@ impl NetSession {
 
     /// Client: resets the predictor / remote players when the host link drops.
     fn reset_client_players(&mut self) {
+        self.props = props::PropStream::default();
         if self.predictor.is_some() {
             self.predictor = Some(players::ClientPredictor::new());
         }
@@ -2231,6 +2254,7 @@ impl NetSession {
             }
             NetEvent::Disconnected { peer, reason } => {
                 self.travel.epochs.remove(&peer);
+                self.props.forget_peer(peer);
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
                     // Wave 23C: hold the player/authority state for a reconnect within grace.
@@ -2281,8 +2305,11 @@ impl NetSession {
         }
     }
 
-    fn handle_host_data(&mut self, peer: PeerId, _channel: Channel, payload: Vec<u8>, now: Instant) {
-        let Some(payload) = self.travel_input(peer, _channel, &payload) else {return};
+    fn handle_host_data(&mut self, peer: PeerId, channel: Channel, payload: Vec<u8>, now: Instant) {
+        let Some(payload) = self.travel_input(peer, channel, &payload) else {return};
+        if self.handle_prop_message(peer, channel, payload) {
+            return;
+        }
         let message = match NetMessage::decode_envelope(payload) {
             Ok(message) => message,
             Err(error) => {
@@ -2410,6 +2437,7 @@ impl NetSession {
             NetMessage::Disconnect(disconnect) => {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    self.props.forget_peer(peer);
                     if self.host_enter_grace(peer, &client.name, &disconnect.reason, now) {
                         self.host_rep.client_left(peer);
                         self.wave22c.pending_intents.retain(|(p, _)| *p != peer);
@@ -2591,6 +2619,7 @@ impl NetSession {
                 if peer != PeerId::SERVER {
                     return;
                 }
+                self.props = props::PropStream::default();
                 if !matches!(self.phase, Some(ClientPhase::Rejected | ClientPhase::Failed) | None)
                     && self.schedule_return(now)
                 {
@@ -2632,8 +2661,11 @@ impl NetSession {
         }
     }
 
-    fn handle_client_data(&mut self, _channel: Channel, payload: Vec<u8>, now: Instant) {
-        let Some(payload) = self.travel_input(PeerId::SERVER, _channel, &payload) else {return};
+    fn handle_client_data(&mut self, channel: Channel, payload: Vec<u8>, now: Instant) {
+        let Some(payload) = self.travel_input(PeerId::SERVER, channel, &payload) else {return};
+        if self.handle_prop_message(PeerId::SERVER, channel, payload) {
+            return;
+        }
         let wire_len = payload.len();
         let message = match NetMessage::decode_envelope(payload) {
             Ok(message) => message,
@@ -2863,6 +2895,7 @@ impl NetSession {
         if self.closed {
             return;
         }
+        self.report_props();
         self.closed = true;
         let activity = self.activity;
         self.activity = 0;

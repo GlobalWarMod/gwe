@@ -663,7 +663,8 @@ fn print_help() {
     println!("  --projectile-speed N  player and NPC projectile speed in m/s (1..5000, default hitscan)");
     println!("  --weapon-auto N      synthetic test/bench firing: one shot every N weapon ticks (reload when empty); requires --weapon");
     println!("  --flashlight         start with the player flashlight on (action: flashlight)");
-    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it. G throws a grenade from inventory");
+    println!("  --moving-prop interactive  Interact within 2 m to swing a door or grab a small physics prop. Interact again to drop it. G throws a grenade offline");
+    println!("  Network: both peers use --play --moving-prop interactive, host adds --sim. Host moves bodies, clients may operate doors.");
     println!("  --moving-prop all     all physics props and doors, or inventory boxes on maps without either");
     println!("  --moving-prop boxes   test paper boxes at every inventory box spawn");
     println!("  --moving-prop auto|door|body|ID|box@ID|all|boxes  drive spawn bodies in offline --play or --sim (120-tick cycle)");
@@ -2201,16 +2202,21 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     stress::validate_config(&cfg)?;
     stress_platform::validate(&cfg)?;
-    if cfg.moving_prop.is_some() && ((!cfg.play && !cfg.sim) || cfg.net_host || cfg.net_connect.is_some()
-        || cfg.stress_platform || cfg.no_statics || cfg.test_scene) {
-        return Err("--moving-prop requires offline --play or --sim with level statics and no stress platform".into());
+    if let Some(mode) = cfg.moving_prop.as_deref() {
+        if (!cfg.play && !cfg.sim) || cfg.stress_platform || cfg.no_statics || cfg.test_scene {
+            return Err("--moving-prop requires --play or --sim with level statics and no stress platform".into());
+        }
+        if (cfg.net_host || cfg.net_connect.is_some())
+            && (mode != "interactive" || !cfg.play || (cfg.net_host && !cfg.sim)) {
+            return Err("network props require --play --moving-prop interactive and --sim on the host".into());
+        }
     }
     for spec in &cfg.binds {
         gwe_input::parse_bind_spec(spec).map_err(|error| format!("bad --bind '{spec}': {error}"))?;
     }
     if cfg.level_transitions
         && (!cfg.play
-            || cfg.moving_prop.as_deref().is_some_and(|mode| mode != "interactive" || !cfg.sim)
+            || cfg.moving_prop.as_deref().is_some_and(|mode| mode != "interactive" || (!cfg.sim && cfg.net_connect.is_none()))
             || cfg.free_cam
             || cfg.stress_platform)
     {
@@ -2250,6 +2256,7 @@ fn start_net_session(
         )),
     };
     let map = net_app::session_map(&cfg.root, &world)?;
+    let map = if cfg.moving_prop.is_some() { map.with_props() } else { map };
     if cfg.net_host {
         net_app::NetSession::host_map(cfg.net_port, cfg.net_max_clients, &cfg.net_name, map)
     } else {
@@ -4154,6 +4161,9 @@ fn run_headless(
         let mut prop_steps = 0;
         let automatic = (cfg.net_auto_move && stress.is_none()).then_some(cfg.charged_jump);
         let predicted = net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
+        if predicted {
+            player_frame::receive_props(net.as_mut(), prop.as_mut(), player.as_mut())?;
+        }
         if let Some(pl) = player.as_mut().filter(|_| sim.is_none() || predicted) {
             pl.automate(automatic);
             let _z = gwe_profiler::zone!("frame/player");
@@ -4266,7 +4276,7 @@ fn run_headless(
         renderer.set_time(t);
         renderer.set_water_contact(player.as_ref().and_then(player::PlayerSystem::water_contact));
         if let Some(p) = &mut prop {
-            p.update(&mut renderer, player.as_mut(), sim.as_mut(), prop_steps).map_err(|e| format!("moving prop: {e}"))?;
+            player_frame::render_props(p, &mut renderer, player.as_mut(), sim.as_mut(), prop_steps, predicted).map_err(|e| format!("moving prop: {e}"))?;
         }
         {
             // Deterministic headless stepping: fixed 1/60 s per frame (the
@@ -4348,7 +4358,11 @@ fn run_headless(
             if actor_views.epoch() != rt.world_epoch() {
                 actor_views.begin_epoch(rt.world_epoch());
             }
-            actor_views.publish_world(&rt.sim, 1.0)
+            actor_views.publish_world_with_listener(
+                &rt.sim,
+                1.0,
+                player.as_ref().map(audio_app::listener_position),
+            )
         });
         let after_publish = phase();
         let audio_epoch = published.map_or(audio_epoch, |view| view.header().epoch);
@@ -7268,6 +7282,12 @@ fn run_windowed(
                     owner_input.camera_motion = cfg.camera_motion.is_some() && st.camera_override.is_none();
                     let player_zone = gwe_profiler::zone!("frame/player");
                     let predicted = st.net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
+                    if predicted {
+                        if let Err(e) = player_frame::receive_props(st.net.as_mut(), st.prop.as_mut(), st.player.as_mut()) {
+                            record_first_error(&error, e);
+                            return finish(&mut state, wref, ExitReason::Fatal);
+                        }
+                    }
                     let scheduled = st.sim.is_some() && !predicted;
                     let mut moved = None;
                     if playing {
@@ -7300,7 +7320,7 @@ fn run_windowed(
                             props.release();
                         }
                     }
-                    if !paused && playing && !controls_blocked && props_available
+                    if st.net.is_none() && !paused && playing && !controls_blocked && props_available
                         && st.input.just_pressed(ActionId::ThrowGrenade)
                     {
                         if let (Some(props), Some(items)) = (&mut st.prop, &st.items) {
@@ -7317,7 +7337,18 @@ fn run_windowed(
                         let shared = st.sim.as_ref().map(|rt| &rt.sim.physics);
                         let used_prop = match (st.player.as_ref(), st.prop.as_mut()) {
                             (Some(pl), Some(props)) if props_available => pl.physics_world(shared).is_some_and(|world| {
-                                props.interact(world, weapon_app::aim_from_player(pl))
+                                let aim = weapon_app::aim_from_player(pl);
+                                if predicted {
+                                    if !props.can_interact_door(world, aim) { return false; }
+                                    if let Some(net) = st.net.as_mut() {
+                                        if let Err(e) = net.send_prop_interact() {
+                                            log::warn!("door interaction: {e}");
+                                        }
+                                    }
+                                    true
+                                } else {
+                                    props.interact(world, aim)
+                                }
                             }),
                             _ => false,
                         };
@@ -7422,7 +7453,11 @@ fn run_windowed(
                             // Plan 62 §4 T2: publish one immutable version of the
                             // committed world (epoch / tick / seq / alpha + the
                             // snapshot pair of every agent) for NPCs and details.
-                            let header = world_views.publish_world(&rt.sim, rt.alpha()).header();
+                            let header = world_views.publish_world_with_listener(
+                                &rt.sim,
+                                rt.alpha(),
+                                st.player.as_ref().map(audio_app::listener_position),
+                            ).header();
                             sim_snap = Some(stats_app::SimSnapshot {
                                 ticks: rt.ticks(),
                                 last_tick_ms: rt.last_tick_ms() as f32,
@@ -7481,7 +7516,7 @@ fn run_windowed(
                         .or_else(|| st.owner.as_ref()?.frame.water_contact);
                     st.renderer.set_water_contact(contact);
                     if let Some(p) = &mut st.prop {
-                        if let Err(e) = p.update(&mut st.renderer, st.player.as_mut(), st.sim.as_mut(), moved.unwrap_or(0)) {
+                        if let Err(e) = player_frame::render_props(p, &mut st.renderer, st.player.as_mut(), st.sim.as_mut(), moved.unwrap_or(0), predicted) {
                             record_first_error(&error, format!("moving prop: {e}"));
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
@@ -8679,7 +8714,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
     let mut cfg = cfg;
     cvars_app::sync_cfg_from_cvars(&mut cfg, &cvars_app::lock(&cvars));
     // The CVAR specifies live actors. Add arrival slots only after applying it.
-    if cfg.level_transitions && cfg.net_connect.is_some(){
+    if (cfg.level_transitions || cfg.moving_prop.is_some()) && cfg.net_connect.is_some(){
         // Networked NPCs are replicated from the host, never simulated twice.
         cfg.sim=false;
     }
@@ -9415,6 +9450,17 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
     // Started after the level load (the fingerprint hashes the loaded level's
     // files; `--test-scene` uses the constant test-scene identity) and before
     // `--exec`, so the console command `net` already sees the session.
+    if cfg.net_connect.is_some() {
+        if let Some(props) = prop.as_mut() {
+            let installation = player_state.as_mut().and_then(|pl| pl.physics_world_mut(None))
+                .ok_or_else(|| "missing client physics world".to_owned())
+                .and_then(|world| props.install_network_colliders(world));
+            if let Err(e) = installation {
+                eprintln!("network props: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     let mut net_session: Option<net_app::NetSession> = None;
     if cfg.net_host || cfg.net_connect.is_some() {
         let loaded_level = assets.as_ref().map(|a| a.level_name.as_str());
@@ -10156,11 +10202,13 @@ mod tests {
     }
 
     #[test]
-    fn travel_interactive_physics_requires_local_simulation() {
+    fn travel_interactive_physics_requires_authoritative_simulation() {
         let args = ["--play", "--level-transitions", "--moving-prop", "interactive"];
         assert!(parse(&args).is_err());
         assert!(parse(&[&args[..], &["--sim"]].concat()).is_ok());
-        assert!(parse(&[&args[..], &["--sim", "--host"]].concat()).is_err());
+        assert!(parse(&[&args[..], &["--sim", "--host"]].concat()).is_ok());
+        assert!(parse(&[&args[..], &["--host"]].concat()).is_err());
+        assert!(parse(&[&args[..], &["--connect", "127.0.0.1:5445"]].concat()).is_ok());
     }
 
     #[test]

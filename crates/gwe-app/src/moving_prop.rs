@@ -6,6 +6,7 @@ use gwe_render::WORLD_VERTEX_FLOATS as STRIDE;
 use std::ops::Range;
 
 mod grenades;
+mod network;
 mod persistence;
 pub(crate) mod ragdolls;
 pub(crate) use persistence::PhysicsState;
@@ -29,6 +30,7 @@ pub(crate) struct Prop {
     center: Vec3,
     half: Vec3,
     body: Option<BodyId>,
+    server_body: Option<BodyId>,
     tick: u64,
     previous: Option<Transform>,
 }
@@ -343,9 +345,25 @@ impl Props {
         if let Some(grenades) = &mut self.grenades {
             grenades.render(renderer);
         }
-        let single = self.bodies.len() == 1;
+        self.render_poses(renderer, world, self.bodies.len() == 1)
+    }
+
+    pub fn update_network(
+        &mut self,
+        renderer: &mut Renderer,
+        world: &dyn PhysicsWorld,
+    ) -> Result<(), String> {
+        self.render_poses(renderer, world, false)
+    }
+
+    fn render_poses(
+        &mut self,
+        renderer: &mut Renderer,
+        world: &dyn PhysicsWorld,
+        log_pose: bool,
+    ) -> Result<(), String> {
         for body in &mut self.bodies {
-            body.sync(renderer, world, single)?;
+            body.sync(renderer, world, log_pose)?;
         }
         renderer.set_rain_colliders(self.bodies.iter().filter_map(|body| {
             let pose = body.previous?;
@@ -420,6 +438,7 @@ impl Prop {
             tick: 0,
             previous: None,
             body: None,
+            server_body: None,
             vertices,
             batches,
             frame: rest.clone(),
@@ -604,6 +623,7 @@ mod tests {
             opened: false,
             passage: None,
             body: None,
+            server_body: None,
             center: Vec3::new(1.5, 0., 0.),
             half: Vec3::new(0.5, 0.2, 0.05),
             tick: 0,
@@ -642,6 +662,117 @@ mod tests {
         client.bodies[0].door = false;
         let dynamic_archive = client.encode_state(&client_world).unwrap();
         assert!(PhysicsState::encode_travel_doors(Some(&dynamic_archive)).is_err());
+    }
+
+    #[test]
+    fn network_props_publish_changed_poses_without_replacing_colliders() {
+        let mut door = sample_door();
+        door.interactive = true;
+        let mut crate_prop = door.clone();
+        crate_prop.door = false;
+        crate_prop.spawn += 1;
+        crate_prop.center = Vec3::new(1.5, 0., 5.);
+        let template = Props {
+            bodies: vec![door, crate_prop],
+            held: None,
+            ragdolls: Default::default(),
+            grenades: None,
+        };
+        let mut host = template.clone();
+        let mut client = template;
+        let mut host_world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        let mut server_world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        let mut client_world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        host.advance_local(&mut host_world, 1, None).unwrap();
+
+        // A restored crate transitions to a kinematic replica once.
+        client.advance_local(&mut client_world, 1, None).unwrap();
+        let old_crate = client.bodies[1].body.unwrap();
+        client.install_network_colliders(&mut client_world).unwrap();
+        assert_eq!(client_world.body_kind(old_crate), None);
+        host.sync_server_colliders(&host_world, &mut server_world)
+            .unwrap();
+        let client_ids: Vec<_> = client.bodies.iter().map(|prop| prop.body).collect();
+        let server_ids: Vec<_> = host.bodies.iter().map(|prop| prop.server_body).collect();
+        let door_aim = WeaponAim {
+            origin: [1.5, 0., -1.],
+            direction: [0., 0., 1.],
+        };
+        let crate_aim = WeaponAim {
+            origin: [1.5, 0., 4.],
+            ..door_aim
+        };
+        let hit = |world: &dyn PhysicsWorld, aim: WeaponAim| {
+            world
+                .cast_ray_world(V::from_array(aim.origin), V::from_array(aim.direction), 2.)
+                .body
+        };
+        let walk = |world: &mut RapierPhysicsWorld, z| {
+            let desc = gwe_physics::CharacterControllerDesc::human(V::new(1.6, 0., z));
+            let id = world.create_character(&desc).unwrap();
+            let dz = world.move_character(id, V::Z * 12., 0.1).unwrap().translation.z;
+            world.remove_character(id).unwrap();
+            dz
+        };
+        for world in [&mut client_world, &mut server_world] {
+            assert!(walk(world, -1.) < 0.99);
+            assert!(walk(world, 4.) < 0.99);
+        }
+        assert_eq!(hit(&server_world, door_aim), server_ids[0]);
+        assert_eq!(hit(&client_world, door_aim), client_ids[0]);
+        assert!(client.can_interact_door(&client_world, door_aim));
+        assert!(!host.interact_remote_door(&host_world, crate_aim));
+        assert!(host.interact_remote_door(&host_world, door_aim));
+
+        host.advance_local(&mut host_world, 60, None).unwrap();
+        let crate_id = host.bodies[1].body.unwrap();
+        let mut crate_pose = host_world.body_transform(crate_id).unwrap();
+        crate_pose.position.x += 2.;
+        crate_pose.rotation = gwe_physics::Quat::from_array(Quat::from_rotation_y(0.7).to_array());
+        host_world.set_body_transform(crate_id, crate_pose).unwrap();
+        host_world.step(1. / 60.);
+        let snapshot = host.encode_network_state(&host_world).unwrap();
+        assert_eq!(snapshot.len(), 6 + 6 + 33);
+
+        // A bad spawn or truncated record cannot move the valid door earlier in the payload.
+        let mut foreign = snapshot.clone();
+        foreign[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(client
+            .apply_network_state(&mut client_world, &foreign)
+            .is_err());
+        assert!(client
+            .apply_network_state(&mut client_world, &snapshot[..snapshot.len() - 1])
+            .is_err());
+        assert_eq!(hit(&client_world, door_aim), client_ids[0]);
+
+        for _ in 0..2 {
+            client
+                .apply_network_state(&mut client_world, &snapshot)
+                .unwrap();
+            host.sync_server_colliders(&host_world, &mut server_world)
+                .unwrap();
+            for (world, ids) in [(&client_world, &client_ids), (&server_world, &server_ids)] {
+                assert_eq!(world.body_count(), 2);
+                assert_eq!(hit(world, door_aim), None);
+                assert_eq!(hit(world, crate_aim), None);
+                let moved_aim = WeaponAim {
+                    origin: [3.5, 0., 4.],
+                    ..crate_aim
+                };
+                assert_eq!(hit(world, moved_aim), ids[1]);
+                let rotation = world.body_transform(ids[1].unwrap()).unwrap().rotation;
+                assert!(
+                    (Quat::from_array(rotation.to_array()).dot(Quat::from_rotation_y(0.7)) - 1.)
+                        .abs()
+                        < 1e-5
+                );
+            }
+            for world in [&mut client_world, &mut server_world] {
+                assert!(walk(world, -1.) > 1.15);
+                assert!(walk(world, 4.) > 1.15);
+            }
+            assert!(client.bodies[0].passage_clear(&client_world));
+        }
     }
 
     #[test]
