@@ -307,6 +307,8 @@ struct Config {
     camera: Option<[f32; 5]>,
     /// Deterministic motion for headless temporal comparisons.
     camera_sweep: Option<CameraSweep>,
+    visual_cadence: Option<visual_cadence::Cadence>,
+    wind_sweep: Option<visual_cadence::WindSweep>,
     /// Rain streaks from `rain_density` (`--no-rain` = A/B).
     rain: bool,
     /// Cutaway targets (`--cutaway-entity`, repeatable / comma list):
@@ -543,6 +545,8 @@ impl Default for Config {
             water_mode: WaterMode::Xray,
             camera: None,
             camera_sweep: None,
+            visual_cadence: None,
+            wind_sweep: None,
             rain: true,
             cutaway_entities: Vec::new(),
             dump_bindings: false,
@@ -697,6 +701,8 @@ fn print_help() {
     println!("  --view-far M         override the camera far plane of every view in meters (play default 700 m)");
     println!("  --fixed-time S       freeze the animation clock (orbit + play, weather/water/rain) at S seconds");
     println!("  --camera-sweep FIRST,LAST,X,Y,Z,YAW,PITCH  interpolate --camera between 1-based headless frames");
+    println!("  --visual-fps HZ[,HZ...]  repeat visual frame intervals from --fixed-time in headless mode");
+    println!("  --wind-sweep V0,DEG0,V1,DEG1,SEC  interpolate wind at --visual-fps (m/s, degrees)");
     println!("  --camera X,Y,Z,YAW,PITCH  free camera override in meters / degrees (all views, after orbit/player camera)");
     println!("  --cull-budget N      draw-range budget factor of the culler (default 2, 0 = exact runs)");
     println!("  --no-portal-cull     legacy flag, ignored (world culling already uses frustum + far)");
@@ -822,6 +828,8 @@ fn parse_log_level(text: &str) -> Option<String> {
         _ => None,
     }
 }
+
+mod visual_cadence;
 
 #[derive(Clone, Copy, Debug)]
 struct CameraSweep {
@@ -1870,6 +1878,12 @@ fn parse_args_from<I: Iterator<Item = String>>(
                     }
                 }
             }
+            "--visual-fps" => {
+                cfg.visual_cadence = Some(visual_cadence::Cadence::parse(&next("--visual-fps")?)?);
+            }
+            "--wind-sweep" => {
+                cfg.wind_sweep = Some(visual_cadence::WindSweep::parse(&next("--wind-sweep")?)?);
+            }
             "--camera-sweep" => {
                 cfg.camera_sweep = Some(CameraSweep::parse(&next("--camera-sweep")?)?);
             }
@@ -2094,6 +2108,12 @@ fn parse_args_from<I: Iterator<Item = String>>(
         && cfg.weapon.is_none()
     {
         return Err("--viewmodel-aim requires --viewmodel".to_string());
+    }
+    if cfg.visual_cadence.is_some() && (!cfg.headless || cfg.fixed_time.is_none()) {
+        return Err("--visual-fps requires --headless and --fixed-time".into());
+    }
+    if cfg.wind_sweep.is_some() && cfg.visual_cadence.is_none() {
+        return Err("--wind-sweep requires --visual-fps".into());
     }
     if cfg.camera_sweep.is_some() && (!cfg.headless || cfg.camera.is_none()) {
         return Err("--camera-sweep requires --headless and --camera".into());
@@ -4238,7 +4258,10 @@ fn run_headless(
         }
         let camera_zone = gwe_profiler::zone!("frame/camera");
         // 3) camera views.
-        let t = cfg.fixed_time.unwrap_or_else(|| start.elapsed().as_secs_f32());
+        let visual_elapsed = cfg.visual_cadence.as_ref().map_or(0., |c| c.elapsed(frames_done + 1));
+        let t = cfg.fixed_time.map_or_else(|| start.elapsed().as_secs_f32(), |t| {
+            (t as f64 + visual_elapsed) as f32
+        });
         // Wave 20B animation clock: cloud scroll, water scroll, rain phase.
         renderer.set_time(t);
         renderer.set_water_contact(player.as_ref().and_then(player::PlayerSystem::water_contact));
@@ -4281,8 +4304,16 @@ fn run_headless(
             let sample = player.as_ref().map(|p| local_motion_sample(p, sim.as_ref()));
             motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim, strength);
         }
+        if let Some(wind) = cfg.wind_sweep {
+            let mut rain = renderer.rain();
+            (rain.wind_velocity, rain.wind_direction) = wind.sample(visual_elapsed);
+            renderer.set_rain(rain);
+        }
         let pose = match (cfg.camera, cfg.camera_sweep) {
-            (Some(start), Some(sweep)) => Some(sweep.sample(start, frames_done + 1)),
+            (Some(start), Some(sweep)) => Some(match &cfg.visual_cadence {
+                Some(c) => c.pose(sweep, start, frames_done + 1),
+                None => sweep.sample(start, frames_done + 1),
+            }),
             (start, _) => start,
         };
         apply_camera_override(renderer.views_mut(), pose);
@@ -11240,6 +11271,15 @@ mod tests {
             .expect("combined flags");
         assert!(cfg.deferred && !cfg.hdr && !cfg.sky && cfg.shadows);
     }
+    #[test]
+    fn visual_cadence_requires_a_headless_clock() {
+        assert!(parse(&["--visual-fps", "30"]).is_err());
+        assert!(parse(&["--headless", "--visual-fps", "30"]).is_err());
+        assert!(parse(&["--headless", "--wind-sweep", "1,2,3,4,5"]).is_err());
+        assert!(parse(&["--headless", "--fixed-time", "2", "--visual-fps", "120,30",
+            "--wind-sweep", "2,359,9,1,3"]).is_ok());
+    }
+
     #[test]
     fn cloud_camera_sweep_is_frame_based_and_stops() {
         let end = "10,18,8,2,6,90,20";
