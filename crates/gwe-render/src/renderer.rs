@@ -16339,7 +16339,12 @@ pub(crate) mod tests {
             device.poll(true);
             [0, 1, 2].map(|i| device.read_texture(r.view_targets[i].texture.texture()).unwrap().data)
         };
-        for (deferred, cascades) in [(false, 2), (true, 4)] {
+        for (deferred, cascades, share) in [
+            (false, 2, false), (true, 4, false), (false, 2, true), (true, 4, true),
+        ] {
+            let flags = if share { DEFAULT_VISUAL_FLAGS }
+                else { DEFAULT_VISUAL_FLAGS & !VISUAL_SHADOW_SHARE };
+            r.set_visual_options(flags, 0);
             r.set_deferred(deferred).unwrap();
             r.set_shadows(ShadowSettings {
                 enabled: true,
@@ -16361,7 +16366,11 @@ pub(crate) mod tests {
                 let last = cascades as usize;
                 for (i, pixels) in actual.iter().enumerate() {
                     let draws = geometry.draws(i, last);
-                    assert_eq!(draws[0].instances.len(), 1);
+                    if share && i == 1 {
+                        assert!(draws.is_empty(), "the lens should read primary shadows");
+                    } else {
+                        assert_eq!(draws[0].instances.len(), 1);
+                    }
                     assert!(!pixels.is_empty() && *pixels == reference[i], "view {i}");
                 }
                 if let Some(before) = previous {
@@ -16457,7 +16466,9 @@ pub(crate) mod tests {
             return;
         };
         let (mesh, tex, inst) = skinned_test_quad();
-        // This fixture counts every part in every pass. The default rear
+        // Start with three independent maps to verify each part in every pass.
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS & !VISUAL_SHADOW_SHARE, 0);
+        // The default rear
         // camera faces away from the quad and correctly culls its colour.
         let camera = r.views()[0].camera.clone();
         for view in r.views_mut() {
@@ -16511,6 +16522,13 @@ pub(crate) mod tests {
         assert_eq!(r.submitted_crowd_counts(&f, &mut Vec::new())[..2], [2, 2]);
         assert_eq!(&r.crowd_indices[..3], &[1, 1, 1]);
         assert_eq!(&r.crowd_indices[3..9], &[0, 1, 0, 1, 0, 1]);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS, 0);
+        let shared = r.frame(None).unwrap();
+        let views = shared.views.iter().filter(|v| v.rendered).count() as u64;
+        let stats = r.crowd_stats();
+        assert_eq!(stats.color_triangles, 6 * views);
+        assert_eq!(stats.shadow_triangles, [6 * (views - 1), 6 * (views - 1), 0, 0]);
+        assert_eq!(stats.draws, 6 * views - 4);
         r.set_deferred(true).unwrap();
         r.frame(None).unwrap();
         assert!(r.crowd_stats().color_triangles > 0);
@@ -19799,6 +19817,7 @@ pub(crate) mod tests {
             assert_eq!(r.shadow_frame_stat().passes, 6);
             r.views_mut()[1].camera.position = primary.position;
         }
+        r.views_mut()[0].priority = crate::view::ViewPriority::High;
         r.views_mut()[0].frame_interval = 2;
         r.frame_index = 1;
         assert!(!r.uses_primary_shadows(1));
