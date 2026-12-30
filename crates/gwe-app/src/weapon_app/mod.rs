@@ -117,6 +117,8 @@ pub struct WeaponInput {
     pub fire: bool,
     /// `Action::Reload` just pressed.
     pub reload: bool,
+    /// Aiming presentation state for this update.
+    pub aiming: bool,
 }
 
 /// Aim/fire ray of the local player: eye position and look direction.
@@ -152,7 +154,7 @@ pub trait WeaponFxSink {
     /// Deferred playback for the local world owner. The normal renderer
     /// passes AudioApp directly and leaves these hooks inactive. Returns
     /// `true` when the deferred playback request was accepted.
-    fn defer_shot(&mut self, _tick: u64, _origin: [f32; 3]) -> bool {
+    fn defer_shot(&mut self, _tick: u64, _origin: [f32; 3], _seed: u32) -> bool {
         false
     }
     /// Deferred click/reload playback request; `true` when accepted.
@@ -203,6 +205,24 @@ impl WeaponFxSink for RendererFx<'_> {
 
 // Standalone hitscan emits adjacent events in one drain. Do not retain
 // muzzle data across drains or borrow another shooter's hit on overflow.
+fn shot_flash(
+    muzzle: [f32; 3],
+    direction: [f32; 3],
+    aiming: bool,
+    suppressed: bool,
+) -> MuzzleFlash {
+    let mut flash = MuzzleFlash::new(muzzle, direction);
+    if aiming {
+        flash.size *= 0.60;
+        flash.life *= 0.75;
+    }
+    if suppressed {
+        flash.size *= 0.40;
+        flash.life *= 0.65;
+    }
+    flash
+}
+
 fn paired_contact(next: Option<&ShotEvent>, tick: u64, shooter: u32, id: u64) -> Option<(u64, [f32; 3])> {
     match next {
         Some(ShotEvent::BulletImpact { tick: t, shooter: s, bullet, point, .. })
@@ -268,6 +288,9 @@ pub struct WeaponApp {
     visual_epoch: u64,
     visual_shot_tick: Option<u64>,
     feedback_profile: Profile,
+    aiming: bool,
+    suppressed: bool,
+    shot_samples: Vec<String>,
     feedback_shots: ShotWindow,
     visual_reload: Option<VisualReload>,
     reload_started_empty: bool,
@@ -302,6 +325,9 @@ impl WeaponApp {
     /// deadlines, pending commands or impacts from the superseded world.
     pub(crate) fn begin_world(&mut self, tick: u64, remainder: f64) -> Result<(), String> {
         let previous = &self.manager.shooters[self.shooter as usize];
+        let suppressed = registry.configs()
+            .and_then(|db| db.value(&setup.section, "silencer_status")) == Some("1");
+        let shot_samples = config::local_shot_samples(registry, &setup.section, suppressed);
         let mut manager = ShotManager::new(WEAPON_HZ);
         let shooter = manager
             .try_add_shooter_with(previous.id, previous.peer, None, previous.rng, previous.config)
@@ -373,6 +399,9 @@ impl WeaponApp {
                 None
             }))
             .unwrap_or_else(|| Profile::from_ammo(&setup.ammo_class));
+        let suppressed = registry.configs()
+            .and_then(|db| db.value(&setup.section, "silencer_status")) == Some("1");
+        let shot_samples = config::local_shot_samples(registry, &setup.section, suppressed);
         let mut manager = ShotManager::new(WEAPON_HZ);
         // Deterministic seed (0 derives from id/peer/actor): the local player
         // shooter has no network peer and no agent body.
@@ -398,6 +427,9 @@ impl WeaponApp {
             visual_epoch: 0,
             visual_shot_tick: None,
             feedback_profile,
+            aiming: false,
+            suppressed,
+            shot_samples,
             feedback_shots: ShotWindow::default(),
             visual_reload: None,
             reload_started_empty: false,
@@ -415,6 +447,10 @@ impl WeaponApp {
             clicks_skipped: 0,
             click_notes: [false; 2],
         })
+    }
+
+    pub(crate) fn shot_samples(&self) -> &[String] {
+        &self.shot_samples
     }
 
     /// Resolved setup (section, mapped stats, model + source).
@@ -629,6 +665,7 @@ impl WeaponApp {
         physics: &dyn PhysicsWorld,
         exclude_character: Option<CharacterId>,
     ) {
+        self.aiming = input.aiming;
         // Queue the frame input once, before the first catch-up tick.
         if input.fire {
             self.queue_fire(aim);
@@ -906,17 +943,17 @@ impl WeaponApp {
                     muzzle.unwrap_or_else(|| camera_muzzle_fallback(origin, direction)),
                     contact,
                 );
-                let flash = MuzzleFlash::new(muzzle_pos, direction);
+                let flash = shot_flash(muzzle_pos, direction, self.aiming, self.suppressed);
                 if fx.muzzle_flash(tick, flash) {
                     self.flashes_spawned += 1;
                 } else {
                     self.fx_refused += 1;
                 }
                 if let Some(a) = audio.as_deref_mut() {
-                    if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME) {
+                    if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME, seed) {
                         self.sounds_played += 1;
                     }
-                } else if !fx.defer_shot(tick, muzzle_pos) {
+                } else if !fx.defer_shot(tick, muzzle_pos, seed) {
                     self.fx_refused += 1;
                 }
                 if let Some((bullet, point)) = pair {

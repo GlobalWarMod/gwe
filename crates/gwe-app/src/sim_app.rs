@@ -27,7 +27,7 @@ mod phase_windows;
 #[cfg(test)]
 mod tick_tape;
 mod shot_frame;
-pub(crate) use shot_frame::{acoustic_blocked, Flyby, ShotFrame};
+pub(crate) use shot_frame::{acoustic_blocked, Flyby, ShotFrame, FLYBY_RAYS};
 use phase_windows::PhaseWindows;
 
 /// Maximum fixed steps run inside one windowed frame (spike guard against

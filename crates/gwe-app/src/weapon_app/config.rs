@@ -121,9 +121,57 @@ pub struct WeaponSetup {
     pub model_source: &'static str,
 }
 
-/// Maps `rpm` to the minimum shot interval in ticks at `hz` (rounds to the
-/// nearest tick, at least 1; invalid rpm falls back to the manager default
-/// 0.1 s interval).
+/// Resolves only the near-field layer for the local weapon.
+pub(super) fn local_shot_samples(
+    registry: &ItemRegistry,
+    section: &str,
+    suppressed: bool,
+) -> Vec<String> {
+    let Some(db) = registry.configs() else { return Vec::new() };
+    let key = if suppressed { "snd_silncer_shot" } else { "snd_shoot" };
+    let mut samples = Vec::new();
+    for variant in 0..8 {
+        let key = if variant == 0 { key.to_owned() } else { format!("{key}{variant}") };
+        let Some(value) = db.value(section, &key) else { continue };
+        let name = value.split(',').next().unwrap_or_default().trim();
+        if db.section(name).is_some() {
+            for layer in 0..8 {
+                let key = if layer == 0 { "snd_1_layer".to_owned() } else { format!("snd_1_layer{layer}") };
+                if let Some(path) = db.value(name, &key).or_else(|| {
+                    (layer == 0).then(|| db.value(name, "snd_1")).flatten()
+                }) {
+                    if let Some(path) = local_sample_path(path) {
+                        if !samples.contains(&path) {
+                            samples.push(path);
+                        }
+                    }
+                }
+            }
+        } else if let Some(path) = local_sample_path(value) {
+            if !samples.contains(&path) {
+                samples.push(path);
+            }
+        }
+        if samples.len() >= 8 {
+            samples.truncate(8);
+            break;
+        }
+    }
+    samples
+}
+
+pub(super) fn local_sample_path(value: &str) -> Option<String> {
+    let sample = value.split(',').next()?.trim().trim_matches('"').replace('\', "/");
+    if !sample.contains('/') || sample.split('/').any(|part| {
+        part.is_empty() || part == "." || part == ".." || part.contains(':')
+    }) {
+        return None;
+    }
+    let extension = if sample.ends_with(".ogg") || sample.ends_with(".wav") { "" } else { ".ogg" };
+    Some(format!("gamedata/sounds/{sample}{extension}"))
+}
+
+/// Maps rpm to the minimum shot interval in ticks at the given rate.
 pub fn rpm_to_interval_ticks(rpm: f32, hz: u32) -> u64 {
     let hz = hz.max(1);
     let fallback = ShotWeaponConfig::new(hz).interval_ticks.max(1);

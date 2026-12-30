@@ -111,11 +111,21 @@ impl ShotFrame {
         let Some(last) = segments.last() else { return };
         self.sounded.retain(|(tick, _)| last.tick.saturating_sub(*tick) <= 120);
         let mut nearest = [None; FLYBY_RAYS];
+        let mut rejected = 0;
+        let mut duplicates = 0;
+        let mut candidates = 0;
         for segment in segments {
-            let Some(pass) = closest_pass(segment, eye, listener) else { continue };
-            if self.sounded.iter().any(|&(_, bullet)| bullet == pass.bullet) {
+            let Some(pass) = closest_pass(segment, eye, listener) else {
+                rejected += 1;
+                continue;
+            };
+            if self.sounded.iter().any(|&(_, bullet)| bullet == pass.bullet)
+                || nearest.iter().flatten().any(|previous: &Flyby| previous.bullet == pass.bullet)
+            {
+                duplicates += 1;
                 continue;
             }
+            candidates += 1;
             let rank = nearest.partition_point(|item: &Option<Flyby>| {
                 item.is_some_and(|item| item.compare(&pass).is_le())
             });
@@ -125,14 +135,13 @@ impl ShotFrame {
             }
         }
         let mut blocked = 0;
+        let mut rays = 0;
         for pass in nearest.into_iter().flatten() {
-            if self.flybys.iter().any(|previous| previous.bullet == pass.bullet) {
-                continue;
-            }
             if self.ray_budget == 0 {
                 break;
             }
             self.ray_budget -= 1;
+            rays += 1;
             if acoustic_blocked(world, Vec3::from_array(pass.position), eye) {
                 blocked += 1;
                 continue;
@@ -142,6 +151,9 @@ impl ShotFrame {
         }
         gwe_profiler::plot("audio/flyby_segments", segments.len() as f64);
         gwe_profiler::plot("audio/flyby_blocked", blocked as f64);
+        gwe_profiler::plot("audio/flyby_rejected", rejected as f64);
+        gwe_profiler::plot("audio/flyby_duplicates", duplicates as f64);
+        gwe_profiler::plot("audio/flyby_budget_dropped", (candidates - rays) as f64);
     }
 
     pub(crate) fn take_flybys(&mut self, epoch: u64) -> Vec<Flyby> {
@@ -149,7 +161,6 @@ impl ShotFrame {
             return Vec::new();
         }
         self.flybys.sort_by(Flyby::compare);
-        self.flybys.truncate(2);
         std::mem::take(&mut self.flybys)
     }
 
@@ -203,6 +214,33 @@ mod tests {
         segment.to = [1., 0., 4.];
         assert!(closest_pass(&segment, Vec3::new(4., 0., 0.), CharacterId(3)).is_none());
         assert_eq!(closest_pass(&segment, Vec3::ZERO, CharacterId(3)).unwrap().position, [1., 0., 0.]);
+    }
+
+    #[test]
+    fn occlusion_and_duplicate_candidates_respect_the_ray_budget() {
+        use gwe_physics::{BodyDesc, ColliderShape};
+        let mut world = gwe_physics_rapier::RapierPhysicsWorld::new();
+        world.add_body(&BodyDesc::static_body(ColliderShape::cuboid(0.1, 0.5, 0.5))
+            .at(PhysicsVec::new(0.5, 0., 0.))).unwrap();
+        world.step(1. / 60.);
+        let segment = |bullet, x| FlightSegment {
+            bullet, tick: 2, from: [x, 0., -4.], to: [x, 0., 4.],
+            source: None, contact: None, continues: false,
+        };
+        let mut frame = ShotFrame::default();
+        frame.begin();
+        frame.collect_flybys(
+            &[segment(1, 1.), segment(1, 1.), segment(2, -1.),
+              segment(3, -1.1), segment(4, -1.2), segment(5, -1.3)],
+            &world, Vec3::ZERO, CharacterId(3),
+        );
+        assert_eq!(frame.ray_budget, 0);
+        frame.publish(1, 0);
+        let passes = frame.take_flybys(1);
+        assert_eq!(passes.iter().map(|pass| pass.bullet).collect::<Vec<_>>(), [2, 3, 4]);
+        frame.begin();
+        frame.collect_flybys(&[segment(2, -1.)], &world, Vec3::ZERO, CharacterId(3));
+        assert_eq!(frame.ray_budget, FLYBY_RAYS);
     }
 
     fn fired(tick: u64, x: f32) -> ShotEvent {
