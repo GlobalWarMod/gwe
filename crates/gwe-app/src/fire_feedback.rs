@@ -238,6 +238,33 @@ mod tests {
     }
 
     #[test]
+    fn kick_preserves_aim_projection_and_secondary_views() {
+        for size in [(1280, 720), (3440, 1440), (3840, 2160)] {
+            let mut views = gwe_render::default_views(size);
+            let original = *primary_mut(&mut views).unwrap();
+            let secondary: Vec<_> = views.iter().filter(|v| v.id != ViewId::PRIMARY)
+                .map(|v| v.camera.target).collect();
+            let mut frame = frame();
+            frame.tick = 2;
+            frame.shots.push(1, 1, Profile::new(0.75, 170.), frame.tick_seconds);
+            let (restore, offset) = Feedback::default().apply(&mut views, size, Some(frame), 1, 1.);
+            assert_eq!(restore.unwrap().target, original.target);
+            assert!(offset[1] > 0.);
+            let camera = primary_mut(&mut views).unwrap();
+            let ray = (original.target - original.position).normalize();
+            for distance in [1., 10., 100.] {
+                let p = camera.view_proj(size.0 as f32 / size.1 as f32)
+                    * (original.position + distance * ray).extend(1.);
+                let error_x = (p.x / p.w * 0.5 - offset[0]).abs() * size.0 as f32;
+                let error_y = (-p.y / p.w * 0.5 - offset[1]).abs() * size.1 as f32;
+                assert!(error_x < 0.1 && error_y < 0.1, "{size:?} {error_x} {error_y}");
+            }
+            assert!(views.iter().filter(|v| v.id != ViewId::PRIMARY)
+                .map(|v| v.camera.target).eq(secondary));
+        }
+    }
+
+    #[test]
     fn burst_is_bounded_even_when_the_window_overflows() {
         let mut frame = frame();
         frame.tick = 2;

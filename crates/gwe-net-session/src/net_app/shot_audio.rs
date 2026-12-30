@@ -139,6 +139,15 @@ fn decode(data: &[u8]) -> Option<(u64, u64, Vec<ShotFlyby>)> {
     Some((tick, player_tick, flybys))
 }
 
+// Account for lag already visible on the replicated player timeline.
+// A late packet must not get a fresh 150 ms in the local audio queue.
+fn estimated_origin(now: Instant, latest: u64, sent: u64) -> Option<Instant> {
+    let ticks = latest.saturating_sub(sent);
+    let hz = u64::from(super::PLAYER_TICK_HZ);
+    if ticks > hz * MAX_AGE.as_millis() as u64 / 1000 { return None; }
+    now.checked_sub(Duration::from_nanos(ticks * 1_000_000_000 / hz))
+}
+
 impl NetSession {
     pub(super) fn send_shot_audio(&mut self, sim: &gwe_sim::sim::WorldSim) {
         if self.shot_audio.pending.is_empty() && sim.flight_segments().is_empty() {
@@ -269,14 +278,13 @@ impl NetSession {
         {
             if let Some((tick, player_tick, flybys)) = decode(bytes) {
                 let latest = self.remote_players.last_tick().raw();
-                let max_age = u64::from(super::PLAYER_TICK_HZ) * MAX_AGE.as_millis() as u64 / 1000;
-                if latest.saturating_sub(player_tick) <= max_age
-                    && self.shot_audio.last_tick.is_none_or(|last| tick > last)
+                let Some(origin) = estimated_origin(now, latest, player_tick) else { return true };
+                if self.shot_audio.last_tick.is_none_or(|last| tick > last)
                 {
                     self.shot_audio.last_tick = Some(tick);
                     self.shot_audio
                         .received
-                        .extend(flybys.into_iter().map(|pass| (now, pass)));
+                        .extend(flybys.into_iter().map(|pass| (origin, pass)));
                     Self::trim_shot_audio(&mut self.shot_audio.received, now);
                 }
             }
@@ -312,6 +320,20 @@ impl NetSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_packet_shares_its_expiry_with_the_audio_queue() {
+        let now = Instant::now();
+        assert_eq!(estimated_origin(now, 15, 16), Some(now));
+        assert_eq!(estimated_origin(now, 15, 5), None);
+        let origin = estimated_origin(now, 15, 9).unwrap();
+        let pass = ShotFlyby { tick: 9, bullet: 2, position: [1., 0., 0.], distance_sq: 1. };
+        let mut queue = vec![(origin, pass)];
+        NetSession::trim_shot_audio(&mut queue, now + Duration::from_millis(50));
+        assert_eq!(queue.len(), 1);
+        NetSession::trim_shot_audio(&mut queue, now + Duration::from_millis(51));
+        assert!(queue.is_empty());
+    }
 
     #[test]
     fn clipped_and_continuing_paths_only_report_completed_passes() {
