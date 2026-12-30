@@ -36,11 +36,19 @@ pub(crate) fn advance_with_environment(
             if let Some(world) = player.physics_world_mut(shared.as_deref_mut()) {
                 world.clear_network_character_proxies().map_err(|error| error.to_string())?;
             }
-            player.apply_frame_observed(input, raw_dt, paused, shared, |player| {
-                if let Some(environment) = environment {
-                    environment.step(player);
-                }
-            })
+            player.apply_frame_filtered(
+                input, raw_dt, paused, shared,
+                |player, input| {
+                    if let Some(environment) = environment {
+                        environment.filter_input(player, input);
+                    }
+                },
+                |player| {
+                    if let Some(environment) = environment {
+                        environment.step(player);
+                    }
+                },
+            )
         }
     }
 }
@@ -49,11 +57,15 @@ pub fn receive_props(
     net: Option<&mut NetSession>,
     props: Option<&mut crate::moving_prop::Props>,
     player: Option<&mut PlayerSystem>,
+    actor: Option<&gwe_lua_api::SharedActor>,
 ) -> Result<(), String> {
     let (Some(net), Some(props), Some(player)) = (net, props, player) else { return Ok(()) };
+    if let Some((hp, actor)) = net.take_player_health().zip(actor) {
+        actor.set_hp(hp);
+    }
     let world = player.physics_world_mut(None).ok_or("missing client prediction world")?;
     if let Some(data) = net.take_props() {
-        props.apply_network_state(world, &data)?;
+        props.apply_timed_network_state(world, &data, net.prop_audio_window())?;
     }
     Ok(())
 }
@@ -103,7 +115,11 @@ impl WorldInput<'_> {
             }
             let _zone = gwe_profiler::zone!("player/fixed_step");
             let input = self.auto.map_or(self.input, |charged| crate::net_auto_input(tick, charged));
-            pl.step_world_input(input, &mut world.physics)?;
+            pl.step_world_input_filtered(input, &mut world.physics, |player, input| {
+                if let Some(environment) = self.environment {
+                    environment.filter_input(player, input);
+                }
+            })?;
             self.input.jump = false;
             self.input.jump_release = false;
         }
@@ -132,13 +148,15 @@ impl WorldInput<'_> {
                     }
                 }
             }
-            prop.before_tick(&mut world.physics, aim, self.actor)?;
+            let world_ms = (u128::from(world.tick) * 1000 / u128::from(world.hz.max(1)))
+                .min(u128::from(u64::MAX)) as u64;
+            prop.before_timed_tick(&mut world.physics, aim, self.actor, world_ms)?;
             if let Some(host) = self.host.as_mut() {
                 let target = host.prop_world_mut().ok_or("missing network player collision world")?;
                 prop.sync_server_colliders(&world.physics, target)?;
             }
             prop.sync_passages(world);
-            prop.apply_blasts(world);
+            prop.apply_blasts(world, self.host.as_deref_mut());
         }
         if let Some(host) = self.host.as_mut() {
             let picked = host.begin_world_tick(self.player.as_deref(), world);
@@ -173,7 +191,7 @@ impl WorldInput<'_> {
             // Complete poses at 20 Hz. A later update also repairs a missed frame.
             if let Some(prop) = self.prop.as_deref() {
                 if host.joined_count() != 0 && host.travel_target().is_none() && world.tick % world.hz.div_ceil(20).max(1) as u64 == 0 {
-                    if let Err(error) = prop.encode_network_state(&world.physics).and_then(|b| host.send_props(&b)) {
+                    if let Err(error) = prop.encode_network_state(&world.physics).and_then(|b| host.send_timed_props(&b)) {
                         log::warn!("network props: {error}");
                     }
                 }

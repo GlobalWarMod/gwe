@@ -77,7 +77,8 @@ impl Input {
         self.jump_mark = None;
         self.movement.jump = false;
         self.movement.jump_release = false;
-        self.weapon = WeaponInput::default();
+        self.weapon.fire = false;
+        self.weapon.reload = false;
         self.action_seq = 0;
         self
     }
@@ -102,6 +103,7 @@ impl Input {
         let weapon = WeaponInput {
             fire: self.weapon.fire || later.weapon.fire,
             reload: self.weapon.reload || later.weapon.reload,
+            aiming: later.weapon.aiming,
         };
         *self = Input {
             tape: later.tape,

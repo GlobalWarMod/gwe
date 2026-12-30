@@ -821,7 +821,7 @@ fn apply_slot(
             Some((_, version)) => {
                 let legacy_progress = matches!(
                     (section.name.as_str(), section.version),
-                    (SECTION_ACTOR, 1 | 2) | (SECTION_DIALOGS, 1)
+                    (SECTION_ACTOR, 1..=3) | (SECTION_DIALOGS, 1)
                 );
                 if section.version != *version && !legacy_progress {
                     return Err(format!(
@@ -1021,6 +1021,7 @@ fn apply_slot(
             1 => section.bytes.len() <= 24,
             2 => section.bytes.get(24..28) == Some(b"ACT2"),
             3 => section.bytes.get(24..28) == Some(b"ACT3"),
+            4 => section.bytes.get(24..28) == Some(b"ACT4"),
             _ => false,
         };
         if !matches_version {

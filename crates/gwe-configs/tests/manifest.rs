@@ -375,3 +375,19 @@ fn zone_policy_is_part_of_session_identity_without_system_include() {
     let active = root.manifest();
     assert_ne!(off.hash, active.hash);
 }
+
+#[test]
+fn campaign_duties_and_bindings_change_session_identity() {
+    let root = TempRoot::new("resident-roles");
+    root.write("configs/system.ltx", "[base]\nkey = 1\n");
+    let plain = root.manifest();
+    root.write("configs/pda_story_npcs.csv", "story_id,home_level,slot,generation\nguide,factory,1,1");
+    let bound = root.manifest();
+    assert_ne!(plain.hash, bound.hash);
+    let path = "configs/gwe/residents/factory.csv";
+    root.write(path, "story_id,patrol\nguide,-");
+    let idle = root.manifest();
+    assert_ne!(bound.hash, idle.hash);
+    root.write(path, "story_id,patrol\nguide,patrol_A");
+    assert_ne!(idle.hash, root.manifest().hash);
+}

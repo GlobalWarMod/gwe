@@ -2561,6 +2561,7 @@ impl NetSession {
     }
 
     fn send_welcome(&mut self, peer: PeerId) {
+        self.note_prop_join(peer);
         let welcome = NetMessage::ServerWelcome(ServerWelcome {
             protocol: PROTOCOL_VERSION,
             peer,
@@ -3427,6 +3428,11 @@ impl NetSession {
                     PeerId::SERVER, 0, local, Some(&sim.physics),
                 );
                 server.set_host_state(Some(state));
+            }
+            for client in &self.clients {
+                if self.wave22c.authority.peer_hp(client.peer) == Some(0.) {
+                    server.set_peer_dead(client.peer);
+                }
             }
             for _ in 0..Self::player_steps_at(sim.tick, sim.hz) {
                 server.step();

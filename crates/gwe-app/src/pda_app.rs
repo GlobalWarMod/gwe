@@ -142,16 +142,18 @@ pub(crate) fn populate_residents(
     let doc = LtxDocument::load(&root, "configs/game_maps_single.ltx").map_err(|e| e.to_string())?;
     let mut catalog = MapCatalog::from_document(&doc);
     catalog.load_story_actors(&root)?;
-    catalog.assign_residents(&source, level, sim).map_err(|e| format!("{file}: {e}"))
+    catalog.assign_residents(&source, level, sim, path).map_err(|e| format!("{file}: {e}"))
 }
 
 impl MapCatalog {
-    fn assign_residents(&self, source: &str, level: &str, sim: &mut gwe_headless::sim::WorldSim) -> Result<(), String> {
+    fn assign_residents(&self, source: &str, level: &str, sim: &mut gwe_headless::sim::WorldSim, root: &str) -> Result<(), String> {
         let mut lines = source.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#'));
         if lines.next() != Some("story_id,patrol") {
             return Err("expected story_id,patrol".into());
         }
         let mut seen = std::collections::BTreeSet::new();
+        let mut dogs = Vec::new();
+        let mut dog_slots = std::collections::BTreeSet::new();
         for row in lines {
             let (name, route) = row.split_once(',').ok_or("missing patrol column")?;
             let route = route.trim();
@@ -162,9 +164,26 @@ impl MapCatalog {
                 || route.contains(',') || route.is_empty() {
                 return Err(format!("invalid, duplicate or stale resident {name}"));
             }
+            if let Some(prey) = route.strip_prefix("dog:") {
+                let target = self.story_actor(prey.trim()).ok_or_else(|| format!("unknown prey {prey}"))?;
+                let victim = target.identity.0 as usize;
+                if !target.home.eq_ignore_ascii_case(level) || sim.agent_identity(victim) != Some(target.identity) {
+                    return Err(format!("invalid or stale prey {prey}"));
+                }
+                dogs.push((slot, victim));
+                dog_slots.insert(slot);
+                continue;
+            }
             let p = sim.agent_position(slot).ok_or("missing spawn position")?;
             sim.add_camp_place([p.x, p.y, p.z])?;
             sim.assign_civilian(slot, (route != "-").then_some(route))?;
+        }
+        if !dogs.is_empty() {
+            let profile = gwe_headless::sim::DogProfile::load_dog_cute(root)?;
+            for (slot, prey) in dogs {
+                if dog_slots.contains(&prey) { return Err("pack member cannot be prey".into()); }
+                sim.assign_dog(slot, profile.clone(), Some(prey))?;
+            }
         }
         Ok(())
     }
@@ -988,9 +1007,17 @@ mod tests {
             catalog.story_actors.insert("guide".into(), StoryActor {
                 home: "factory".into(), identity: (identity.0, generation)
             });
-            assert_eq!(catalog.assign_residents(file, "factory", &mut sim).is_ok(), generation == identity.1);
+            assert_eq!(catalog.assign_residents(file, "factory", &mut sim, &std::env::var("GWE_ROOT").unwrap()).is_ok(), generation == identity.1);
         }
         assert!(sim.civilian_duty(0).is_some());
+        for i in [1, 2] {
+            catalog.story_actors.insert(format!("dog{i}"), StoryActor {
+                home: "factory".into(), identity: sim.agent_identity(i).unwrap()
+            });
+        }
+        catalog.assign_residents("story_id,patrol\ndog1,dog:guide\ndog2,dog:guide", "factory",
+            &mut sim, &std::env::var("GWE_ROOT").unwrap()).unwrap();
+        assert!(sim.agent_is_dog(1) && sim.agent_is_dog(2));
     }
 
     #[test]

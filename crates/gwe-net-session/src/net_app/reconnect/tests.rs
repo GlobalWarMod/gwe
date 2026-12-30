@@ -2508,6 +2508,7 @@ fn restored_reserves_obey_max_clients_and_refuse_an_oversized_save() {
             peer,
             joined: true,
             alive: true,
+            hp: 100.,
             armed: true,
             ammo: 30,
             reload_until_ms: 0,

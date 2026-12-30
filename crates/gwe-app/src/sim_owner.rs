@@ -36,7 +36,7 @@ enum Effect {
     Flash(MuzzleFlash),
     Tracer(Tracer),
     Impact(ImpactFx),
-    Shot([f32; 3]),
+    Shot([f32; 3], u32),
     Click(&'static str),
 }
 
@@ -157,17 +157,17 @@ impl Effects {
                 Effect::Impact(i) => {
                     let _ = fx.impact(ev.tick, i);
                 }
-                Effect::Shot(_) | Effect::Click(_) => {
+                Effect::Shot(..) | Effect::Click(_) => {
                     debug_assert!(false, "visual queue holds a sound request")
                 }
             }
         }
         for ev in self.sounds.drain(..) {
             match ev.item {
-                Effect::Shot(p) => {
+                Effect::Shot(p, seed) => {
                     if let Some(a) = audio.as_deref_mut() {
                         self.shots_played +=
-                            u64::from(a.play_weapon_shot(p, weapon_app::PLAYER_SHOT_VOLUME));
+                            u64::from(a.play_weapon_shot(p, weapon_app::PLAYER_SHOT_VOLUME, seed));
                     }
                 }
                 Effect::Click(role) => {
@@ -198,8 +198,8 @@ impl WeaponFxSink for Effects {
     fn impact(&mut self, tick: u64, i: ImpactFx) -> bool {
         self.push_visual(tick, Effect::Impact(i))
     }
-    fn defer_shot(&mut self, tick: u64, p: [f32; 3]) -> bool {
-        self.audio && self.push_sound(tick, Effect::Shot(p))
+    fn defer_shot(&mut self, tick: u64, p: [f32; 3], seed: u32) -> bool {
+        self.audio && self.push_sound(tick, Effect::Shot(p, seed))
     }
     fn defer_click(&mut self, tick: u64, role: &'static str) -> bool {
         self.audio && self.push_sound(tick, Effect::Click(role))
@@ -612,7 +612,7 @@ impl World {
                     out.flybys.retain(|pass| current_tick.saturating_sub(pass.tick) <= 8);
                     out.flybys.extend(flybys);
                     out.flybys.sort_by(sim_app::Flyby::compare);
-                    out.flybys.truncate(2);
+                    out.flybys.truncate(sim_app::FLYBY_RAYS);
                     out.merge(plan, frame, &mut effects, shots);
                 }
                 if let (Some(start), Some(a), Some(b)) = (warm, run_start, run_end) {
@@ -1243,10 +1243,10 @@ mod tests {
         // The refused request consumed no ID: the next accepted one continues.
         // (Visual queue is full, so check on the independent sound queue.)
         for i in 0..512u64 {
-            assert!(fx.defer_shot(1000 + i, [1.0; 3]));
+            assert!(fx.defer_shot(1000 + i, [1.0; 3], 0));
         }
         assert_eq!(fx.sounds.len(), MAX_SOUND_EFFECTS);
-        assert!(!fx.defer_shot(5000, [1.0; 3]));
+        assert!(!fx.defer_shot(5000, [1.0; 3], 0));
         assert_eq!(fx.dropped_sound, 1);
         // The full sound queue did not touch the visual refusal counter and
         // the full visual queue did not refuse the accepted sounds.
@@ -1280,7 +1280,7 @@ mod tests {
                 let tick = snap * 10_000 + k;
                 assert!(worker.muzzle_flash(tick, flash_at([0.0; 3])));
             }
-            assert!(worker.defer_shot(snap * 10_000, [0.0; 3]));
+            assert!(worker.defer_shot(snap * 10_000, [0.0; 3], 0));
             out.absorb_effects(&mut worker);
             assert!(worker.visuals.is_empty() && worker.sounds.is_empty());
         }
@@ -1315,7 +1315,7 @@ mod tests {
                 assert!(worker.muzzle_flash(tick, flash_at([0.0; 3])));
             }
             for _ in 0..MAX_SOUND_EFFECTS {
-                assert!(worker.defer_shot(tick, [0.0; 3]));
+                assert!(worker.defer_shot(tick, [0.0; 3], 0));
             }
             out.absorb_effects(&mut worker);
             out.append_shots(&shots);
@@ -1325,7 +1325,7 @@ mod tests {
             assert!(worker.muzzle_flash(99, flash_at([0.0; 3])));
         }
         assert!(!worker.muzzle_flash(99, flash_at([0.0; 3])));
-        assert!(worker.defer_shot(99, [0.0; 3]));
+        assert!(worker.defer_shot(99, [0.0; 3], 0));
         out.absorb_effects(&mut worker);
         out.append_shots(&[shot]);
         out.absorb_effects(&mut worker);
@@ -1420,7 +1420,7 @@ mod tests {
             Tracer::new([0.0; 3], [0.0, 0.0, 1.0])
         ));
         assert!(fx.impact(6, ImpactFx::default()));
-        assert!(fx.defer_shot(6, [0.0; 3]));
+        assert!(fx.defer_shot(6, [0.0; 3], 0));
         assert!(fx.defer_click(7, "weapon_empty"));
         let mut sink = RecordingSink::default();
         fx.play_into(&mut sink, None, 0.016);

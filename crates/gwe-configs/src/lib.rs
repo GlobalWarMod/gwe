@@ -156,6 +156,7 @@ pub struct ConfigDb {
     /// Virtual path (under the configs root) of the input file that last
     /// merged each section (provenance for the definitions manifest, N3).
     sources: BTreeMap<String, String>,
+    campaign_files: BTreeMap<String, u64>,
     creatures: BTreeMap<String, CreatureDef>,
     zones: BTreeMap<String, ZoneDef>,
     trades: BTreeMap<String, TradeDef>,
@@ -438,6 +439,25 @@ fn load_dir(dir: &Path, inspect: Option<&mut dyn FnMut(&str, ConfigEvent<'_>)>) 
                 ));
             } else {
                 load_file(&assets, &mut ctx, "system.ltx", 0);
+                // Story bindings and resident roles change authoritative behavior.
+                // Keep CSV outside the LTX section namespace and parse statistics.
+                let mut files = vec!["pda_story_npcs.csv".to_owned()];
+                match assets.list_dir("gwe/residents") {
+                    Ok(entries) => files.extend(entries.into_iter()
+                        .filter(|e| e.to_ascii_lowercase().ends_with(".csv"))
+                        .map(|e| format!("gwe/residents/{e}"))),
+                    Err(AssetError::NotFound(_)) => {}
+                    Err(e) => ctx.error("gwe/residents", e.to_string()),
+                }
+                for file in files {
+                    match assets.read(&file) {
+                        Ok(data) => {
+                            ctx.campaign_files.insert(file.to_ascii_lowercase(), manifest::campaign_digest(&data));
+                        }
+                        Err(AssetError::NotFound(_)) => {}
+                        Err(e) => ctx.error(&file, e.to_string()),
+                    }
+                }
                 // The optional gameplay profile is not included by legacy system.ltx.
                 if assets.exists("gwe/zone_tactics.ltx") {
                     load_file(&assets, &mut ctx, "gwe/zone_tactics.ltx", 0);
@@ -464,6 +484,7 @@ struct LoadCtx<'a> {
     inspect: Option<&'a mut dyn FnMut(&str, ConfigEvent<'_>)>,
     sections: SectionMap,
     sources: BTreeMap<String, String>,
+    campaign_files: BTreeMap<String, u64>,
     visited: HashSet<String>,
     files_scanned: usize,
     files_parsed: usize,
@@ -733,6 +754,7 @@ fn finish(mut ctx: LoadCtx, t0: Instant) -> ConfigDb {
         source_root: None,
         sections: ctx.sections,
         sources: ctx.sources,
+        campaign_files: ctx.campaign_files,
         creatures,
         zones,
         trades,

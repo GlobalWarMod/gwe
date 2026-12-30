@@ -161,6 +161,7 @@ pub struct ActorSnapshot {
     pub money: i64,
 }
 
+const MOVEMENT_TAG: u32 = u32::from_le_bytes(*b"ACT4");
 const TREATMENT_TAG: u32 = u32::from_le_bytes(*b"ACT3");
 const CONDITION_TAG: u32 = u32::from_le_bytes(*b"ACT2");
 const CONDITION_KEYS: [&str; 4] = ["radiation", "bleeding", "satiety", "psy_health"];
@@ -184,6 +185,7 @@ struct ActorData {
     vitals: ActorState,
     conditions: [f64; 4],
     courses: [Course; 5],
+    exhausted: [bool; 2],
 }
 
 impl ActorData {
@@ -278,7 +280,12 @@ impl SharedActor {
             }
         };
         Self {
-            state: Arc::new(Mutex::new(ActorData { vitals, conditions: DEFAULT_CONDITIONS, courses: Default::default() })),
+            state: Arc::new(Mutex::new(ActorData {
+                vitals,
+                conditions: DEFAULT_CONDITIONS,
+                courses: Default::default(),
+                exhausted: [false; 2],
+            })),
             inventory,
         }
     }
@@ -413,7 +420,29 @@ impl SharedActor {
     }
 
     /// Advances one committed step with the installed actor profile.
-    pub fn step_condition_with_rates(&self, mut deltas: [f64; 5], rates: ConditionRates) {
+    pub fn step_condition_with_rates(&self, deltas: [f64; 5], rates: ConditionRates) {
+        self.step_condition_with_exposure(deltas, rates, 0.0);
+    }
+
+    /// Updates the walking and sprinting exhaustion latches for one input tick.
+    pub fn movement_exhaustion(&self, thresholds: [Option<[f32; 2]>; 2]) -> [bool; 2] {
+        let mut data = self.lock();
+        let power = data.vitals.stamina / data.vitals.max_stamina;
+        for (blocked, band) in data.exhausted.iter_mut().zip(thresholds) {
+            *blocked = band.is_some_and(|[begin, end]| {
+                if *blocked { power <= end } else { power < begin }
+            });
+        }
+        data.exhausted
+    }
+
+    /// Advances one committed step, including the normalized change in psy health.
+    pub fn step_condition_with_exposure(
+        &self,
+        mut deltas: [f64; 5],
+        rates: ConditionRates,
+        psy_delta: f64,
+    ) {
         let mut data = self.lock();
         if data.vitals.hp <= 0.0 {
             data.courses.fill(Course::default());
@@ -433,6 +462,9 @@ impl SharedActor {
             }
         }
         data.apply_deltas(deltas);
+        if psy_delta.is_finite() {
+            data.conditions[3] = (data.conditions[3] + psy_delta).clamp(0.0, 1.0);
+        }
     }
 
     /// Writes the actor vitals (`hp`, `max_hp`, `stamina`, `max_stamina`,
@@ -446,7 +478,7 @@ impl SharedActor {
         w.f32(s.max_stamina);
         w.u32(s.ammo);
         w.u32(s.max_ammo);
-        w.u32(TREATMENT_TAG);
+        w.u32(MOVEMENT_TAG);
         for value in data.conditions {
             w.f64(value);
         }
@@ -454,6 +486,7 @@ impl SharedActor {
             w.f64(course.per_second);
             w.u32(course.ticks);
         }
+        w.u8(u8::from(data.exhausted[0]) | (u8::from(data.exhausted[1]) << 1));
     }
 
     /// Restores the actor vitals from a save section payload written by
@@ -470,16 +503,17 @@ impl SharedActor {
         vitals.validate()?;
         let mut conditions = DEFAULT_CONDITIONS;
         let mut courses = [Course::default(); 5];
+        let mut exhausted = [false; 2];
         if !r.is_empty() {
             let tag = r.u32().map_err(|e| e.to_string())?;
-            if !matches!(tag, CONDITION_TAG | TREATMENT_TAG) {
+            if !matches!(tag, CONDITION_TAG | TREATMENT_TAG | MOVEMENT_TAG) {
                 return Err("actor: unknown condition payload".into());
             }
             for (key, value) in CONDITION_KEYS.iter().zip(&mut conditions) {
                 *value = r.f64().map_err(|e| format!("actor: {key}: {e}"))?;
                 validate_fraction(key, *value)?;
             }
-            if tag == TREATMENT_TAG {
+            if matches!(tag, TREATMENT_TAG | MOVEMENT_TAG) {
                 for course in &mut courses {
                     let per_second = r.f64().map_err(|e| format!("actor: treatment rate: {e}"))?;
                     let ticks = r.u32().map_err(|e| format!("actor: treatment duration: {e}"))?;
@@ -489,8 +523,15 @@ impl SharedActor {
                     *course = Course { per_second, ticks };
                 }
             }
+            if tag == MOVEMENT_TAG {
+                let flags = r.u8().map_err(|e| format!("actor: exhaustion flags: {e}"))?;
+                if flags & !0b11 != 0 {
+                    return Err("actor: invalid exhaustion flags".into());
+                }
+                exhausted = [flags & 1 != 0, flags & 2 != 0];
+            }
         }
-        *self.lock() = ActorData { vitals, conditions, courses };
+        *self.lock() = ActorData { vitals, conditions, courses, exhausted };
         Ok(())
     }
 }
@@ -698,6 +739,43 @@ end
 mod treatment_tests {
     use super::*;
     use gwe_items::ConsumableEffects;
+
+    #[test]
+    fn exhaustion_survives_saving_in_the_recovery_band() {
+        let actor = SharedActor::default();
+        let thresholds = [Some([0.01, 0.10]), Some([0.10, 0.30])];
+        actor.set_stamina(0.0);
+        assert_eq!(actor.movement_exhaustion(thresholds), [true; 2]);
+        actor.set_stamina(8.0);
+        let mut writer = gwe_save::Writer::new();
+        actor.encode_state(&mut writer);
+        let mut bytes = writer.into_vec();
+        let restored = SharedActor::default();
+        restored.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+        assert_eq!(restored.movement_exhaustion(thresholds), [true; 2]);
+        restored.set_stamina(10.0);
+        assert_eq!(restored.movement_exhaustion(thresholds), [true; 2]);
+        restored.set_stamina(11.0);
+        assert_eq!(restored.movement_exhaustion(thresholds), [false, true]);
+        restored.set_stamina(31.0);
+        assert_eq!(restored.movement_exhaustion(thresholds), [false; 2]);
+
+        bytes[24..28].copy_from_slice(b"ACT3");
+        bytes.pop();
+        restored.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+        assert_eq!(restored.movement_exhaustion(thresholds), [false, true]);
+    }
+
+    #[test]
+    fn exposure_commits_each_condition_channel() {
+        let actor = SharedActor::default();
+        actor.step_condition_with_exposure(
+            [-0.125, 0.0, 0.25, 0.0, 0.0], ConditionRates::default(), -0.5,
+        );
+        let data = actor.lock();
+        assert_eq!(data.vitals.hp, 87.5);
+        assert_eq!(data.conditions, [0.25, 0.0, 1.0, 0.5]);
+    }
 
     #[test]
     fn treatment_resume_matches_uninterrupted_course() {

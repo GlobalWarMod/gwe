@@ -8,7 +8,7 @@ impl WorldSim {
     }
 
     pub(super) fn zone_combat(&self) -> Option<Policy> {
-        self.combat.zone_policy.filter(|p| p.mode == Mode::Combat)
+        self.combat.zone_policy.filter(|p| p.coordinate && p.mode == Mode::Combat)
     }
 
     // No persistent slot references. A proposal is consumed on this thread
@@ -21,7 +21,7 @@ impl WorldSim {
         flanks: &mut BTreeSet<(u32, u32)>,
         counters: &mut TickCounters,
     ) -> usize {
-        let Some(p) = self.combat.zone_policy.filter(|p| p.mode != Mode::Off) else {
+        let Some(p) = self.combat.zone_policy.filter(|p| p.coordinate && p.mode != Mode::Off) else {
             return 0;
         };
         if support.is_empty() {

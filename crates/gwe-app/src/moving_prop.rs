@@ -205,9 +205,13 @@ impl Props {
         }
     }
 
-    pub fn apply_blasts(&mut self, world: &mut gwe_headless::sim::WorldSim) {
+    pub fn apply_blasts(
+        &mut self,
+        world: &mut gwe_headless::sim::WorldSim,
+        host: Option<&mut crate::net_app::NetSession>,
+    ) {
         if let Some(grenades) = &mut self.grenades {
-            grenades.apply_blasts(world);
+            grenades.apply_blasts(world, host);
         }
     }
 
@@ -359,12 +363,22 @@ impl Props {
         aim: Option<WeaponAim>,
         local_actor: Option<&gwe_lua_api::SharedActor>,
     ) -> Result<(), String> {
+        self.before_timed_tick(world, aim, local_actor, 0)
+    }
+
+    pub fn before_timed_tick(
+        &mut self,
+        world: &mut RapierPhysicsWorld,
+        aim: Option<WeaponAim>,
+        local_actor: Option<&gwe_lua_api::SharedActor>,
+        world_ms: u64,
+    ) -> Result<(), String> {
         self.carry(world, aim)?;
         for p in &mut self.bodies {
             p.before_tick(world)?;
         }
         if let Some(grenades) = &mut self.grenades {
-            grenades.tick(world, aim, local_actor);
+            grenades.tick_at(world, aim, local_actor, world_ms);
         }
         Ok(())
     }
@@ -800,7 +814,7 @@ mod tests {
         host_world.set_body_transform(crate_id, crate_pose).unwrap();
         host_world.step(1. / 60.);
         let snapshot = host.encode_network_state(&host_world).unwrap();
-        // PRP3 ends with active grenade and recent blast counts.
+        // PRP4 ends with active grenade and recent blast counts.
         assert_eq!(snapshot.len(), 6 + 6 + 33 + 2 + 2);
 
         // A bad spawn or truncated record cannot move the valid door earlier in the payload.
