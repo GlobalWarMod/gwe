@@ -561,11 +561,27 @@ impl DialogApp {
         let t = Instant::now();
         self.rebuild_pending = false;
         self.redraw_pending = false;
-        let model = self.model();
+        let mut model = self.model();
         let mut tree = UiTree::new(self.theme.clone());
         let root = tree.root();
         let nodes = if self.snapshot.is_some() {
-            Some(build_dialog(&mut tree, root, &model))
+            let labels = (model.dialog_id == "gwe_dynamic").then(|| {
+                Some(gwe_ui::dialog::DialogLabels {
+                    title: self.strings.resolve("gwe_order_title")?,
+                    locked: self.strings.resolve("gwe_order_locked")?,
+                    choose: self.strings.resolve("gwe_order_choose")?,
+                    close: self.strings.resolve("gwe_order_close")?,
+                })
+            }).flatten();
+            if let Some(labels) = labels {
+                let select = self.strings.resolve("gwe_order_select").unwrap_or(labels.choose);
+                for (hint, label) in model.hints.iter_mut().zip([select, labels.choose, labels.close]) {
+                    hint.label = label.to_owned();
+                }
+                Some(gwe_ui::dialog::build_dialog_with_labels(&mut tree, root, &model, Some(labels)))
+            } else {
+                Some(build_dialog(&mut tree, root, &model))
+            }
         } else {
             None
         };
