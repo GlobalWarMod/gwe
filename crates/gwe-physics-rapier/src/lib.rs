@@ -2057,7 +2057,18 @@ impl CrowdStep {
         // leave every leaf untouched, even above the threshold.
         let minimum = stable_leaves.unwrap_or_else(|| colliders.len()).div_ceil(16);
         gwe_profiler::plot("phys/rapier/query_escapes", escapes as f64);
-        let sparse = stable_leaves.is_some() && (escapes == 0 || count < minimum);
+        if count == 0 {
+            return 0;
+        }
+        if valid && escapes == 0 && stable_leaves.is_some() {
+            // The complete batch fits its existing leaves. Only the required
+            // direct edits belong in the list. Avoid an extra Rayon join and
+            // a second scan through all the empty or contained rows.
+            modified.extend(staged.iter().flatten().take(required_prefix).map(|row| row.handle));
+            Self::write_staged(staged, colliders);
+            return count;
+        }
+        let sparse = stable_leaves.is_some() && count < minimum;
         let mut padding = if valid && sparse {
             required_prefix
         } else if valid && (stable_leaves.is_some() || count >= minimum + 512) {
@@ -2069,6 +2080,9 @@ impl CrowdStep {
         } else {
             count
         };
+        // The two counts bound the output exactly, even if a required
+        // prefix is longer than the number of contained rows.
+        modified.reserve(count.min(escapes + padding));
         let mut enqueue = |change: &ColliderUpdate| {
             if change.escaped != Some(true) {
                 if padding == 0 {
