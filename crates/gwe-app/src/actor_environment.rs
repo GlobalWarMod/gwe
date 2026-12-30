@@ -180,7 +180,25 @@ pub(crate) struct ActorEnvironment {
     pub(super) actor: SharedActor,
     pub(super) rates: ConditionRates,
     pub(super) stamina: StaminaRates,
+    pub(super) load_cache: LoadCache,
     pub(super) items: SharedItems,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct LoadCache(Arc<std::sync::Mutex<Option<(u64, f64)>>>);
+
+impl LoadCache {
+    fn get(&self, revision: u64, read: impl FnOnce() -> f64) -> f64 {
+        // Do not hold the cache lock while accessing the inventory.
+        if let Some((key, value)) = *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            if key == revision {
+                return value;
+            }
+        }
+        let value = read();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((revision, value));
+        value
+    }
 }
 
 impl ActorEnvironment {
@@ -191,7 +209,10 @@ impl ActorEnvironment {
         let weight = if effort.jumped || matches!(
             effort.ground, Some(GroundEffort::Walk | GroundEffort::Run | GroundEffort::Sprint)
         ) {
-            f64::from(self.actor.inventory().weight(self.items.registry()) / gwe_items::BASE_MAX_WEIGHT)
+            let inventory = self.actor.inventory();
+            self.load_cache.get(inventory.revision(), || {
+                f64::from(inventory.weight(self.items.registry()) / gwe_items::BASE_MAX_WEIGHT)
+            })
         } else {
             0.0
         };
@@ -279,6 +300,14 @@ mod tests {
     use gwe_physics_rapier::RapierPhysicsWorld;
 
     #[test]
+    fn movement_weight_is_shared_until_inventory_changes() {
+        let c = LoadCache::default();
+        assert_eq!(c.get(0, || 0.25), 0.25);
+        assert_eq!(c.clone().get(0, || panic!("duplicate scan")), 0.25);
+        assert_eq!(c.get(1, || 0.75), 0.75);
+    }
+
+    #[test]
     fn movement_stamina_uses_real_steps_and_one_takeoff() {
         fn run(fps: u32) -> [f32; 3] {
             let config = PlayerConfig::default();
@@ -298,6 +327,7 @@ mod tests {
             assert!(player.controller.player.grounded);
 
             let environment = ActorEnvironment {
+                load_cache: Default::default(),
                 fields: Default::default(),
                 actor: SharedActor::default(),
                 rates: ConditionRates::default(),
