@@ -845,25 +845,31 @@ impl Journey {
         let deaths = scene.local.as_mut().map(|local| std::mem::take(&mut local.offline_deaths));
         let result = self.install(&source, &dest, &mut scene, &mut a, generation, packed);
         if let Ok(e) = result {
-            if let (false, Some(dialogs), Some(deaths)) = (client, a.dialogs.as_ref(), deaths) {
-                dialogs.advance_quest_clock(a.sim.as_ref().map(|rt| super::campaign_stamp(rt).1));
-                let mut by_home = BTreeMap::<_, Vec<_>>::new();
-                for death in deaths {
-                    let (home, identity) = self.traffic.quest_actor_origin(&dest.level, death);
-                    by_home.entry(home).or_default().push(identity);
-                }
-                for (home, identities) in by_home {
-                    dialogs.observe_quest_actor_deaths(home, &identities);
-                }
-            }
+            let mut published = true;
             if let Some(net) = a.net.as_mut() {
                 if let Err(e) = net.travel_finish(server) {
                     log::error!("network travel finish: {e}");
+                    published = false;
                     net.travel_abort();
                 } else if !client {
                     if let Some(items) = a.items.as_ref() {
                         net.configure_items(items);
                     }
+                }
+            }
+            if let (false, Some(dialogs), Some(deaths)) = (client || !published, a.dialogs.as_ref(), deaths) {
+                dialogs.advance_quest_clock(a.sim.as_ref().map(|rt| super::campaign_stamp(rt).1));
+                let mut by_home = BTreeMap::<_, Vec<_>>::new();
+                for death in deaths {
+                    let (home, identity) = self.traffic.quest_actor_origin(&dest.level, death);
+                    // A job accepted after migration can still name the local slot.
+                    if (home, identity) != (dest.level.as_str(), death) {
+                        by_home.entry(dest.level.as_str()).or_default().push(death);
+                    }
+                    by_home.entry(home).or_default().push(identity);
+                }
+                for (home, identities) in by_home {
+                    dialogs.observe_quest_actor_deaths(home, &identities);
                 }
             }
             self.installed = Some(e);
