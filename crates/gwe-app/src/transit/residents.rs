@@ -291,7 +291,9 @@ impl Traffic {
             for slot in slots {
                 self.politics.remove(&slot);
                 d.gone.push((slot.1, slot.2));
-                self.unbind(slot);
+                if let Some(identity) = self.aliases.remove(&slot) {
+                    self.locations.remove(&identity);
+                }
             }
             log::info!(
                 "NPC frozen departure {} -> {} members={} total_removed={}",

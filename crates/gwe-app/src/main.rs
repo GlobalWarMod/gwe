@@ -4277,11 +4277,6 @@ fn run_headless(
                 None => animate_default_views(renderer.views_mut(), t),
             }
         }
-        if let Some(audio) = trace_audio.as_mut() {
-            let gait = player.as_ref().map(|p| (actor_views.epoch(), p.controller.gait_cycles_at(p.alpha())));
-            let materials = player.as_ref().map_or([None; 2], player::PlayerSystem::step_materials);
-            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, materials, None);
-        }
         if let Some(strength) = cfg.camera_motion.filter(|_| cfg.camera.is_none()) {
             let sample = player.as_ref().map(|p| local_motion_sample(p, sim.as_ref()));
             motion.apply(renderer.views_mut(), sample, 0, fixed_dt, cfg.viewmodel_aim, strength);
@@ -4317,6 +4312,7 @@ fn run_headless(
         }
         drop(camera_zone);
         let before_publish = phase();
+        let audio_epoch = actor_views.epoch();
         let published = sim.as_ref().map(|rt| {
             if actor_views.epoch() != rt.world_epoch() {
                 actor_views.begin_epoch(rt.world_epoch());
@@ -4324,6 +4320,13 @@ fn run_headless(
             actor_views.publish_world(&rt.sim, 1.0)
         });
         let after_publish = phase();
+        let audio_epoch = published.map_or(audio_epoch, |view| view.header().epoch);
+        if let Some(audio) = trace_audio.as_mut() {
+            let gait = player.as_ref().map(|p| (audio_epoch, p.controller.gait_cycles_at(p.alpha())));
+            let materials = player.as_ref().map_or([None; 2], player::PlayerSystem::step_materials);
+            audio.frame(false, player.as_ref().map(audio_app::player_state), gait, materials, None, published);
+        }
+
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
             c.update(&mut renderer);
