@@ -5,6 +5,9 @@ mod inventory;
 const CONTROL: &[u8; 4] = b"GWT1";
 const WORLD: &[u8; 4] = b"GWW1";
 const HEADER: usize = 12;
+const CONTROL_HEADER: usize = HEADER + 1;
+const PREPARE_PHYSICS: u8 = 9;
+const READY_PHYSICS: u8 = 10;
 #[derive(Default)]
 pub(super) struct Travel {
     serial: u64,
@@ -24,6 +27,7 @@ struct Pending {
     level: String,
     gate: u32,
     map: Option<SessionMap>,
+    physics: Option<Vec<u8>>,
     votes: HashMap<PeerId, Option<u64>>,
     committed: bool,
 }
@@ -127,6 +131,26 @@ impl NetSession {
             .map_err(|e| format!("travel: {e}"))
     }
     pub fn travel_begin(&mut self, level: &str, gate: u32) -> Result<(), String> {
+        self.travel_begin_inner(level, gate, None)
+    }
+
+    /// Begin a same-session switch with an immutable authoritative destination
+    /// snapshot. The snapshot must fit in one reliable message.
+    pub fn travel_begin_with_physics(
+        &mut self,
+        level: &str,
+        gate: u32,
+        physics: Vec<u8>,
+    ) -> Result<(), String> {
+        self.travel_begin_inner(level, gate, Some(physics))
+    }
+
+    fn travel_begin_inner(
+        &mut self,
+        level: &str,
+        gate: u32,
+        physics: Option<Vec<u8>>,
+    ) -> Result<(), String> {
         if self.closed
             || self.role != NetRole::Host
             || self.travel.pending.is_some()
@@ -134,6 +158,22 @@ impl NetSession {
         {
             return Err("invalid travel request".into());
         }
+        let mut body = gate.to_le_bytes().to_vec();
+        let kind = if let Some(state) = physics.as_deref() {
+            let overhead = CONTROL_HEADER + 5 + level.len();
+            if state.is_empty()
+                || state.len() > self.transport.max_payload().saturating_sub(overhead)
+            {
+                return Err("invalid travel physics size".into());
+            }
+            body.push(level.len() as u8);
+            body.extend(level.as_bytes());
+            body.extend(state);
+            PREPARE_PHYSICS
+        } else {
+            body.extend(level.as_bytes());
+            1
+        };
         self.travel.serial = self
             .travel
             .serial
@@ -145,13 +185,12 @@ impl NetSession {
             level: level.into(),
             gate,
             map: None,
+            physics,
             votes: peers.iter().copied().map(|p| (p, None)).collect(),
             committed: false,
         });
-        let mut b = gate.to_le_bytes().to_vec();
-        b.extend(level.as_bytes());
         for peer in peers {
-            if let Err(e) = self.control(peer, 1, &b) {
+            if let Err(e) = self.control(peer, kind, &body) {
                 self.travel_abort();
                 return Err(e);
             }
@@ -159,11 +198,39 @@ impl NetSession {
         Ok(())
     }
     pub fn travel_ready(&mut self, map: SessionMap) -> Result<(), String> {
+        self.travel_ready_inner(map, None)
+    }
+
+    /// Validate and restore the host's snapshot into the local staged destination
+    /// before voting. The caller owns that scene until commit or abort.
+    pub fn travel_ready_with_physics(
+        &mut self,
+        map: SessionMap,
+        mut stage: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.travel_ready_inner(map, Some(&mut stage))
+    }
+
+    fn travel_ready_inner(
+        &mut self,
+        map: SessionMap,
+        stage: Option<&mut dyn FnMut(&[u8]) -> Result<(), String>>,
+    ) -> Result<(), String> {
         let hash = map.network_identity().combined_hash();
         let p = self.travel.pending.as_mut().ok_or("no travel request")?;
         if p.level != map.identity.name || p.map.is_some() {
             self.travel_abort();
             return Err("wrong or duplicate travel destination".into());
+        }
+        let physics = p.physics.is_some();
+        let result = match (p.physics.as_deref(), stage) {
+            (Some(bytes), Some(stage)) => stage(bytes),
+            (None, None) => Ok(()),
+            _ => Err("unsupported travel physics snapshot".into()),
+        };
+        if let Err(error) = result {
+            self.travel_abort();
+            return Err(error);
         }
         if let Some(addr) = self.travel.redirect.as_ref() {
             let mut next = Self::client_map(addr, &self.name, map.clone())?;
@@ -174,7 +241,11 @@ impl NetSession {
         }
         p.map = Some(map);
         if self.role == NetRole::Client {
-            self.control(PeerId::SERVER, 2, &hash.to_le_bytes())?;
+            let kind = if physics { READY_PHYSICS } else { 2 };
+            if let Err(error) = self.control(PeerId::SERVER, kind, &hash.to_le_bytes()) {
+                self.travel_abort();
+                return Err(error);
+            }
         }
         self.travel_poll();
         Ok(())
@@ -373,14 +444,17 @@ impl NetSession {
         b: &'a [u8],
     ) -> Option<&'a [u8]> {
         if b.starts_with(CONTROL) {
-            if channel != Channel::ReliableOrdered || b.len() < 13 {
+            if channel != Channel::ReliableOrdered || b.len() < CONTROL_HEADER {
                 return None;
             }
             let seq = u64::from_le_bytes(b[4..12].try_into().ok()?);
             if self.role == NetRole::Host && !self.clients.iter().any(|c| c.peer == peer) {
                 return None;
             }
-            let body = &b[13..];
+            if self.role == NetRole::Client && peer != PeerId::SERVER {
+                return None;
+            }
+            let body = &b[CONTROL_HEADER..];
             match (self.role, b[12]) {
                 (NetRole::Host, 7) => {
                     let ticket = body.try_into().ok()?;
@@ -404,12 +478,21 @@ impl NetSession {
             if self.role == NetRole::Client
                 && self.is_connected()
                 && !self.travel.staging
-                && matches!(b[12], 1 | 5 | 6)
+                && matches!(b[12], 1 | 5 | 6 | PREPARE_PHYSICS)
                 && body.len() > 4
                 && seq > self.travel.serial
                 && self.travel.pending.is_none()
             {
-                let level = std::str::from_utf8(&body[4..]).ok()?;
+                let (name, physics) = if b[12] == PREPARE_PHYSICS {
+                    let (name, bytes) = body[5..].split_at_checked(body[4] as usize)?;
+                    if bytes.is_empty() || b.len() > self.transport.max_payload() {
+                        return None;
+                    }
+                    (name, Some(bytes.to_vec()))
+                } else {
+                    (&body[4..], None)
+                };
+                let level = std::str::from_utf8(name).ok()?;
                 if !valid(level) {
                     return None;
                 }
@@ -424,6 +507,7 @@ impl NetSession {
                     level: level.into(),
                     gate: u32::from_le_bytes(body[..4].try_into().ok()?),
                     map: None,
+                    physics,
                     votes: HashMap::new(),
                     committed: false,
                 });
@@ -439,7 +523,9 @@ impl NetSession {
             match (self.role, b[12]) {
                 (NetRole::Host, 4) if p.votes.contains_key(&peer) => self.travel_abort(),
                 (NetRole::Client, 4) => self.travel_abort(),
-                (NetRole::Host, 2) => {
+                (NetRole::Host, kind @ (2 | READY_PHYSICS))
+                    if (kind == READY_PHYSICS) == p.physics.is_some() =>
+                {
                     *p.votes.get_mut(&peer)? = Some(u64::from_le_bytes(body.try_into().ok()?));
                 }
                 (NetRole::Client, 3) => {
@@ -461,5 +547,98 @@ impl NetSession {
             return None;
         }
         Some(b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physics_travel_requires_a_fresh_staged_snapshot_on_both_sides() {
+        let root = super::super::tests::map_root("travel-physics");
+        let source = session_map(&root.to_string_lossy(), &WorldMap::ready("map1")).unwrap();
+        let dest = session_map(&root.to_string_lossy(), &WorldMap::ready("map2")).unwrap();
+        let mut host = NetSession::host_map(0, 4, "Host", source.clone()).unwrap();
+        let mut client =
+            NetSession::client_map(&super::super::tests::loopback_addr(&host), "Client", source)
+                .unwrap();
+        use super::super::tests::pump;
+        assert!(pump(&mut host, &mut client, |h, c| h.joined_count() == 1
+            && c.is_connected()));
+
+        assert!(host.travel_begin_with_physics("map2", 1, vec![]).is_err());
+        assert!(host
+            .travel_begin_with_physics("map2", 1, vec![0; 65536])
+            .is_err());
+        assert!(host.travel_target().is_none());
+        host.travel_begin_with_physics("map2", 1, vec![1]).unwrap();
+        host.travel_ready_with_physics(dest.clone(), |_| Ok(()))
+            .unwrap();
+        assert!(pump(&mut host, &mut client, |_, c| c
+            .travel_target()
+            .is_some()));
+        assert!(client.travel_ready(dest.clone()).is_err());
+        assert!(pump(&mut host, &mut client, |h, c| h
+            .travel_target()
+            .is_none()
+            && c.travel_target().is_none()));
+        assert!(host.travel.epochs.is_empty() && client.travel.epochs.is_empty());
+
+        host.travel_begin_with_physics("map2", 2, vec![2]).unwrap();
+        let discarded_epoch = host.travel.serial;
+        host.travel_ready_with_physics(dest.clone(), |_| Ok(()))
+            .unwrap();
+        assert!(pump(&mut host, &mut client, |_, c| c
+            .travel_target()
+            .is_some()));
+        assert_eq!(
+            client.travel_ready_with_physics(dest.clone(), |_| Err("blocked door".into())),
+            Err("blocked door".into())
+        );
+        assert!(pump(&mut host, &mut client, |h, c| h
+            .travel_target()
+            .is_none()
+            && c.travel_target().is_none()));
+        assert!(host.travel.epochs.is_empty() && client.travel.epochs.is_empty());
+        assert_eq!(host.identity.name, "map1");
+        assert_eq!(client.identity.name, "map1");
+
+        host.travel_begin_with_physics("map2", 3, vec![3]).unwrap();
+        let current_epoch = host.travel.serial;
+        host.travel_ready_with_physics(dest.clone(), |_| Ok(()))
+            .unwrap();
+        assert!(pump(&mut host, &mut client, |_, c| c.travel_target()
+            == Some(("map2", 3))));
+        let peer = host.joined_peers()[0];
+        for (epoch, kind) in [(discarded_epoch, READY_PHYSICS), (current_epoch, 2)] {
+            let mut vote = CONTROL.to_vec();
+            vote.extend(epoch.to_le_bytes());
+            vote.push(kind);
+            vote.extend(dest.network_identity().combined_hash().to_le_bytes());
+            host.travel_input(peer, Channel::ReliableOrdered, &vote);
+        }
+        host.travel_poll();
+        assert!(!host.travel_committed());
+        let mut staged = None;
+        client
+            .travel_ready_with_physics(dest, |bytes| {
+                staged = Some(bytes.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(staged, Some(vec![3]));
+        assert!(pump(&mut host, &mut client, |h, _| h.travel_committed()));
+        assert!(!client.travel_committed());
+        host.travel_finish(None).unwrap();
+        assert!(pump(&mut host, &mut client, |_, c| c.travel_committed()));
+        client.travel_finish(None).unwrap();
+        assert_eq!(host.travel.epochs[&peer], current_epoch);
+        assert_eq!(client.travel.epochs[&PeerId::SERVER], current_epoch);
+        assert_eq!(host.identity.name, "map2");
+        assert_eq!(client.identity.name, "map2");
+        client.shutdown();
+        host.shutdown();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
