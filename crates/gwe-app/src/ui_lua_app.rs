@@ -2033,6 +2033,72 @@ mod tests {
     }
 
     #[test]
+    fn network_campaign_snapshot_reaches_pda_and_lua_actor_across_level_swap() {
+        use crate::{cvars_app, items_app::ItemsApp, save_app};
+
+        let root = save_app::tests::fake_level_root("network_campaign_ui");
+        let make_items = || ItemsApp::from_parts(gwe_items::ItemRegistry::empty(), vec![], &[]);
+        let mut items = make_items();
+        let mut destination = make_items();
+        let mut ui = LuaUiApp::load_overlay_only(
+            root.to_str().unwrap(),
+            "eng",
+            gwe_lua_api::SharedInput::default_map(),
+            items.shared_items(),
+            items.shared_inventory(),
+            items.shared_actor(),
+            cvars_app::new_registry(),
+        )
+        .unwrap();
+        ui.enable_dialog(ui.lua_dialogs());
+        ui.enable_hud();
+        ui.toggle_pda();
+        let pda = ui.pda.as_mut().unwrap();
+        pda.sync([1024.0, 768.0], 1.0, &mut ui.shaper, None);
+        let empty_quads = pda.draw().quad_count;
+
+        let server = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
+        let snapshot = || server.dialogs().encode_order_view().unwrap();
+        server
+            .eval("assert(gwe.quests.accept('job','factory','giver','item','bread',10))")
+            .unwrap();
+        server.inventory().try_add("bread", 2).unwrap();
+        server.inventory().set_money(40);
+        let dialogs = ui.lua_dialogs();
+        dialogs.apply_order_view(&snapshot()).unwrap();
+        ui.toggle_pda();
+        ui.toggle_pda();
+        let pda = ui.pda.as_mut().unwrap();
+        pda.sync([1024.0, 768.0], 1.0, &mut ui.shaper, None);
+        assert!(pda.draw().quad_count > empty_quads);
+        let check = |stage: &str, ready: bool, count: u32, money: u32| {
+            ui.api()
+                .eval(&format!(
+                    "local quest = gwe.quests.journal()[1]\n\
+                     assert(quest.stage == '{stage}' and quest.ready == {ready})\n\
+                     assert(gwe.inventory.count('bread') == {count})\n\
+                     assert(gwe.actor.state().money == {money})"
+                ))
+                .unwrap();
+        };
+        check("active", true, 2, 40);
+
+        server.eval("assert(gwe.quests.cancel('job'))").unwrap();
+        server.inventory().set_money(50);
+        let next = snapshot();
+        assert!(dialogs.apply_order_view(&next[..next.len() - 1]).is_err());
+        check("active", true, 2, 40);
+
+        items.swap_level(&mut destination);
+        check("active", true, 2, 40);
+        dialogs.apply_order_view(&next).unwrap();
+        check("cancelled", false, 2, 50);
+        assert_eq!(items.actor().inventory().money(), 50);
+        assert_eq!(items.inventory().count("bread"), 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn startup_screen_publishes_all_handles_or_none() {
         use crate::{cvars_app, items_app::ItemsApp, save_app, Config};
 

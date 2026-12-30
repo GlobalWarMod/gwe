@@ -864,7 +864,11 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
     cfg.detail_height = f("r_detail_height");
     // ---- sim / game --------------------------------------------------------
     cfg.play = b("g_play");
-    cfg.sim = b("g_sim");
+    // The host owns the world in these network modes. A campaign client
+    // still loads its Lua UI and the replicated player journal.
+    cfg.sim = b("g_sim")
+        && !(cfg.net_connect.is_some()
+            && (cfg.lua_campaign || cfg.level_transitions || cfg.moving_prop.is_some()));
     cfg.sim_agents = i("g_sim_agents").max(0) as usize;
     cfg.sim_render = i("g_sim_render").max(0) as usize;
     cfg.sim_distance = f("g_sim_distance");
