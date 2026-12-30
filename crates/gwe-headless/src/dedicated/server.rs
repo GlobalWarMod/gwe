@@ -323,6 +323,11 @@ impl DedicatedServer {
                             load_raw.as_deref().unwrap_or("?")
                         )
                     })?;
+                    if let Some(i) = unknown_sections.iter().position(|s| s.name == "PlayerOrders") {
+                        let section = unknown_sections.remove(i);
+                        if section.version != 1 { return Err("unsupported player journal version".into()); }
+                        session.restore_orders(&section.bytes)?;
+                    }
                     let apply_session_ms = apply_started.elapsed().as_secs_f64() * 1e3;
                     emit(&format!(
                         "dedicated: save session restored players={} held={} dropped={} items={} authority_peers={} | apply={:.2} ms",

@@ -271,6 +271,8 @@ impl Rotation {
                 dialogs.observe_quest_actor_deaths(&host.level, &p.deaths);
             }
         }
+        session.travel_orders(&host.level, &p.deaths, host.sim.campaign_time().map(|t|
+            u128::from(t.day) * 86_400_000 + u128::from(t.day_ms)));
         session.sync_world_clock(host.sim.tick, host.sim.hz);
         session.configure_items(&p.items);
         if let Some((target, section, items)) = campaign {

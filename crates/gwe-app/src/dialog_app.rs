@@ -61,6 +61,9 @@ pub struct DialogAppStats {
 
 /// Dialogue panel state and retained UI of the application.
 pub struct DialogApp {
+    pub remote: bool,
+    pub orders_synced: bool,
+    pub remote_reply: Option<u8>,
     task_labels: Option<[String; 4]>,
     dialogs: SharedDialogs,
     strings: Arc<gwe_ui_xray::StringTable>,
@@ -98,6 +101,9 @@ impl DialogApp {
         strings: Arc<gwe_ui_xray::StringTable>,
     ) -> Self {
         Self {
+            remote: false,
+            orders_synced: false,
+            remote_reply: None,
             task_labels: None,
             dialogs,
             strings,
@@ -329,6 +335,8 @@ impl DialogApp {
 
     /// Closes the panel and the dialog session.
     pub fn close_dialog(&mut self) {
+        self.remote = false;
+        self.remote_reply = None;
         if self.snapshot.take().is_some() {
             self.dialogs.close();
             self.stats.closed += 1;
@@ -382,6 +390,14 @@ impl DialogApp {
             return;
         }
         let engine_index = row.index;
+        if self.remote {
+            // The server alone can settle the exchange.
+            if self.remote_reply.is_none() {
+                self.remote_reply = u8::try_from(engine_index).ok();
+                self.stats.selections += 1;
+            }
+            return;
+        }
         match self.dialogs.select_presented(engine_index, snapshot.revision) {
             Ok(step) => {
                 self.stats.selections += 1;

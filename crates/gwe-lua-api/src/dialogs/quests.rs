@@ -465,7 +465,7 @@ fn catalog(inner: &mut DialogInner) -> &LtxDocument {
             .iter()
             .filter_map(|section| Some((section.name.clone(), Definition::parse(section)?)))
             .collect();
-        inner.quest_catalog = Some(document);
+        inner.quest_catalog = Some(Arc::new(document));
     }
     inner
         .quest_catalog
@@ -657,7 +657,7 @@ mod tests {
         let definition = Definition::parse(document.section("delivery").unwrap()).unwrap();
         {
             let mut inner = shared.lock();
-            inner.quest_catalog = Some(document);
+            inner.quest_catalog = Some(Arc::new(document));
             inner.quest_definitions.insert("delivery".into(), definition);
         }
         let mut save = gwe_save::Writer::new();
