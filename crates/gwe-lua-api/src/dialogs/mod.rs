@@ -304,7 +304,7 @@ impl DialogHost for HostState<'_> {
     }
 
     fn set_fact(&mut self, name: &str, value: bool) {
-        if name.starts_with(quests::PREFIX) { return; }
+        if name.starts_with(quests::PREFIX) || name.starts_with(quests::STORY_PREFIX) { return; }
         if value {
             self.facts.insert(name.to_owned());
         } else {
@@ -1645,7 +1645,7 @@ fn info_native(shared: &SharedDialogs, _args: &[ScriptValue]) -> ScriptResult<Sc
 mod legacy_quests;
 mod quests;
 pub use quests::QuestJournalEntry;
-use quests::{quest_accept, quest_accept_catalog, quest_catalog, quest_finish, quest_journal};
+use quests::{bind_story, quest_accept, quest_accept_catalog, quest_catalog, quest_finish, quest_journal};
 
 fn set_info_native(shared: &SharedDialogs, args: &[ScriptValue]) -> ScriptResult<ScriptValue> {
     let id = str_arg(args, 0, "id")?;
@@ -1736,6 +1736,7 @@ pub(crate) fn register_natives(
     reg!("gwe.dialogs._quest_catalog", quest_catalog);
     reg!("gwe.dialogs._quest_finish", quest_finish);
     reg!("gwe.dialogs._quest_journal", quest_journal);
+    reg!("gwe.dialogs._bind_story", bind_story);
     reg!("gwe.dialogs._set_info", set_info_native);
     reg!("gwe.dialogs._has_info", has_info_native);
     staged!("gwe.dialogs._register_predicate", register_predicate_native);
@@ -1764,7 +1765,13 @@ local qa, qf, qj = dl._quest_accept, dl._quest_finish, dl._quest_journal
 dl._quest_accept, dl._quest_finish, dl._quest_journal = nil, nil, nil
 local qac, qc = dl._quest_accept_catalog, dl._quest_catalog
 dl._quest_accept_catalog, dl._quest_catalog = nil, nil
+local bind_story = dl._bind_story
+dl._bind_story = nil
 gwe.quests = {
+    bind_story = function(name, level, slot, generation)
+        if checking then return false end
+        return bind_story(name, level, slot, generation)
+    end,
     accept = function(id, level, target, kind, condition, reward, duration_ms)
         if checking then return false end
         return qa(id, level, target, kind, condition, reward or 0, duration_ms)
