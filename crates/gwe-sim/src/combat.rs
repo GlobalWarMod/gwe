@@ -210,6 +210,13 @@ pub(crate) const COMBAT_STALE_CHECK_QUOTA: usize = 512;
 /// Ready fire requests processed per tick (under overload detailed combat is
 /// bounded; the oldest ready shot is served first).
 pub(crate) const COMBAT_FIRE_DETAIL_LIMIT: usize = 256;
+// Scale the two queues independently, keeping a hard cap even for stress
+// populations. Slot count is deterministic across save/load and worker counts.
+const MAX_SEARCH: usize = 1024;
+pub(super) fn ray_limits(n: usize) -> (usize, usize) {
+    (n.div_ceil(COMBAT_SENSE_STRIDE).clamp(COMBAT_LOS_ACQUIRE_QUOTA, MAX_SEARCH),
+     n.div_ceil(32).clamp(COMBAT_LOS_FIRE_RESERVE, 256))
+}
 /// Magazine size (rounds).
 pub(crate) const COMBAT_MAGAZINE: u32 = 30;
 /// Eye height above the agent's ECS `Position` (capsule centre + 0.6 m),
@@ -1635,6 +1642,7 @@ impl WorldSim {
                 && self.combat_hostile(j, shooter)
             {
                 self.agents[j].combat.los_candidate = Some(shooter as u32);
+                self.agents[j].combat.candidate_since_tick = tick;
                 if let Some(word) = self.combat.hearing_slots.get_mut(j / 64) {
                     *word &= !(1 << (j % 64));
                 }
@@ -1686,13 +1694,71 @@ impl WorldSim {
         counters.alerts += 1;
     }
 
+    // Reuse the stock domain's unambiguous in-range plan on acquisition
+    // and after interruption. Never bypass healing, panic or explicit goals.
+    fn combat_reactions(&mut self) {
+        for i in 0..self.agents.len() {
+            let c = &self.agents[i].combat;
+            let Some(t) = c.target.map(|t| t as usize) else {
+                continue;
+            };
+            if !c.alive
+                || self.agents[i].removed
+                || self.combat_is_panicking(i)
+                || !self
+                    .brains
+                    .tier(i)
+                    .is_some_and(|tier| tier != Tier::Offline)
+                || !self
+                    .brains
+                    .brain(i)
+                    .is_some_and(|b| b.dirty && b.goal.is_none_or(|g| g == npc::GOAL_COMBAT))
+                || !self.combat_hostile(i, t)
+                || !self.agents[t].combat.alive
+                || self.combat_pos_dist(i, t) > self.combat.weapons[i].range
+            {
+                continue;
+            }
+            let t_hp = self.combat_hp(t);
+            let ammo = c.ammo;
+            let brain = self.brains.brain_mut(i).unwrap();
+            let rounds = (t_hp / npc::FIRE_DAMAGE).ceil();
+            if !brain.ws.get_fact(npc::F_ALERT)
+                || brain.ws.get_fact(npc::F_LOW_HP)
+                || brain.ws.get_fact(npc::F_ENEMY_DEAD)
+                || brain.ws.get_fact(npc::F_OUT_OF_RANGE)
+                || !(1.0..=COMBAT_MAGAZINE as f32).contains(&rounds)
+            {
+                continue;
+            }
+            brain.ws.set_num(npc::N_ENEMY_HP, t_hp);
+            brain.ws.set_num(npc::N_AMMO, ammo as f32);
+            brain.mark_dirty();
+            brain.goal = Some(npc::GOAL_COMBAT);
+            if !brain.ws.get_fact(npc::F_IN_COMBAT) {
+                brain.plan.push(npc::ACT_ENGAGE);
+            }
+            for shot in 0..rounds as u32 {
+                if shot == ammo {
+                    brain.plan.push(npc::ACT_RELOAD);
+                }
+                brain.plan.push(npc::ACT_FIRE);
+            }
+            brain.plan.push(npc::ACT_FINISH_COMBAT);
+            brain.dirty = false;
+        }
+    }
+
     /// Perception phase: fact sync, staggered target validation/scan, budgeted LOS.
     pub(crate) fn combat_sensors(&mut self, tick: u64, counters: &mut TickCounters) {
         let n = self.agents.len();
         if n == 0 {
             return;
         }
-        self.combat.los_budget = COMBAT_LOS_BUDGET;
+        let (search, fire) = ray_limits(n);
+        self.combat.los_budget = search + fire;
+        self.combat.los_acquire_quota = search;
+        self.combat.los_fire_reserve = fire;
         self.gather_perception::<true>();
         self.combat.alert_budget = COMBAT_ALERT_BUDGET;
         self.combat.hear_budget = COMBAT_HEAR_BUDGET;
@@ -1815,7 +1881,7 @@ impl WorldSim {
         // source. Cast the granted prefix against the same physics snapshot,
         // then commit in priority order. Fire still checks a fresh ray after
         // all preceding shots and their damage have taken effect.
-        let mut hits = [(0u32, (false, false)); COMBAT_LOS_BUDGET];
+        let mut hits = [(0u32, (false, false)); MAX_SEARCH];
         let granted = &acq[..used];
         let agents = &self.agents;
         let physics = &self.physics;
@@ -2876,6 +2942,7 @@ impl WorldSim {
             self.combat.fire_detail_deferred += deferred;
         }
         self.combat.los_budget = self.combat.los_budget.saturating_sub(granted);
+        self.combat_reactions();
         self.combat.listener_slots.clear();
         self.combat.hearing_slots.clear();
         self.combat.dense_hearing = false;
@@ -3678,6 +3745,7 @@ mod tests {
         assert_eq!(sim.combat.hearing_slots, [2]);
         sim.combat_noise(0);
         assert_eq!(sim.agents[1].combat.los_candidate, Some(0));
+        assert_eq!(sim.agents[1].combat.candidate_since_tick, 3);
         assert_eq!(sim.combat.hearing_slots, [0]);
         assert_eq!(sim.combat.listener_slots, [2]);
     }
@@ -4156,6 +4224,8 @@ mod tests {
                 peak_routes = peak_routes.max(sim.workload().nav_waiting);
             }
             let mut m = sim.combat.tactics_metrics.take().unwrap();
+            assert!(p95(&mut m.acquire_wait) <= 10, "acquisition delayed for {agents}");
+            assert!(p95(&mut m.fire_wait) <= 12, "fire delayed for {agents}");
             assert!(closed_at.is_some() && door.is_none());
             assert!(shots > 0 && sim.combat.squad_alerts > 0);
             assert!(!m.nav_wait.is_empty() && !m.acquire_wait.is_empty() && !m.fire_wait.is_empty());
