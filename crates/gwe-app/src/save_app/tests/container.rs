@@ -209,6 +209,7 @@ fn container_save_roundtrip_unknown_sections_and_clear_rejections() {
         .set("r_weather_hour", "22")
         .unwrap();
     let inputs = SaveInputs {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -248,6 +249,7 @@ fn container_save_roundtrip_unknown_sections_and_clear_rejections() {
         .set("r_weather_hour", "5")
         .unwrap();
     let mut targets = LoadTargets {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -269,6 +271,7 @@ fn container_save_roundtrip_unknown_sections_and_clear_rejections() {
         .save("slot_extra", &with_extra)
         .expect("save extra");
     let mut targets = LoadTargets {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -302,6 +305,7 @@ fn container_save_roundtrip_unknown_sections_and_clear_rejections() {
         .save("slot_req", &required_extra)
         .unwrap();
     let mut targets = LoadTargets {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -389,6 +393,7 @@ fn preview_section_is_optional_and_44a_saves_still_load() {
     let root = fake_level_root("preview");
     let cvars = cvars_app::new_registry();
     let inputs = SaveInputs {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -422,6 +427,7 @@ fn preview_section_is_optional_and_44a_saves_still_load() {
     assert!(slot_detail_text(old_view).contains("pre-44D save"));
     // The old file loads with the same pipeline (no Preview validation).
     let mut targets = LoadTargets {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -445,6 +451,7 @@ fn autosave_timer_queues_the_autosave_slot_and_skips_busy_or_level_less() {
     let root = fake_level_root("autosave");
     let cvars = cvars_app::new_registry();
     let inputs = SaveInputs {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -531,6 +538,7 @@ fn console_saves_lists_previews_and_deletes_slots() {
     let root = fake_level_root("saves-cmd");
     let cvars = cvars_app::new_registry();
     let inputs = SaveInputs {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -654,6 +662,7 @@ fn weather_integration_fields_roundtrip_and_old_slots_load() {
 
 fn simple_inputs<'a>(cvars: &'a gwe_core::SharedCVars) -> SaveInputs<'a> {
     SaveInputs {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -797,6 +806,7 @@ fn background_saves_keep_order_coalesce_autosaves_and_report_failures() {
     assert!(first.wait(&store).is_ok());
     assert!(second.wait(&store).is_ok());
     let mut targets = LoadTargets {
+        props: None,
         sim: None,
         player: None,
         items: None,
@@ -902,6 +912,7 @@ fn load_waits_for_a_pending_background_write_of_the_same_slot() {
     // The live cvars change again while the write is in flight.
     cvars_app::lock(&cvars).set("r_weather_hour", "8").unwrap();
     let mut targets = LoadTargets {
+        props: None,
         sim: None,
         player: None,
         items: None,
