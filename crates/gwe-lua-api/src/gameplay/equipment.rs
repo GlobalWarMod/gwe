@@ -388,7 +388,7 @@ impl SharedEquipment {
         scratch.set_money(i64::MAX);
         for (slot, section) in &slots {
             scratch.add(section, 1);
-            let outcome = state.equip(&mut scratch, db, section).map_err(|e| {
+            let outcome = state.restore_slot(&mut scratch, db, section, *slot).map_err(|e| {
                 format!("equipment: cannot equip '{section}' into slot {slot}: {e}")
             })?;
             if outcome.slot != *slot {

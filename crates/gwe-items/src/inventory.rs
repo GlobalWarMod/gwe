@@ -274,7 +274,7 @@ impl ItemInstance {
         if id == 0
             || condition > 10000
             || upgrade_cost < 0
-            || slot.is_some_and(|s| s == 0 || s >= crate::SLOT_COUNT)
+            || slot.is_some_and(|s| !crate::equipment::valid_equipped_slot(s))
         {
             return Err("invalid instance".into());
         }

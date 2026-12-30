@@ -59,6 +59,17 @@ pub const BACKPACK_SLOT: u8 = 13;
 /// `1..SLOTS_COUNT`, `0` means "no slot".
 pub const SLOT_COUNT: u8 = 14;
 
+// Keep the original artefact slot and reserve additional save-compatible IDs.
+const BELT_SLOTS: [u8; 16] = [11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+
+pub(crate) fn valid_equipped_slot(slot: u8) -> bool {
+    (1..SLOT_COUNT).contains(&slot) || BELT_SLOTS.contains(&slot)
+}
+
+pub fn is_belt_slot(slot: u8) -> bool {
+    BELT_SLOTS.contains(&slot)
+}
+
 /// Maps a config `slot` value (SoC numbering, `-1` = no slot) to the engine
 /// slot id (`base_slot_id = slot + 1`, `inventory_item.cpp:111`).
 ///
@@ -91,6 +102,7 @@ pub fn slot_name(slot: u8) -> &'static str {
         11 => "artefact",
         12 => "helmet",
         13 => "backpack",
+        _ if is_belt_slot(slot) => "artefact",
         _ => "other",
     }
 }
@@ -247,6 +259,13 @@ impl EquipmentDb {
                 .value(&section, "slot")
                 .and_then(parse_int)
                 .and_then(slot_from_config);
+            let engine_slot = if configs.class_of(&section).is_some_and(crate::is_artefact_class)
+                && configs.value(&section, "belt").is_some_and(|v| matches!(v.trim(), "true" | "1" | "on"))
+            {
+                Some(11)
+            } else {
+                engine_slot
+            };
             if !is_outfit && engine_slot.is_none() {
                 continue;
             }
@@ -506,6 +525,8 @@ pub enum EquipError {
     NotInInventory(String),
     /// Item has no engine slot and is not an outfit.
     NotEquippable(String),
+    /// Every available artefact belt position is occupied.
+    BeltFull,
     /// The slot is empty.
     SlotEmpty(u8),
     /// No equipped item matches the section.
@@ -549,6 +570,7 @@ impl fmt::Display for EquipError {
         match self {
             Self::NotInInventory(item) => write!(f, "item '{item}' is not in the inventory"),
             Self::NotEquippable(item) => write!(f, "item '{item}' has no slot"),
+            Self::BeltFull => write!(f, "artefact belt is full"),
             Self::SlotEmpty(slot) => write!(f, "slot {slot} ({}) is empty", slot_name(*slot)),
             Self::NotEquipped(item) => write!(f, "item '{item}' is not equipped"),
             Self::NotOwned(item) => write!(f, "item '{item}' is neither equipped nor in the inventory"),
@@ -681,7 +703,7 @@ impl EquipmentState {
         db: &EquipmentDb,
         section: &str,
     ) -> Result<EquipOutcome, EquipError> {
-        self.equip_selected(inventory, db, section, None)
+        self.equip_selected(inventory, db, section, None, None)
     }
 
     pub fn equip_instance(
@@ -697,7 +719,19 @@ impl EquipmentState {
             .ok_or_else(|| EquipError::NotInInventory(id.to_string()))?
             .section
             .clone();
-        self.equip_selected(inventory, db, &section, Some(id))
+        self.equip_selected(inventory, db, &section, Some(id), None)
+    }
+
+    /// Reconstructs an exact belt position while restoring a save. Upgrade
+    /// nodes may be restored after the slots they unlock.
+    pub fn restore_slot(
+        &mut self,
+        inventory: &mut Inventory,
+        db: &EquipmentDb,
+        section: &str,
+        slot: u8,
+    ) -> Result<EquipOutcome, EquipError> {
+        self.equip_selected(inventory, db, section, None, Some(slot))
     }
 
     fn equip_selected(
@@ -706,6 +740,7 @@ impl EquipmentState {
         db: &EquipmentDb,
         section: &str,
         requested: Option<u64>,
+        saved_slot: Option<u8>,
     ) -> Result<EquipOutcome, EquipError> {
         let key = section.trim().to_ascii_lowercase();
         if inventory.count(&key) == 0 {
@@ -714,6 +749,23 @@ impl EquipmentState {
         let slot = db
             .slot_of(&key)
             .ok_or_else(|| EquipError::NotEquippable(section.to_owned()))?;
+        let slot = if let Some(saved) = saved_slot {
+            if (saved != slot && !(slot == 11 && is_belt_slot(saved)))
+                || self.slots.contains_key(&saved)
+            {
+                return Err(EquipError::NotEquippable(key));
+            }
+            saved
+        } else if slot == 11 {
+            let capacity = self.stats(db, None).artefact_count as usize;
+            if self.slots.keys().filter(|&&slot| is_belt_slot(slot)).count() >= capacity {
+                return Err(EquipError::BeltFull);
+            }
+            BELT_SLOTS.iter().copied().find(|slot| !self.slots.contains_key(slot))
+                .ok_or(EquipError::BeltFull)?
+        } else {
+            slot
+        };
         let replaced = self.slots.get(&slot).cloned();
         let mut next = inventory.clone();
         let existing = requested.or_else(|| next.instances().find(|v| v.in_bag(&key)).map(|v| v.id));
@@ -747,6 +799,10 @@ impl EquipmentState {
         }
         next.instances.insert(id, selected);
         next_state.slots.insert(slot, key.clone());
+        if saved_slot.is_none() && slot == OUTFIT_SLOT {
+            let capacity = next_state.stats(db, None).artefact_count as usize;
+            next_state.trim_belt(&mut next, capacity)?;
+        }
         *self = next_state;
         *inventory = next;
         Ok(EquipOutcome {
@@ -754,6 +810,15 @@ impl EquipmentState {
             item: key,
             replaced,
         })
+    }
+
+    fn trim_belt(&mut self, inventory: &mut Inventory, capacity: usize) -> Result<(), EquipError> {
+        let excess: Vec<_> = self.slots.keys().copied().filter(|&slot| is_belt_slot(slot))
+            .skip(capacity).collect();
+        for slot in excess {
+            self.unequip_slot(inventory, slot)?;
+        }
+        Ok(())
     }
 
     /// Unequips the item in `slot`, moving it back to the inventory.
@@ -770,6 +835,9 @@ impl EquipmentState {
         }
         next_state.upgrades.remove(&section);
         next_state.slots.remove(&slot);
+        if slot == OUTFIT_SLOT {
+            next_state.trim_belt(&mut next, 0)?;
+        }
         *self = next_state;
         *inventory = next;
         Ok(EquippedItem { slot, section })
