@@ -1622,6 +1622,7 @@ mod tests {
         // fingerprint comparison.
         let cvars: SharedCVars = crate::cvars_app::new_registry();
         let mut targets = super::super::LoadTargets {
+            props: None,
             sim: None,
             player: None,
             items: None,

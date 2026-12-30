@@ -1,7 +1,9 @@
+use super::persistence::{read_error, Motion};
 use crate::{weapon_app::WeaponAim, Renderer};
 use glam::Vec3;
 use gwe_lua_api::SharedActor;
 use gwe_physics::{BodyDesc, BodyId, BodyKind, ColliderShape, PhysicsWorld, Vec3 as V, Velocity};
+use gwe_save::{Reader, Writer};
 use std::collections::VecDeque;
 
 const MAX_ACTIVE: usize = 8;
@@ -25,6 +27,12 @@ struct Grenade {
     radius: f32,
 }
 
+pub(super) struct SavedGrenade {
+    remaining: u16,
+    radius: f32,
+    motion: Motion,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Blast {
     center: Vec3,
@@ -32,6 +40,72 @@ struct Blast {
 }
 
 impl Grenades {
+    pub fn encode(&self, world: &dyn PhysicsWorld, w: &mut Writer) -> Result<(), String> {
+        w.u16(self.active.len() as u16);
+        for grenade in &self.active {
+            w.u16(grenade.remaining);
+            w.f32(grenade.radius);
+            Motion::capture(world, grenade.body)?.write(w);
+        }
+        Ok(())
+    }
+
+    pub fn decode(r: &mut Reader<'_>) -> Result<Vec<SavedGrenade>, String> {
+        let count = usize::from(r.u16().map_err(read_error)?);
+        if count > MAX_ACTIVE {
+            return Err("too many active grenades".into());
+        }
+        (0..count)
+            .map(|_| {
+                let remaining = r.u16().map_err(read_error)?;
+                let radius = r.f32().map_err(read_error)?;
+                if !(1..=FUSE_TICKS).contains(&remaining)
+                    || !THROW_ITEMS.iter().any(|&(_, allowed)| radius == allowed)
+                {
+                    return Err("invalid grenade fuse or radius".into());
+                }
+                Ok(SavedGrenade {
+                    remaining,
+                    radius,
+                    motion: Motion::read(r)?,
+                })
+            })
+            .collect()
+    }
+
+    pub fn restore(
+        world: &mut dyn PhysicsWorld,
+        saved: Vec<SavedGrenade>,
+        owner: Option<&SharedActor>,
+    ) -> Result<Self, String> {
+        let mut grenades = Self::default();
+        for entry in saved {
+            let owner = owner.ok_or("saved grenades require a local actor")?.clone();
+            let body = match entry.motion.install(world, Self::descriptor()) {
+                Ok(body) => body,
+                Err(error) => {
+                    grenades.clear(world);
+                    return Err(error);
+                }
+            };
+            grenades.active.push(Grenade {
+                body,
+                remaining: entry.remaining,
+                radius: entry.radius,
+                owner,
+            });
+        }
+        Ok(grenades)
+    }
+
+    fn descriptor() -> BodyDesc {
+        BodyDesc::dynamic(ColliderShape::sphere(RADIUS))
+            .with_ccd()
+            .with_mass(0.35)
+            .with_material(0.55, 0.42)
+            .with_damping(0.1, 0.4)
+    }
+
     pub fn queue(&mut self, actor: SharedActor) {
         if self.pending.len() + self.active.len() < MAX_ACTIVE {
             self.pending.push_back(actor);
@@ -105,12 +179,7 @@ impl Grenades {
             return None;
         }
 
-        let desc = BodyDesc::dynamic(ColliderShape::sphere(RADIUS))
-            .at(v(release))
-            .with_ccd()
-            .with_mass(0.35)
-            .with_material(0.55, 0.42)
-            .with_damping(0.1, 0.4);
+        let desc = Self::descriptor().at(v(release));
         let body = world.add_body(&desc).ok()?;
         let velocity = Velocity {
             linear: v(direction * 10. + Vec3::Y * 2.),

@@ -3128,12 +3128,13 @@ impl WorldSim {
     /// Reading the remaining counter after fire would understate the limit.
     #[doc(hidden)]
     pub fn workload_settings(&self) -> String {
+        let (search, fire) = combat::ray_limits(self.agents.len());
         format!(
             "sim inputs: spawn_seed={:#018x} los={} acquire={} fire_reserve={} stale={} fire_detail={}",
             Self::SPAWN_SEED,
-            combat::COMBAT_LOS_BUDGET,
-            self.combat.los_acquire_quota,
-            self.combat.los_fire_reserve,
+            search + fire,
+            search,
+            fire,
             self.combat.stale_check_quota,
             self.combat.fire_detail_limit,
         )
@@ -3730,6 +3731,7 @@ impl WorldSim {
             {
                 let _z = gwe_profiler::zone!("sim/combat_fire");
                 self.combat_fire(tick, &mut counters);
+                self.combat_reactions();
                 self.combat_tactics(tick, &mut counters);
             }
             combat_fire_ns = t.elapsed().as_nanos() as u64;
