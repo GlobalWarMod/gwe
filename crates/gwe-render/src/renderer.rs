@@ -6112,7 +6112,14 @@ impl Renderer {
         staged.env_visual_dirty = true;
         std::mem::swap(&mut self.ray_lighting, &mut staged.ray_lighting);
         self.ray_history = None;
-        self.set_indoor_lamps(&staged.indoor_lamps);
+        // World bind groups reference the buffer allocated by their original renderer.
+        std::mem::swap(&mut self.snow_track_buffer, &mut staged.snow_track_buffer);
+        self.snow_tracks.exchange_cover(&staged.snow_tracks);
+        self.snow_visible = false;
+        staged.snow_visible = false;
+        std::mem::swap(&mut self.underground, &mut staged.underground);
+        std::mem::swap(&mut self.indoor_lamps, &mut staged.indoor_lamps);
+        self.env_visual_dirty = true;
         self.details.exchange_models(&mut staged.details);
         self.clear_bullet_fx();
         self.clear_laser_dot();
@@ -7421,7 +7428,8 @@ impl Renderer {
 
     pub fn sync_snow_tracks(&mut self) {
         let mut bytes = [0; crate::snow_tracks::GPU_BYTES];
-        if let Some(visible) = self.snow_tracks.take_gpu(&mut bytes) {
+        let eye = self.views.first().map_or([0.; 3], |v| v.camera.position.to_array());
+        if let Some(visible) = self.snow_tracks.take_gpu(eye, &mut bytes) {
             if visible {
                 self.device.write_buffer(&self.snow_track_buffer, 0, &bytes);
             }
@@ -9176,6 +9184,9 @@ impl Renderer {
     /// uniform, the hourly weather cycle, the CPU rain streak vertices and
     /// the weather-effects v2 quads (lightning + flares; `low` = none).
     fn prepare_frame_weather(&mut self, frame_index: u64) {
+        if self.snow_visible || self.snow_tracks.active() {
+            self.sync_snow_tracks();
+        }
         // `--weather-cycle`: resample the hourly weather before packing the
         // water / rain / FX state so every pass sees the same hour.
         if self.weather_cycle.is_some() && self.sky_clock.effect.is_none() {

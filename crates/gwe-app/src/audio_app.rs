@@ -30,7 +30,7 @@ use gwe_audio::{AudioEngine, ListenerPose, SoundId};
 use gwe_audio_cpal::{AudioConfig, CpalAudio};
 use gwe_sound::{
     synth, BankConfig, DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundBank,
-    SoundDirector, StepMix,
+    SoundDirector, StepMix, VoiceKind, DEFAULT_NPC_SHOT_VOICES, DEFAULT_NPC_STEP_VOICES,
 };
 
 use crate::player::PlayerSystem;
@@ -119,6 +119,7 @@ const NPC_STEPS_PER_FRAME: usize = 4;
 
 #[derive(Clone, Copy)]
 struct NpcStep {
+    support: Option<[f32; 3]>,
     position: [f32; 3],
     distance_sq: f32,
     speed: f32,
@@ -130,8 +131,9 @@ fn nearby_npc_steps(
     world: &WorldView,
     after_tick: u64,
     listener: [f32; 3],
-) -> [NpcStep; NPC_STEPS_PER_FRAME] {
+) -> ([NpcStep; NPC_STEPS_PER_FRAME], u64) {
     let mut steps = [NpcStep {
+        support: None,
         position: [0.; 3],
         distance_sq: f32::INFINITY,
         speed: 0.,
@@ -139,6 +141,7 @@ fn nearby_npc_steps(
         material: None,
     }; NPC_STEPS_PER_FRAME];
     let listener = glam::Vec3::from_array(listener);
+    let mut audible = 0u64;
     for contact in world.npc_contacts() {
         if contact.tick <= after_tick {
             continue;
@@ -146,10 +149,12 @@ fn nearby_npc_steps(
         let Some(distance_sq) = contact.audible_distance_sq(listener) else {
             continue;
         };
+        audible += 1;
         let rank = steps.partition_point(|step| step.distance_sq <= distance_sq);
         if rank < steps.len() {
             steps.copy_within(rank..NPC_STEPS_PER_FRAME - 1, rank + 1);
             steps[rank] = NpcStep {
+                support: contact.feet,
                 position: contact.position,
                 distance_sq,
                 speed: contact.speed,
@@ -158,7 +163,7 @@ fn nearby_npc_steps(
             };
         }
     }
-    steps
+    (steps, audible.saturating_sub(NPC_STEPS_PER_FRAME as u64))
 }
 
 fn new_npc_step_tick(cursor: &mut Option<(u64, u64)>, world: Option<&WorldView>) -> Option<u64> {
@@ -278,6 +283,8 @@ pub struct AudioApp {
     listener: ListenerPose,
     footstep_cursor: FootstepCursor,
     npc_step_tick: Option<(u64, u64)>,
+    npc_steps_frame_skipped: u64,
+    callback_frames_at_start: u64,
     detach_pending: bool,
     flyby_volume: f32,
     flyby_scale: f32,
@@ -470,12 +477,15 @@ impl AudioApp {
         log::info!("{ambient_line}");
         println!("{ambient_line}");
 
+        let callback_frames_at_start = director.engine_stats().frames;
         Some(Self {
             director,
             local_shot_roles,
             listener: ListenerPose::default(),
             footstep_cursor: FootstepCursor::default(),
             npc_step_tick: None,
+            npc_steps_frame_skipped: 0,
+            callback_frames_at_start,
             detach_pending: false,
             flyby_scale: 1.0,
             muffle_enabled: true,
@@ -507,10 +517,16 @@ impl AudioApp {
     }
 
     pub(crate) fn apply_combat_settings(&mut self, vars: &gwe_core::SharedCVars) {
-        let (volume, enabled) = {
+        let (volume, enabled, npc_shots, npc_steps) = {
             let vars = crate::cvars_app::lock(vars);
-            (vars.get_i32("audio_flyby_volume").unwrap_or(100), vars.get_bool("audio_blast_muffle").unwrap_or(true))
+            (
+                vars.get_i32("audio_flyby_volume").unwrap_or(100),
+                vars.get_bool("audio_blast_muffle").unwrap_or(true),
+                vars.get_i32("audio_npc_shot_voices").unwrap_or(DEFAULT_NPC_SHOT_VOICES as i32),
+                vars.get_i32("audio_npc_step_voices").unwrap_or(DEFAULT_NPC_STEP_VOICES as i32),
+            )
         };
+        self.director.set_npc_voice_limits(npc_shots as usize, npc_steps as usize);
         self.flyby_scale = volume as f32 * 0.01;
         if std::mem::replace(&mut self.muffle_enabled, enabled) && !enabled {
             self.clear_blast_muffle();
@@ -615,7 +631,9 @@ impl AudioApp {
         self.present(player, footstep, sim_shots);
         let after_tick = new_npc_step_tick(&mut self.npc_step_tick, world);
         if let Some((world, after_tick)) = world.zip(after_tick).filter(|_| !paused && !self.detach_pending) {
-            for step in nearby_npc_steps(world, after_tick, self.listener.position) {
+            let (steps, frame_skipped) = nearby_npc_steps(world, after_tick, self.listener.position);
+            self.npc_steps_frame_skipped += frame_skipped;
+            for step in steps {
                 if step.distance_sq.is_finite() {
                     let sample = step.material
                         .and_then(|material| self.steps.get(&material))
@@ -624,7 +642,7 @@ impl AudioApp {
                         })
                         .map(|(id, _)| id);
                     let layer = if surfaces.climate.step_gain() > 0. {
-                        snow_sample(self.director.bank(), surfaces.climate.tracks.footing(step.position),
+                        snow_sample(self.director.bank(), step.support.map(|p| surfaces.climate.tracks.footing(p)).unwrap_or_default(),
                             surfaces.climate.step_gain(), step.tick, self.previous_snow[1])
                     } else { None };
                     let mix = StepMix { ground: sample, snow: layer.map(|s| (s.0, s.1)) };
@@ -692,6 +710,17 @@ impl AudioApp {
         self.director.bank().has(role)
     }
 
+    /// The null mixer keeps its wall-clock pacing while headless ticks can run
+    /// faster. Record all three clocks so voice pressure can be interpreted.
+    pub fn report_trace_clock(&mut self, wall_seconds: f64, sim_seconds: f64) {
+        self.director.poll_events();
+        let frames = self.director.engine_stats().frames.saturating_sub(self.callback_frames_at_start);
+        let mixer_seconds = frames as f64 / f64::from(self.sample_rate.max(1));
+        println!(
+            "audio: headless clock wall_s {wall_seconds:.3} sim_s {sim_seconds:.3} mixer_s {mixer_seconds:.3} (real-time null)"
+        );
+    }
+
     /// Diagnostics printed in the final summary (audio backend, bank, voices,
     /// events, audio callback timings).
     pub fn report_lines(&self) -> Vec<String> {
@@ -714,9 +743,10 @@ impl AudioApp {
         ));
         lines.extend(self.role_lines.iter().cloned());
         lines.push(format!(
-            "audio: voices started {} | active {} | footsteps {} | shots {} (dropped {}) | ambient {} | ui {} | stolen {} | finished {} | rejected {} | missing {}",
+            "audio: voices started {} | active {} | peak {} | footsteps {} | shots {} (dropped {}) | ambient {} | ui {} | stolen {} | finished {} | rejected {} | missing {}",
             stats.voices_started,
             stats.voices_active,
+            stats.voices_peak,
             stats.footsteps,
             stats.shots,
             stats.shots_dropped,
@@ -727,6 +757,25 @@ impl AudioApp {
             stats.rejected,
             stats.missing_sounds,
         ));
+        let (npc_shots, npc_steps) = self.director.npc_voice_limits();
+        lines.push(format!(
+            "audio: budget npc_shot_limit {npc_shots} npc_step_limit {npc_steps} | npc_steps_frame_skipped {} | ambient_active {} | budget_skipped {} | backend_rejected {} | command_errors {}",
+            self.npc_steps_frame_skipped, stats.ambient_active, stats.budget_skipped, stats.backend_rejected, stats.command_errors,
+        ));
+        for (name, kind) in [
+            ("npc_shots", VoiceKind::NpcShot),
+            ("npc_steps", VoiceKind::NpcStep),
+            ("player_shots", VoiceKind::PlayerShot),
+            ("player_steps", VoiceKind::PlayerStep),
+            ("npc_step_layers", VoiceKind::NpcStepLayer),
+            ("player_step_layers", VoiceKind::PlayerStepLayer),
+        ] {
+            let voice = self.director.voice_stats(kind);
+            lines.push(format!(
+                "audio: {name} active {} started {} skipped {} stolen {} backend_rejected {}",
+                voice.active, voice.started, voice.skipped, voice.stolen, voice.backend_rejected,
+            ));
+        }
         lines.push(format!(
             "audio: callbacks {} | avg {:.1} us max {:.1} us | overruns {}",
             cb.callbacks,
@@ -773,7 +822,9 @@ mod tests {
             Some(row)
         });
         assert_eq!(new_npc_step_tick(&mut cursor, Some(view)), Some(9));
-        assert_eq!(nearby_npc_steps(view, 9, [0.; 3]).map(|s| s.position[0]), [1., -2., 4., 5.]);
+        let (steps, skipped) = nearby_npc_steps(view, 9, [0.; 3]);
+        assert_eq!(steps.map(|s| s.position[0]), [1., -2., 4., 5.]);
+        assert_eq!(skipped, 1);
         assert_eq!(new_npc_step_tick(&mut cursor, Some(view)), None);
         world.begin_epoch(2);
         let next = world.publish(11, 0., 0, |_| None);
@@ -819,7 +870,7 @@ mod tests {
         let missed_frame = world.publish(13, 0., 2, |i| row(i, 13, 0.78, 0.80, i as u32));
         let after = new_npc_step_tick(&mut cursor, Some(missed_frame)).unwrap();
         assert_eq!(after, 10);
-        assert_eq!(nearby_npc_steps(missed_frame, after, [0.; 3]).iter()
+        assert_eq!(nearby_npc_steps(missed_frame, after, [0.; 3]).0.iter()
             .filter(|step| step.distance_sq.is_finite()).count(), 1);
         assert_eq!(new_npc_step_tick(&mut cursor, Some(missed_frame)), None);
 

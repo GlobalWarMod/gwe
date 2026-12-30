@@ -69,13 +69,17 @@ const NPC_STEP_METRES: f32 = 0.75;
 pub(crate) const NPC_STEP_RADIUS: f32 = 12.0;
 const NPC_MATERIAL_PROBES_PER_PUBLICATION: usize = 8;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct NpcContact {
     index: u32,
     pub tick: u64,
     pub position: [f32; 3],
     pub speed: f32,
     pub material: Option<u16>,
+    /// The controller's cached support at the crossing.
+    pub feet: Option<[f32; 3]>,
+    pub yaw: f32,
+    pub right: bool,
 }
 
 impl NpcContact {
@@ -235,6 +239,9 @@ fn collect_contact_rows(
                 position: pos.to_array(),
                 speed: pair.actual_speed,
                 material: None,
+                feet: None,
+                yaw: pair.curr.yaw,
+                right: (pair.curr.path / NPC_STEP_METRES).floor() as u64 % 2 == 1,
             });
         } else if let Some(contact) = retained.filter(|_| old.is_some()) {
             out.push(*contact);
@@ -659,6 +666,15 @@ impl WorldViewStore {
         collect_npc_contacts(slot, previous.as_deref(), &mut self.contact_ranges, listener, |index| {
             sim.and_then(|sim| sim.character_step_material(index))
         });
+        if let Some(sim) = sim.filter(|_| {
+            previous.as_ref().is_none_or(|old| old.header.tick != tick)
+        }) {
+            for contact in slot.npc_contacts.iter_mut().filter(|contact| contact.tick == tick) {
+                contact.feet = sim
+                    .character_step_position(contact.index as usize)
+                    .map(|feet| feet.to_array());
+            }
+        }
         gwe_profiler::plot(
             "world_view/payload_bytes",
             (std::mem::size_of::<WorldHeader>()
@@ -748,6 +764,7 @@ mod tests {
             agent.pair.actual_speed = 2.0;
             agent.pair.prev.path = before;
             agent.pair.curr.path = after;
+            agent.pair.curr.yaw = after;
             Some(agent)
         };
         let first = store.publish(10, 0.0, 1, |_| row(10, 0.74, 0.76));
@@ -756,11 +773,19 @@ mod tests {
             assert_eq!(index, 0);
             Some(17)
         });
+        contact.npc_contacts[0].feet = Some([0., -0.9, 0.]);
         assert_eq!(contact.npc_contacts()[0].material, Some(17));
         let mut next = store.publish(11, 0.0, 1, |_| row(11, 0.76, 0.78)).clone();
         collect_npc_contacts(&mut next, Some(&contact), &mut Vec::new(), Some([0.; 3]), |_| panic!("no new contact"));
-        assert_eq!(next.npc_contacts()[0].material, Some(17));
-        assert_eq!(next.npc_contacts()[0].tick, 10);
+        let retained = next.npc_contacts()[0];
+        assert_eq!(retained.material, Some(17));
+        assert_eq!(retained.feet, Some([0., -0.9, 0.]));
+        assert_eq!(retained.yaw, 0.76);
+        assert!(retained.right);
+        assert_eq!(retained.tick, 10);
+
+        let later = store.publish(12, 0.0, 1, |_| row(12, 1.49, 1.51));
+        assert!(!later.npc_contacts()[0].right);
     }
 
     #[test]

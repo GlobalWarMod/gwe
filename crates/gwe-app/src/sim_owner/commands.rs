@@ -36,6 +36,7 @@ pub(crate) const MAX_EDGES: usize = 64;
 pub(crate) struct Input {
     pub jump_mark: Option<(u64, f64)>,
     pub movement: player::PlayerInput,
+    pub step_length: f32,
     /// Deterministic tape is sampled at the world boundary, even during catch-up.
     pub tape: bool,
     pub camera_motion: bool,
@@ -106,6 +107,7 @@ impl Input {
             aiming: later.weapon.aiming,
         };
         *self = Input {
+            step_length: later.step_length,
             tape: later.tape,
             auto: later.auto,
             jump_mark,
