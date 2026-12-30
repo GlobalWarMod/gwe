@@ -880,6 +880,8 @@ return mod
 
 Pass `npc:<id>:<generation>` as the `target` to `gwe.quests.accept` or `gwe.quests.accept_catalog` to track a live NPC on the PDA. Use the original simulation event's `entity_id` and `generation` and pass their level of origin as `level`. Keep that identity when the NPC travels. The PDA shows the position of a living target on the loaded level and hides the pin in transit or after the NPC dies. The reference is saved with the quest.
 
+A campaign can also bind quest story IDs to live NPCs via `gamedata/configs/pda_story_npcs.csv`. Start the file with `story_id,home_level,slot,generation` and add one unquoted row per binding, such as `guide,factory,1,3`. Blank lines and lines starting with `#` are ignored. Story IDs are case-insensitive and unique, the home level must have a PDA map area, and the slot and nonzero generation come from the NPC's original simulation identity. A valid file replaces the legacy `[pda_story_npcs]` section of `game_maps_single.ltx`. An invalid file produces a warning and the PDA uses the legacy section.
+
 ## `gwe.cvars` — engine settings (CVars)
 
 Engine cvar registry (`gwe-core::cvars`): typed values with ranges and flags (`archive` — saved to `appdata/gwe_settings.ltx`, `cheat`, `runtime`, `hidden`). Mods can read and change settings at runtime; subsystems apply changes by `revision()`.
