@@ -4,7 +4,7 @@ import io
 import struct
 import unittest
 
-from mt_scheduler import correlate, threads
+from mt_scheduler import correlate, dispatch, threads
 
 
 def process(pid, states):
@@ -38,6 +38,14 @@ class SchedulerTests(unittest.TestCase):
         result = io.StringIO()
         correlate(samples, log, result)
         self.assertEqual(result.getvalue().splitlines()[-1], "7,0.0001,gwe-rayon-1,0,1,0,1,0,1")
+
+    def test_dispatch_preserves_counts_and_distinguishes_preemption(self):
+        result = io.StringIO()
+        dispatch(["sim slow: tick=7", "sim dispatch: tick=7 sim_ns=1 switches=12 "
+                  "reasons=0x340000000 cycles=10"], result)
+        self.assertEqual(result.getvalue().splitlines()[-1], "7,1,12,10,0x340000000,1,0,1,1,0,0")
+        with self.assertRaises(ValueError):
+            dispatch([], io.StringIO())
 
     def test_malformed_record(self):
         valid = process(12, [1])

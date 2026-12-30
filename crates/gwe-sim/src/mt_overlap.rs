@@ -151,6 +151,8 @@ impl std::fmt::Display for SlowTick {
 #[derive(Default)]
 pub(super) struct History {
     rows: Vec<SlowTick>,
+    #[cfg(windows)]
+    pub(super) dispatch: super::mt_dispatch::History,
 }
 
 impl History {
@@ -161,11 +163,23 @@ impl History {
             .is_some_and(|v| (1..=4096).contains(&v));
         Self {
             rows: Vec::with_capacity(if enabled { 24 } else { 0 }),
+            #[cfg(windows)]
+            dispatch: Default::default(),
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.rows.clear();
+        #[cfg(windows)]
+        self.dispatch.clear();
+    }
+
+    #[cfg(windows)]
+    pub(super) fn profile(&self) -> Option<super::mt_dispatch::Scope> {
+        if self.rows.capacity() == 0 || !gwe_profiler::mode().collects_metrics() {
+            return None;
+        }
+        super::mt_dispatch::Scope::begin()
     }
 
     pub(super) fn record(&mut self, row: SlowTick) {
@@ -211,6 +225,8 @@ mod tests {
     fn slow_ticks_are_bounded_and_keep_the_same_batch_data() {
         let mut history = History {
             rows: Vec::with_capacity(2),
+            #[cfg(windows)]
+            dispatch: Default::default(),
         };
         let mut off = History::default();
         for (tick, total) in [(12, 3), (13, 6), (14, 6), (15, 2)] {

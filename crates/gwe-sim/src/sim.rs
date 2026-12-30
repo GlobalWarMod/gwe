@@ -24,6 +24,9 @@
 //! only owns the capsule controllers and the static level trimesh.
 
 use std::collections::HashMap;
+#[cfg(windows)]
+#[path = "mt_dispatch.rs"]
+mod mt_dispatch;
 #[path = "mt_overlap.rs"]
 mod mt_overlap;
 #[path = "movement_ecs.rs"]
@@ -3730,6 +3733,8 @@ impl WorldSim {
     }
 
     fn tick_inner(&mut self, tick_t0: Instant) -> TickCounters {
+        #[cfg(windows)]
+        let profile = self.slow_ticks.profile();
         self.contacts.reset_dispatch();
         self.steer_times = None;
         self.fire_times = None;
@@ -3949,6 +3954,10 @@ impl WorldSim {
         // Plan 62 M2: whole tick wall time (external frame) against the sum of
         // every non-overlapping phase; the remainder is reported explicitly.
         let tick_ns = tick_t0.elapsed().as_nanos() as u64;
+        #[cfg(windows)]
+        if let Some(profile) = profile {
+            self.slow_ticks.dispatch.finish(profile, self.tick, tick_ns);
+        }
         let contact_ns = self.contact_frame_ns;
         let mut detail = PhaseDetail {
             combat_sensors_ms: combat_sensors_ns as f64 / 1e6,

@@ -2,6 +2,8 @@
 
 python tools/mt_scheduler.py samples.csv path/to/gwe.exe [arguments...]
 python tools/mt_scheduler.py --summary samples.csv run.log
+python tools/mt_scheduler.py --dispatch run.log
+The last command reads built-in dispatch counters without an external sampler.
 Set GWE_MT_PHASE_TICKS=60 and use --profile metrics to correlate the slow
 tick log. Ready means runnable at the sampling instant. A sample is not a
 context switch event or a measurement of how long a thread was preempted.
@@ -140,7 +142,30 @@ def correlate(samples, log, output):
                          worker[5], other, owner[1], owner[5]))
 
 
+def dispatch(log, output):
+    """Expand Windows KWAIT_REASON flags. Counts are for the whole interval."""
+    reasons = {"quantum_end": 30, "dispatch_interrupt": 31, "preempted": 32,
+               "yielded": 33, "alert_by_thread_id": 37, "deferred_preempt": 38}
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(("tick", "sim_ns", "switches", "cycles", "reasons", *reasons))
+    found = False
+    for line in log:
+        if not line.startswith("sim dispatch: "):
+            continue
+        row = dict(item.split("=", 1) for item in line.split() if "=" in item)
+        flags = int(row["reasons"], 0)
+        writer.writerow((row["tick"], row["sim_ns"], row["switches"], row["cycles"],
+                         hex(flags), *((flags >> bit) & 1 for bit in reasons.values())))
+        found = True
+    if not found:
+        raise ValueError("no dispatch data: use Windows, --profile metrics and GWE_MT_PHASE_TICKS=60")
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--dispatch":
+        with open(sys.argv[2], encoding="utf-8", errors="replace") as log:
+            dispatch(log, sys.stdout)
+        sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "--summary":
         with open(sys.argv[2], encoding="utf-8", newline="") as samples:
             with open(sys.argv[3], encoding="utf-8", errors="replace") as log:
