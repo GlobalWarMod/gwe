@@ -26,8 +26,8 @@ use super::WEATHER_CVARS;
 
 /// Maximum Lua module names in `LuaMeta`.
 const MAX_LUA_MODULES: usize = 4_096;
-/// Maximum weather cvar entries.
-const MAX_WEATHER_ENTRIES: usize = 64;
+/// Each allowed key can appear at most once, including in fully populated slots.
+const MAX_WEATHER_ENTRIES: usize = WEATHER_CVARS.len();
 
 /// Level identity checked by a save: level name + 16-byte fingerprint of the
 /// level/asset files (`level.geom`, `level.cform`, `level.ltx`,
@@ -841,7 +841,7 @@ pub(super) fn decode_weather(payload: &[u8]) -> Result<Vec<(String, String)>, St
             "Weather/Time: {count} entries exceed the limit of {MAX_WEATHER_ENTRIES}"
         ));
     }
-    let mut pairs: Vec<(String, String)> = Vec::with_capacity(count.min(32));
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(count);
     for index in 0..count {
         let name = read_string(&mut r, &format!("Weather/Time name {index}"), MAX_STRING_BYTES)?;
         if !WEATHER_CVARS.contains(&name.as_str()) {
