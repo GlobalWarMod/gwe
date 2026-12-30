@@ -161,6 +161,10 @@ impl WorldInput<'_> {
         }
         if let Some(host) = self.host.as_mut() {
             let picked = host.begin_world_tick(self.player.as_deref(), world);
+            let damage = host.take_host_shot_damage();
+            if let Some(actor) = self.actor.filter(|_| damage > 0.) {
+                actor.apply_damage(damage);
+            }
             crate::cull::CullContext::picked(self.cull.as_deref_mut(), &picked);
             if let Some(prop) = &mut self.prop {
                 while let Some(peer) = host.take_grenade_throw() {
