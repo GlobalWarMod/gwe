@@ -2162,9 +2162,9 @@ impl WorldSim {
                 let _zone = gwe_profiler::zone!("combat/alternate");
                 let nearest = self.combat.search.alternatives(positions, alive);
                 let weapons = &self.combat.weapons;
-                alternate.par_iter_mut().with_min_len(4).for_each_init(
-                    || gwe_profiler::tracy_zone!(rayon, "worker/combat/alternate"),
-                    |_, entry| {
+                dispatch::for_each_lane(alternate.par_chunks_mut(4), |lane| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/alternate");
+                    for entry in lane {
                         let i = entry.source;
                         let options = nearest(agents, i, entry.excluded);
                         for (out, next) in entry.rays.iter_mut().zip(options.into_iter().flatten()) {
@@ -2178,8 +2178,8 @@ impl WorldSim {
                                 break;
                             }
                         }
-                    },
-                );
+                    }
+                });
             }
         }
         let mut prepared = alternate.iter();
@@ -2603,32 +2603,42 @@ impl WorldSim {
         let agents = &self.agents;
         let pos = &self.combat.pos;
         let physics = &self.physics;
-        let mut cast = || rays.par_iter_mut()
-            .zip(requests)
-            .with_min_len(4)
-            .for_each_init(
-                || gwe_profiler::tracy_zone!(rayon, "worker/combat/volley_los"),
-                |_, (out, &(_, shooter))| {
-                    let i = shooter as usize;
-                    *out = agents[i].combat.target.and_then(|target| {
-                        let j = target as usize;
-                        (agents.get(j)?.combat.alive && Self::agents_hostile(agents, i, j))
-                            .then(|| VolleyRay {
-                                target: j,
-                                hit: combat_ray(physics, pos[i], pos[j]),
-                            })
-                    });
-                },
-            );
-        if hearing.is_empty() {
-            return cast();
-        }
         let blocks = &self.combat.listener_blocks;
-        rayon::join(cast, || {
-            hearing.par_iter_mut().zip(requests).for_each(|(out, &(_, shooter))| {
-                let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/hearing_range");
-                hearing_range(blocks, &pos[..agents.len()], pos[shooter as usize], out);
-            });
+        debug_assert_eq!(rays.len(), requests.len());
+        debug_assert!(hearing.len() <= requests.len());
+        // Hearing scans cover the entire crowd. Make each one stealable
+        // immediately, alongside bounded ray batches. The ordered commit
+        // below only needs a single barrier for both kinds of result.
+        let grain = rays.len().div_ceil(rayon::current_num_threads() * 3).clamp(4, 16);
+        let cast = |out: &mut [Option<VolleyRay>], shots: &[(u64, u32)]| {
+            let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/volley_los");
+            for (slot, &(_, shooter)) in out.iter_mut().zip(shots) {
+                let i = shooter as usize;
+                *slot = agents[i].combat.target.and_then(|target| {
+                    let j = target as usize;
+                    (agents.get(j)?.combat.alive && Self::agents_hostile(agents, i, j))
+                        .then(|| VolleyRay {
+                            target: j,
+                            hit: combat_ray(physics, pos[i], pos[j]),
+                        })
+                });
+            }
+        };
+        rayon::in_place_scope(|scope| {
+            for (out, &(_, shooter)) in hearing.iter_mut().zip(requests) {
+                scope.spawn(move |_| {
+                    let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/hearing_range");
+                    hearing_range(blocks, &pos[..agents.len()], pos[shooter as usize], out);
+                });
+            }
+            let mut chunks = rays.chunks_mut(grain).zip(requests.chunks(grain));
+            let first = chunks.next();
+            for (out, shots) in chunks {
+                scope.spawn(move |_| cast(out, shots));
+            }
+            if let Some((out, shots)) = first {
+                cast(out, shots);
+            }
         });
     }
 
@@ -4634,6 +4644,50 @@ mod tests {
         begin_combat_tick(&mut sim, 0);
         sim.combat_sensors(0, &mut TickCounters::default());
         assert_eq!(sim.agents[0].combat.target, Some(3));
+    }
+
+    #[test]
+    fn volley_with_partial_hearing_prefix_matches_independent_queries() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(131, true);
+        let y = sim.nav_y_offset;
+        for i in 0..sim.agents.len() {
+            place_agent(&mut sim, i, i as f32 * 0.6, y, (i % 3) as f32);
+            sim.agents[i].combat.alive = true;
+        }
+        begin_combat_tick(&mut sim, 1);
+        let pos = &sim.combat.pos[..sim.agents.len()];
+        sim.combat.listener_blocks = pos.chunks_exact(8).map(ListenerBlock::pack).collect();
+        let requests: Vec<_> = (0..34).step_by(2).map(|i| (1, i)).collect();
+        for &(_, i) in &requests {
+            sim.agents[i as usize].combat.target = Some(1);
+        }
+        sim.agents[2].combat.target = None;
+        sim.agents[4].combat.target = Some(3);
+        sim.agents[3].combat.alive = false;
+        for width in [1, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(width).build().unwrap();
+            let mut rays = vec![None; requests.len()];
+            let mut ranges = vec![vec![u64::MAX]; 5];
+            pool.install(|| sim.volley_los(&requests, &mut rays, &mut ranges));
+            for (k, &(_, i)) in requests.iter().enumerate() {
+                let origin = pos[i as usize];
+                if i == 2 || i == 4 {
+                    assert!(rays[k].is_none());
+                } else {
+                    let ray = rays[k].unwrap();
+                    assert_eq!(ray.target, 1);
+                    assert_eq!(ray.hit, combat_ray(&sim.physics, origin, pos[1]));
+                }
+                if let Some(words) = ranges.get(k) {
+                    let mut expected = Vec::new();
+                    hearing_range(&sim.combat.listener_blocks, pos, origin, &mut expected);
+                    assert_eq!(words, &expected);
+                }
+            }
+        }
     }
 
     #[test]
