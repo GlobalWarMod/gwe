@@ -69,6 +69,7 @@ fn room() -> LevelAssets {
     LevelAssets {
         indoor_lamps: Vec::new(),
         level_name: "testlevel".into(),
+        underground: false,
         batches: vec![MaterialBatch {
             index_count: mesh.indices.len() as u32,
             ..Default::default()

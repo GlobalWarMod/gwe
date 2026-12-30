@@ -34,6 +34,8 @@ mod texture_read;
 /// Everything the renderer needs for one real level, already decoded on CPU.
 pub struct LevelAssets {
     pub level_name: String,
+    /// Shared by lighting and local collision preparation, including level travel.
+    pub underground: bool,
     pub mesh: WorldMesh,
     pub indoor_lamps: Vec<[f32; 8]>,
     /// Primary (largest decoded) material texture; the single-texture fallback
@@ -3064,7 +3066,12 @@ fn load_inner(
     budget.check(ram, vram)?;
     report.push(format!("memory: world geometry={geometry} textures={texture_bytes} cform={collision_bytes} ram={ram}/{} vram={vram}/{} cpu_gpu_payload_overlap={}",
         budget.ram, budget.vram, ram - collision_bytes + vram));
+    let catalogue = std::path::Path::new(root_path).join("gamedata/configs/game_maps_single.ltx");
+    let underground = std::fs::read(catalogue).is_ok_and(|data| {
+        gwe_net_session::player::underground_map(&String::from_utf8_lossy(&data), &level_name)
+    });
     Ok(LevelAssets {
+        underground,
         indoor_lamps,
         level_name,
         mesh,
@@ -4257,6 +4264,7 @@ mod tests {
         assert!(detail > 0, "{name}: no detail batches");
         assert!(blends[1] > 0, "{name}: no alpha-test batches");
         assert!(blends[2] > 0, "{name}: no alpha-blend batches");
+        assert_eq!(a.underground, name == "labx8", "{name}: wrong climate for physics");
         if name == "factory" {
             assert!(blends[3] > 0, "factory: no additive (glow) batches");
             assert!(lm_base > 0, "factory: no terrain (base-UV lightmap) batches");

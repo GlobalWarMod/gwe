@@ -3357,9 +3357,7 @@ fn upload_scene(
     let quota = startup::mib("GWE_UPLOAD_MIB", 64)?;
     let mut budget = startup::Upload::new(cancel, quota);
     if let Some(level) = assets {
-        let catalogue = std::path::Path::new(&cfg.root).join("gamedata/configs/game_maps_single.ltx");
-        let underground = std::fs::read(catalogue)
-            .is_ok_and(|data| gwe_net_session::player::underground_map(&String::from_utf8_lossy(&data), &level.level_name));
+        let underground = level.underground;
         renderer.set_underground(underground);
         if underground {
             renderer.set_indoor_lamps(&level.indoor_lamps);
@@ -9262,6 +9260,8 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
         match &assets {
             Some(a) => {
                 let level = a.level_name.clone();
+                // Underground maps never freeze. Keep the single terrain BVH for the crowd.
+                let prepare_ice = cfg.prepare_local_ice && !a.underground;
                 let focus = a.focus;
                 if cfg.sim {
                     let load = cfg.clone();
@@ -9280,7 +9280,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                                 load.travel_alife,
                                 load.lua_campaign,
                                 prepared.as_ref().map(|(mesh, bytes)| (mesh, *bytes)),
-                                load.prepare_local_ice,
+                                prepare_ice,
                             )
                         });
                         if let Ok(rt) = &mut result {
@@ -9342,7 +9342,6 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                         None => {
                             let root = cfg.root.clone();
                             let source = collision.take();
-                            let prepare_ice = cfg.prepare_local_ice;
                             let level = level.clone();
                             let water = a.water.clone();
                             startup_step!(startup.run("physics", move |_| {
