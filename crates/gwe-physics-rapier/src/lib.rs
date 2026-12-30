@@ -3272,6 +3272,12 @@ impl RapierPhysicsWorld {
         self.liquid.is_some()
     }
 
+    /// Conservative world-space bounds for rejecting dry NPC supports before a ray.
+    pub fn liquid_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let bounds = self.colliders.get(self.liquid?)?.compute_aabb();
+        Some((from_vec(bounds.mins), from_vec(bounds.maxs)))
+    }
+
     pub fn is_liquid_sheet(&self, id: BodyId) -> bool {
         self.bodies_by_id.get(&id).is_some_and(|entry| Some(entry.collider) == self.liquid)
     }
@@ -5174,6 +5180,8 @@ mod stage4_contacts {
         let (bed, liquid) = split_liquid_fixture(&mut world);
         assert!(world.has_liquid_sheet());
         assert!(world.is_liquid_sheet(liquid));
+        let (lo, hi) = world.liquid_bounds().unwrap();
+        assert_eq!((lo.y, hi.y), (2., 2.));
         assert!(!world.is_liquid_sheet(bed));
         world.set_triangle_materials(liquid, [0].into_iter(), [(0, "glass")].into_iter());
         let dt = 1. / 60.;
@@ -5233,6 +5241,7 @@ mod stage4_contacts {
         world.remove_body(liquid).unwrap();
         world.step(dt);
         assert!(!world.has_liquid_sheet());
+        assert_eq!(world.liquid_bounds(), None);
         assert!(world.move_ctx().mesh.unwrap().liquid.is_none());
     }
 

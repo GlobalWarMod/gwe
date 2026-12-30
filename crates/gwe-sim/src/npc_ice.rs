@@ -78,6 +78,7 @@ impl WorldSim {
             return;
         }
         let _zone = gwe_profiler::zone!("sim/npc_ice");
+        let Some((lo, hi)) = self.physics.liquid_bounds() else { return };
         let desc = npc_controller(Vec3::ZERO);
         let rest = desc.half_height + desc.radius + desc.offset;
         let gravity_delta = self.physics.gravity().y * desc.gravity_scale * self.dt;
@@ -88,6 +89,17 @@ impl WorldSim {
                 continue;
             }
             let Some(state) = self.physics.character_resume_state(out.character) else { continue };
+            // A new contact needs a sheet at the actual support height. Never
+            // discard an ongoing fall based on the height of the bed below it.
+            if !sample.through {
+                let Some(y) = state.support_y else { continue };
+                if y < lo.y - SUPPORT_EPS || y > hi.y + SUPPORT_EPS
+                    || out.position.x < lo.x - SUPPORT_EPS || out.position.x > hi.x + SUPPORT_EPS
+                    || out.position.z < lo.z - SUPPORT_EPS || out.position.z > hi.z + SUPPORT_EPS
+                {
+                    continue;
+                }
+            }
             let before = sample.before;
             // Confirm the actual support from the corrected capsule centre.
             // For an ongoing fall also probe from the earlier height: the
