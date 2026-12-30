@@ -6,13 +6,26 @@ use crate::{
 };
 use gwe_physics_rapier::RapierPhysicsWorld;
 
+#[cfg(test)]
 pub(crate) fn advance(
     player: &mut PlayerSystem,
     session: Option<&mut NetSession>,
     input: &PlayerInput,
     raw_dt: f32,
     paused: bool,
+    shared: Option<&mut RapierPhysicsWorld>,
+) -> Result<usize, String> {
+    advance_with_environment(player, session, input, raw_dt, paused, shared, None)
+}
+
+pub(crate) fn advance_with_environment(
+    player: &mut PlayerSystem,
+    session: Option<&mut NetSession>,
+    input: &PlayerInput,
+    raw_dt: f32,
+    paused: bool,
     mut shared: Option<&mut RapierPhysicsWorld>,
+    environment: Option<&crate::actor_environment::ActorEnvironment>,
 ) -> Result<usize, String> {
     match session {
         Some(net) => net.step_local_player(input, raw_dt, paused, player, shared),
@@ -23,7 +36,11 @@ pub(crate) fn advance(
             if let Some(world) = player.physics_world_mut(shared.as_deref_mut()) {
                 world.clear_network_character_proxies().map_err(|error| error.to_string())?;
             }
-            player.apply_frame(input, raw_dt, paused, shared)
+            player.apply_frame_observed(input, raw_dt, paused, shared, |player| {
+                if let Some(environment) = environment {
+                    environment.step(player);
+                }
+            })
         }
     }
 }
@@ -64,6 +81,7 @@ pub(crate) struct WorldInput<'a> {
     pub player: Option<&'a mut PlayerSystem>,
     pub host: Option<&'a mut NetSession>,
     pub cull: Option<&'a mut crate::cull::CullContext>,
+    pub environment: Option<&'a crate::actor_environment::ActorEnvironment>,
     pub input: PlayerInput,
     pub auto: Option<bool>,
 }
@@ -124,11 +142,26 @@ impl WorldInput<'_> {
         if let Some(host) = self.host.as_mut() {
             let picked = host.begin_world_tick(self.player.as_deref(), world);
             crate::cull::CullContext::picked(self.cull.as_deref_mut(), &picked);
+            if let Some(prop) = &mut self.prop {
+                while let Some(peer) = host.take_grenade_throw() {
+                    if let Some((origin, direction)) = host.prop_peer_aim(peer) {
+                        prop.throw_remote_grenade(
+                            &mut world.physics,
+                            crate::weapon_app::WeaponAim { origin, direction },
+                            host,
+                            peer,
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     pub fn after(&mut self, world: &mut gwe_headless::sim::WorldSim) {
+        if let (Some(environment), Some(player)) = (self.environment, self.player.as_deref()) {
+            environment.step(player);
+        }
         if let Some(prop) = &mut self.prop {
             if self.host.is_none() {
                 prop.after_tick(world);

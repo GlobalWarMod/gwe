@@ -325,6 +325,7 @@ fn single_step(batch: FrameSchedule, tick: u64) -> FrameSchedule {
 }
 
 struct World {
+    environment: Option<crate::actor_environment::ActorEnvironment>,
     rt: sim_app::SimRuntime,
     player: Option<player::PlayerSystem>,
     weapon: Option<weapon_app::WeaponApp>,
@@ -520,9 +521,15 @@ impl World {
                     auto: input.auto,
                     host: None,
                     cull: None,
+                    environment: self.environment.as_ref(),
                 });
                 let run_start = warm.map(|_| Instant::now());
                 self.rt.run_ticks(&plan, local, self.shots.as_mut(), Some(&mut effects))?;
+                if let (Some(environment), Some(pose)) = (&self.environment, pose) {
+                    let feet = glam::Vec3::from_array(pose.body.feet.to_array());
+                    let eye = glam::Vec3::from_array(pose.aim.origin);
+                    environment.step_at(feet.lerp(eye, 0.5));
+                }
                 let run_end = warm.map(|_| Instant::now());
                 let pose = if let Some(pl) = self.player.as_ref() {
                     use gwe_physics::PhysicsWorld;
@@ -880,6 +887,7 @@ impl WindowedState {
             world_view::WorldViewStore::new(epoch),
         );
         let world = Box::new(World {
+            environment: self.items.as_ref().map(crate::items_app::ItemsApp::environment),
             rt,
             player: self.player.take(),
             weapon: self.weapon.take(),
@@ -1072,6 +1080,7 @@ mod tests {
             let mut views = world_view::WorldViewStore::new(rt.world_epoch());
             views.publish_world(&rt.sim, 0.);
             let world = Box::new(World {
+                environment: None,
                 rt,
                 player: None,
                 weapon: None,

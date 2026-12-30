@@ -47,6 +47,7 @@
 
 mod creatures;
 pub mod manifest;
+pub mod zone_tactics;
 mod raw;
 mod trade;
 mod upgrades;
@@ -437,11 +438,17 @@ fn load_dir(dir: &Path, inspect: Option<&mut dyn FnMut(&str, ConfigEvent<'_>)>) 
                 ));
             } else {
                 load_file(&assets, &mut ctx, "system.ltx", 0);
+                // The optional gameplay profile is not included by legacy system.ltx.
+                if assets.exists("gwe/zone_tactics.ltx") {
+                    load_file(&assets, &mut ctx, "gwe/zone_tactics.ltx", 0);
+                }
                 for group in GROUP_DIRS {
                     walk_dir(&assets, group, &mut ctx);
                 }
-                if assets.exists("trader.ltx") {
-                    load_file(&assets, &mut ctx, "trader.ltx", 0);
+                for file in ["misc/artefacts.ltx", "trader.ltx"] {
+                    if assets.exists(file) {
+                        load_file(&assets, &mut ctx, file, 0);
+                    }
                 }
             }
         }

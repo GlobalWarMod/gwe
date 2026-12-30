@@ -199,7 +199,9 @@ pub fn validate_meta(meta: &DedicatedMeta, expect: &SaveExpect<'_>) -> Result<()
     }
     // Protocol 8 adds gait phase to live player packets. The saved Players
     // section still has the v7 layout and starts a fresh phase after load.
-    if !matches!(meta.protocol_version, 7 | gwe_net::PROTOCOL_VERSION) {
+    // Protocol 10 changes interactive prop replication. Dedicated sections
+    // written with protocol 9 retain the same on-disk layout.
+    if !matches!(meta.protocol_version, 7 | 9 | gwe_net::PROTOCOL_VERSION) {
         return Err(format!(
             "save protocol version {} (this build speaks v{})",
             meta.protocol_version,

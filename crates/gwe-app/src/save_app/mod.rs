@@ -138,7 +138,7 @@ pub const VERSION_PLAYER: u32 = 2;
 /// Actor vitals section.
 pub const SECTION_ACTOR: &str = "Actor";
 /// Section payload version of [`SECTION_ACTOR`].
-pub const VERSION_ACTOR: u32 = 2;
+pub const VERSION_ACTOR: u32 = 3;
 /// Inventory + wallet section.
 pub const SECTION_INVENTORY: &str = "Inventory";
 /// Section payload version of [`SECTION_INVENTORY`].

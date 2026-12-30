@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 const MAX_ACTIVE: usize = 8;
 const FUSE_TICKS: u16 = 150;
 const RADIUS: f32 = 0.065;
+const BLAST_HISTORY_TICKS: u16 = 30;
 const THROW_ITEMS: &[(&str, f32)] = &[("grenade_rgd5", 4.), ("grenade_f1", 5.)];
 
 #[derive(Clone, Debug, Default)]
@@ -17,13 +18,17 @@ pub(super) struct Grenades {
     active: Vec<Grenade>,
     blasts: Vec<Blast>,
     effects: Vec<Vec3>,
+    recent_blasts: VecDeque<(u16, u64, Vec3)>,
+    serial: u64,
+    last_blast: u64,
+    replicas: Vec<Vec3>,
 }
 
 #[derive(Clone, Debug)]
 struct Grenade {
     body: BodyId,
     remaining: u16,
-    owner: SharedActor,
+    owner: Option<SharedActor>,
     radius: f32,
 }
 
@@ -92,7 +97,7 @@ impl Grenades {
                 body,
                 remaining: entry.remaining,
                 radius: entry.radius,
-                owner,
+                owner: Some(owner),
             });
         }
         Ok(grenades)
@@ -121,6 +126,10 @@ impl Grenades {
 
     pub fn tick(&mut self, world: &mut dyn PhysicsWorld, aim: Option<WeaponAim>) {
         self.blasts.clear();
+        for (remaining, _, _) in &mut self.recent_blasts {
+            *remaining -= 1;
+        }
+        self.recent_blasts.retain(|(remaining, _, _)| *remaining > 0);
         self.active.retain_mut(|grenade| {
             grenade.remaining -= 1;
             if grenade.remaining != 0 {
@@ -136,13 +145,16 @@ impl Grenades {
                     radius: grenade.radius,
                 };
                 blast.push_bodies(world);
-                if let Some(aim) = aim {
+                if let (Some(aim), Some(owner)) = (aim, &grenade.owner) {
                     let eye = Vec3::from_array(aim.origin);
-                    grenade
-                        .owner
-                        .change_hp(-blast.strength(world, eye, None) * 120.);
+                    owner.change_hp(-blast.strength(world, eye, None) * 120.);
                 }
                 self.blasts.push(blast);
+                self.serial += 1;
+                if self.recent_blasts.len() == MAX_ACTIVE {
+                    self.recent_blasts.pop_front();
+                }
+                self.recent_blasts.push_back((BLAST_HISTORY_TICKS, self.serial, blast.center));
                 if self.effects.len() < MAX_ACTIVE {
                     self.effects.push(blast.center);
                 }
@@ -167,6 +179,40 @@ impl Grenades {
         let &(section, radius) = THROW_ITEMS
             .iter()
             .find(|(section, _)| inventory.count(section) > 0)?;
+        let mut grenade = Self::spawn(world, aim, radius, || inventory.remove(section, 1))?;
+        grenade.owner = Some(actor);
+        Some(grenade)
+    }
+
+    pub fn launch_remote(
+        &mut self,
+        world: &mut dyn PhysicsWorld,
+        aim: WeaponAim,
+        host: &mut crate::net_app::NetSession,
+        peer: gwe_net::PeerId,
+    ) -> bool {
+        if self.pending.len() + self.active.len() >= MAX_ACTIVE {
+            return false;
+        }
+        let inventory = host.authority().items().peer_inventory(peer);
+        let Some(&(section, radius)) = THROW_ITEMS.iter().find(|(section, _)| {
+            inventory.iter().any(|(owned, count)| owned.as_str() == *section && *count > 0)
+        }) else {
+            return false;
+        };
+        if let Some(grenade) = Self::spawn(world, aim, radius, || host.consume_prop_item(peer, section)) {
+            self.active.push(grenade);
+            return true;
+        }
+        false
+    }
+
+    fn spawn(
+        world: &mut dyn PhysicsWorld,
+        aim: WeaponAim,
+        radius: f32,
+        consume: impl FnOnce() -> bool,
+    ) -> Option<Grenade> {
         let direction = Vec3::from_array(aim.direction).try_normalize()?;
         let eye = Vec3::from_array(aim.origin);
         let release = eye + direction * 0.45;
@@ -186,14 +232,14 @@ impl Grenades {
             angular: V::new(4., 1., 3.),
         };
         // Roll back the body if either part of the launch fails.
-        if world.set_body_velocity(body, velocity).is_err() || !inventory.remove(section, 1) {
+        if world.set_body_velocity(body, velocity).is_err() || !consume() {
             let _ = world.remove_body(body);
             return None;
         }
         Some(Grenade {
             body,
             remaining: FUSE_TICKS,
-            owner: actor,
+            owner: None,
             radius,
         })
     }
@@ -215,7 +261,45 @@ impl Grenades {
         }
     }
 
+    pub fn encode_network(&self, world: &dyn PhysicsWorld, w: &mut Writer) -> Result<(), String> {
+        w.u8(self.active.len() as u8);
+        for grenade in &self.active {
+            let pose = world.body_transform(grenade.body).ok_or("missing grenade body")?;
+            for value in pose.position.to_array() {
+                w.f32(value);
+            }
+        }
+        w.u8(self.recent_blasts.len() as u8);
+        for &(_, id, center) in &self.recent_blasts {
+            w.u64(id);
+            for value in center.to_array() {
+                w.f32(value);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_network(&mut self, snapshot: GrenadeSnapshot) {
+        self.replicas = snapshot.positions;
+        for (id, center) in snapshot.blasts {
+            if id > self.last_blast {
+                self.last_blast = id;
+                if self.effects.len() < MAX_ACTIVE {
+                    self.effects.push(center);
+                }
+            }
+        }
+    }
+
     pub fn render(&mut self, renderer: &mut Renderer) {
+        // A temporary in-flight marker until an item mesh is bound to the grenade.
+        for center in &self.replicas {
+            let mut effect =
+                gwe_render::ImpactFx::new(center.to_array(), [0., 1., 0.], [0.65, 0.8, 0.43]);
+            effect.size = 0.13;
+            effect.life = 0.04;
+            renderer.push_bullet_impact(effect);
+        }
         for center in self.effects.drain(..) {
             let mut effect =
                 gwe_render::ImpactFx::new(center.to_array(), [0., 1., 0.], [1., 0.57, 0.25]);
@@ -224,6 +308,51 @@ impl Grenades {
             effect.life = 0.5;
             renderer.push_bullet_impact(effect);
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GrenadeSnapshot {
+    positions: Vec<Vec3>,
+    blasts: Vec<(u64, Vec3)>,
+}
+
+impl GrenadeSnapshot {
+    pub fn decode(reader: &mut Reader<'_>) -> Result<Self, String> {
+        let count = usize::from(reader.u8().map_err(read_error)?);
+        if count > MAX_ACTIVE {
+            return Err("too many network grenades".into());
+        }
+        let mut positions = Vec::with_capacity(count);
+        for _ in 0..count {
+            positions.push(Self::read_position(reader)?);
+        }
+        let count = usize::from(reader.u8().map_err(read_error)?);
+        if count > MAX_ACTIVE {
+            return Err("too many network grenade blasts".into());
+        }
+        let mut blasts = Vec::with_capacity(count);
+        let mut previous = 0;
+        for _ in 0..count {
+            let id = reader.u64().map_err(read_error)?;
+            if id <= previous {
+                return Err("invalid network grenade blast sequence".into());
+            }
+            blasts.push((id, Self::read_position(reader)?));
+            previous = id;
+        }
+        Ok(Self { positions, blasts })
+    }
+
+    fn read_position(reader: &mut Reader<'_>) -> Result<Vec3, String> {
+        let x = reader.f32().map_err(read_error)?;
+        let y = reader.f32().map_err(read_error)?;
+        let z = reader.f32().map_err(read_error)?;
+        let position = Vec3::new(x, y, z);
+        if !position.is_finite() {
+            return Err("invalid network grenade position".into());
+        }
+        Ok(position)
     }
 }
 
@@ -351,6 +480,54 @@ mod tests {
         assert!(grenades.active.is_empty());
         assert!(grenades.effects.is_empty());
         assert_eq!(world.body_count(), 1);
+    }
+
+    #[test]
+    fn network_grenade_snapshots_are_visual_only_and_do_not_repeat_blasts() {
+        fn sync(host: &Grenades, world: &dyn PhysicsWorld, client: &mut Grenades) {
+            let mut writer = Writer::from_vec(Vec::new());
+            host.encode_network(world, &mut writer).unwrap();
+            let bytes = writer.into_vec();
+            let mut reader = Reader::new(&bytes);
+            let snapshot = GrenadeSnapshot::decode(&mut reader).unwrap();
+            assert!(reader.is_empty());
+            client.apply_network(snapshot);
+        }
+
+        let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        let mut host = Grenades::default();
+        let mut client = Grenades::default();
+        let actor = actor();
+        host.queue(actor.clone());
+        host.tick(&mut world, Some(aim(0.)));
+        sync(&host, &world, &mut client);
+        assert_eq!(actor.inventory().count("grenade_rgd5"), 0);
+        assert_eq!(client.replicas.len(), 1);
+        assert!(client.active.is_empty());
+        assert!(client.effects.is_empty());
+
+        for _ in 0..FUSE_TICKS {
+            host.tick(&mut world, None);
+        }
+        assert_eq!(world.body_count(), 0);
+        sync(&host, &world, &mut client);
+        assert!(client.replicas.is_empty());
+        assert_eq!(client.effects.len(), 1);
+        assert!(client.blasts.is_empty());
+        client.effects.clear();
+        sync(&host, &world, &mut client);
+        assert!(client.effects.is_empty());
+    }
+
+    #[test]
+    fn grenade_network_snapshot_rejects_nonfinite_positions() {
+        let mut writer = Writer::from_vec(Vec::new());
+        writer.u8(1);
+        writer.f32(f32::NAN);
+        writer.f32(0.);
+        writer.f32(0.);
+        writer.u8(0);
+        assert!(GrenadeSnapshot::decode(&mut Reader::new(&writer.into_vec())).is_err());
     }
 
     #[test]

@@ -361,3 +361,17 @@ fn manifest_cache_reuses_one_result_and_invalidates_on_content_change() {
     assert_ne!(fresh.hash, first.hash);
     let _: &Path = &root.root;
 }
+
+#[test]
+fn zone_policy_is_part_of_session_identity_without_system_include() {
+    let root = TempRoot::new("zone-policy");
+    root.write("configs/system.ltx", "[base]\nkey = 1\n");
+    let base = root.manifest();
+    let data = include_str!("../../../plans/zone-tactics/zone_tactics.ltx");
+    root.write(gwe_configs::zone_tactics::PATH, data);
+    let off = root.manifest();
+    assert_ne!(base.hash, off.hash);
+    root.write(gwe_configs::zone_tactics::PATH, &data.replacen("enabled = false", "enabled = true", 1));
+    let active = root.manifest();
+    assert_ne!(off.hash, active.hash);
+}

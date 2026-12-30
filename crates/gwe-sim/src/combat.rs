@@ -191,7 +191,7 @@ pub(crate) const SECTION_COMBAT: u32 = 6;
 /// [`validate_combat_states`]: the reader enforces it on load, the writer gate
 /// ([`WorldSim::validate_combat_save_state`]) before a snapshot is encoded, so
 /// a payload the reader would reject is never written (plan 72 S1, 70 B2).
-const COMBAT_SECTION_VERSION: u32 = 6;
+const COMBAT_SECTION_VERSION: u32 = 7;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
 
@@ -376,6 +376,7 @@ pub(crate) struct CombatSnapshot {
     alive_counts: [u32; 2],
     shots: u64,
     hits: u64,
+    non_ballistic_hits: u64,
     damage_total: f64,
     deaths: u64,
     combat_los: u64,
@@ -468,6 +469,8 @@ pub(crate) struct CombatCtx {
     // Empty outside the ordered fire pass and for dense listener sets.
     listener_slots: Vec<u64>,
     // Per-block tactical candidates, refreshed after each volley.
+    pub(super) zone_policy: Option<gwe_configs::zone_tactics::Policy>,
+    zone_stats: [u64; 4],
     tactical_slots: Vec<Vec<usize>>,
     reaction_slots: Vec<Vec<usize>>,
     // Hearing also requires a free LOS candidate. Keep this subset
@@ -717,6 +720,8 @@ impl CombatCtx {
             pos: vec![Vec3::ZERO; n],
             listener_blocks: Vec::new(),
             listener_slots: Vec::new(),
+            zone_policy: None,
+            zone_stats: [0; 4],
             tactical_slots: Vec::new(),
             reaction_slots: Vec::new(),
             hearing_slots: Vec::new(),
@@ -1535,7 +1540,7 @@ impl WorldSim {
     }
 
     /// Drops the current target, clears combat facts and optionally replans.
-    fn combat_drop_target(&mut self, i: usize, replan: bool) {
+    pub(super) fn combat_drop_target(&mut self, i: usize, replan: bool) {
         self.clear_combat_target(i);
         if let Some(brain) = self.brains.brain_mut(i) {
             brain.ws.clear_fact(npc::F_ALERT);
@@ -1718,7 +1723,7 @@ impl WorldSim {
     /// ([`Self::combat_hostile`]) is never taken as a target and the call is a
     /// no-op.
     fn combat_acquire(&mut self, i: usize, t: usize, tick: u64, counters: &mut TickCounters) {
-        if !self.combat_hostile(i, t) {
+        if self.agent_is_dog(i) || !self.combat_hostile(i, t) {
             return;
         }
         #[cfg(test)]
@@ -3147,7 +3152,9 @@ impl WorldSim {
     pub(crate) fn encode_combat_section(&self) -> Result<Vec<u8>, SnapshotError> {
         let n = self.agents.len();
         let mut w = Writer::with_capacity(64 + n * 48);
-        w.u32(COMBAT_SECTION_VERSION);
+        // Preserve the v6 payload for worlds with purely ballistic damage.
+        let physical = self.counters.non_ballistic_hits;
+        w.u32(if physical == 0 { 6 } else { COMBAT_SECTION_VERSION });
         w.bool(self.combat.enabled);
         w.f32(self.combat.range_override);
         w.f32(self.combat.damage_override);
@@ -3199,6 +3206,7 @@ impl WorldSim {
         w.u64(0); // sensors_ns_sum
         w.u64(0); // fire_ns_sum
         w.u64(0); // measured_ticks
+        if physical != 0 { w.u64(physical); }
         Ok(w.finish())
     }
 
@@ -3351,6 +3359,8 @@ impl WorldSim {
         let sensors_ns_sum = r.u64().map_err(err)?;
         let fire_ns_sum = r.u64().map_err(err)?;
         let measured_ticks = r.u64().map_err(err)?;
+        let non_ballistic_hits = if version >= 7 { r.u64().map_err(err)? } else { 0 };
+        let contacts = hits.checked_add(non_ballistic_hits).ok_or("Combat hit count overflow")?;
         if !r.is_empty() {
             return Err(format!(
                 "cannot restore combat state: Combat section has {} trailing bytes",
@@ -3372,9 +3382,9 @@ impl WorldSim {
                 "Combat section hits {hits} exceed shots {shots}"
             ));
         }
-        if deaths > hits {
+        if deaths > contacts {
             return Err(format!(
-                "Combat section deaths {deaths} exceed hits {hits}"
+                "Combat section deaths {deaths} exceed hits {contacts}"
             ));
         }
         if combat_los_blocked > combat_los {
@@ -3387,9 +3397,9 @@ impl WorldSim {
                 "Combat section measured_ticks {measured_ticks} exceeds the snapshot tick {tick}"
             ));
         }
-        if (hits == 0 && damage_total != 0.0) || (hits > 0 && damage_total <= 0.0) {
+        if (contacts == 0 && damage_total != 0.0) || (contacts > 0 && damage_total <= 0.0) {
             return Err(format!(
-                "Combat section damage_total {damage_total} does not match {hits} hit(s)"
+                "Combat section damage_total {damage_total} does not match {contacts} hit(s)"
             ));
         }
         let mut alive_counts = [0u32; 2];
@@ -3403,6 +3413,7 @@ impl WorldSim {
             alive_counts,
             shots,
             hits,
+            non_ballistic_hits,
             damage_total,
             deaths,
             combat_los,
@@ -3442,6 +3453,7 @@ impl WorldSim {
         self.combat.covers = snap.covers;
         self.counters.shots = snap.shots;
         self.counters.hits = snap.hits;
+        self.counters.non_ballistic_hits = snap.non_ballistic_hits;
         self.counters.damage_total = snap.damage_total;
         self.counters.deaths = snap.deaths;
         self.counters.combat_los = snap.combat_los;
@@ -3716,6 +3728,8 @@ impl WorldSim {
         if shot {
             self.counters.shots += 1;
             self.counters.hits += 1;
+        } else {
+            self.counters.non_ballistic_hits += 1;
         }
         self.counters.damage_total += f64::from(amount);
         let tick = self.tick;
@@ -4436,6 +4450,80 @@ mod tests {
         let snapshot = sim.decode_combat_section(Some(&bytes), 3).unwrap().unwrap();
         assert_eq!(snapshot.states[0].maneuver.unwrap().destination, p);
         assert_eq!(snapshot.states[0].cover_until_tick, 3 + sim.combat.timing.cover_ticks);
+    }
+
+    #[test]
+    #[ignore = "requires Factory assets"]
+    fn real_factory_zone_modes() {
+        use gwe_configs::zone_tactics::{Mode,Policy};
+        let profile = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"),60).unwrap();
+        let mut reference = None;
+        for mode in [Mode::Off, Mode::Observe, Mode::Combat] {
+            let mut sim = WorldSim::new(&SimConfig {
+                root: std::env::var("GWE_ROOT").unwrap(), level: "factory".into(), agents: 1000,
+                combat: true, hz: 60, nav_budget_us: 0, plan_budget_us: 0, ..Default::default()
+            }).unwrap();
+            sim.combat.zone_policy = Some(Policy {mode, ..profile});
+            for _ in 0..30 {sim.tick();}
+            // Deterministic detached squads of up to twelve allies with a shared first contact.
+            let mut teams = std::collections::BTreeMap::new();
+            for agent in &mut sim.agents {
+                if let Some(t) = agent.combat.target {
+                    let count = teams.entry((t,agent.combat.team)).or_insert(0u32);
+                    agent.squad = Some(t*2048 + u32::from(agent.combat.team)*1024 + *count/12);
+                    *count += 1;
+                }
+            }
+            let mut elapsed = Vec::new();
+            for _ in 0..240 {
+                let t = std::time::Instant::now();
+                sim.tick();
+                elapsed.push(t.elapsed().as_micros());
+            }
+            elapsed.sort_unstable();
+            let counts = sim.zone_tactics_counts();
+            println!("zone mode={mode:?} p50_us={} p95_us={} groups_pairs_rejected_committed={counts:?}",elapsed[119],elapsed[227]);
+            let state = (sim.snapshot(),sim.agents.iter().map(|a| (a.combat.alive,a.combat.target,a.combat.ammo)).collect::<Vec<_>>());
+            match mode {
+                Mode::Off => {assert_eq!(counts,[0;4]); reference=Some(state);}
+                Mode::Observe => {assert_eq!(Some(state),reference); assert_eq!(counts[3],0); assert!(counts[0]>0);}
+                Mode::Combat => {assert!(counts[1]>0); assert_eq!(counts[1],counts[2]+counts[3]);}
+            }
+        }
+    }
+
+    #[test]
+    fn zone_roles_observe_without_orders_and_commit_only_with_support() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() { return; }
+        let profile = include_str!("../../../plans/zone-tactics/zone_tactics.ltx");
+        let mut policy = Policy::parse(profile,60).unwrap();
+        policy.interval = 1;
+        let run = |mode| {
+            let mut sim = tactical_test_world(3, false);
+            sim.combat.zone_policy = Some(Policy {mode, ..policy});
+            for i in [0,2] {
+                sim.agents[i].squad = Some(0);
+                sim.agents[i].combat.target = Some(1);
+            }
+            let mut counters = TickCounters::default();
+            sim.combat_tactics(0, &mut counters);
+            assert_eq!(sim.zone_tactics_counts(), [0;4]);
+            sim.combat_apply_position_fire(2, 1, 9);
+            sim.tick = 10;
+            sim.combat_tactics(10, &mut counters);
+            sim
+        };
+        let off = run(Mode::Off);
+        let observe = run(Mode::Observe);
+        assert_eq!(observe.zone_tactics_counts(), [1,1,0,0]);
+        assert_eq!(off.snapshot(), observe.snapshot());
+        assert_eq!(off.agents[0].combat.maneuver.map(|m| m.support), observe.agents[0].combat.maneuver.map(|m| m.support));
+        let mut combat = run(Mode::Combat);
+        assert_eq!(combat.zone_tactics_counts(), [1,1,0,1]);
+        assert_eq!(combat.agents[0].combat.maneuver.unwrap().support,Some(2));
+        combat.forget_combat_agent(2);
+        assert!(combat.agents[0].combat.maneuver.is_none());
     }
 
     #[test]

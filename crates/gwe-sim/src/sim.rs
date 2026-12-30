@@ -960,6 +960,8 @@ pub struct TickCounters {
     pub shots: u64,
     /// Shots that hit.
     pub hits: u64,
+    /// Damage contacts that did not consume a round (bites and physics).
+    pub non_ballistic_hits: u64,
     /// Sum of real damage applied by hits.
     pub damage_total: f64,
     /// Agents killed by real combat.
@@ -1045,6 +1047,7 @@ impl TickCounters {
         self.nav_path_steep += other.nav_path_steep;
         self.shots += other.shots;
         self.hits += other.hits;
+        self.non_ballistic_hits += other.non_ballistic_hits;
         self.damage_total += other.damage_total;
         self.deaths += other.deaths;
         self.combat_los += other.combat_los;
@@ -1143,6 +1146,7 @@ enum OrderSource {
     Lua = 2,
     /// Background order of the offline ALife squad bridge.
     Alife = 3,
+    Life = 4,
 }
 
 impl OrderSource {
@@ -1155,6 +1159,7 @@ impl OrderSource {
             1 => Some(Self::Roam),
             2 => Some(Self::Lua),
             3 => Some(Self::Alife),
+            4 => Some(Self::Life),
             _ => None,
         }
     }
@@ -1740,7 +1745,7 @@ fn reset_unplanned(agent: &mut AgentSim) {
 fn explicit_order(agent: &AgentSim) -> bool {
     agent.order.active
         && !agent.order.paused
-        && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife)
+        && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life)
 }
 
 // Finish only stationary actions with no path, other-agent or physics
@@ -1960,6 +1965,7 @@ pub struct WorldSim {
     goal_events: Vec<(u64, &'static str)>,
     /// Asset root of the loaded level (`SimConfig::root`), for snapshot headers.
     config_root: String,
+    life: life::LifeState,
     /// Level name of the loaded level (`SimConfig::level`), for snapshot compatibility checks.
     config_level: String,
     /// Lua VFS root override (`SimConfig::lua_root`), used to re-open the module on load.
@@ -2664,11 +2670,18 @@ impl WorldSim {
             lua,
             goal_events: Vec::new(),
             config_root: config.root.clone(),
+            life: life::LifeState::default(),
             speeds,
             speed_source,
             config_level: config.level.clone(),
             config_lua_root: config.lua_root.clone(),
-            combat: combat::CombatCtx::new(config, placed, config.hz)?,
+            combat: {
+                let mut ctx = combat::CombatCtx::new(config, placed, config.hz)?;
+                if config.combat {
+                    ctx.zone_policy = gwe_configs::zone_tactics::Policy::load(&root, config.hz)?;
+                }
+                ctx
+            },
             shots: shots::ShotManager::new(config.hz),
             logic,
             scheme_rt,
@@ -3096,7 +3109,7 @@ impl WorldSim {
             a.order.active
                 && !a.order.paused
                 && a.order.failure.is_none()
-                && matches!(a.order.source, OrderSource::Lua | OrderSource::Alife)
+                && matches!(a.order.source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life)
         })
     }
 
@@ -3183,6 +3196,7 @@ impl WorldSim {
     }
 
     fn retire_script_agent(&mut self, index: usize) {
+        self.retire_life(index);
         let id = index as u64;
         self.goal_events.retain(|(entity, _)| *entity != id);
         // Historical facts keep their original generation until delivery.
@@ -3243,7 +3257,7 @@ impl WorldSim {
         agent.attitude = crate::attitude::AttitudeState::neutral();
         // Plan 58 D1/D2: removal cancels the active order and drops the queue ticket.
         if agent.order.active
-            && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife)
+            && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life)
         {
             agent.order.failure = Some(NavFailReason::Cancelled);
         }
@@ -3676,6 +3690,9 @@ impl WorldSim {
         for step in 1..=samples {
             let at = start + (u128::from(elapsed_ticks) * u128::from(step) / u128::from(samples)) as u64 - 1;
             let missing = paid(at) - paid(self.tick);
+            if at > self.tick {
+                self.cancel_life_attacks();
+            }
             self.tick = at;
             if missing != 0 && self.alife.is_some() {
                 self.step_alife((missing as f64 * f64::from(self.campaign_scale) / f64::from(self.hz)) as f32);
@@ -3767,6 +3784,8 @@ impl WorldSim {
             self.schemes_phase(tick, &mut counters);
         }
         let schemes_ns = t.elapsed().as_nanos() as u64;
+
+        self.step_life(&mut counters);
 
         // a4) order arbiter (plan 58, D1): pause/resume explicit orders around
         // critical actions (healing / combat) at the tick boundary.
@@ -4065,6 +4084,7 @@ impl WorldSim {
     fn sensors(&mut self, tick: u64, counters: &mut TickCounters) {
         // Positions come from the dense mirror kept in sync by the commit phase.
         let slot = (tick as usize) % SENSOR_STRIDE;
+        let stress = self.life.synthetic_stress;
         let n = self.agents.len();
         if n == 0 {
             return;
@@ -4100,7 +4120,7 @@ impl WorldSim {
                     let dist = (dx * dx + dz * dz).sqrt();
                     let mut rng = ag_chunk[k].rng;
 
-                    if i % SENSOR_STRIDE == slot {
+                    if stress && i % SENSOR_STRIDE == slot {
                         // Perception ray towards the destination (exercises the physics query path).
                         let origin = Vec3::new(p.x, p.y + 0.6, p.z);
                         let hit = physics.cast_ray_excluding(
@@ -4173,7 +4193,7 @@ impl WorldSim {
         // Defensive tail (agents and brains are built together, so normally empty):
         // mirrors the sequential loop's RNG draws without a brain.
         for i in paired..n {
-            if valid[i] == 0 || i % SENSOR_STRIDE != slot {
+            if !stress || valid[i] == 0 || i % SENSOR_STRIDE != slot {
                 continue;
             }
             let mut rng = self.agents[i].rng;
@@ -4945,6 +4965,11 @@ impl WorldSim {
                 }
             }
 
+            if self.life_holds(i) && !self.order_is_explicit(i) && !self.critical_action(i) {
+                self.agents[i].moving = false;
+                continue;
+            }
+
             // --- native inspection of the plan cursor -----------------------------------
             let (dirty, current) = match self.brains.brain(i) {
                 Some(brain) => (brain.dirty, brain.current_action()),
@@ -5594,7 +5619,7 @@ impl WorldSim {
             agent.order = OrderIntent {
                 active: true,
                 source,
-                mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife),
+                mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
                 target,
                 tolerance: tolerance.max(ARRIVE_RADIUS),
                 speed: speed.map(|s| s.clamp(ORDER_MIN_SPEED, ORDER_MAX_SPEED)),
@@ -5707,7 +5732,7 @@ impl WorldSim {
                 agent.pending_order = Some(OrderIntent {
                     active: false,
                     source,
-                    mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife),
+                    mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
                     target,
                     tolerance: ARRIVE_RADIUS,
                     speed: norm_speed,
@@ -5768,7 +5793,7 @@ impl WorldSim {
                 OrderIntent {
                     active: false,
                     source,
-                    mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife),
+                    mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
                     target,
                     tolerance,
                     speed: norm_speed,
@@ -5845,7 +5870,7 @@ impl WorldSim {
             agent.pending_order = Some(OrderIntent {
                 active: false,
                 source,
-                mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife),
+                mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
                 target,
                 tolerance: ARRIVE_RADIUS,
                 speed: norm_speed,
@@ -6664,7 +6689,7 @@ impl WorldSim {
                             agent.hp = npc::HEAL_TO;
                         }
                     }
-                } else if action == Some(npc::ACT_FINISH_COMBAT) && !self.combat.enabled {
+                } else if action == Some(npc::ACT_FINISH_COMBAT) && !self.combat.enabled && self.life.synthetic_stress {
                     // Real combat counts kills when the target's hp reaches 0.
                     counters.kills += 1;
                 }
@@ -6679,7 +6704,7 @@ impl WorldSim {
                         && self.agents[index].order.active
                         && matches!(
                             self.agents[index].order.source,
-                            OrderSource::Lua | OrderSource::Alife
+                            OrderSource::Lua | OrderSource::Alife | OrderSource::Life
                         )
                     {
                         let agent = &mut self.agents[index];
@@ -8418,6 +8443,9 @@ impl WorldSim {
 /// Wave 12: real combat domain (`--combat`), kept in its own module.
 #[path = "combat.rs"]
 mod combat;
+#[path = "life.rs"]
+mod life;
+pub use life::{CivilianDuty, DogProfile, DogPose};
 /// Public combat diagnostics snapshot (see [`WorldSim::combat_summary`]).
 pub use combat::CombatSummary;
 /// Shot/Bullet Manager simulation core: weapon fire/ammo/reload/bullets/hits/events.

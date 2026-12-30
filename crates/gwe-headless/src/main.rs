@@ -154,6 +154,8 @@ struct Config {
     heal_threshold: f32,
     /// Plan 55 N1: explicit overlap stress mode (`--sim-allow-overlap-spawn`).
     sim_allow_overlap_spawn: bool,
+    sim_synthetic_stress: bool,
+    sim_life_demo: Option<String>,
     /// `--cvar name=value` arguments (repeatable, applied with `set_from_cli`).
     cvars: Vec<String>,
     /// `--exec <cmd>` / `--exec <file>`: console lines run at start-up (same
@@ -229,6 +231,8 @@ impl Default for Config {
             combat_damage: 0.0,
             heal_threshold: DEFAULT_HEAL_THRESHOLD,
             sim_allow_overlap_spawn: false,
+            sim_synthetic_stress: false,
+            sim_life_demo: None,
             cvars: Vec::new(),
             exec: Vec::new(),
             lua_tick_interval: DEFAULT_LUA_TICK_INTERVAL,
@@ -285,6 +289,8 @@ fn usage() -> String {
          \x20 --nav-pick-cheap      World sim: cheap destination picker (default: random annulus point + filtered snap)\n\
          \x20 --nav-pick-ring       World sim: ring-scan destination picker (choose_ring_node)\n\
          \x20 --no-nav            World sim: disable level.ai navigation (straight-line goals, wave-4 behaviour)\n\
+        \x20 --sim-synthetic-stress    Enable synthetic GOAP perception, alerts and wounds\n\
+        \x20 --sim-life-demo <path>    Run a camp, named patrol and dog scenario (5 agents minimum)\n\
         \x20 --sim-allow-overlap-spawn World sim: pre-N1 overlapping spawn stress mode (default: non-overlapping placement)\n\
          \x20 --combat            World sim: enable real combat (hp/damage/perception/shooting/healing/death, off by default)\n\
          \x20 --combat-range <M>  World sim: fixed weapon range override in metres, 0 = per-agent 30-40 (default 0)\n\
@@ -432,6 +438,10 @@ fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
             }
             "--nav-pick-ring" => {
                 config.nav_pick_cheap = false;
+            }
+            "--sim-synthetic-stress" => config.sim_synthetic_stress = true,
+            "--sim-life-demo" => {
+                config.sim_life_demo = Some(next_value(args, &mut index, "--sim-life-demo")?);
             }
             "--sim-allow-overlap-spawn" => {
                 config.sim_allow_overlap_spawn = true;
@@ -1190,6 +1200,36 @@ fn phases_all_ms(ph: &gwe_headless::sim::PhaseTimes, detail: &gwe_headless::sim:
         + detail.accounted_ms()
 }
 
+fn start_life_demo(sim: &mut WorldSim, root: &str, path: &str) -> Result<[usize; 5], String> {
+    let n = sim.agent_count();
+    if n < 5 { return Err("the life demo needs at least five placed agents".into()); }
+    let place = |slot| sim.agent_position(slot).map(|p| [p.x, p.y, p.z]);
+    // Use real supported positions, not an arbitrary offset from slot zero.
+    let pair = |excluded: &[usize], low: f32, high: f32| {
+        (0..n.min(128)).filter(|i| !excluded.contains(i)).find_map(|i| {
+            let a = place(i)?;
+            (i+1..n).filter(|j| !excluded.contains(j)).find_map(|j| {
+                let b = place(j)?;
+                let distance = (b[0]-a[0]).powi(2) + (b[2]-a[2]).powi(2);
+                ((low*low..=high*high).contains(&distance) && (b[1]-a[1]).abs()<0.8)
+                    .then_some((i,j,a,b))
+            })
+        })
+    };
+    let (a,b,first,second) = pair(&[],1.5,4.0).ok_or("no compatible camp pair")?;
+    let (dog,prey,_,_) = pair(&[a,b],0.5,1.3).or_else(|| pair(&[a,b],0.5,15.0))
+        .ok_or("no nearby dog and prey pair")?;
+    let patrol = (0..n).find(|i| ![a,b,dog,prey].contains(i)).ok_or("missing patrol actor")?;
+    sim.add_camp_place(first)?;
+    sim.add_camp_place(second)?;
+    sim.configure_campaign_clock(12 * 3_600_000, 1).map_err(str::to_owned)?;
+    sim.assign_civilian(a, None)?;
+    sim.assign_civilian(b, None)?;
+    sim.assign_civilian(patrol, Some(path))?;
+    sim.assign_dog(dog, gwe_sim::sim::DogProfile::load_dog_cute(root)?, Some(prey))?;
+    Ok([a,b,patrol,dog,prey])
+}
+
 fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     let level = config.level.as_deref().unwrap_or("factory");
     let sim_config = SimConfig {
@@ -1226,6 +1266,17 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    sim.set_synthetic_stress(config.sim_synthetic_stress);
+    let mut demo = None;
+    if let Some(path) = config.sim_life_demo.as_deref().filter(|_| config.load_snapshot.is_none()) {
+        match start_life_demo(&mut sim, &config.root, path) {
+            Ok(slots) => demo = Some(slots),
+            Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
+            }
+        }
+    }
     let build = sim.build.clone();
     println!(
         "gwe-headless: world sim | level={} agents={} ticks={} @ {} Hz | plan budget {} plans / {} us per tick | nav budget {} paths / {} us per tick{} | {} Rayon worker threads",
@@ -1429,6 +1480,11 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         }
     }
     let total = total_start.elapsed();
+    if let Some([a,b,patrol,dog,prey]) = demo {
+        println!("life     : camp={:?}/{:?} patrol={:?} bite={:?} prey_hp={:.1}",
+            sim.civilian_duty(a), sim.civilian_duty(b), sim.civilian_duty(patrol),
+            sim.dog_pose(dog), sim.agent_hp(prey));
+    }
     let total_ms = total.as_secs_f64() * 1e3;
     let ticks = config.ticks.max(1) as f64;
 
@@ -2184,6 +2240,8 @@ mod tests {
                 combat_damage: 0.0,
                 heal_threshold: DEFAULT_HEAL_THRESHOLD,
                 sim_allow_overlap_spawn: false,
+                sim_synthetic_stress: false,
+                sim_life_demo: None,
                 cvars: Vec::new(),
                 exec: Vec::new(),
                 save_snapshot: None,

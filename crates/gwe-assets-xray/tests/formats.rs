@@ -830,6 +830,37 @@ fn level_game_and_spawn_synthetic() {
 }
 
 #[test]
+fn patrol_points_links_and_invalid_sibling() {
+    let mut points = 2u16.to_le_bytes().to_vec();
+    for (x, flags, name) in [(0f32, 1u32, "start"), (2f32, 4u32, "gate")] {
+        points.extend([x, 0.0, 0.0].into_iter().flat_map(f32::to_le_bytes));
+        points.extend(flags.to_le_bytes());
+        points.extend(z(name));
+    }
+    let mut links = vec![1u8, 0, 0, 0, 1, 0];
+    links.extend(0.75f32.to_le_bytes());
+    let route = |name, links: &[u8]| cfg(&[
+        chunk(1, &0x13u16.to_le_bytes()), chunk(2, &points),
+        chunk(3, links), chunk(5, &z(name)),
+    ]);
+    let good = route("good", &links);
+    links[4] = 2; // The endpoint is outside the graph.
+    let broken = route("broken", &links);
+    let game = chunk(0x1000, &cfg(&[chunk(0, &good), chunk(1, &broken)]));
+    let parsed = LevelGame::parse(&game).unwrap();
+    assert_eq!(parsed.patrol_paths, ["good", "broken"]);
+    assert_eq!(parsed.patrol_graphs.len(), 1);
+    let path = &parsed.patrol_graphs[0];
+    assert_eq!(path.points[1].position, [2.0, 0.0, 0.0]);
+    assert_eq!(path.points[1].flags, 4);
+    assert_eq!(path.points[1].name, "gate");
+    assert_eq!(path.links[0][0].to, 1);
+    assert_eq!(path.links[0][0].weight, 0.75);
+    assert!(path.links[1].is_empty());
+    assert!(parsed.warnings.iter().any(|w| w.contains("broken")));
+}
+
+#[test]
 fn level_files_real() {
     let Some(root) = root() else {
         eprintln!("skip: {} not present", DATA_INSTALL);

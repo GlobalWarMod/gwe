@@ -210,6 +210,21 @@ impl SpawnObject {
     }
 }
 
+/// Candidate custom-zone state from a local v128 spawn packet.
+#[derive(Clone, Debug)]
+pub struct ZoneGeometry {
+    /// Local trigger shapes as compiled by the level editor.
+    pub shapes: Vec<TriggerShape>,
+    /// Spawn fallback when the section provides no max_start_power.
+    pub max_power: f32,
+    /// Timed activation interval in seconds, zero for always enabled.
+    pub enabled_seconds: u32,
+    /// Timed deactivation interval in seconds.
+    pub disabled_seconds: u32,
+    /// Activation offset in seconds.
+    pub offset_seconds: u32,
+}
+
 /// Parsed `.spawn` file contents.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnFile {
@@ -219,6 +234,8 @@ pub struct SpawnFile {
     pub objects: Vec<SpawnObject>,
     /// Typed GlobalWar v128 transition records, indexed by spawn id within this file.
     pub transitions: Vec<Transition>,
+    /// Candidate zone geometry keyed by local spawn id. Resolve the section class before use.
+    pub zone_geometry: std::collections::BTreeMap<u32, ZoneGeometry>,
     /// Non-fatal inconsistencies found while parsing.
     pub warnings: Vec<String>,
 }
@@ -237,7 +254,7 @@ impl SpawnFile {
                 continue;
             }
             let payload = &data[ch.offset..ch.end()];
-            let obj = parse_packet(payload, ch.id, &mut out.transitions)?;
+            let obj = parse_packet(payload, ch.id, &mut out.transitions, Some(&mut out.zone_geometry))?;
             out.objects.push(obj);
         }
         Ok(out)
@@ -352,6 +369,7 @@ impl SpawnFile {
             header: Some(header),
             objects,
             transitions,
+            zone_geometry: Default::default(),
             warnings: Vec::new(),
         })
     }
@@ -477,7 +495,7 @@ fn parse_spawn_graph(payload: &[u8], transitions: &mut Vec<Transition>) -> Alife
         let mut cur = Cursor::new(chunk_bytes);
         let packet_len = cur.u16()? as usize;
         let packet = cur.read_bytes(packet_len)?;
-        objects.push(parse_packet(packet, spawn_id, transitions)?);
+        objects.push(parse_packet(packet, spawn_id, transitions, None)?);
     }
     Ok(objects)
 }
@@ -526,30 +544,11 @@ impl Transition {
         s.read_bytes(16)?;
         s.string_z()?;
         s.read_bytes(8)?;
-        let count = s.u8()?;
-        if count == 0 { return Err(AlifeError::invalid("transition", "empty trigger")); }
-        let mut shapes = Vec::with_capacity(count as usize);
-        let vector = |s: &mut Cursor<'_>| -> AlifeResult<[f32; 3]> {
-            let v = s.vec3()?;
-            if !v.iter().all(|n| n.is_finite()) { return Err(AlifeError::invalid("transition", "invalid vector")); }
-            Ok(v)
-        };
-        for _ in 0..count {
-            shapes.push(match s.u8()? {
-                0 => {
-                    let center = vector(&mut s)?;
-                    let radius = s.f32()?;
-                    if !radius.is_finite() || radius <= 0.0 { return Err(AlifeError::invalid("transition", "invalid radius")); }
-                    TriggerShape::Sphere(center, radius)
-                }
-                1 => TriggerShape::Box([vector(&mut s)?, vector(&mut s)?, vector(&mut s)?, vector(&mut s)?]),
-                _ => return Err(AlifeError::invalid("transition", "unknown shape")),
-            });
-        }
+        let shapes = read_trigger_shapes(&mut s)?;
         let _restrictor = s.u8()?;
         Ok(Self {
             spawn_id, source, shapes, target: s.u16()?, node: s.u32()?,
-            position: vector(&mut s)?, angles: vector(&mut s)?,
+            position: finite_vector(&mut s)?, angles: finite_vector(&mut s)?,
             level: s.string_z()?, marker: s.string_z()?,
         })
     }
@@ -565,8 +564,69 @@ impl Transition {
     }
 }
 
+fn finite_vector(cursor: &mut Cursor<'_>) -> AlifeResult<[f32; 3]> {
+    let v = cursor.vec3()?;
+    if v.iter().any(|n| !n.is_finite()) {
+        return Err(AlifeError::invalid("spawn trigger", "invalid vector"));
+    }
+    Ok(v)
+}
+
+fn read_trigger_shapes(cursor: &mut Cursor<'_>) -> AlifeResult<Vec<TriggerShape>> {
+    let count = cursor.u8()?;
+    if count == 0 || cursor.remaining() < usize::from(count) * 17 {
+        return Err(AlifeError::invalid("spawn trigger", "invalid shape count"));
+    }
+    let mut shapes = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let shape = match cursor.u8()? {
+            0 => {
+                let center = finite_vector(cursor)?;
+                let radius = cursor.f32()?;
+                if !radius.is_finite() || radius <= 0.0 {
+                    return Err(AlifeError::invalid("spawn trigger", "invalid radius"));
+                }
+                TriggerShape::Sphere(center, radius)
+            }
+            1 => TriggerShape::Box([
+                finite_vector(cursor)?,
+                finite_vector(cursor)?,
+                finite_vector(cursor)?,
+                finite_vector(cursor)?,
+            ]),
+            _ => return Err(AlifeError::invalid("spawn trigger", "unknown shape")),
+        };
+        shapes.push(shape);
+    }
+    Ok(shapes)
+}
+
+impl ZoneGeometry {
+    fn parse(cursor: &mut Cursor<'_>) -> AlifeResult<Self> {
+        let shapes = read_trigger_shapes(cursor)?;
+        let restrictor = cursor.u8()?;
+        let max_power = cursor.f32()?;
+        if restrictor > 3 || !max_power.is_finite() || max_power < 0.0 {
+            return Err(AlifeError::invalid("zone trigger", "invalid restrictor or power"));
+        }
+        let _owner = cursor.u32()?;
+        Ok(Self {
+            shapes,
+            max_power,
+            enabled_seconds: cursor.u32()?,
+            disabled_seconds: cursor.u32()?,
+            offset_seconds: cursor.u32()?,
+        })
+    }
+}
+
 /// Parse one spawn packet (`CSE_Abstract::Spawn_Write` common head).
-fn parse_packet(packet: &[u8], spawn_id: u32, transitions: &mut Vec<Transition>) -> AlifeResult<SpawnObject> {
+fn parse_packet(
+    packet: &[u8],
+    spawn_id: u32,
+    transitions: &mut Vec<Transition>,
+    zone_geometry: Option<&mut std::collections::BTreeMap<u32, ZoneGeometry>>,
+) -> AlifeResult<SpawnObject> {
     let mut c = Cursor::new(packet);
     let m = c.u16()?;
     if m != M_SPAWN {
@@ -601,7 +661,10 @@ fn parse_packet(packet: &[u8], spawn_id: u32, transitions: &mut Vec<Transition>)
         transitions.push(Transition::parse(spawn_id, c.rest()).map_err(|e|
             AlifeError::invalid("level_changer", format!("object {spawn_id}: {e}")))?);
     }
-    let story = parse_packet_story(&mut c, version);
+    let (story, zone) = parse_packet_story(&mut c, version, zone_geometry.is_some());
+    if let (Some(geometry), Some(zone)) = (zone_geometry, zone) {
+        geometry.insert(spawn_id, zone);
+    }
     Ok(SpawnObject {
         spawn_id,
         id,
@@ -646,55 +709,64 @@ fn skip_bytes(c: &mut Cursor<'_>, n: usize) -> bool {
 /// Classes whose state is not a `CSE_ALifeObject` state (`graph_point` =
 /// `CSE_ALifeGraphPoint` writes two Z-strings and four bytes) yield no story
 /// data: the head does not parse or the string read is not a spawn ini.
-fn parse_packet_story(c: &mut Cursor<'_>, version: u16) -> PacketStory {
+fn parse_packet_story(
+    c: &mut Cursor<'_>,
+    version: u16,
+    zone_geometry: bool,
+) -> (PacketStory, Option<ZoneGeometry>) {
     let mut out = PacketStory::default();
     if version <= STATE_SPAWN_STORY_ID_VERSION {
-        return out;
+        return (out, None);
     }
     if !skip_bytes(c, 2) || !skip_bytes(c, 2) {
-        return out; // m_wVersion > 120 game type, m_wVersion > 69 script version
+        return (out, None); // m_wVersion > 120 game type, m_wVersion > 69 script version
     }
     let Ok(client_size) = c.u16() else {
-        return out; // m_wVersion > 93 client data size
+        return (out, None); // m_wVersion > 93 client data size
     };
     if !skip_bytes(c, client_size as usize) || !skip_bytes(c, 2) {
-        return out; // client data, m_tSpawnID (m_wVersion > 79)
+        return (out, None); // client data, m_tSpawnID (m_wVersion > 79)
     }
     let Ok(state_size) = c.u16() else {
-        return out; // state block size, the u16 itself included
+        return (out, None); // state block size, the u16 itself included
     };
     if state_size < 2 {
-        return out;
+        return (out, None);
     }
     let Ok(state) = c.read_bytes(state_size as usize - 2) else {
-        return out;
+        return (out, None);
     };
     let mut s = Cursor::new(state);
-    let Ok(vertex) = s.u16() else { return out };
+    let Ok(vertex) = s.u16() else { return (out, None) };
     if s.f32().is_err()
         || s.u32().is_err()
         || s.u32().is_err()
         || s.u32().is_err()
     {
-        return out;
+        return (out, None);
     }
     let Ok(ini) = s.string_z() else {
-        return out;
+        return (out, None);
     };
     if !ini.is_empty() && !ini.trim_start().starts_with('[') {
-        return out;
+        return (out, None);
     }
     let Ok(story) = s.u32() else {
-        return out;
+        return (out, None);
     };
     let Ok(spawn_story) = s.u32() else {
-        return out;
+        return (out, None);
     };
     out.game_vertex = (vertex != u16::MAX).then_some(vertex);
     out.story_id = (story != INVALID_STORY_ID).then_some(story);
     out.spawn_story_id = (spawn_story != INVALID_STORY_ID).then_some(spawn_story);
     out.story_name = story_name_from_spawn_ini(&ini);
-    out
+    let geometry = if zone_geometry && version == 128 && s.remaining() >= 39 {
+        ZoneGeometry::parse(&mut s).ok()
+    } else {
+        None
+    };
+    (out, geometry)
 }
 
 /// The GlobalWar string story id of an object spawn ini: the first usable line

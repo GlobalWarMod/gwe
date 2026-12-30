@@ -1726,6 +1726,7 @@ dependencies = [
  "gwe-anim",
  "gwe-assets",
  "gwe-assets-xray",
+ "gwe-configs",
  "gwe-core",
  "gwe-goap",
  "gwe-lua-api",
@@ -1737,6 +1738,8 @@ dependencies = [
  "gwe-script",
  "gwe-world",
  "rayon",
+ "serde",
+ "serde_json",
  "wide",
 ]
 

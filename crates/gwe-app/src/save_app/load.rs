@@ -819,8 +819,10 @@ fn apply_slot(
             .find(|(name, _)| *name == section.name.as_str())
         {
             Some((_, version)) => {
-                let legacy_progress = matches!(section.name.as_str(), SECTION_ACTOR | SECTION_DIALOGS)
-                    && section.version == 1;
+                let legacy_progress = matches!(
+                    (section.name.as_str(), section.version),
+                    (SECTION_ACTOR, 1 | 2) | (SECTION_DIALOGS, 1)
+                );
                 if section.version != *version && !legacy_progress {
                     return Err(format!(
                         "save '{slot}': section '{}' has payload version {} (supported {})",
@@ -1015,8 +1017,13 @@ fn apply_slot(
     // validation does not depend on the live state), so the commit below is
     // guaranteed to accept the same bytes.
     if let Some(section) = find_sec!(SECTION_ACTOR) {
-        if (section.version == 2 && section.bytes.len() == 24)
-            || (section.version == 1 && section.bytes.len() > 24) {
+        let matches_version = match section.version {
+            1 => section.bytes.len() <= 24,
+            2 => section.bytes.get(24..28) == Some(b"ACT2"),
+            3 => section.bytes.get(24..28) == Some(b"ACT3"),
+            _ => false,
+        };
+        if !matches_version {
             return Err(format!("save '{slot}': actor: payload does not match version {}", section.version));
         }
         let mut reader = Reader::new(&section.bytes);
