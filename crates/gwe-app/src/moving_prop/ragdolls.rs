@@ -1,9 +1,11 @@
+use super::persistence::{read_error, Motion};
 use glam::{Mat4, Quat, Vec3};
 use gwe_headless::sim::WorldSim;
 use gwe_physics::{
     BodyDesc, BodyId, ColliderShape, PhysicsError, PhysicsWorld, Transform, Vec3 as V, Velocity,
 };
 use gwe_physics_rapier::{JointDesc, JointKind, RapierPhysicsWorld};
+use gwe_save::{Reader, Writer};
 use std::collections::BTreeMap;
 
 const MAX_ACTIVE: usize = 8;
@@ -42,7 +44,7 @@ const JOINTS: [(usize, usize, Vec3); PARTS - 1] = [
 struct Corpse {
     identity: (u32, u32),
     born: u64,
-    root: Mat4,
+    feet: Vec3,
     bodies: Option<[BodyId; PARTS]>,
     previous: [Mat4; PARTS],
     current: [Mat4; PARTS],
@@ -59,6 +61,34 @@ impl Corpse {
     ) -> Result<Self, PhysicsError> {
         let rotation = Quat::from_rotation_y(yaw);
         let root = Mat4::from_rotation_translation(rotation, feet);
+        let initial = OFFSETS.map(|offset| root * Mat4::from_translation(offset));
+        let parts = std::array::from_fn(|i| {
+            let lean = rotation * Vec3::Z * (OFFSETS[i].y - OFFSETS[0].y);
+            Motion {
+                pose: Transform::new(
+                    V::from_array(initial[i].w_axis.truncate().to_array()),
+                    gwe_physics::Quat::from_array(rotation.to_array()),
+                ),
+                velocity: Velocity {
+                    linear: V::from_array((velocity + lean).to_array()),
+                    angular: V::from_array((rotation * Vec3::X).to_array()),
+                },
+            }
+        });
+        Ok(Self {
+            identity,
+            born: tick,
+            feet,
+            bodies: Some(Self::install_bodies(world, &parts)?),
+            previous: initial,
+            current: initial,
+        })
+    }
+
+    fn install_bodies(
+        world: &mut RapierPhysicsWorld,
+        parts: &[Motion; PARTS],
+    ) -> Result<[BodyId; PARTS], PhysicsError> {
         let shapes = [
             ColliderShape::cuboid(0.14, 0.11, 0.10),
             ColliderShape::capsule(0.17, 0.13),
@@ -69,26 +99,18 @@ impl Corpse {
             ColliderShape::capsule(0.30, 0.075),
         ];
         let mut bodies = Vec::with_capacity(PARTS);
-        let initial = OFFSETS.map(|offset| root * Mat4::from_translation(offset));
         let result = (|| {
-            for (i, shape) in shapes.into_iter().enumerate() {
+            for (shape, motion) in shapes.into_iter().zip(parts) {
                 let body = world.add_cosmetic_body(
                     &BodyDesc::dynamic(shape)
-                        .at(V::from_array(initial[i].w_axis.truncate().to_array()))
-                        .with_rotation(gwe_physics::Quat::from_array(rotation.to_array()))
+                        .at(motion.pose.position)
+                        .with_rotation(motion.pose.rotation)
                         .with_material(0.9, 0.0)
                         .with_damping(0.7, 1.6)
                         .with_ccd(),
                 )?;
                 bodies.push(body);
-                let lean = rotation * Vec3::Z * (OFFSETS[i].y - OFFSETS[0].y);
-                world.set_body_velocity(
-                    body,
-                    Velocity {
-                        linear: V::from_array((velocity + lean).to_array()),
-                        angular: V::from_array((rotation * Vec3::X).to_array()),
-                    },
-                )?;
+                world.set_body_velocity(body, motion.velocity)?;
             }
             for (a, b, anchor) in JOINTS {
                 world.add_joint(&JointDesc {
@@ -108,14 +130,7 @@ impl Corpse {
             }
             return Err(error);
         }
-        Ok(Self {
-            identity,
-            born: tick,
-            root,
-            bodies: Some(bodies.try_into().expect("one body per part")),
-            previous: initial,
-            current: initial,
-        })
+        Ok(bodies.try_into().expect("one body per part"))
     }
 
     fn release(&mut self, world: &mut dyn PhysicsWorld) {
@@ -138,10 +153,7 @@ impl Corpse {
             };
             let p = Vec3::from_array(position.to_array());
             let q = Quat::from_array(rotation.to_array());
-            if !p.is_finite()
-                || !q.is_finite()
-                || p.distance_squared(self.root.w_axis.truncate()) > 36.0
-            {
+            if !p.is_finite() || !q.is_finite() || p.distance_squared(self.feet) > 36.0 {
                 return false;
             }
             *pose = Mat4::from_rotation_translation(q, p);
@@ -155,6 +167,73 @@ impl Corpse {
         }
         true
     }
+}
+
+struct SavedCorpse {
+    identity: (u32, u32),
+    born: u64,
+    feet: Vec3,
+    active: bool,
+    parts: [Motion; PARTS],
+}
+
+#[derive(Default)]
+pub(crate) struct RagdollState(BTreeMap<usize, SavedCorpse>);
+
+impl RagdollState {
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = Reader::new(bytes);
+        let count = usize::from(r.u16().map_err(read_error)?);
+        if count > MAX_CORPSES {
+            return Err("too many saved ragdolls".into());
+        }
+        let mut corpses = BTreeMap::new();
+        let mut active_count = 0;
+        for _ in 0..count {
+            let slot = r.u32().map_err(read_error)? as usize;
+            let identity = (r.u32().map_err(read_error)?, r.u32().map_err(read_error)?);
+            let born = r.u64().map_err(read_error)?;
+            let feet = Vec3::new(
+                r.f32().map_err(read_error)?,
+                r.f32().map_err(read_error)?,
+                r.f32().map_err(read_error)?,
+            );
+            let active = r.bool().map_err(read_error)?;
+            active_count += usize::from(active);
+            if !feet.is_finite() || active_count > MAX_ACTIVE {
+                return Err("invalid saved ragdoll anchor or active count".into());
+            }
+            let mut parts = Vec::with_capacity(PARTS);
+            for _ in 0..PARTS {
+                let part = Motion::read(&mut r)?;
+                let pos = Vec3::from_array(part.pose.position.to_array());
+                if pos.distance_squared(feet) > 36.0 {
+                    return Err("saved ragdoll lies outside its anchor range".into());
+                }
+                parts.push(part);
+            }
+            let corpse = SavedCorpse {
+                identity,
+                born,
+                feet,
+                active,
+                parts: parts.try_into().ok().expect("one motion per part"),
+            };
+            if corpses.insert(slot, corpse).is_some() {
+                return Err(format!("duplicate saved ragdoll slot {slot}"));
+            }
+        }
+        if !r.is_empty() {
+            return Err("trailing bytes in ragdoll section".into());
+        }
+        Ok(Self(corpses))
+    }
+}
+
+fn matches_corpse(world: &WorldSim, slot: usize, identity: (u32, u32)) -> bool {
+    world.agent_identity(slot) == Some(identity)
+        && !world.agent_alive(slot)
+        && !world.agent_removed(slot)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -173,9 +252,9 @@ impl Ragdolls {
 
     pub fn after_tick(&mut self, world: &mut WorldSim) {
         self.corpses.retain(|&slot, corpse| {
-            let valid =
-                world.agent_identity(slot) == Some(corpse.identity) && !world.agent_alive(slot);
-            if valid && corpse.update(&mut world.physics, world.tick) {
+            if matches_corpse(world, slot, corpse.identity)
+                && corpse.update(&mut world.physics, world.tick)
+            {
                 return true;
             }
             corpse.release(&mut world.physics);
@@ -192,6 +271,7 @@ impl Ragdolls {
             }
             // In-tick and pre-tick damage are visible here once the world commits.
             if world.agent_alive(slot)
+                || world.agent_removed(slot)
                 || world.agent_death_age(slot) > 1
                 || self.corpses.contains_key(&slot)
             {
@@ -237,6 +317,90 @@ impl Ragdolls {
                 }
                 Err(error) => log::warn!("NPC ragdoll creation failed: {error}"),
             }
+        }
+    }
+
+    pub fn encode_state(&self, world: &WorldSim) -> Result<Option<Vec<u8>>, String> {
+        let corpses: Vec<_> = self
+            .corpses
+            .iter()
+            .filter(|&(&slot, corpse)| matches_corpse(world, slot, corpse.identity))
+            .collect();
+        if corpses.is_empty() {
+            return Ok(None);
+        }
+        let mut w = Writer::new();
+        w.u16(corpses.len() as u16);
+        for (&slot, corpse) in corpses {
+            w.u32(u32::try_from(slot).map_err(|_| "ragdoll slot out of range")?);
+            w.u32(corpse.identity.0);
+            w.u32(corpse.identity.1);
+            w.u64(corpse.born);
+            for value in corpse.feet.to_array() {
+                w.f32(value);
+            }
+            w.bool(corpse.bodies.is_some());
+            for (i, pose) in corpse.current.iter().enumerate() {
+                let motion = match corpse.bodies {
+                    Some(bodies) => Motion::capture(&world.physics, bodies[i])?,
+                    None => {
+                        let (_, rotation, position) = pose.to_scale_rotation_translation();
+                        Motion {
+                            pose: Transform::new(
+                                V::from_array(position.to_array()),
+                                gwe_physics::Quat::from_array(rotation.to_array()),
+                            ),
+                            velocity: Velocity {
+                                linear: V::ZERO,
+                                angular: V::ZERO,
+                            },
+                        }
+                    }
+                };
+                motion.write(&mut w);
+            }
+        }
+        let bytes = w.into_vec();
+        RagdollState::decode(&bytes)?;
+        Ok(Some(bytes))
+    }
+
+    pub fn restore_state(&mut self, world: &mut WorldSim, state: RagdollState) {
+        self.clear(&mut world.physics);
+        // Loading does not make old deaths eligible to start a new fall.
+        self.deaths = Some(world.counters.deaths);
+        for (slot, saved) in state.0 {
+            if saved.born > world.tick || !matches_corpse(world, slot, saved.identity) {
+                continue;
+            }
+            let bodies = if saved.active && world.tick - saved.born < ACTIVE_TICKS {
+                match Corpse::install_bodies(&mut world.physics, &saved.parts) {
+                    Ok(bodies) => Some(bodies),
+                    Err(error) => {
+                        log::warn!("NPC ragdoll motion restore failed: {error}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let current = saved.parts.map(|part| {
+                Mat4::from_rotation_translation(
+                    Quat::from_array(part.pose.rotation.to_array()),
+                    Vec3::from_array(part.pose.position.to_array()),
+                )
+            });
+            self.corpses.insert(
+                slot,
+                Corpse {
+                    identity: saved.identity,
+                    born: saved.born,
+                    feet: saved.feet,
+                    bodies,
+                    previous: current,
+                    current,
+                },
+            );
         }
     }
 
@@ -374,6 +538,138 @@ mod tests {
         pose.skin(root, displayed, &rig, &base, &mut out);
         assert_eq!(displayed, pose.parts[0]);
         assert_eq!(out, [Mat4::IDENTITY]);
+    }
+
+    #[test]
+    fn ragdoll_save_rejects_malformed_payload() {
+        assert!(RagdollState::decode(&(MAX_CORPSES as u16 + 1).to_le_bytes()).is_err());
+        assert!(RagdollState::decode(&[0, 0, 1]).is_err());
+        let mut w = Writer::new();
+        w.u16(1);
+        w.u32(0);
+        w.u32(0);
+        w.u32(1);
+        w.u64(0);
+        for value in [0.0; 3] {
+            w.f32(value);
+        }
+        w.bool(true);
+        assert!(RagdollState::decode(&w.into_vec()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires GWE_ROOT and factory"]
+    fn factory_save_slot_restores_active_and_settled_ragdolls() {
+        use crate::moving_prop::{grenades::Grenades, Props};
+        use crate::save_app::{
+            load_slot, save_to_slot, tests::TempSaves, LoadTargets, SaveInputs, SaveStore,
+        };
+        use crate::sim_app::SimRuntime;
+
+        let root = std::env::var("GWE_ROOT").unwrap();
+        let level = "factory";
+        let mut rt = SimRuntime::new(&root, level, 3).unwrap();
+        let mut props = Props {
+            bodies: vec![],
+            held: None,
+            grenades: Some(Grenades::default()),
+            ragdolls: Ragdolls::default(),
+        };
+        let saves = TempSaves::new("ragdolls");
+        let mut store = saves.store(&root, Some(level));
+        let cvars = crate::cvars_app::new_registry();
+        let save = |store: &mut SaveStore, slot: &str, props: &Props, rt: &SimRuntime| {
+            save_to_slot(
+                store,
+                slot,
+                &SaveInputs {
+                    props: Some(props),
+                    sim: Some(rt),
+                    player: None,
+                    items: None,
+                    ui_lua: None,
+                    cvars: &cvars,
+                },
+            )
+            .unwrap()
+        };
+        let load = |store: &mut SaveStore, slot: &str, props: &mut Props, rt: &mut SimRuntime| {
+            load_slot(
+                store,
+                slot,
+                &mut LoadTargets {
+                    props: Some(props),
+                    sim: Some(rt),
+                    player: None,
+                    items: None,
+                    ui_lua: None,
+                    cull: None,
+                    cvars: &cvars,
+                },
+            )
+            .unwrap()
+        };
+        let baseline = rt.sim.physics.body_count();
+        save(&mut store, "no-ragdolls", &props, &rt);
+        for slot in 0..2 {
+            assert!(rt.sim.apply_net_damage(slot, 100.0).unwrap().killed);
+        }
+        props.after_tick(&mut rt.sim);
+        for _ in 0..10 {
+            rt.tick_once();
+            props.after_tick(&mut rt.sim);
+        }
+        let settled = props.ragdolls.corpses.get_mut(&1).unwrap();
+        settled.release(&mut rt.sim.physics);
+        let settled_pose = settled.current;
+        let active = &props.ragdolls.corpses[&0];
+        let active_pose = active.current;
+        let active_velocity = active
+            .bodies
+            .unwrap()
+            .map(|id| rt.sim.physics.body_velocity(id).unwrap());
+        let identity = active.identity;
+        let snapshot = props.ragdolls.encode_state(&rt.sim).unwrap().unwrap();
+        save(&mut store, "ragdolls", &props, &rt);
+
+        for _ in 0..2 {
+            rt.tick_once();
+            props.after_tick(&mut rt.sim);
+            load(&mut store, "ragdolls", &mut props, &mut rt);
+            let active = &props.ragdolls.corpses[&0];
+            let settled = &props.ragdolls.corpses[&1];
+            assert!(settled.bodies.is_none());
+            for (actual, expected) in active.current.iter().zip(active_pose) {
+                assert!(actual.abs_diff_eq(expected, 1e-5));
+            }
+            for (actual, expected) in settled.current.iter().zip(settled_pose) {
+                assert!(actual.abs_diff_eq(expected, 1e-5));
+            }
+            for (id, expected) in active.bodies.unwrap().into_iter().zip(active_velocity) {
+                let velocity = rt.sim.physics.body_velocity(id).unwrap();
+                assert_eq!(velocity.linear, expected.linear);
+                assert_eq!(velocity.angular, expected.angular);
+            }
+            props.after_tick(&mut rt.sim);
+            assert_eq!(rt.sim.physics.body_count(), baseline + PARTS);
+            assert_eq!(rt.sim.physics.joint_count(), PARTS - 1);
+        }
+
+        assert!(rt.sim.remove_agent(0));
+        assert!(rt.sim.respawn_agent(0, None));
+        assert!(rt.sim.apply_net_damage(0, 100.0).unwrap().killed);
+        props
+            .ragdolls
+            .restore_state(&mut rt.sim, RagdollState::decode(&snapshot).unwrap());
+        props.after_tick(&mut rt.sim);
+        assert!(props.ragdolls.pose(0, identity, rt.sim.tick, 1.0).is_none());
+        assert!(!props.ragdolls.corpses.contains_key(&0));
+
+        load(&mut store, "no-ragdolls", &mut props, &mut rt);
+        props.after_tick(&mut rt.sim);
+        assert!(props.ragdolls.corpses.is_empty());
+        assert_eq!(rt.sim.physics.body_count(), baseline);
+        assert_eq!(rt.sim.physics.joint_count(), 0);
     }
 
     #[test]

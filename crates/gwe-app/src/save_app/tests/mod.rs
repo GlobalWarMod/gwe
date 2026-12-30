@@ -35,12 +35,12 @@ fn temp_root(tag: &str) -> PathBuf {
 /// Temporary `appdata` root for one test's saves (plan 93 S0). The game asset
 /// root stays read-only; every slot write/delete of the store built by
 /// [`Self::store`] goes under this directory, which is removed on drop.
-pub(super) struct TempSaves {
+pub(crate) struct TempSaves {
     root: PathBuf,
 }
 
 impl TempSaves {
-    pub(super) fn new(tag: &str) -> Self {
+    pub(crate) fn new(tag: &str) -> Self {
         Self {
             root: temp_root(tag),
         }
@@ -48,7 +48,7 @@ impl TempSaves {
 
     /// Store that reads level assets from `game_root` but stores slots under
     /// this temporary directory.
-    pub(super) fn store(&self, game_root: &str, level: Option<&str>) -> SaveStore {
+    pub(crate) fn store(&self, game_root: &str, level: Option<&str>) -> SaveStore {
         let mut store = SaveStore::new(game_root, level);
         store.set_saves_root(&self.root.to_string_lossy());
         store

@@ -132,6 +132,7 @@ pub const VERSION_WORLD: u32 = 1;
 pub const SECTION_PLAYER: &str = "Player";
 const SECTION_MOTION: &str = "PlayerMotion";
 const SECTION_PHYSICS: &str = "InteractivePhysics";
+const SECTION_RAGDOLLS: &str = "NPC/Ragdolls";
 /// Section payload version of [`SECTION_PLAYER`].
 pub const VERSION_PLAYER: u32 = 2;
 /// Actor vitals section.
@@ -389,6 +390,11 @@ pub fn build_save_file(
             .or_else(|| inputs.player.and_then(|pl| pl.physics_world(None)))
             .ok_or("InteractivePhysics requires a physics world")?;
         put_section(&mut file, Section::new(SECTION_PHYSICS, 1, props.encode_state(physics)?))?;
+        if let Some(rt) = inputs.sim {
+            if let Some(bytes) = props.ragdolls.encode_state(&rt.sim)? {
+                put_section(&mut file, Section::new(SECTION_RAGDOLLS, 1, bytes))?;
+            }
+        }
     }
 
     // ---- Shared gameplay handles -----------------------------------------

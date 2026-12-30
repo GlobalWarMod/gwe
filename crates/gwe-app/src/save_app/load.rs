@@ -1001,6 +1001,16 @@ fn apply_slot(
     {
         return Err("InteractivePhysics requires a physics world".into());
     }
+    let ragdoll_state = match find_sec!(super::SECTION_RAGDOLLS) {
+        Some(section) => {
+            if world_data.is_none() || targets.sim.is_none() || physics_state.is_none() {
+                return Err("NPC/Ragdolls requires World/Sim and interactive physics".into());
+            }
+            crate::moving_prop::ragdolls::RagdollState::decode(&section.bytes)
+                .map_err(|e| format!("NPC/Ragdolls: {e}"))?
+        }
+        None => crate::moving_prop::ragdolls::RagdollState::default(),
+    };
     // Actor / Inventory: the payload is decoded into a throwaway handle (the
     // validation does not depend on the live state), so the commit below is
     // guaranteed to accept the same bytes.
@@ -1240,6 +1250,7 @@ fn apply_slot(
         let props = targets.props.as_deref_mut().expect("validated interactive props");
         if let Some(rt) = targets.sim.as_deref_mut() {
             props.restore_state(&mut rt.sim.physics, physics_state, actor.as_ref())?;
+            props.ragdolls.restore_state(&mut rt.sim, ragdoll_state);
             props.sync_passages(&mut rt.sim);
         } else {
             let world = targets.player.as_deref_mut().and_then(|pl| pl.physics_world_mut(None))
