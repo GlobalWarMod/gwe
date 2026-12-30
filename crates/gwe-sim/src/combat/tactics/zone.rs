@@ -58,11 +58,16 @@ impl WorldSim {
             // Rotate the scan, not the allocation. Each detached squad still
             // stores at most the configured number of candidates.
             let start = roster_start(self.agents.len(), p.members, tick / p.interval);
+            let mut pending = detached.len();
             for slot in (start..self.agents.len()).chain(0..start) {
                 let agent = &self.agents[slot];
                 if let Some(rows) = agent.squad.and_then(|id| detached.get_mut(&id)) {
                     if rows.len() < p.members && !agent.removed && agent.combat.alive {
                         rows.push(slot);
+                        if rows.len() == p.members {
+                            pending -= 1;
+                            if pending == 0 { break; }
+                        }
                     }
                 }
             }

@@ -511,8 +511,9 @@ impl AudioApp {
 
     pub(crate) fn play_blast(&mut self, position: [f32; 3], exposure: f32, blocked: bool) {
         self.director.play_blast(position, blocked);
-        if self.muffle_enabled && self.blast_muffle && !blocked && exposure > 0. {
-            self.director.blast_muffle(exposure);
+        if self.blast_listener_alive && self.muffle_enabled && self.blast_muffle
+            && !blocked && exposure.is_finite() && exposure > 0. {
+            self.director.blast_muffle(exposure.min(1.));
         }
     }
 

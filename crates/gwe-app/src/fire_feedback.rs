@@ -152,7 +152,8 @@ pub(crate) struct Feedback {
 impl Feedback {
     fn sample(&mut self, frame: Option<WeaponVisualFrame>, world: u64, strength: f32) -> f32 {
         let Some(frame) = frame else {
-            *self = Self::default();
+            // A transient gap in visual snapshots must not replay a shot
+            // already consumed while controls were blocked.
             return 0.0;
         };
         let identity = (world, frame.epoch, frame.instance);
@@ -166,7 +167,7 @@ impl Feedback {
         }
         self.last_clock = clock;
         let window = frame.shots;
-        if strength <= 0.0 {
+        if !strength.is_finite() || strength <= 0.0 {
             self.cut = window.latest;
             return 0.0;
         }
@@ -261,6 +262,7 @@ mod tests {
         stale.tick -= 1;
         assert_eq!(feedback.sample(Some(stale), 1, 1.0), 0.0);
         assert_eq!(feedback.sample(Some(frame), 1, 0.0), 0.0);
+        assert_eq!(feedback.sample(None, 1, 1.0), 0.0);
         assert_eq!(feedback.sample(Some(frame), 1, 1.0), 0.0);
         frame.shots.push(2, 3, Profile::new(0.6, 150.0), frame.tick_seconds);
         frame.tick = 4;
