@@ -151,6 +151,7 @@ struct Config {
     crowd: gwe_render::CrowdOptions,
     npc_models: Vec<String>,
     npc_gear: Vec<String>,
+    npc_face_material: bool,
     /// First-person play mode (`--play`): player physics on `level.cform`,
     /// mouse look, WASD movement and the player camera.
     play: bool,
@@ -486,6 +487,7 @@ impl Default for Config {
             crowd: Default::default(),
             npc_models: Vec::new(),
             npc_gear: Vec::new(),
+            npc_face_material: true,
             play: false,
             demo_views: false,
             optic_views: true,
@@ -9367,6 +9369,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             },
         }
     }
+    cfg.npc_face_material = cvars_app::lock(&cvars).get_bool("r_npc_face_material").unwrap_or(true);
     cfg.optimize_water = cvars_app::lock(&cvars).get_bool("g_water_fast").unwrap_or(true);
     cfg.prepare_local_ice = cfg.play && !cfg.net_host && cfg.net_connect.is_none()
         && (cfg.load.is_some() || {
@@ -10512,6 +10515,9 @@ fn load_display(
                 Ok(mut v) => {
                     cancel.check()?;
                     v.model.load_outfits(cfg, cancel)?;
+                    if cfg.npc_face_material {
+                        v.model.prepare_face(&cfg.root);
+                    }
                     for line in v.report() {
                         println!("  {line}");
                         log::info!("{line}");

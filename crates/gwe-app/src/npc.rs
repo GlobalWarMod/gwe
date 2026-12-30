@@ -1039,7 +1039,7 @@ impl NpcSystem {
             stats.texture_width,
             stats.texture_height
         ));
-        self.model.outfits.attach(renderer, report, cancel)?;
+        self.model.outfits.attach(renderer, report, cancel, 1)?;
         self.placed = true;
         self.focus = focus;
         self.ground = ground;

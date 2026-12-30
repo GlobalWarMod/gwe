@@ -1391,10 +1391,26 @@ impl SimNpcView {
         cancel.check()?;
         let (note, texture) = self.model.resolve_texture(level_texture);
         report.push(format!("sim npc texture: {note}"));
-        let stats = renderer
-            .set_skinned_mesh(&self.model.mesh, &texture)
+        let mut mask = 1;
+        let mut stats = renderer
+            .set_skinned_mesh(self.model.outfits.face.as_ref().map_or(&self.model.mesh, |p| &p.0), &texture)
             .map_err(|e| format!("set_skinned_mesh: {e}"))?;
-        self.model.outfits.attach(renderer, report, cancel)?;
+        if let Some((_, face)) = &self.model.outfits.face {
+            let bit = 1u64 << 63;
+            match renderer.add_skinned_part(bit, &face.mesh, &face.texture, gwe_render::SkinnedMaterial::opaque()) {
+                Ok(()) => {
+                    mask |= bit;
+                    report.push(format!("sim npc face: {}", face.path));
+                }
+                Err(e) => {
+                    // Tight crowd budgets must keep the original whole mesh.
+                    report.push(format!("sim npc face fallback: {e}"));
+                    stats = renderer.set_skinned_mesh(&self.model.mesh, &texture)
+                        .map_err(|e| format!("set_skinned_mesh: {e}"))?;
+                }
+            }
+        }
+        self.model.outfits.attach(renderer, report, cancel, mask)?;
         report.push(format!(
             "sim npc mesh uploaded: {} vertices ({} bones), {} indices ({} triangles), texture {}x{}",
             stats.vertices,

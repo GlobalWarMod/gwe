@@ -7,16 +7,17 @@ use gwe_assets::AssetRoot;
 use gwe_assets_xray::ogf::OgfFile;
 use gwe_render::{Renderer, SkinnedMaterial, SkinnedMesh, WorldTexture};
 
-struct Part {
-    path: String,
-    mesh: SkinnedMesh,
-    texture: WorldTexture,
+pub(crate) struct Part {
+    pub(crate) path: String,
+    pub(crate) mesh: SkinnedMesh,
+    pub(crate) texture: WorldTexture,
     gear: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Outfits {
     parts: Vec<Part>,
+    pub(crate) face: Option<(SkinnedMesh, Part)>,
     bodies: Vec<u64>,
     equipment: u64,
     pub(crate) selection: Vec<(u64, u64)>,
@@ -28,9 +29,10 @@ impl Outfits {
         r: &mut Renderer,
         report: &mut Vec<String>,
         cancel: &crate::startup::Cancel,
+        primary_mask: u64,
     ) -> Result<(), String> {
         self.bodies.clear();
-        self.bodies.push(1);
+        self.bodies.push(primary_mask);
         self.equipment = 0;
         for (i, p) in self.parts.iter().enumerate() {
             cancel.check()?;
@@ -71,6 +73,40 @@ impl Outfits {
 }
 
 impl NpcModel {
+    /// Keep a distinct masked face on the standard two-part actor. Some
+    /// assets name a texture family with a trailing X. Prefer the literal
+    /// texture when present, then its first numbered variant.
+    pub(crate) fn prepare_face(&mut self, root_path: &str) -> Option<()> {
+        if self.outfits.parts.len() >= 63 {
+            return None;
+        }
+        let root = AssetRoot::open(root_path).ok()?;
+        let ogf = OgfFile::parse(&root.read(super::HERO_OGF).ok()?).ok()?;
+        let [body, face] = ogf.children.as_slice() else { return None };
+        let build = |node: &OgfFile| {
+            let mut mesh = SkinnedMesh { bone_count: self.mesh.bone_count, ..Default::default() };
+            let mut paths = Vec::new();
+            collect_visual(node, mesh.bone_count as usize, &mut mesh.vertices, &mut mesh.indices,
+                &mut paths, &mut Vec::new()).ok()?;
+            mesh.validate().ok()?;
+            Some((mesh, paths))
+        };
+        let (body, _) = build(body)?;
+        let (mesh, mut paths) = build(face)?;
+        if body.vertices.len() + mesh.vertices.len() != self.mesh.vertices.len()
+            || body.indices.len() + mesh.indices.len() != self.mesh.indices.len()
+        {
+            return None;
+        }
+        if let Some(prefix) = paths.first()?.strip_suffix('x') {
+            paths.push(format!("{prefix}1"));
+        }
+        let (path, texture) = load_ogf_texture(&root, &paths, &mut self.report)?;
+        self.outfits.face = Some((body, Part { path, mesh, texture, gear: false }));
+        Some(())
+    }
+
+
     pub(crate) fn load_outfits(
         &mut self,
         cfg: &crate::Config,
@@ -231,6 +267,17 @@ fn part(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires installed NPC skeleton and face textures"]
+    fn real_npc_face_has_its_own_geometry_and_albedo() {
+        let root = std::env::var("GWE_TEST_ROOT").unwrap();
+        let mut model = NpcModel::load(&root).unwrap();
+        model.prepare_face(&root).unwrap();
+        let (body, face) = model.outfits.face.as_ref().unwrap();
+        assert_eq!(body.vertices.len() + face.mesh.vertices.len(), model.mesh.vertices.len());
+        assert_eq!(body.indices.len() + face.mesh.indices.len(), model.mesh.indices.len());
+        assert_ne!(face.path, model.self_texture.unwrap().0);
+    }
     #[test]
     fn outfits_follow_actor_identity_across_selection_changes() {
         let mut o = Outfits {
