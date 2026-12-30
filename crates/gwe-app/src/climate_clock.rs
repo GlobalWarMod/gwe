@@ -24,6 +24,13 @@ pub(crate) struct ClimateClock {
 }
 
 impl ClimateClock {
+    /// A committed seamless transfer aligns campaign time but advances the world epoch.
+    pub(crate) fn travel(&mut self, stamp: Option<(u64, u128)>) {
+        if let (Some((epoch, _)), Some((next, _))) = (&mut self.stamp, stamp) {
+            *epoch = next;
+        }
+    }
+
     pub(crate) fn advance(
         &mut self,
         stamp: Option<(u64, u128)>,
@@ -214,5 +221,14 @@ mod tests {
         assert_eq!(resumed.elapsed, 1.0);
         assert_eq!(resumed.day.floor(), 81.0);
         near(resumed.hour, 6.0 + 3.0 / 3600.0, 1e-6);
+    }
+    #[test]
+    fn aligned_travel_keeps_weather_but_does_not_hide_rollback() {
+        let mut clock = ClimateClock::default();
+        clock.advance(Some((4, 4000)), 0., 0, 12., 0.);
+        clock.travel(Some((5, 4100)));
+        assert!(!clock.advance(Some((5, 4100)), 0., 0, 12., 0.).reset);
+        clock.travel(Some((6, 2000)));
+        assert!(clock.advance(Some((6, 2000)), 0., 0, 12., 0.).reset);
     }
 }
