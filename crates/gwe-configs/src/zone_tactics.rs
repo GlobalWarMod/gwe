@@ -25,6 +25,8 @@ pub struct Policy {
     pub guard_allies: bool,
     /// Run scheduled pair selection instead of individual maneuver selection.
     pub coordinate: bool,
+    /// Consider threats near the player who issued the escort order.
+    pub escort_alert: bool,
     /// Maximum scheduled groups per tick.
     pub squads: usize,
     /// Maximum considered members per group.
@@ -156,6 +158,7 @@ impl Policy {
             mode,
             guard_allies: setting("guard_allies") != Some("false"),
             coordinate: setting("coordinate") != Some("false"),
+            escort_alert: doc.get(SQUAD, "escort_alert") != Some("false"),
             squads: count("squads_per_tick", 64)?,
             members,
             pairs,

@@ -1266,7 +1266,7 @@ impl WorldSim {
     }
 
     #[inline]
-    fn agents_hostile(agents: &[AgentSim], i: usize, t: usize) -> bool {
+    pub(super) fn agents_hostile(agents: &[AgentSim], i: usize, t: usize) -> bool {
         let (Some(a), Some(b)) = (agents.get(i), agents.get(t)) else {
             return false;
         };
@@ -1760,6 +1760,7 @@ impl WorldSim {
         self.combat.hear += 1;
         let tick = self.tick;
         let pos = self.combat.pos[shooter];
+        self.report_escort_noise(shooter, pos, COMBAT_HEAR_RADIUS);
         let _zone = gwe_profiler::zone!("combat/noise");
         let mut listeners = ListenerScan::opponents(self.agents[shooter].combat.team);
         while let Some(j) = listeners.next_audible(&self.combat, n, pos, ranges) {

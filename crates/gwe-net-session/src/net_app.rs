@@ -3530,6 +3530,19 @@ impl NetSession {
                 self.player_ticks_since_broadcast += 1;
             }
         }
+        if sim.has_escorts() {
+            sim.clear_escort_players();
+            if let Some(local) = local {
+                sim.set_escort_player(0, Some(local.controller.player.position.to_array()));
+            }
+            if let Some(server) = self.server_players.as_ref() {
+                for state in server.player_states().into_iter().filter(|s| s.peer != PeerId::SERVER) {
+                    if self.wave22c.authority.peer_hp(state.peer).is_some_and(|hp| hp > 0.0) {
+                        sim.set_escort_player(u32::from(state.peer.raw()), Some(state.position));
+                    }
+                }
+            }
+        }
         let mut picked = self.apply_intents(Some(sim));
         picked.extend(self.apply_grenade_pickups());
         picked

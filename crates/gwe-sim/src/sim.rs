@@ -1152,9 +1152,15 @@ enum OrderSource {
     /// Background order of the offline ALife squad bridge.
     Alife = 3,
     Life = 4,
+    /// Route issued by a player escort command.
+    Escort = 5,
 }
 
 impl OrderSource {
+    fn is_explicit(self) -> bool {
+        matches!(self, Self::Lua | Self::Alife | Self::Life | Self::Escort)
+    }
+
     fn code(self) -> u8 {
         self as u8
     }
@@ -1165,6 +1171,7 @@ impl OrderSource {
             2 => Some(Self::Lua),
             3 => Some(Self::Alife),
             4 => Some(Self::Life),
+            5 => Some(Self::Escort),
             _ => None,
         }
     }
@@ -1750,7 +1757,7 @@ fn reset_unplanned(agent: &mut AgentSim) {
 fn explicit_order(agent: &AgentSim) -> bool {
     agent.order.active
         && !agent.order.paused
-        && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life)
+        && agent.order.source.is_explicit()
 }
 
 // The common route step has no queue, plan or other-agent writes. Keep
@@ -1896,6 +1903,7 @@ struct SpawnCheckpoints {
 }
 /// One simulated world: ECS agents, physics world and GOAP brains.
 pub struct WorldSim {
+    escort: escort::Escort,
     /// ECS world holding `Position`, `Velocity`, `Goal`, `Agent` and [`PhysCharacter`].
     pub world: World,
     /// Physics world owning the static level trimesh and the character controllers.
@@ -2736,6 +2744,7 @@ impl WorldSim {
             campaign_epoch_ms: 0,
             campaign_scale: 1,
             alife_order_cursor: 0,
+            escort: Default::default(),
             alife_squad_last_pos: vec![[f32::NAN; 3]; alife_squads],
             alife_squad_last_state: vec![0xFFu8; alife_squads],
             alife_squad_last_leader: vec![(u32::MAX, u32::MAX); alife_squads],
@@ -3189,7 +3198,7 @@ impl WorldSim {
             a.order.active
                 && !a.order.paused
                 && a.order.failure.is_none()
-                && matches!(a.order.source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life)
+                && a.order.source.is_explicit()
         })
     }
 
@@ -3337,7 +3346,7 @@ impl WorldSim {
         agent.attitude = crate::attitude::AttitudeState::neutral();
         // Plan 58 D1/D2: removal cancels the active order and drops the queue ticket.
         if agent.order.active
-            && matches!(agent.order.source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life)
+            && agent.order.source.is_explicit()
         {
             agent.order.failure = Some(NavFailReason::Cancelled);
         }
@@ -3873,6 +3882,7 @@ impl WorldSim {
             let t = Instant::now();
             {
                 let _z = gwe_profiler::zone!("sim/combat_sensors");
+                self.escort_contacts();
                 self.combat_sensors(tick, &mut counters);
             }
             combat_sensors_ns = t.elapsed().as_nanos() as u64;
@@ -3911,6 +3921,7 @@ impl WorldSim {
         // critical actions (healing / combat) at the tick boundary.
         let t = Instant::now();
         self.arbitrate_orders(tick, &mut counters);
+        self.escort_phase();
         let orders_ns = t.elapsed().as_nanos() as u64;
 
         // b) planning (budgeted GOAP) ------------------------------------------------------
@@ -3937,6 +3948,8 @@ impl WorldSim {
         let plan_phase = self.workload_after_planning(tick);
         workload_ns += t.elapsed().as_nanos() as u64;
         self.plan_tick = plan_phase;
+
+        self.escort_hold();
 
         // c) navigation: collect path requests and solve them in budgeted A* batches -----
         let mut nav_request_ns = 0u64;
@@ -5750,7 +5763,7 @@ impl WorldSim {
             agent.order = OrderIntent {
                 active: true,
                 source,
-                mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
+                mandatory: source.is_explicit(),
                 target,
                 tolerance: tolerance.max(ARRIVE_RADIUS),
                 speed: speed.map(|s| s.clamp(ORDER_MIN_SPEED, ORDER_MAX_SPEED)),
@@ -5863,7 +5876,7 @@ impl WorldSim {
                 agent.pending_order = Some(OrderIntent {
                     active: false,
                     source,
-                    mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
+                    mandatory: source.is_explicit(),
                     target,
                     tolerance: ARRIVE_RADIUS,
                     speed: norm_speed,
@@ -5924,7 +5937,7 @@ impl WorldSim {
                 OrderIntent {
                     active: false,
                     source,
-                    mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
+                    mandatory: source.is_explicit(),
                     target,
                     tolerance,
                     speed: norm_speed,
@@ -6001,7 +6014,7 @@ impl WorldSim {
             agent.pending_order = Some(OrderIntent {
                 active: false,
                 source,
-                mandatory: matches!(source, OrderSource::Lua | OrderSource::Alife | OrderSource::Life),
+                mandatory: source.is_explicit(),
                 target,
                 tolerance: ARRIVE_RADIUS,
                 speed: norm_speed,
@@ -6483,7 +6496,7 @@ impl WorldSim {
                     }
                 }
                 let next_cursor = (cursor + 1) % online;
-                let Some(leader_idx) = leader else {
+                let Some(leader_idx) = leader.filter(|&slot| !self.escort_owns_movement(slot)) else {
                     cursor = next_cursor;
                     continue;
                 };
@@ -6871,10 +6884,7 @@ impl WorldSim {
                     // `go_to_point` reaches the order target (plan 58, D1/D2).
                     if action == Some(npc::ACT_GO_TO_POINT)
                         && self.agents[index].order.active
-                        && matches!(
-                            self.agents[index].order.source,
-                            OrderSource::Lua | OrderSource::Alife | OrderSource::Life
-                        )
+                        && self.agents[index].order.source.is_explicit()
                     {
                         let agent = &mut self.agents[index];
                         agent.order.active = false;
@@ -8688,6 +8698,9 @@ pub use shots::{
 };
 #[path = "npc_travel.rs"]
 mod npc_travel;
+#[path = "escort.rs"]
+mod escort;
+pub use escort::EscortOrder;
 // The upper half of the label space is reserved for travelling parties.
 // These groups share combat alerts but have no local ALife member slots.
 const PARTY_BASE: u32 = 1 << 31;
