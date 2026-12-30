@@ -214,7 +214,7 @@ fn step_sample<'a>(
 /// Running sound of the app: engine + bank + director.
 pub struct AudioApp {
     director: SoundDirector,
-    local_shot_roles: Vec<String>,
+    local_shot_roles: [Vec<String>; 2],
     listener: ListenerPose,
     footstep_cursor: FootstepCursor,
     npc_step_tick: Option<(u64, u64)>,
@@ -242,7 +242,7 @@ impl AudioApp {
     /// Starts the audio engine and loads the sound bank. Returns `None` when
     /// sound is disabled (`--no-audio`) or the engine failed to start (a
     /// warning is logged; the app runs silently).
-    pub fn start(root: &str, enabled: bool, master_volume: f32, shot_samples: &[String]) -> Option<Self> {
+    pub fn start(root: &str, enabled: bool, master_volume: f32, shot_samples: Option<&[Vec<String>; 2]>) -> Option<Self> {
         if !enabled {
             log::info!("audio: disabled (--no-audio)");
             println!("audio: disabled (--no-audio)");
@@ -253,7 +253,7 @@ impl AudioApp {
 
     /// Opt-in headless diagnostic. Identical asset loading, contact cursor
     /// and voice selection, without opening a device or a window.
-    pub fn headless_trace(root: &str, no_audio: bool, shot_samples: &[String]) -> Option<Self> {
+    pub fn headless_trace(root: &str, no_audio: bool, shot_samples: Option<&[Vec<String>; 2]>) -> Option<Self> {
         if no_audio || !Self::trace_enabled() { return None }
         Self::open(root, 0.0, true, shot_samples)
     }
@@ -262,7 +262,7 @@ impl AudioApp {
         std::env::var("GWE_TRACE_STEPS").as_deref() == Ok("1")
     }
 
-    fn open(root: &str, master_volume: f32, force_null: bool, shot_samples: &[String]) -> Option<Self> {
+    fn open(root: &str, master_volume: f32, force_null: bool, shot_samples: Option<&[Vec<String>; 2]>) -> Option<Self> {
         let started = Instant::now();
         let engine = match CpalAudio::start(AudioConfig {
             max_voices: MAX_VOICES,
@@ -327,23 +327,27 @@ impl AudioApp {
             bank.register_decoded(role, Arc::new(pcm));
             role_lines.push(format!("audio: sound '{role}' <- procedural effect"));
         }
-        let mut local_shot_roles = Vec::new();
-        for (index, path) in shot_samples.iter().enumerate() {
-            if root_path.join(path).is_file() {
-                let role = format!("local_weapon_shot_{index}");
-                bank.register(&role, path);
-                local_shot_roles.push((role, path));
-            }
-        }
+        let shot_roles = [0, 1].map(|mode| {
+            shot_samples.into_iter().flat_map(|samples| &samples[mode]).enumerate()
+                .filter(|(_, path)| root_path.join(path).is_file())
+                .map(|(index, path)| {
+                    let role = format!("local_weapon_shot_{mode}_{index}");
+                    bank.register(&role, path);
+                    (role, path)
+                })
+                .collect::<Vec<_>>()
+        });
         let mut steps = register_steps(root_path, &mut bank);
         let bank_stats = bank.load(root_path);
-        let local_shot_roles = local_shot_roles.into_iter().filter_map(|(role, path)| {
-            if !bank.has(&role) {
-                return None;
-            }
-            role_lines.push(format!("audio: sound '{role}' <- {path}"));
-            Some(role)
-        }).collect();
+        let local_shot_roles = shot_roles.map(|roles| {
+            roles.into_iter().filter_map(|(role, path)| {
+                if !bank.has(&role) {
+                    return None;
+                }
+                role_lines.push(format!("audio: sound '{role}' <- {path}"));
+                Some(role)
+            }).collect()
+        });
         for list in steps.values_mut() {
             list.samples.retain(|sample| bank.has(sample));
         }
@@ -570,16 +574,18 @@ impl AudioApp {
     /// Starts the `shot` bank voice for a local player weapon shot (`--weapon`)
     /// at the muzzle `position`. Returns `false` when the role is missing or
     /// the voice budget rejects it.
-    pub fn play_weapon_shot(&mut self, position: [f32; 3], volume: f32, seed: u32) -> bool {
+    pub fn play_weapon_shot(&mut self, position: [f32; 3], volume: f32, seed: u32, suppressed: bool) -> bool {
         // Player weapon outranks NPC shots (PRIORITY_PLAYER_SHOT > PRIORITY_SHOT,
         // plan 73 A3): a full table of NPC fire cannot reject it.
         if self.detach_pending {
             return false;
         }
-        if self.local_shot_roles.is_empty() {
+        let roles = &self.local_shot_roles[usize::from(suppressed)];
+        if roles.is_empty() {
+            let volume = if suppressed { volume * 0.6 } else { volume };
             return self.director.play_player_shot(position, volume);
         }
-        let role = &self.local_shot_roles[seed as usize % self.local_shot_roles.len()];
+        let role = &roles[seed as usize % roles.len()];
         self.director.play_player_shot_role(position, volume, role)
     }
 
@@ -843,6 +849,6 @@ mod tests {
 
     #[test]
     fn disabled_audio_returns_none() {
-        assert!(AudioApp::start(r"D:\Games\GlobalWarRust", false, 1.0, &[]).is_none());
+        assert!(AudioApp::start(r"D:\Games\GlobalWarRust", false, 1.0, None).is_none());
     }
 }

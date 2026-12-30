@@ -416,7 +416,7 @@ impl WeaponFxSink for RefusingFx {
     fn impact(&mut self, _tick: u64, _i: ImpactFx) -> bool {
         false
     }
-    fn defer_shot(&mut self, _tick: u64, _o: [f32; 3], _seed: u32) -> bool {
+    fn defer_shot(&mut self, _tick: u64, _o: [f32; 3], _seed: u32, _suppressed: bool) -> bool {
         false
     }
     fn defer_click(&mut self, _tick: u64, _r: &'static str) -> bool {

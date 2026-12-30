@@ -154,7 +154,7 @@ pub trait WeaponFxSink {
     /// Deferred playback for the local world owner. The normal renderer
     /// passes AudioApp directly and leaves these hooks inactive. Returns
     /// `true` when the deferred playback request was accepted.
-    fn defer_shot(&mut self, _tick: u64, _origin: [f32; 3], _seed: u32) -> bool {
+    fn defer_shot(&mut self, _tick: u64, _origin: [f32; 3], _seed: u32, _suppressed: bool) -> bool {
         false
     }
     /// Deferred click/reload playback request; `true` when accepted.
@@ -290,7 +290,7 @@ pub struct WeaponApp {
     feedback_profile: Profile,
     aiming: bool,
     suppressed: bool,
-    shot_samples: Vec<String>,
+    shot_samples: [Vec<String>; 2],
     feedback_shots: ShotWindow,
     visual_reload: Option<VisualReload>,
     reload_started_empty: bool,
@@ -398,7 +398,7 @@ impl WeaponApp {
             .unwrap_or_else(|| Profile::from_ammo(&setup.ammo_class));
         let suppressed = registry.configs()
             .and_then(|db| db.value(&setup.section, "silencer_status")) == Some("1");
-        let shot_samples = config::local_shot_samples(registry, &setup.section, suppressed);
+        let shot_samples = [false, true].map(|mode| config::local_shot_samples(registry, &setup.section, mode));
         let mut manager = ShotManager::new(WEAPON_HZ);
         // Deterministic seed (0 derives from id/peer/actor): the local player
         // shooter has no network peer and no agent body.
@@ -446,7 +446,7 @@ impl WeaponApp {
         })
     }
 
-    pub(crate) fn shot_samples(&self) -> &[String] {
+    pub(crate) fn shot_samples(&self) -> &[Vec<String>; 2] {
         &self.shot_samples
     }
 
@@ -947,10 +947,10 @@ impl WeaponApp {
                     self.fx_refused += 1;
                 }
                 if let Some(a) = audio.as_deref_mut() {
-                    if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME, seed) {
+                    if a.play_weapon_shot(muzzle_pos, PLAYER_SHOT_VOLUME, seed, self.suppressed) {
                         self.sounds_played += 1;
                     }
-                } else if !fx.defer_shot(tick, muzzle_pos, seed) {
+                } else if !fx.defer_shot(tick, muzzle_pos, seed, self.suppressed) {
                     self.fx_refused += 1;
                 }
                 if let Some((bullet, point)) = pair {
