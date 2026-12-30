@@ -4456,7 +4456,7 @@ mod tests {
             sim.combat.zone_policy = Some(Policy {mode, ..profile});
             for _ in 0..30 {sim.tick();}
             // Deterministic detached squads of up to twelve allies with a shared first contact.
-            let mut teams = BTreeMap::new();
+            let mut teams = std::collections::BTreeMap::new();
             for agent in &mut sim.agents {
                 if let Some(t) = agent.combat.target {
                     let count = teams.entry((t,agent.combat.team)).or_insert(0u32);
