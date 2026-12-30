@@ -431,7 +431,14 @@ impl Batch {
                 // Fade the ankle target in world space. Blending hip and knee
                 // independently can swing the ankle far outside this segment.
                 let target = local + inv.transform_vector3(delta * weight - pelvis);
-                let pole = self.globals[knee].w_axis.truncate();
+                // Keep the authored bend plane even when the planted ankle
+                // moves sideways past the projection of a nearly straight knee.
+                let origin = self.globals[hip].w_axis.truncate();
+                let axis = (local - origin).normalize_or_zero();
+                let thigh = self.globals[knee].w_axis.truncate() - origin;
+                let bend = thigh - axis * thigh.dot(axis);
+                let pole = origin + bend;
+                let authored = glam::Quat::from_mat4(&self.globals[foot]).normalize();
                 if gwe_anim::solve_two_bone_ik_with(
                     skeleton,
                     &mut self.pose,
@@ -443,17 +450,22 @@ impl Batch {
                     1.,
                     &mut self.globals,
                 ) {
-                    if normal.y < 0.9999 {
-                        compute_global_matrices(skeleton, &self.pose, &mut self.globals);
-                        let parent = glam::Quat::from_mat4(&self.globals[knee]).normalize();
+                    // IK rotates the shin. Cancel that rotation at the ankle
+                    // before tilting the authored foot onto the support plane.
+                    let root = skeleton.bones()[hip].parent.map_or(glam::Quat::IDENTITY, |i| {
+                        glam::Quat::from_mat4(&self.globals[i]).normalize()
+                    });
+                    let parent = root * self.pose.bones[hip].rotation * self.pose.bones[knee].rotation;
+                    let tilt = if normal.y < 0.9999 {
                         let slope = glam::Quat::from_rotation_arc(
                             Vec3::Y,
                             inv.transform_vector3(normal).normalize(),
                         );
-                        let tilt = glam::Quat::IDENTITY.slerp(slope, weight);
-                        self.pose.bones[foot].rotation =
-                            parent.inverse() * tilt * parent * self.pose.bones[foot].rotation;
-                    }
+                        glam::Quat::IDENTITY.slerp(slope, weight)
+                    } else {
+                        glam::Quat::IDENTITY
+                    };
+                    self.pose.bones[foot].rotation = (parent.inverse() * tilt * authored).normalize();
                     solved = true;
                 }
             }
@@ -688,6 +700,11 @@ fn real_stance_reduces_horizontal_slip() {
     }
     eprintln!("stance drift: 40 -> {:.2} mm", error * 1000.);
     assert!(error < 0.04);
+    let corrected = batch.skin(0, &skins[0])[foot];
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        assert!(corrected.transform_vector3(axis)
+            .abs_diff_eq(skins[0][foot].transform_vector3(axis), 0.0001));
+    }
     use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as V};
     let mut scene = gwe_physics_rapier::RapierPhysicsWorld::new();
     scene

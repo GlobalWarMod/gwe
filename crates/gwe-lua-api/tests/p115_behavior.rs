@@ -2,6 +2,10 @@
 use gwe_lua_api::{LuaApi, LuaApiConfig, XrayCompat};
 
 fn check(module: &str, body: &str) {
+    check_args(module, body, "")
+}
+
+fn check_args(module: &str, body: &str, args: &str) {
     let root = std::env::var("GWE_ROOT").unwrap();
     let api = LuaApi::open(
         std::path::Path::new(&root),
@@ -9,6 +13,7 @@ fn check(module: &str, body: &str) {
             .with_level_name("factory")
             .with_xray_compat(
                 XrayCompat::enabled()
+                    .with_command_line(args)
                     .with_preload(["utils", "db"])
                     .with_actor_id(0),
             ),
@@ -290,6 +295,88 @@ fn p115_regroup() {
         now=10001
         assert(tick(50,false,nil))
         assert(moved[1]==4 and moved[2]==4)
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_save_thresholds() {
+    check(
+        "savegame_conditions",
+        r#"
+        savegame_conditions.db = {actor={alive=function() return true end, bleeding=0, radiation=0}}
+        local db = savegame_conditions.db
+        level.present=function() return true end
+        alife_storage_manager={get_state=function() return {enable_conditions_mode=true} end}
+        xr_conditions={surge_started=function() return false end}
+        psi_storm_manager={is_started=function() return false end}
+        xr_combat_ignore={fighting_with_actor_npcs={}}
+        GetString=function(k) return k end
+        local msg
+        SetHudMsg=function(s) msg=s end
+        get_console().execute=function() end
+        db.actor.health=0.5
+        assert(not savegame_conditions.check_and_apply("st_ui_save"))
+        for i,h in ipairs({0.49,0.40,0.25,0.10}) do
+            db.actor.health=h
+            assert(savegame_conditions.check_and_apply("st_ui_save"))
+            assert(msg=="st_ui_no_save_injury_"..i, tostring(msg))
+        end
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_ssfx_console() {
+    check(
+        "ssfx_001_mcm",
+        r#"
+        local calls=0
+        gwe.cvars.get=function(k) if k=="known" then return "on" end end
+        get_console().execute=function(_,s) assert(s=="known 1") calls=calls+1 end
+        ssfx_001_mcm.execute_if_supported("unknown 1")
+        ssfx_001_mcm.execute_if_supported("known 1")
+        assert(calls==1 and get_console():get_bool("known"))
+    "#,
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_no_sound() {
+    check_args(
+        "sound_theme",
+        "sound_theme.npc_sound.init_npc({},nil)",
+        "-nosound",
+    );
+}
+
+#[test]
+#[ignore = "requires installed GW campaign under GWE_ROOT"]
+fn p115_faction_leader_repair_is_idempotent() {
+    check(
+        "ui_mm_faction_editor",
+        r#"
+        local m=require("scripts.gw_faction_editor.state_config")
+        local rows={stalker="", bandit="custom", killer=""}
+        local saves, reloads=0, 0
+        reload_faction_editor_config=function() reloads=reloads+1 end
+        local c={
+            section_exist=function() return true end,
+            get_sections=function() return {"stalker","bandit","killer"} end,
+            line_exist=function(_,s) return rows[s]~=nil end,
+            r_value=function(_,s) return rows[s] end,
+            w_value=function(_,s,k,v) assert(k=="name_leader") rows[s]=v end,
+            remove_line=function(_,s) rows[s]=nil end,
+            save=function() saves=saves+1 end,
+        }
+        local defaults={r_value=function(_,s) return s=="stalker" and "default" or "" end}
+        m.prepare_config(c,defaults)
+        m.prepare_config(c,defaults)
+        assert(rows.stalker=="default" and rows.bandit=="custom" and rows.killer==nil)
+        assert(saves==1 and reloads==1)
     "#,
     );
 }

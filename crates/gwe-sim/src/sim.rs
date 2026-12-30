@@ -6332,6 +6332,17 @@ impl WorldSim {
             }
             let squad_members = self.alife_members_scratch.len();
             let sid = squad.id as usize;
+            // Only fill vacant roles. Never reassign a surviving member or
+            // mutate combat teams. Observation must retain baseline bindings.
+            let coordinated = self.combat.zone_policy.is_some_and(|p| {
+                p.coordinate && p.mode == gwe_configs::zone_tactics::Mode::Combat
+            });
+            let mut anchor = coordinated.then(|| {
+                self.alife_members_scratch.iter().find_map(|&id| {
+                    let slot = *self.alife_member_slot.get(id as usize)? as usize;
+                    (slot < n).then_some(slot)
+                })
+            }).flatten();
             for mi in 0..squad_members {
                 let member_id = self.alife_members_scratch[mi];
                 let m = member_id as usize;
@@ -6349,6 +6360,30 @@ impl WorldSim {
                     if self.alife_occupied.get(cand) || self.agents[cand].squad.is_some_and(travel_label) || !self.alife_slot_live(cand) {
                         continue;
                     }
+                    if let Some(leader) = anchor {
+                        // Bounded lookahead after the first free slot. Nearby
+                        // teammates can actually see and engage a common target.
+                        let mut best = f32::INFINITY;
+                        let pos = self.combat_ecs_pos(leader);
+                        for d in off..n.min(off + 32) {
+                            let j = (start + d) % n;
+                            if self.alife_occupied.get(j)
+                                || self.agents[j].squad.is_some_and(travel_label)
+                                || !self.alife_slot_live(j)
+                                || self.agents[j].combat.team != self.agents[leader].combat.team
+                            {
+                                continue;
+                            }
+                            let dist = (pos - self.combat_ecs_pos(j)).length_squared();
+                            if dist < best {
+                                best = dist;
+                                found = Some(j);
+                            }
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
                     found = Some(cand);
                     break;
                 }
@@ -6356,6 +6391,9 @@ impl WorldSim {
                     deficit += 1;
                     continue;
                 };
+                if coordinated {
+                    anchor.get_or_insert(slot);
+                }
                 self.alife_member_slot[m] = slot as u32;
                 self.alife_member_generation[m] = self.agents[slot].generation;
                 self.agents[slot].squad = Some(squad.id);
@@ -9456,6 +9494,34 @@ return mod
             .eval("if gwe_demo and gwe_demo.stats then return gwe_demo.stats() else return nil end")
             .expect("eval stats");
         assert!(stats != gwe_lua_api::ScriptValue::Nil, "sample module exports stats()");
+    }
+
+    #[test]
+    #[ignore = "requires installed labx8 and ALife data"]
+    fn zone_alife_prefers_teammates_without_rewriting_teams() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        let mut cfg = unified_config(256, None);
+        cfg.combat = true;
+        let mut sim = WorldSim::new(&cfg).unwrap();
+        let mut policy = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap();
+        policy.mode = Mode::Combat;
+        sim.combat.zone_policy = Some(policy);
+        let teams: Vec<_> = sim.agents.iter().map(|a| a.combat.team).collect();
+        for _ in 0..4 {
+            sim.tick();
+        }
+        let mut leaders = std::collections::BTreeMap::new();
+        let mut pairs = 0;
+        for (agent, team) in sim.agents.iter().zip(teams) {
+            assert_eq!(agent.combat.team, team);
+            if let Some(id) = agent.squad {
+                if let Some(first) = leaders.insert(id, team) {
+                    assert_eq!(first, team, "squad {id}");
+                    pairs += 1;
+                }
+            }
+        }
+        assert!(pairs > 0);
     }
 
     #[test]

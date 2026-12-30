@@ -650,6 +650,10 @@ impl SimRuntime {
                 ph.commit_ms
             ),
             {
+                let [scheduled, pairs, rejected, flanks] = self.sim.zone_tactics_counts();
+                format!("sim tactics: scheduled={scheduled} pairs={pairs} rejected={rejected} flanks={flanks}")
+            },
+            {
                 let d = self.sim.avg_phase_detail();
                 format!(
                     "sim tick detail (ms/tick): combat_sensors {:.3} combat_fire {:.3} shots {:.3} orders {:.3} workload {:.3} contacts {:.3} (collect {:.3} resolve {:.3} apply {:.3}) publish {:.3} residual {:.3} | tick wall {:.3}",
