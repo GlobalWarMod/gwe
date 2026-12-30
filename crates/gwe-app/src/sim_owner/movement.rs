@@ -281,6 +281,7 @@ fn run(
         pending = pending.or(input.jump_mark);
         let before = p.controller.player.position;
         p.character = *local;
+        p.controller.set_step_length(input.step_length);
         let count = p.apply_frame_filtered(
             &input.movement, raw, false, Some(physics),
             |player, input| {

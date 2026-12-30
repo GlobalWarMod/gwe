@@ -4006,6 +4006,10 @@ fn run_headless(
     if let Some(pl) = player.as_mut().filter(|_| net.is_none()) {
         pl.set_snow_tracks(renderer.snow_tracks());
     }
+    if let Some(pl) = player.as_mut() {
+        pl.controller.set_step_length(cvars_app::lock(&cvars).get_f32("g_step_length")
+            .unwrap_or(player::DEFAULT_STEP_LENGTH));
+    }
     let weather_opts = cvars_app::weather_from_cvars(&cvars_app::lock(&cvars));
     let weather_opts_rev = 1u64;
     let weather_generation = 0u64;
@@ -7339,12 +7343,18 @@ fn run_windowed(
                     }
                     drop(controls);
                     let (dt_raw, dt) = if switched { (0.0, 0.0) } else { (dt_raw, dt) };
-                    let requested = frame_pace::sanitize_cap(
-                        cvars_app::lock(&cvars_for_handler).get_i32("r_fps_cap").unwrap_or(0),
-                    );
+                    let (requested, step_length) = {
+                        let reg = cvars_app::lock(&cvars_for_handler);
+                        (frame_pace::sanitize_cap(reg.get_i32("r_fps_cap").unwrap_or(0)),
+                         reg.get_f32("g_step_length").unwrap_or(player::DEFAULT_STEP_LENGTH))
+                    };
+                    if let Some(pl) = st.player.as_mut() {
+                        pl.controller.set_step_length(step_length);
+                    }
                     let fps_cap = frame_pace::effective_cap(requested, cfg.vsync);
                     let controls_blocked = switched || controls_blocked;
                     let mut owner_input = sim_owner::Input::default();
+                    owner_input.step_length = step_length;
                     owner_input.tape = cfg.net_auto_move;
                     owner_input.camera_motion = cfg.camera_motion.is_some() && st.camera_override.is_none();
                     let player_zone = gwe_profiler::zone!("frame/player");

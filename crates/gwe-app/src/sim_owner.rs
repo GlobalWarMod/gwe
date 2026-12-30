@@ -518,6 +518,9 @@ impl World {
                 if let Some(p) = pose {
                     p.sync(&mut self.rt.sim.physics)?;
                 }
+                if let Some(pl) = self.player.as_mut() {
+                    pl.controller.set_step_length(input.step_length);
+                }
                 let local = self.player.as_mut().map(|pl| crate::player_frame::WorldInput {
                     prop: None,
                     player: Some(pl),
