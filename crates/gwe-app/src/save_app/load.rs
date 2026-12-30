@@ -987,6 +987,20 @@ fn apply_slot(
             None,
         ),
     };
+    let physics_state = match (targets.props.as_deref().filter(|props| props.persistent()), find_sec!(super::SECTION_PHYSICS)) {
+        (Some(props), Some(section)) => Some(
+            crate::moving_prop::PhysicsState::decode(&section.bytes, props, actor.is_some())
+                .map_err(|e| format!("InteractivePhysics: {e}"))?,
+        ),
+        (Some(_), None) => Some(crate::moving_prop::PhysicsState::default()),
+        (None, Some(_)) => return Err("save requires --moving-prop interactive for this level".into()),
+        (None, None) => None,
+    };
+    if physics_state.is_some() && targets.sim.is_none()
+        && targets.player.as_deref().and_then(|pl| pl.physics_world(None)).is_none()
+    {
+        return Err("InteractivePhysics requires a physics world".into());
+    }
     // Actor / Inventory: the payload is decoded into a throwaway handle (the
     // validation does not depend on the live state), so the commit below is
     // guaranteed to accept the same bytes.
@@ -1221,6 +1235,17 @@ fn apply_slot(
         rollback_equipment(&mut equipment_rollback);
         rollback_player(&mut player_rollback, targets);
         return Err(e);
+    }
+    if let Some(physics_state) = physics_state {
+        let props = targets.props.as_deref_mut().expect("validated interactive props");
+        if let Some(rt) = targets.sim.as_deref_mut() {
+            props.restore_state(&mut rt.sim.physics, physics_state, actor.as_ref())?;
+            props.sync_passages(&mut rt.sim);
+        } else {
+            let world = targets.player.as_deref_mut().and_then(|pl| pl.physics_world_mut(None))
+                .expect("validated interactive physics world");
+            props.restore_state(world, physics_state, actor.as_ref())?;
+        }
     }
     // The world and the player were restored: the tentative snapshots are no
     // longer needed.
@@ -1494,6 +1519,7 @@ mod tests {
             &mut store,
             &slot,
             &SaveInputs {
+                props: None,
                 sim: Some(&saved),
                 player: None,
                 items: None,
@@ -1508,6 +1534,7 @@ mod tests {
         let previous = store.slot_manager().load_bytes(&slot).unwrap();
         store.require_components(true, true);
         let incomplete = SaveInputs {
+            props: None,
             sim: Some(&saved), player: None, items: None, ui_lua: None, cvars: &cvars,
         };
         assert!(save_to_slot(&mut store, &slot, &incomplete).unwrap_err().contains("player"));
@@ -1519,6 +1546,7 @@ mod tests {
         offline.sim.tick = 600;
         {
             let mut targets = LoadTargets {
+                props: None,
                 sim: Some(&mut offline),
                 player: None,
                 items: None,
@@ -1540,6 +1568,7 @@ mod tests {
             let epoch = offline.world_epoch();
             store.bind_world(world);
             let mut targets = LoadTargets {
+                props: None,
                 sim: Some(&mut offline),
                 player: None,
                 items: None,
@@ -1633,6 +1662,7 @@ mod tests {
         let live_snapshot_before = live.sim.save_snapshot().expect("live snapshot before");
         {
             let mut targets = LoadTargets {
+                props: None,
                 sim: Some(&mut live),
                 player: None,
                 items: None,

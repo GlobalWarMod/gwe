@@ -3911,6 +3911,7 @@ fn run_headless(
     cfg: &Config,
     mut transitions: Option<transition_probe::Tracker>,
     assets: Option<Arc<level::LevelAssets>>,
+    mut prop: Option<moving_prop::Props>,
     mut display: Box<DisplayAssets>,
     mut weapon: Option<weapon_app::WeaponApp>,
     mut sim: Option<sim_app::SimRuntime>,
@@ -3978,7 +3979,6 @@ fn run_headless(
     let travel_world = cfg.level_transitions.then(journey::Mount::new);
     let mut route_frame = 0;
     let mut npc_trip=cfg.npc_travel.clone();
-    let mut prop = assets.as_ref().and_then(|a| a.moving_prop.clone());
     let mut cull = cull::CullContext::from_scene(
         assets.as_deref(), renderer.views(), items.as_ref(), cfg,
     );
@@ -4182,6 +4182,7 @@ fn run_headless(
                 frames_done + 1
             };
             let inputs = save_app::SaveInputs {
+                props: prop.as_ref(),
                 sim: sim.as_ref(),
                 player: player.as_ref(),
                 items: items.as_ref(),
@@ -4717,6 +4718,7 @@ fn run_headless(
     }
     if let Some(slot) = cfg.save.as_deref() {
         let inputs = save_app::SaveInputs {
+            props: prop.as_ref(),
             sim: sim.as_ref(),
             player: player.as_ref(),
             items: items.as_ref(),
@@ -5554,6 +5556,7 @@ fn run_windowed(
     cfg: &Config,
     mut transitions: Option<transition_probe::Tracker>,
     assets: Option<Arc<level::LevelAssets>>,
+    mut startup_prop: Option<moving_prop::Props>,
     mut display: Box<DisplayAssets>,
     weapon: Option<weapon_app::WeaponApp>,
     sim: Option<sim_app::SimRuntime>,
@@ -5746,6 +5749,7 @@ fn run_windowed(
                         // window / GPU resources are dropped (only when the
                         // policy allows it).
                         let inputs = save_app::SaveInputs {
+                            props: st.prop.as_ref(),
                             sim: st.sim.as_ref(),
                             player: st.player.as_ref(),
                             items: st.items.as_ref(),
@@ -5757,6 +5761,7 @@ fn run_windowed(
                         // No window state: never write a new snapshot, still
                         // finish accepted background writes with the bound.
                         let inputs = save_app::SaveInputs {
+                            props: None,
                             sim: None,
                             player: None,
                             items: None,
@@ -6059,9 +6064,11 @@ fn run_windowed(
                             player,
                             items,
                             cull,
+                            prop,
                             ..
                         } = st;
                         let mut host = console_host::AppConsoleHost {
+                            props: prop.as_mut(),
                             lua: ui_lua.as_mut(),
                             camera: camera_override,
                             cvars: cvars_for_handler.clone(),
@@ -6157,7 +6164,7 @@ fn run_windowed(
                         print_cull_mode(&cull, &cfg);
                         save_store_for_handler.borrow_mut().scene_bytes = level_assets.as_deref()
                             .filter(|_| cull.is_some()).map_or(0, level::LevelAssets::cull_bytes);
-                        let prop = level_assets.as_ref().and_then(|a| a.moving_prop.clone());
+                        let prop = startup_prop.take();
                         drop(level_assets);
                         if let Some(pl) = player.as_ref() {
                             pl.apply_views(renderer.views_mut(), focus.unwrap_or_default());
@@ -7145,13 +7152,6 @@ fn run_windowed(
                         // the restored state before advancing either clock.
                         st.input.clear();
                         early_input.clear();
-                        if let Some(props) = st.prop.as_mut() {
-                            props.release();
-                            let shared = st.sim.as_mut().map(|rt| &mut rt.sim.physics);
-                            if let Some(world) = st.player.as_mut().and_then(|pl| pl.physics_world_mut(shared)) {
-                                props.clear_grenades(world);
-                            }
-                        }
                         st.owner_tail = None;
                         st.motion = Default::default();
                         st.sim_shots = st.sim_shots.take().map(|_| Default::default());
@@ -9224,8 +9224,10 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
         s.sim = sim.is_some();
         s.lua = ui_lua.is_some();
     }
+    let mut prop = assets.as_ref().and_then(|a| a.moving_prop.clone());
     if let Some(slot) = cfg.load.clone() {
         let mut targets = save_app::LoadTargets {
+            props: prop.as_mut(),
             sim: sim.as_mut(),
             player: player_state.as_mut(),
             items: items_app.as_mut(),
@@ -9456,6 +9458,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
         let mut camera_dummy = cfg.camera;
         for spec in &cfg.exec {
             let mut host = console_host::AppConsoleHost {
+                props: prop.as_mut(),
                 lua: ui_lua.as_mut(),
                 camera: &mut camera_dummy,
                 cvars: cvars.clone(),
@@ -9531,6 +9534,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
     let result = if exec_quit {
         if let Some(slot) = cfg.save.as_deref() {
             let inputs = save_app::SaveInputs {
+                props: prop.as_ref(),
                 sim: sim.as_ref(),
                 player: player_state.as_ref(),
                 items: items_app.as_ref(),
@@ -9570,6 +9574,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             &cfg,
             transitions,
             assets,
+            prop,
             display,
             weapon,
             sim,
@@ -9587,6 +9592,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             &cfg,
             transitions,
             assets,
+            prop,
             display,
             weapon,
             sim,
@@ -12977,6 +12983,7 @@ mod tests {
         let root = exit_test_root("exit-save");
         let cvars = cvars_app::new_registry();
         let inputs = save_app::SaveInputs {
+            props: None,
             sim: None,
             player: None,
             items: None,
@@ -13050,6 +13057,7 @@ mod tests {
         let root = exit_test_root("bounded-flush");
         let cvars = cvars_app::new_registry();
         let inputs = save_app::SaveInputs {
+            props: None,
             sim: None,
             player: None,
             items: None,
