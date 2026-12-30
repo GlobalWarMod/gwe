@@ -134,7 +134,7 @@ fn nearby_npc_steps(world: &WorldView, listener: [f32; 3]) -> [NpcStep; NPC_STEP
     let tick = world.header().tick;
     for row in world.agents() {
         let pair = &row.pair;
-        if !row.alive || !row.grounded || row.reload_window.is_some()
+        if !row.alive || !row.grounded
             || !pair.actual_speed.is_finite() || pair.actual_speed < 0.25 || pair.curr.tick != tick
             || pair.prev.tick.checked_add(1) != Some(tick)
         {
@@ -546,6 +546,7 @@ mod tests {
                 identity: (i as u32, 0),
                 alive: i != 6,
                 grounded: i != 7,
+                reload_window: (i == 3).then_some((8, 12)),
                 ..Default::default()
             };
             row.pair.actual_speed = 2.;
