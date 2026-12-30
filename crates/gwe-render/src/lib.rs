@@ -19,6 +19,7 @@ pub mod frame_bits;
 pub mod framegraph;
 pub mod gpu_marks;
 pub mod hud_skinned;
+mod ice_support;
 pub mod laser_dot;
 pub mod shader_cache;
 pub mod shader_files;
