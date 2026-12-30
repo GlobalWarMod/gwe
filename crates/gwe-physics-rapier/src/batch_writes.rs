@@ -1097,6 +1097,15 @@ fn compare_crowd_size(dense: bool, spawning: bool, count: usize) {
             assert_eq!(actual.crowd.targets, expected);
         }
         for world in [&mut reference, &mut actual] {
+            if dense && matches!(tick, 1 | 2) {
+                // Correct a quarter of the batch. The second wave covers
+                // both stationary slots and movers whose velocity must clear.
+                let start = if tick == 1 { 100 } else { 100 + count / 8 };
+                for req in &requests[start..start + count / 4] {
+                    let p = world.character_position(req.character).unwrap();
+                    world.translate_character(req.character, p + Vec3::X * 0.125).unwrap();
+                }
+            }
             match tick {
                 1 => {
                     // A correction after the batch writes the body immediately.

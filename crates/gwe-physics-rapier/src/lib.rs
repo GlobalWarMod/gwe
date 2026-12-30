@@ -2365,11 +2365,21 @@ impl RapierPhysicsWorld {
                 {
                     return;
                 }
+                // A correction after the batch wrote both poses. Do not
+                // activate a stationary body again solely for the cancelled
+                // target. Previous movers are already in masks and the prefix
+                // still covers edits superseded by a later batch move.
+                // Sparse corrections don't justify an extra character scan.
+                let corrections = crowd.edits.len() - prefix.len();
+                let filter = corrections >= 512 && corrections >= crowd.targets.len() / 8;
+                let pending = crowd.targets.iter().filter(|id| {
+                    !filter || entry(id).edited_step != steps
+                });
                 CrowdStep::interpolate(
                     masks,
                     chars,
                     bodies,
-                    prefix.iter().chain(&crowd.targets),
+                    prefix.iter().chain(pending),
                     inv_dt,
                 );
             } else {
