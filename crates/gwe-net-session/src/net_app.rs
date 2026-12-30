@@ -1092,6 +1092,9 @@ pub struct NetSession {
     order_revisions: HashMap<PeerId, u32>,
     order_inventories: HashMap<PeerId, gwe_lua_api::SharedInventory>,
     order_inbox: Option<Vec<u8>>,
+    order_parts: HashMap<PeerId, order_wire::Transfer>,
+    order_partial: Vec<u8>,
+    order_total: usize,
     order_revision: u32,
     travel: travel::Travel,
     props: props::PropStream,
@@ -1260,6 +1263,9 @@ impl NetSession {
                     order_revisions: Default::default(),
                     order_inventories: Default::default(),
                     order_inbox: Default::default(),
+                    order_parts: Default::default(),
+                    order_partial: Default::default(),
+                    order_total: 0,
                     order_revision: Default::default(),
                     role: NetRole::Host,
                     name: name.clone(),
@@ -1339,6 +1345,9 @@ impl NetSession {
                     order_revisions: Default::default(),
                     order_inventories: Default::default(),
                     order_inbox: Default::default(),
+                    order_parts: Default::default(),
+                    order_partial: Default::default(),
+                    order_total: 0,
                     order_revision: Default::default(),
                     role: NetRole::Client,
                     name: name.clone(),
@@ -2340,6 +2349,7 @@ impl NetSession {
                 self.shot_audio.forget_peer(peer);
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    self.order_parts.remove(&peer);
                     self.order_requests.retain(|(p, _, _)| *p != peer);
                     // Wave 23C: hold the player/authority state for a reconnect within grace.
                     if self.host_enter_grace(peer, &client.name, &reason, now) {
@@ -2522,6 +2532,7 @@ impl NetSession {
             NetMessage::Disconnect(disconnect) => {
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
+                    self.order_parts.remove(&peer);
                     self.order_requests.retain(|(p, _, _)| *p != peer);
                     self.props.forget_peer(peer);
                     self.shot_audio.forget_peer(peer);
@@ -4274,6 +4285,7 @@ impl Drop for NetSession {
 #[cfg(test)]
 mod tests {
     mod order_loopback;
+    mod order_large;
     use super::*;
 
     fn test_identity(name: &str) -> LevelIdentity {

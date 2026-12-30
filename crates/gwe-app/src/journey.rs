@@ -863,8 +863,8 @@ impl Journey {
                     }
                 }
             }
-            if let (false, Some(dialogs), Some(deaths)) = (client || !published, a.dialogs.as_ref(), deaths) {
-                dialogs.advance_quest_clock(a.sim.as_ref().map(|rt| super::campaign_stamp(rt).1));
+            if let (false, Some(deaths)) = (client || !published, deaths) {
+                let now = a.sim.as_ref().map(|rt| super::campaign_stamp(rt).1);
                 let mut by_home = BTreeMap::<_, Vec<_>>::new();
                 for death in deaths {
                     let (home, identity) = self.traffic.quest_actor_origin(&dest.level, death);
@@ -874,8 +874,16 @@ impl Journey {
                     }
                     by_home.entry(home).or_default().push(identity);
                 }
-                for (home, identities) in by_home {
-                    dialogs.observe_quest_actor_deaths(home, &identities);
+                if let Some(net) = a.net.as_mut() {
+                    by_home.entry(dest.level.as_str()).or_default();
+                    for (home, identities) in by_home {
+                        net.travel_orders(home, &identities, now);
+                    }
+                } else if let Some(dialogs) = a.dialogs.as_ref() {
+                    dialogs.advance_quest_clock(now);
+                    for (home, identities) in by_home {
+                        dialogs.observe_quest_actor_deaths(home, &identities);
+                    }
                 }
             }
             self.installed = Some(e);
