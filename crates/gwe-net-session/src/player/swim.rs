@@ -9,6 +9,10 @@ const EXIT_HYSTERESIS: f32 = 0.08;
 const FLOOR_CLEARANCE: f32 = 0.07;
 const EYE_ABOVE_WATER: f32 = 0.12;
 
+fn nominal_rest_depth(eye_height: f32) -> f32 {
+    (eye_height - EYE_ABOVE_WATER).max(ENTRY_SUBMERGENCE)
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct SwimState {
     pub active: bool,
@@ -35,6 +39,7 @@ impl WaterColumn {
         physics: &mut RapierPlayerPhysics<'_>,
         water: &WaterField,
         feet: Vec3,
+        eye_height: f32,
         min_depth: f32,
         was_swimming: bool,
         under_ice: bool,
@@ -45,7 +50,13 @@ impl WaterColumn {
             return None;
         }
         let origin = Vec3::new(feet.x, surface + PLAYER_CONTROLLER_OFFSET, feet.z);
-        let reach = submergence.max(min_depth + FLOOR_CLEARANCE) + PLAYER_CONTROLLER_OFFSET;
+        // Look past the feet and the intended floating pose. A ray that stops
+        // at the feet cannot see the bed while the capsule still has clearance.
+        let reach = submergence
+            .max(min_depth)
+            .max(nominal_rest_depth(eye_height))
+            + FLOOR_CLEARANCE
+            + PLAYER_CONTROLLER_OFFSET;
         let bottom = physics.surface_below(origin, reach);
         if let Some(bottom) = bottom {
             let depth = surface - bottom;
@@ -61,7 +72,7 @@ impl WaterColumn {
     }
 
     fn rest_depth(&self, eye_height: f32) -> f32 {
-        let depth = (eye_height - EYE_ABOVE_WATER).max(ENTRY_SUBMERGENCE);
+        let depth = nominal_rest_depth(eye_height);
         self.bottom
             .map_or(depth, |bed| depth.min(self.surface - bed - FLOOR_CLEARANCE))
     }
@@ -81,6 +92,7 @@ pub(super) fn step(
         physics,
         water,
         feet,
+        controller.cfg.eye_height,
         min_depth,
         controller.swim.active,
         closed(feet.x, feet.z),

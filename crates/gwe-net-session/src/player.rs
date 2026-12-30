@@ -6775,6 +6775,13 @@ jump_speed = 1\n";
         assert!(swim_tick(
             &mut ctrl, &mut world, character, &water, closed, &PlayerInput::default(), 1.2,
         ).is_none());
+        for _ in 0..30 {
+            assert!(swim_tick(
+                &mut ctrl, &mut world, character, &water, closed, &PlayerInput::default(), 0.8,
+            ).is_some());
+        }
+        assert!(approx(ctrl.player.position.y, 0.07, 0.01));
+        assert!(approx(ctrl.eye().y, 1.14, 0.01));
         let into_ice = PlayerInput { forward: 1.0, ..Default::default() };
         ctrl.player.pitch = -0.6;
         for _ in 0..90 {
