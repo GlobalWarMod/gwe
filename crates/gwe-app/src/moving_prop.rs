@@ -657,15 +657,22 @@ impl Prop {
         let padding = radius * std::f32::consts::PI.powi(2) / (480. * SAMPLES as f32);
         let half = (self.half - Vec3::splat(0.015)).max(Vec3::splat(0.005))
             + Vec3::new(padding, 0., padding);
+        // A door mesh may include the lintel, sill and both jambs. Keep
+        // full dimensions for dynamic obstacles and the physical collider.
+        let panel = (self.npc_openable && self.half.y >= 0.9
+            && self.half.x.max(self.half.z) >= 0.35).then(|| {
+            (self.half - Vec3::splat(0.09)).max(Vec3::splat(0.005)).min(half)
+        });
         (1..=SAMPLES).any(|sample| {
             let time = self.tick as f32
                 + (target as f32 - self.tick as f32) * sample as f32 / SAMPLES as f32;
-            world.prop_box_blocked(
-                id,
-                self.hinge_pose(time),
-                V::from_array(half.to_array()),
-                V::ZERO,
-            )
+            let pose = self.hinge_pose(time);
+            let outer = V::from_array(half.to_array());
+            if let Some(inner) = panel {
+                world.door_pose_blocked(id, pose, outer, V::from_array(inner.to_array()))
+            } else {
+                world.prop_box_blocked(id, pose, outer, V::ZERO)
+            }
         })
     }
 
@@ -806,6 +813,29 @@ mod tests {
             tick: 0,
             previous: None,
         }
+    }
+
+    #[test]
+    fn p115_dynamic_obstacle_in_door_trim_still_blocks_motion() {
+        let mut world = RapierPhysicsWorld::with_gravity(V::ZERO);
+        let mut door = sample_door();
+        door.half = Vec3::new(0.5, 1.1, 0.12);
+        door.interactive = true;
+        door.npc_openable = true;
+        door.before_tick(&mut world).unwrap();
+        world.step(1. / 60.);
+        let block = world.add_body(
+            &BodyDesc::dynamic(ColliderShape::cuboid(0.01, 0.01, 0.01))
+                .at(V::new(1.5, 1.05, 0.))
+        ).unwrap();
+        world.step(1. / 60.);
+        assert!(door.request_npc_open(1));
+        door.before_tick(&mut world).unwrap();
+        assert_eq!(door.tick, 0);
+        world.remove_body(block).unwrap();
+        world.step(1. / 60.);
+        door.before_tick(&mut world).unwrap();
+        assert_eq!(door.tick, 1);
     }
 
     #[test]
