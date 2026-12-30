@@ -9,6 +9,7 @@
 //! * `#if local_bounce` and `#if gtao` select the optional deferred lighting variants;
 //! * `#if optic` selects the optional fixed scope overlay;
 //! * `#if water_ssr` selects the paired HDR copy and water surface variants;
+//! * `#if water_rt_debug` isolates the water reflection source overlay;
 //! * `#if hdr` / `#if !hdr` / `#else` / `#endif` — HDR vs legacy variant;
 //! * `{{name}}` template variables (bind group / binding numbers) passed by
 //!   the Rust builder.
@@ -487,9 +488,10 @@ impl Preprocessor<'_> {
                             "ray_query" => self.vars.contains(&("ray_query", "1")),
                             "local_bounce" => self.vars.contains(&("local_bounce", "1")),
                             "water_ssr" => self.vars.contains(&("water_ssr", "1")),
+                            "water_rt_debug" => self.vars.contains(&("water_rt_debug", "1")),
                             other => {
                                 return Err(format!(
-                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `ray_query`, `ray_temporal`, `reduced_gi`, `rt_geometry_debug`, `rt_gi_extra`, `rt_gi_surface`, `rt_disk`, `rt_motion_vectors`, `rt_rough`, `!rt_skip_volume`, `local_bounce`, `water_ssr`, `rt_temporal_reactive`, `rt_shadow_filter`, `rt_hybrid`, `material_pbr`)"
+                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `ray_query`, `ray_temporal`, `reduced_gi`, `rt_geometry_debug`, `rt_gi_extra`, `rt_gi_surface`, `rt_disk`, `rt_motion_vectors`, `rt_rough`, `!rt_skip_volume`, `local_bounce`, `water_ssr`, `water_rt_debug`, `rt_temporal_reactive`, `rt_shadow_filter`, `rt_hybrid`, `material_pbr`)"
                                 ))
                             }
                         };
