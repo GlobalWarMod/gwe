@@ -366,6 +366,9 @@ struct Config {
     amb_lumscale: f32,
     /// `--cvar name=value` arguments (repeatable, applied with `set_from_cli`).
     cvars: Vec<String>,
+    /// Separate passable water only for offline worlds. Build it on slot
+    /// load too, since the slot's gameplay settings arrive after world setup.
+    prepare_local_ice: bool,
     /// `--exec <cmd; cmd>` / `--exec <file>`: console lines run at start-up
     /// after init (windowed and headless; results logged).
     exec: Vec<String>,
@@ -577,6 +580,7 @@ impl Default for Config {
             sun_lumscale: 1.0,
             amb_lumscale: 1.0,
             cvars: Vec::new(),
+            prepare_local_ice: false,
             exec: Vec::new(),
             net_host: false,
             net_connect: None,
@@ -9226,6 +9230,8 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             },
         }
     }
+    cfg.prepare_local_ice = cfg.play && !cfg.net_host && cfg.net_connect.is_none()
+        && (cfg.load.is_some() || cvars_app::lock(&cvars).get_bool("g_ice_support").unwrap_or(false));
     let actual_level: Option<String> = assets.as_ref().map(|a| a.level_name.clone());
     let mut save_store = save_app::SaveStore::new(&cfg.root, actual_level.as_deref());
     save_store.require_components(cfg.sim, cfg.play);
@@ -9248,7 +9254,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                         // Leave plain headless benchmarks free of unrelated disk reads.
                         let prefetch = !load.headless || load.load.is_some() || load.save.is_some();
                         let mut result = save_app::identity::build_sim(&mut save_store, prefetch, || {
-                            sim_app::SimRuntime::new_with_cform(
+                            sim_app::SimRuntime::new_with_cform_and_ice(
                                 &load.root,
                                 &sim_level,
                                 load.sim_agents,
@@ -9256,6 +9262,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                                 load.travel_alife,
                                 load.lua_campaign,
                                 prepared.as_ref().map(|(mesh, bytes)| (mesh, *bytes)),
+                                load.prepare_local_ice,
                             )
                         });
                         if let Ok(rt) = &mut result {
@@ -9317,12 +9324,14 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                         None => {
                             let root = cfg.root.clone();
                             let source = collision.take();
+                            let prepare_ice = cfg.prepare_local_ice;
                             let level = level.clone();
                             let water = a.water.clone();
                             startup_step!(startup.run("physics", move |_| {
-                                player::PlayerSystem::new_standalone_with_cform(
+                                player::PlayerSystem::new_standalone_with_ice(
                                     &root, &level, pcfg, focus, water,
                                     source.as_ref().map(|(mesh, _)| mesh),
+                                    prepare_ice,
                                 )
                             }))
                         }

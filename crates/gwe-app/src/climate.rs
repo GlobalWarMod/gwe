@@ -676,7 +676,7 @@ impl ClimateRuntime {
         let (ice_cm, ice_quality) = self.visible_ice(underground, quality);
         self.tracks.configure_ice(
             ice_cm, thermal.air, ice_elapsed,
-            if cfg.ice_support { cfg.ice_min_cm } else { 0. },
+            if cfg.ice_support && cfg.freeze && !underground { cfg.ice_min_cm } else { 0. },
             cfg.ice_load_kg, cfg.ice_break_radius,
         );
         renderer.set_water_ice(ice_cm, ice_quality);
