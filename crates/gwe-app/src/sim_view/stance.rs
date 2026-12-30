@@ -483,14 +483,18 @@ impl Batch {
                 * f64::from(tick_dt) * 4.8 + row.id as f64 * 2.4)
                 .rem_euclid(std::f64::consts::TAU) as f32;
             let (sweep, reach) = time.sin_cos();
-            let base = &skins[i];
-            sample_view_pose_into(lib, skeleton, &poses[i], mask, &mut self.scratch, &mut self.pose);
+            // The generic airborne animation folds the torso into a jump.
+            // Start the stroke from a level, unarmed body instead.
+            let mut afloat = SimPose::default();
+            afloat.base.clip = gwe_anim::AnimState::Idle;
+            sample_view_pose_into(lib, skeleton, &afloat, mask, &mut self.scratch, &mut self.pose);
             self.globals.resize(skeleton.bone_count(), Mat4::IDENTITY);
+            compute_global_matrices(skeleton, &self.pose, &mut self.globals);
             let mut solved = false;
             for hand in hands.into_iter().flatten() {
                 let Some(elbow) = skeleton.parent(hand) else { continue };
                 let Some(arm) = skeleton.parent(elbow) else { continue };
-                let shoulder = (base[arm] * skeleton.bind_global(arm)).w_axis.truncate();
+                let shoulder = self.globals[arm].w_axis.truncate();
                 let side = skeleton.bind_global(arm).w_axis.x.signum();
                 // Sweep out, press down, recover close to the chest. The pole
                 // keeps the elbow on the same side throughout the stroke.

@@ -140,7 +140,7 @@ mod tests {
         }
         cfg.net_host = true;
         assert!(route.validate(&cfg).is_err());
-        for bad in ["player,NaN,0,1", "npc,0,0,0", "prop,0,0,1,1", "boat,0,0,1"] {
+        for bad in ["player,NaN,0,1", "npc,0,0,0", "prop,0,0,1,1,2", "boat,0,0,1"] {
             assert!(Route::parse(bad).is_err());
         }
     }
