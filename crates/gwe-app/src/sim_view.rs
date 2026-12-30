@@ -751,11 +751,12 @@ impl SimActor {
     // A skipped publication can span the death. The simulation owns its
     // start tick, so seek to that age without emitting skipped clip events.
     fn advance_published(&mut self, lib: &AnimLibrary, pair: &AgentSnapshotPair,
-                         sig: &AnimSignals, dt: f32, death_tick: u64) {
+                         sig: &AnimSignals, dt: f32, death_tick: u64,
+                         reload_window: Option<(u64, u64)>) {
         let resume_death = sig.dead && (!self.primed || self.motion_epoch != pair.epoch
             || pair.curr.tick < self.anim_tick || pair.curr.tick.saturating_sub(self.anim_tick) > 1);
         if !resume_death {
-            self.advance_sim_pair(lib, pair, sig, dt);
+            self.advance_sim_pair(lib, pair, sig, dt, reload_window);
             return;
         }
 
@@ -801,13 +802,32 @@ impl SimActor {
         pair: &AgentSnapshotPair,
         sig: &AnimSignals,
         tick_dt: f32,
+        reload_window: Option<(u64, u64)>,
     ) {
         let tick_dt = if tick_dt.is_finite() && tick_dt > 0.0 {
             tick_dt
         } else {
             1.0 / 60.0
         };
-        if !self.primed {
+        let reload_phase = |tick| reload_window.and_then(|(start, end)| {
+            (start..end).contains(&tick)
+                .then(|| (tick - start) as f32 / (end - start) as f32)
+        });
+        let sync_reload = |actor: &mut Self, tick| {
+            if let Some(phase) = reload_phase(tick) {
+                actor.sm.sync_reload_phase(lib, phase);
+            }
+        };
+        let signals_at = |tick| AnimSignals {
+            reloading: sig.reloading && (reload_window.is_none() || reload_phase(tick).is_some()),
+            ..*sig
+        };
+        let step = |actor: &mut Self, tick, path, from, to| {
+            actor.step_tick(lib, &signals_at(tick), tick_dt, path, from, to);
+            sync_reload(actor, tick);
+        };
+        let resume_reload = reload_window.is_some() && !self.primed;
+        if !self.primed && !resume_reload {
             // First pair seen by this actor: start from the simulation origin
             // (tick 0, path 0), run the state selection once and then replay
             // every accepted tick up to the pair (a first frame that batched
@@ -831,23 +851,34 @@ impl SimActor {
                 return;
             }
         }
-        if pair.curr.tick == self.anim_tick && pair.epoch == self.motion_epoch {
+        if !resume_reload && pair.curr.tick == self.anim_tick && pair.epoch == self.motion_epoch {
             // Frame without a completed tick: keep the pose, refresh readouts.
             self.actual_speed = finite_nonneg(pair.actual_speed);
             self.intent_speed = finite_nonneg(pair.intent_speed);
             return;
         }
-        let history_break = pair.epoch != self.motion_epoch
+        let history_break = resume_reload || pair.epoch != self.motion_epoch
             || pair.curr.tick < self.anim_tick
             || pair.curr.tick - self.anim_tick > MAX_CATCHUP_TICKS;
         if history_break {
             // Teleport / recovery / respawn / F9 load: two identical snapshots,
             // the stale phase, overlay and direction are dropped.
             self.reset_history(lib, sig);
+            sync_reload(self, pair.curr.tick);
             let pose = capture_pose(&self.sm, lib);
             let frame = frame_from_snapshot(&pair.curr, pose);
-            self.prev_frame = frame;
+            self.prev_frame = if pair.prev.tick.checked_add(1) == Some(pair.curr.tick)
+                && reload_phase(pair.prev.tick).is_some() && self.sm.state() == AnimState::Reload
+            {
+                sync_reload(self, pair.prev.tick);
+                let prev = frame_from_snapshot(&pair.prev, capture_pose(&self.sm, lib));
+                sync_reload(self, pair.curr.tick);
+                prev
+            } else {
+                frame
+            };
             self.curr_frame = frame;
+            self.primed = true;
             self.anim_tick = pair.curr.tick;
             self.last_path = finite_nonneg(pair.curr.path);
             self.motion_epoch = pair.epoch;
@@ -870,8 +901,8 @@ impl SimActor {
                 } else {
                     self.yaw
                 };
-                for _ in 0..ticks {
-                    self.step_tick(lib, sig, tick_dt, per_tick, pos, pos);
+                for tick in self.anim_tick + 1..=pair.curr.tick {
+                    step(self, tick, per_tick, pos, pos);
                 }
             }
             let pose = capture_pose(&self.sm, lib);
@@ -907,7 +938,8 @@ impl SimActor {
                 let from = start.lerp(end, (k - 1) as f32 / n);
                 let to = start.lerp(end, t);
                 self.yaw = prev_yaw;
-                self.step_tick(lib, sig, tick_dt, per_tick, from, to);
+                let tick = self.anim_tick + k;
+                step(self, tick, per_tick, from, to);
             }
             self.last_position = end;
         }
@@ -922,7 +954,7 @@ impl SimActor {
         } else {
             self.yaw
         };
-        self.step_tick(lib, sig, tick_dt, last_delta, from, to);
+        step(self, pair.curr.tick, last_delta, from, to);
         let pose_curr = capture_pose(&self.sm, lib);
         self.curr_frame = frame_from_snapshot(&pair.curr, pose_curr);
         self.anim_tick = pair.curr.tick;
@@ -1579,9 +1611,7 @@ impl SimNpcView {
                     // The fire direction is held until the pulse ends: losing
                     // the target mid-burst keeps the aim overlay (plan 57 L5).
                     let aiming = combat && (view.aiming || pulse.fire > 0.0);
-                    let ammo = view.ammo;
-                    let reloading =
-                        combat && alive && aiming && ammo == 0 && pulse.fire <= 0.0;
+                    let reloading = view.reload_window.is_some();
                     // Walk <-> Run hysteresis around the thresholds; start and
                     // stop use the short-filtered ACTUAL speed of the motion
                     // tracker (a blocked agent reaches ~0 and stands, plan 57
@@ -1594,7 +1624,7 @@ impl SimNpcView {
                         speed: finite_nonneg(pair.actual_speed),
                         grounded: view.grounded,
                         aiming,
-                        firing: pulse.fire > 0.0,
+                        firing: pulse.fire > 0.0 && !reloading,
                         reloading,
                         hit_recent: pulse.hit > 0.0,
                         dead: !alive,
@@ -1607,7 +1637,9 @@ impl SimNpcView {
                         ..Default::default()
                     };
                     let before_transitions = actor.sm.transitions();
-                    actor.advance_published(lib, pair, &sig, sim.header().dt, pulse.death_tick);
+                    actor.advance_published(
+                        lib, pair, &sig, sim.header().dt, pulse.death_tick, view.reload_window,
+                    );
                     let after_transitions = actor.sm.transitions();
                     if after_transitions > before_transitions {
                         transitions[actor.sm.state().index()] +=
@@ -2609,7 +2641,7 @@ mod tests {
                 zero_tick_frames += 1;
             } else if sim_tick != actor.anim_tick || !actor.primed {
                 let pair = t1_route_pair(sim_tick, T1_SPEED);
-                actor.advance_sim_pair(lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+                actor.advance_sim_pair(lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
             }
             let frame = actor.rendered_frame(lib, plan.alpha);
             // Representation time of this frame in ticks: pair [sim_tick-1,
@@ -2690,7 +2722,7 @@ mod tests {
         let mut actor = t1_actor(&lib, &skeleton);
         for tick in 1..=20u64 {
             let pair = t1_route_pair(tick, T1_SPEED);
-            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
         }
         assert_eq!(actor.anim_tick, 20);
         assert_eq!(actor.curr_frame.pose.base.clip, AnimState::Run);
@@ -2725,7 +2757,7 @@ mod tests {
         }
         // Re-sending the same completed tick (no new tick) must not advance.
         let pair = t1_route_pair(20, T1_SPEED);
-        actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+        actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
         assert_eq!(actor.anim_tick, 20);
         assert_eq!(actor.curr_frame.pose.base.time.to_bits(), curr_time.to_bits());
         assert_eq!(actor.curr_frame.feet.x.to_bits(), (T1_STEP * 20.0).to_bits());
@@ -2738,7 +2770,7 @@ mod tests {
         let mut actor = t1_actor(&lib, &skeleton);
         for tick in 1..=20u64 {
             let pair = t1_route_pair(tick, T1_SPEED);
-            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
         }
         let before = actor.curr_frame;
         let plan = gwe_core::fixed_clock::plan_fixed_steps(0.0, 0.25, false, 60, 4);
@@ -2746,7 +2778,7 @@ mod tests {
         assert_eq!(plan.dropped_steps, 11);
         let new_tick = 20 + u64::from(plan.steps);
         let pair = t1_route_pair(new_tick, T1_SPEED);
-        actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+        actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
         let after = actor.curr_frame;
         assert_eq!(actor.anim_tick, 24);
         assert!(
@@ -2773,7 +2805,7 @@ mod tests {
         let mut actor = t1_actor(&lib, &skeleton);
         for tick in 1..=20u64 {
             let pair = t1_route_pair(tick, T1_SPEED);
-            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
         }
         // The agent stops at tick 20: position and path stay, the filtered
         // actual speed of the motion tracker decays to zero.
@@ -2795,7 +2827,7 @@ mod tests {
                 epoch: 0,
                 corrections: 0,
             };
-            actor.advance_sim_pair(&lib, &pair, &t1_signals(actual), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(actual), T1_DT, None);
             if tick == 21 {
                 // Run -> Walk transition keeps the transferred phase, but the
                 // zero achieved path must not advance the clip any further.
@@ -2835,7 +2867,7 @@ mod tests {
                 epoch: 0,
                 corrections: 0,
             };
-            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
         }
         assert_eq!(actor.sm.state(), AnimState::Run, "resume runs again");
         let frame = actor.rendered_frame(&lib, 0.0);
@@ -2868,14 +2900,14 @@ mod tests {
         let mut actor = t1_actor(&lib, &skeleton);
         let mut sig = t1_signals(0.);
         sig.dead = true;
-        actor.advance_published(&lib, &t1_route_pair(603, 0.), &sig, T1_DT, 600);
+        actor.advance_published(&lib, &t1_route_pair(603, 0.), &sig, T1_DT, 600, None);
         assert!((actor.curr_frame.pose.base.time - 3. * T1_DT).abs() < 0.001);
-        actor.advance_published(&lib, &t1_route_pair(1200, 0.), &sig, T1_DT, 600);
+        actor.advance_published(&lib, &t1_route_pair(1200, 0.), &sig, T1_DT, 600, None);
         let end = lib.clip(AnimState::Death).duration - 1. / gwe_anim::SAMPLE_FPS;
         assert!(end > 0. && (actor.curr_frame.pose.base.time - end).abs() < 0.001);
         assert_eq!(actor.curr_frame.pose.base.time, actor.prev_frame.pose.base.time);
         assert!(actor.sm.events().is_empty());
-        actor.advance_published(&lib, &t1_route_pair(1201, 0.), &sig, T1_DT, 600);
+        actor.advance_published(&lib, &t1_route_pair(1201, 0.), &sig, T1_DT, 600, None);
         assert!(actor.sm.events().is_empty());
     }
 
@@ -2885,13 +2917,53 @@ mod tests {
         let skeleton = t1_skeleton();
         let mut actor = t1_actor(&lib, &skeleton);
         let mut sig = t1_signals(0.);
-        actor.advance_published(&lib, &t1_route_pair(100, 0.), &sig, T1_DT, u64::MAX);
+        actor.advance_published(&lib, &t1_route_pair(100, 0.), &sig, T1_DT, u64::MAX, None);
         sig.dead = true;
-        actor.advance_published(&lib, &t1_route_pair(107, 0.), &sig, T1_DT, 105);
+        actor.advance_published(&lib, &t1_route_pair(107, 0.), &sig, T1_DT, 105, None);
         assert_eq!(actor.sm.state(), AnimState::Death);
         assert!((actor.prev_frame.pose.base.time - T1_DT).abs() < 0.001);
         assert!((actor.curr_frame.pose.base.time - 2. * T1_DT).abs() < 0.001);
         assert!(actor.sm.events().is_empty());
+    }
+
+    #[test]
+    fn t1_reload_preserves_authoritative_phase_across_visibility_and_hit() {
+        let lib = t1_library();
+        let skeleton = t1_skeleton();
+        let window = Some((600, 720));
+        let end = lib.clip(AnimState::Reload).duration - 1. / gwe_anim::SAMPLE_FPS;
+        for profile in [LayerProfile::LEGACY, LayerProfile::UPPER_BODY] {
+            let mut actor = SimActor::new(0, false, &lib, &skeleton, None, profile);
+            let clip_time = |pose: SimPose| if profile.enabled { pose.upper.time } else { pose.base.time };
+            let mut sig = t1_signals(0.);
+            sig.reloading = true;
+            actor.advance_published(&lib, &t1_route_pair(630, 0.), &sig, T1_DT, u64::MAX, window);
+            assert_eq!(actor.sm.state(), AnimState::Reload);
+            assert!((clip_time(actor.prev_frame.pose) - 29. / 120. * end).abs() < 0.001);
+            assert!((clip_time(actor.curr_frame.pose) - 0.25 * end).abs() < 0.001);
+            assert!(actor.sm.events().is_empty());
+
+            sig.hit_recent = true;
+            actor.advance_published(&lib, &t1_route_pair(631, 0.), &sig, T1_DT, u64::MAX, window);
+            assert_eq!(actor.sm.state(), AnimState::Hit);
+            sig.hit_recent = false;
+            actor.advance_published(&lib, &t1_route_pair(635, 0.), &sig, T1_DT, u64::MAX, window);
+            let view = if profile.enabled { actor.curr_frame.pose.upper } else { actor.curr_frame.pose.base };
+            let current = if view.fade_clip.is_some() { view.fade_time } else { view.time };
+            assert!((current - 35. / 120. * end).abs() < 0.001);
+
+            let mut restored = t1_route_pair(719, 0.);
+            restored.epoch = 1;
+            restored.prev = restored.curr;
+            actor.advance_published(&lib, &restored, &sig, T1_DT, u64::MAX, window);
+            assert!((clip_time(actor.curr_frame.pose) - 119. / 120. * end).abs() < 0.001);
+            assert!(actor.sm.events().is_empty());
+            sig.reloading = false;
+            let mut completed = t1_route_pair(720, 0.);
+            completed.epoch = 1;
+            actor.advance_published(&lib, &completed, &sig, T1_DT, u64::MAX, None);
+            assert_eq!(actor.sm.state(), AnimState::Idle);
+        }
     }
 
     #[test]
@@ -2901,7 +2973,7 @@ mod tests {
         let mut actor = t1_actor(&lib, &skeleton);
         for tick in 1..=30u64 {
             let pair = t1_route_pair(tick, T1_SPEED);
-            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
         }
         let phase_before = actor.curr_frame.pose.base.time;
         assert!(phase_before > 0.1, "stale phase before the break: {phase_before}");
@@ -2917,7 +2989,7 @@ mod tests {
             epoch: 1,
             corrections: 1,
         };
-        actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+        actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
         assert_eq!(actor.anim_tick, 500);
         assert_eq!(actor.motion_epoch, 1);
         let early = actor.rendered_frame(&lib, 0.0);
@@ -2951,7 +3023,7 @@ mod tests {
         let mut actor = t1_actor(&lib, &skeleton);
         for tick in 1..=10u64 {
             let pair = t1_route_pair(tick, T1_SPEED);
-            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
         }
         let phase = actor.curr_frame.pose.base.time;
         let mut path = T1_STEP * 10.0;
@@ -2970,7 +3042,7 @@ mod tests {
                 epoch: 0,
                 corrections: 0,
             };
-            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT);
+            actor.advance_sim_pair(&lib, &pair, &t1_signals(T1_SPEED), T1_DT, None);
         }
         let dur = lib.clip(AnimState::Run).duration;
         let expected = (phase + 10.0 * T1_STEP / T1_SPEED).rem_euclid(dur);
@@ -3077,8 +3149,8 @@ mod tests {
         let (mut g0, mut g1) = (0.0f32, 0.0f32);
         for tick in 1..=120u64 {
             let pair = still(tick);
-            layered.advance_sim_pair(&lib, &pair, &aim, T1_DT);
-            legacy.advance_sim_pair(&lib, &pair, &aim, T1_DT);
+            layered.advance_sim_pair(&lib, &pair, &aim, T1_DT, None);
+            legacy.advance_sim_pair(&lib, &pair, &aim, T1_DT, None);
             if tick == 60 || tick == 68 {
                 gwe_anim::sample_view_pose_into(
                     &lib,
@@ -3184,7 +3256,7 @@ mod tests {
             let pair = move_pair(*tick, *pos, to, *path, 0.0, T1_SPEED);
             *path += T1_STEP;
             *pos = to;
-            actor.advance_sim_pair(&lib, &pair, sig, T1_DT);
+            actor.advance_sim_pair(&lib, &pair, sig, T1_DT, None);
         };
         for _ in 0..30 {
             step(&run, &mut actor, &mut tick, &mut pos, &mut path);
@@ -3267,7 +3339,7 @@ mod tests {
             *tick += 1;
             let pair = move_pair(*tick, from, to, *path, 0.0, step_m / T1_DT);
             *path += (to - from).length();
-            actor.advance_sim_pair(&lib, &pair, sig, T1_DT);
+            actor.advance_sim_pair(&lib, &pair, sig, T1_DT, None);
         };
         // Straight forward along +Z (body yaw 0 faces +Z): the own forward cycle.
         for _ in 0..40 {
@@ -3445,8 +3517,8 @@ mod tests {
             tick += 1;
             x += T1_STEP;
             let pair = t1_route_pair(tick, T1_SPEED);
-            legacy_own.advance_sim_pair(&lib, &pair, &sig, T1_DT);
-            layered_shared.advance_sim_pair(&lib, &pair, &sig, T1_DT);
+            legacy_own.advance_sim_pair(&lib, &pair, &sig, T1_DT, None);
+            layered_shared.advance_sim_pair(&lib, &pair, &sig, T1_DT, None);
             assert_eq!(legacy_own.sm.state(), layered_shared.sm.state());
             assert_eq!(legacy_own.sm.direction(), layered_shared.sm.direction());
             assert_eq!(legacy_own.sm.transitions(), layered_shared.sm.transitions());
