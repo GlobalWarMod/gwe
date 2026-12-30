@@ -894,6 +894,18 @@ fn blend_mode_of_shader(shader_name: &str) -> WorldBlendMode {
     }
 }
 
+/// Explicit base maps for living deciduous leaf-wave cards.
+fn is_seasonal_leaf_texture(texture: &str) -> bool {
+    let path = texture.replace('\\', "/").to_ascii_lowercase();
+    let path = path.strip_prefix("textures/").unwrap_or(&path);
+    let path = path.strip_suffix(".dds").unwrap_or(path);
+    matches!(
+        path,
+        "trees/trees_dub" | "trees/trees_orex" | "trees/trees_vetkagreen1"
+            | "trees/trees_vetkagreen3" | "trees/trees_vetkagreen5"
+    )
+}
+
 /// Material spec of one visual: the base texture, optional static lightmap
 /// (`lmap#<sector>_1`; the trailing `_2` entry is the hemi map and is not
 /// bound) and blend mode of its `level` shader table entry. `None` for
@@ -2544,6 +2556,7 @@ fn load_inner(
                 specular,
                 gloss,
                 water,
+                seasonal_leaves,
             ) = if identity.is_empty() {
                 (
                     stub_texture_index(&mut textures, &mut stub, stub_file.as_ref()),
@@ -2558,6 +2571,7 @@ fn load_inner(
                     WorldBumpEncoding::Rgb,
                     0.0,
                     8.0,
+                    false,
                     false,
                 )
             } else {
@@ -2616,6 +2630,7 @@ fn load_inner(
                     specular,
                     m.gloss,
                     m.water,
+                    m.foliage && is_seasonal_leaf_texture(&m.base),
                 )
             };
             let batch_index = batches.len() as u16;
@@ -2640,6 +2655,7 @@ fn load_inner(
                 specular,
                 gloss,
                 water,
+                seasonal_leaves,
             });
             if water {
                 water_batches += 1;

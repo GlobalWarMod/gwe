@@ -394,6 +394,8 @@ pub struct MaterialBatch {
     /// scrolling normal map, fresnel, rain ripples). Ignored while the
     /// renderer water branch is off (`--no-water` / `set_water(false)`).
     pub water: bool,
+    /// A living deciduous cutout eligible for seasonal visual changes.
+    pub seasonal_leaves: bool,
 }
 
 impl Default for MaterialBatch {
@@ -414,6 +416,7 @@ impl Default for MaterialBatch {
             specular: 0.0,
             gloss: 8.0,
             water: false,
+            seasonal_leaves: false,
         }
     }
 }

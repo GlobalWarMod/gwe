@@ -1196,6 +1196,7 @@ fn append_spawn_statics(
             specular: mat.specular,
             gloss: mat.gloss,
             water: false,
+            seasonal_leaves: false,
         });
         final_of.insert(key.clone(), (batch_index, index_start));
         stats.batches += 1;
