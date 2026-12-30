@@ -555,7 +555,11 @@ impl World {
                 let _publish = gwe_profiler::zone!("mt6/publish");
                 // The time between render frames is independent of the owner
                 // clock. Show the committed pose instead of an old fractional pose.
-                let version = self.views.publish_world(&self.rt.sim, 1.);
+                let version = self.views.publish_world_with_listener(
+                    &self.rt.sim,
+                    1.,
+                    pose.as_ref().map(movement::Pose::listener_position),
+                );
                 // The request version is applied on every tick: a toggle that
                 // happened between two ticks still invalidates the schedule
                 // and the stored points immediately (plan 97 §3).

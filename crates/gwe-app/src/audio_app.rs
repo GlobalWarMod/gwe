@@ -34,7 +34,7 @@ use gwe_sound::{
 };
 
 use crate::player::PlayerSystem;
-use crate::world_view::WorldView;
+use crate::world_view::{WorldView, NPC_STEP_RADIUS};
 
 /// Maximum number of simultaneous voices (matches the audio engine budget).
 pub const MAX_VOICES: usize = 32;
@@ -95,6 +95,10 @@ pub fn player_state(player: &PlayerSystem) -> PlayerState {
     }
 }
 
+pub(crate) fn listener_position(player: &PlayerSystem) -> [f32; 3] {
+    player_state(player).listener_pose().position
+}
+
 #[derive(Default)]
 struct FootstepCursor {
     contact: Option<(u64, u64)>,
@@ -112,7 +116,6 @@ impl FootstepCursor {
     }
 }
 
-const NPC_STEP_RADIUS: f32 = 12.0;
 const NPC_STEPS_PER_FRAME: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -141,11 +144,9 @@ fn nearby_npc_steps(
         if contact.tick <= after_tick {
             continue;
         }
-        let position = glam::Vec3::from_array(contact.position);
-        let distance_sq = listener.distance_squared(position);
-        if !distance_sq.is_finite() || distance_sq >= NPC_STEP_RADIUS * NPC_STEP_RADIUS {
+        let Some(distance_sq) = contact.audible_distance_sq(listener) else {
             continue;
-        }
+        };
         let rank = steps.partition_point(|step| step.distance_sq <= distance_sq);
         if rank < steps.len() {
             steps.copy_within(rank..NPC_STEPS_PER_FRAME - 1, rank + 1);
