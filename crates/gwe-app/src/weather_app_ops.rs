@@ -193,9 +193,8 @@ impl WeatherRuntime {
         self.samples_applied += 1;
     }
 
-    /// Cloud profile (class/hour/settings changes only) and sky cube map /
-    /// clouds texture reload (string compare per call; GPU upload and DDS
-    /// decode only when the texture names change; decoded textures cached).
+    /// Resample automatic decks during a weather ramp. The sky and cloud
+    /// textures still use their own key and reload only on a name change.
     fn sync_clouds_and_textures(&mut self, renderer: &mut Renderer, profile_dirty: bool, blend: f32) {
         renderer.set_authored_sky(super::authored_sky(&self.cur_buf));
         let settings = renderer.clouds();
