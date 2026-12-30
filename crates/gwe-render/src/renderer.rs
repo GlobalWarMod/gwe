@@ -827,6 +827,7 @@ const VISUAL_WATER_CLOUDS: u32 = 1 << 15;
 const VISUAL_ENCODE_PRIMARY: u32 = 1 << 16;
 const VISUAL_PROBE_CACHE: u32 = 1 << 17;
 const VISUAL_RAIN_SHARE: u32 = 1 << 18;
+const VISUAL_SHADOW_SHARE: u32 = 1 << 19;
 const DEFAULT_VISUAL_FLAGS: u32 = 1
     | VISUAL_RT_NPC
     | VISUAL_TERRAIN_DETAIL
@@ -835,7 +836,8 @@ const DEFAULT_VISUAL_FLAGS: u32 = 1
     | VISUAL_SKY_CLEAR
     | VISUAL_WATER_CLOUDS
     | VISUAL_PROBE_CACHE
-    | VISUAL_RAIN_SHARE;
+    | VISUAL_RAIN_SHARE
+    | VISUAL_SHADOW_SHARE;
 
 // Only world shaders consume these values. Keep primary views above the
 // cutaway threshold (0.5) and terrain detail within [0, 1]. Quarter steps
@@ -2264,8 +2266,8 @@ impl Renderer {
             return;
         }
         self.visual_flags = flags;
-        if changed & !(VISUAL_ENCODE_PRIMARY | VISUAL_PROBE_CACHE | VISUAL_RAIN_SHARE) == 0 {
-            // CPU-only changes preserve temporal samples and RT budgets.
+        if changed & !(VISUAL_ENCODE_PRIMARY | VISUAL_PROBE_CACHE | VISUAL_RAIN_SHARE | VISUAL_SHADOW_SHARE) == 0 {
+            // Scheduling changes preserve temporal samples and RT budgets.
             return;
         }
         self.ray_controller.reset_guard(self.frame_index);
@@ -2327,20 +2329,30 @@ impl Renderer {
         }
     }
 
-    /// Only a narrower view from the very same eye is covered by the
-    /// Primary cascades. Keep separate maps for mirrors and demo cameras.
+    /// Reuse only current-frame cascades covering the entire lens frustum.
+    /// The primary writes first, even though its composite reads the lens.
     pub fn uses_primary_shadows(&self, index: usize) -> bool {
-        if index != 1 || self.optic_views.is_none() {
+        if index != 1 || (self.optic_views.is_none() && self.visual_flags & VISUAL_SHADOW_SHARE == 0) {
             return false;
         }
-        let eye = self.views[PRIMARY_VIEW_INDEX].camera;
-        let scope = self.views[index].camera;
-        let (w, h) = self.primary_size;
+        let Some(lens) = self.views.get(index) else { return false };
+        let main = &self.views[PRIMARY_VIEW_INDEX];
+        if lens.id != ViewId::SCOPE_LENS || main.layer_mask != lens.layer_mask
+            || !self.view_active(PRIMARY_VIEW_INDEX)
+        {
+            return false;
+        }
+        let eye = main.camera;
+        let scope = lens.camera;
+        let [primary, inset] = [PRIMARY_VIEW_INDEX, index].map(|i| {
+            let t = &self.view_targets[i];
+            t.width as f32 / t.height.max(1) as f32
+        });
         let half_y = (0.5 * eye.fov_y_deg.to_radians()).tan();
-        let limit = half_y * (w as f32 / h as f32).min(1.0);
+        let lens_y = (0.5 * scope.fov_y_deg.to_radians()).tan();
         eye.position == scope.position && eye.target == scope.target && eye.up == scope.up
             && eye.near == scope.near && eye.far == scope.far
-            && (0.5 * scope.fov_y_deg.to_radians()).tan() <= limit
+            && lens_y > 0.0 && lens_y <= half_y && lens_y * inset <= half_y * primary
     }
 
     fn shadow_source(&self, index: usize) -> usize {
@@ -10689,7 +10701,7 @@ impl Renderer {
             world.refresh_views.fill(false);
         }
 
-        if self.shadow_settings.enabled && self.has_optic_views() && active.contains(&1) {
+        if self.shadow_settings.enabled && active.contains(&1) {
             let shared = self.uses_primary_shadows(1);
             if self.shared_scope_csm != shared {
                 self.shared_scope_csm = shared;
@@ -11854,7 +11866,7 @@ impl Renderer {
         let mut shadow_prefix = None;
         let mut scene_base = gpu_base;
         if let Some(graph) = shadow_graph {
-            if self.optic_views.is_some_and(|mask| mask[1]) {
+            if self.view_active(1) {
                 let mut prefix = self.device.begin_encoder("primary-cascades")?;
                 submitted = self.execute_graph(&graph, &mut *prefix, gpu_base)?;
                 shadow_prefix = Some(prefix.finish()?);
@@ -16327,7 +16339,12 @@ pub(crate) mod tests {
             device.poll(true);
             [0, 1, 2].map(|i| device.read_texture(r.view_targets[i].texture.texture()).unwrap().data)
         };
-        for (deferred, cascades) in [(false, 2), (true, 4)] {
+        for (deferred, cascades, share) in [
+            (false, 2, false), (true, 4, false), (false, 2, true), (true, 4, true),
+        ] {
+            let flags = if share { DEFAULT_VISUAL_FLAGS }
+                else { DEFAULT_VISUAL_FLAGS & !VISUAL_SHADOW_SHARE };
+            r.set_visual_options(flags, 0);
             r.set_deferred(deferred).unwrap();
             r.set_shadows(ShadowSettings {
                 enabled: true,
@@ -16349,7 +16366,11 @@ pub(crate) mod tests {
                 let last = cascades as usize;
                 for (i, pixels) in actual.iter().enumerate() {
                     let draws = geometry.draws(i, last);
-                    assert_eq!(draws[0].instances.len(), 1);
+                    if share && i == 1 {
+                        assert!(draws.is_empty(), "the lens should read primary shadows");
+                    } else {
+                        assert_eq!(draws[0].instances.len(), 1);
+                    }
                     assert!(!pixels.is_empty() && *pixels == reference[i], "view {i}");
                 }
                 if let Some(before) = previous {
@@ -16445,7 +16466,9 @@ pub(crate) mod tests {
             return;
         };
         let (mesh, tex, inst) = skinned_test_quad();
-        // This fixture counts every part in every pass. The default rear
+        // Start with three independent maps to verify each part in every pass.
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS & !VISUAL_SHADOW_SHARE, 0);
+        // The default rear
         // camera faces away from the quad and correctly culls its colour.
         let camera = r.views()[0].camera.clone();
         for view in r.views_mut() {
@@ -16499,6 +16522,13 @@ pub(crate) mod tests {
         assert_eq!(r.submitted_crowd_counts(&f, &mut Vec::new())[..2], [2, 2]);
         assert_eq!(&r.crowd_indices[..3], &[1, 1, 1]);
         assert_eq!(&r.crowd_indices[3..9], &[0, 1, 0, 1, 0, 1]);
+        r.set_visual_options(DEFAULT_VISUAL_FLAGS, 0);
+        let shared = r.frame(None).unwrap();
+        let views = shared.views.iter().filter(|v| v.rendered).count() as u64;
+        let stats = r.crowd_stats();
+        assert_eq!(stats.color_triangles, 6 * views);
+        assert_eq!(stats.shadow_triangles, [6 * (views - 1), 6 * (views - 1), 0, 0]);
+        assert_eq!(stats.draws, 6 * views - 4);
         r.set_deferred(true).unwrap();
         r.frame(None).unwrap();
         assert!(r.crowd_stats().color_triangles > 0);
@@ -19751,6 +19781,46 @@ pub(crate) mod tests {
             r.clear_hud_skinned_instance(HudLayer::Weapon);
             assert_eq!(render_bytes(&mut r, &device, 1), base);
         }
+    }
+
+    #[test]
+    fn multi_view_shadow_sharing_requires_coverage_and_current_primary() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new(device, RendererConfig {
+            width: 96, height: 128, surface_format: None, hdr: true,
+        }).unwrap();
+        r.set_shadows(ShadowSettings {
+            enabled: true, resolution: 256, cascades: 2, ..ShadowSettings::default()
+        });
+        r.views_mut()[2].frame_interval = 1;
+        let primary = r.views()[0].camera;
+        r.views_mut()[1].camera = crate::Camera { fov_y_deg: 56.0, ..primary };
+        assert!(!r.uses_primary_shadows(1), "lens wider horizontally");
+        r.views_mut()[1].camera.fov_y_deg = 28.0;
+        r.views_mut()[1].layer_mask = 1;
+        assert!(!r.uses_primary_shadows(1));
+        r.views_mut()[1].layer_mask = r.views()[0].layer_mask;
+        assert!(r.uses_primary_shadows(1));
+        assert!(!r.uses_primary_shadows(2));
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            for (enabled, passes) in [(true, 4), (false, 6), (true, 4)] {
+                let flags = if enabled { DEFAULT_VISUAL_FLAGS }
+                    else { DEFAULT_VISUAL_FLAGS & !VISUAL_SHADOW_SHARE };
+                r.set_visual_options(flags, 0);
+                r.frame(None).unwrap();
+                assert_eq!(r.shadow_frame_stat().passes, passes);
+            }
+            r.views_mut()[1].camera.position.z += 0.25;
+            r.frame(None).unwrap();
+            assert_eq!(r.shadow_frame_stat().passes, 6);
+            r.views_mut()[1].camera.position = primary.position;
+        }
+        r.views_mut()[0].priority = crate::view::ViewPriority::High;
+        r.views_mut()[0].frame_interval = 2;
+        r.frame_index = 1;
+        assert!(!r.uses_primary_shadows(1));
     }
 
     #[test]

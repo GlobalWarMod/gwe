@@ -307,12 +307,15 @@ fn runtime_cvars_defaults_are_neutral_and_settings_apply() {
         reg.set("r_weather_dynamic", "1").unwrap();
         reg.set("r_weather_dynamic_seed", "42").unwrap();
         reg.set("r_weather_dynamic_hold", "30").unwrap();
+        assert_eq!(reg.get_bool("r_cloud_weather_blend"), Some(true));
+        reg.set("r_cloud_weather_blend", "0").unwrap();
         reg.set("r_weather_dynamic_blend", "4").unwrap();
         reg.set("r_weather", "weather_default_rain").unwrap();
         reg.set("r_weather_hour", "21").unwrap();
         reg.set(DYNAMIC_STATE_CVAR, "v1;cur=clear").unwrap();
     }
     let opts = cvars_app::weather_from_cvars(&cvars_app::lock(&registry));
+    assert!(!opts.cloud_weather_blend);
     assert!(opts.visual.enabled && opts.visual.fog);
     assert_eq!(opts.visual.fog_density, 0.03);
     assert_eq!(opts.visual.fog_falloff, 0.25);
