@@ -468,6 +468,8 @@ pub(crate) struct CombatCtx {
     // Empty outside the ordered fire pass and for dense listener sets.
     listener_slots: Vec<u64>,
     // Per-block tactical candidates, refreshed after each volley.
+    pub(super) zone_policy: Option<gwe_configs::zone_tactics::Policy>,
+    zone_stats: [u64; 4],
     tactical_slots: Vec<Vec<usize>>,
     reaction_slots: Vec<Vec<usize>>,
     // Hearing also requires a free LOS candidate. Keep this subset
@@ -717,6 +719,8 @@ impl CombatCtx {
             pos: vec![Vec3::ZERO; n],
             listener_blocks: Vec::new(),
             listener_slots: Vec::new(),
+            zone_policy: None,
+            zone_stats: [0; 4],
             tactical_slots: Vec::new(),
             reaction_slots: Vec::new(),
             hearing_slots: Vec::new(),
@@ -4436,6 +4440,80 @@ mod tests {
         let snapshot = sim.decode_combat_section(Some(&bytes), 3).unwrap().unwrap();
         assert_eq!(snapshot.states[0].maneuver.unwrap().destination, p);
         assert_eq!(snapshot.states[0].cover_until_tick, 3 + sim.combat.timing.cover_ticks);
+    }
+
+    #[test]
+    #[ignore = "requires Factory assets"]
+    fn real_factory_zone_modes() {
+        use gwe_configs::zone_tactics::{Mode,Policy};
+        let profile = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"),60).unwrap();
+        let mut reference = None;
+        for mode in [Mode::Off, Mode::Observe, Mode::Combat] {
+            let mut sim = WorldSim::new(&SimConfig {
+                root: std::env::var("GWE_ROOT").unwrap(), level: "factory".into(), agents: 1000,
+                combat: true, hz: 60, nav_budget_us: 0, plan_budget_us: 0, ..Default::default()
+            }).unwrap();
+            sim.combat.zone_policy = Some(Policy {mode, ..profile});
+            for _ in 0..30 {sim.tick();}
+            // Deterministic detached squads of up to twelve allies with a shared first contact.
+            let mut teams = BTreeMap::new();
+            for agent in &mut sim.agents {
+                if let Some(t) = agent.combat.target {
+                    let count = teams.entry((t,agent.combat.team)).or_insert(0u32);
+                    agent.squad = Some(t*2048 + u32::from(agent.combat.team)*1024 + *count/12);
+                    *count += 1;
+                }
+            }
+            let mut elapsed = Vec::new();
+            for _ in 0..240 {
+                let t = std::time::Instant::now();
+                sim.tick();
+                elapsed.push(t.elapsed().as_micros());
+            }
+            elapsed.sort_unstable();
+            let counts = sim.zone_tactics_counts();
+            println!("zone mode={mode:?} p50_us={} p95_us={} groups_pairs_rejected_committed={counts:?}",elapsed[119],elapsed[227]);
+            let state = (sim.snapshot(),sim.agents.iter().map(|a| (a.combat.alive,a.combat.target,a.combat.ammo)).collect::<Vec<_>>());
+            match mode {
+                Mode::Off => {assert_eq!(counts,[0;4]); reference=Some(state);}
+                Mode::Observe => {assert_eq!(Some(state),reference); assert_eq!(counts[3],0); assert!(counts[0]>0);}
+                Mode::Combat => {assert!(counts[1]>0); assert_eq!(counts[1],counts[2]+counts[3]);}
+            }
+        }
+    }
+
+    #[test]
+    fn zone_roles_observe_without_orders_and_commit_only_with_support() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() { return; }
+        let profile = include_str!("../../../plans/zone-tactics/zone_tactics.ltx");
+        let mut policy = Policy::parse(profile,60).unwrap();
+        policy.interval = 1;
+        let run = |mode| {
+            let mut sim = tactical_test_world(3, false);
+            sim.combat.zone_policy = Some(Policy {mode, ..policy});
+            for i in [0,2] {
+                sim.agents[i].squad = Some(0);
+                sim.agents[i].combat.target = Some(1);
+            }
+            let mut counters = TickCounters::default();
+            sim.combat_tactics(0, &mut counters);
+            assert_eq!(sim.zone_tactics_counts(), [0;4]);
+            sim.combat_apply_position_fire(2, 1, 9);
+            sim.tick = 10;
+            sim.combat_tactics(10, &mut counters);
+            sim
+        };
+        let off = run(Mode::Off);
+        let observe = run(Mode::Observe);
+        assert_eq!(observe.zone_tactics_counts(), [1,1,0,0]);
+        assert_eq!(off.snapshot(), observe.snapshot());
+        assert_eq!(off.agents[0].combat.maneuver.map(|m| m.support), observe.agents[0].combat.maneuver.map(|m| m.support));
+        let mut combat = run(Mode::Combat);
+        assert_eq!(combat.zone_tactics_counts(), [1,1,0,1]);
+        assert_eq!(combat.agents[0].combat.maneuver.unwrap().support,Some(2));
+        combat.forget_combat_agent(2);
+        assert!(combat.agents[0].combat.maneuver.is_none());
     }
 
     #[test]

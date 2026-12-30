@@ -2668,7 +2668,13 @@ impl WorldSim {
             speed_source,
             config_level: config.level.clone(),
             config_lua_root: config.lua_root.clone(),
-            combat: combat::CombatCtx::new(config, placed, config.hz)?,
+            combat: {
+                let mut ctx = combat::CombatCtx::new(config, placed, config.hz)?;
+                if config.combat {
+                    ctx.zone_policy = gwe_configs::zone_tactics::Policy::load(&root, config.hz)?;
+                }
+                ctx
+            },
             shots: shots::ShotManager::new(config.hz),
             logic,
             scheme_rt,

@@ -20,6 +20,7 @@ gwe-ai = { path = "../gwe-ai" }
 gwe-nav = { path = "../gwe-nav" }
 gwe-physics = { path = "../gwe-physics" }
 gwe-physics-rapier = { path = "../gwe-physics-rapier", features = ["sim-internal"] }
+gwe-configs = { path = "../gwe-configs" }
 gwe-assets = { path = "../gwe-assets" }
 gwe-assets-xray = { path = "../gwe-assets-xray" }
 # Wave 6: unified world - offline ALife squads (`gwe-alife`) + mod scripting (`gwe-lua-api`).

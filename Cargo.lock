@@ -1726,6 +1726,7 @@ dependencies = [
  "gwe-anim",
  "gwe-assets",
  "gwe-assets-xray",
+ "gwe-configs",
  "gwe-core",
  "gwe-goap",
  "gwe-lua-api",
