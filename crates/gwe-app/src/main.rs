@@ -7921,6 +7921,7 @@ fn run_windowed(
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
                         aud.frame(paused, pl_state, gait, materials, sim_shots, frame_world.as_deref());
                         let alive = st.items.as_ref().is_none_or(|app| app.actor().snapshot().hp > 0.);
+                        aud.apply_combat_settings(&cvars_for_handler);
                         aud.update_blast_listener(alive);
                         if let Some(props) = st.prop.as_mut() {
                             let listener = st.player.as_ref().and_then(|player| {

@@ -38,9 +38,12 @@ impl Profile {
         fn family(section: &str) -> Option<Profile> {
             let code = section.strip_prefix("ammo_")?.split('_').next()?;
             Some(match code {
-                "9x18" => Profile::new(0.04, 65.0),
-                "5.45x39" => Profile::new(0.19, 90.0),
-                "7.62x54" => Profile::new(0.34, 120.0),
+                "9x18" | "9x19" | "5.7x28" | "9x21" => Profile::new(0.04, 65.0),
+                "11.43x23" => Profile::new(0.08, 75.0),
+                "5.45x39" | "5.56x45" => Profile::new(0.19, 90.0),
+                "7.62x39" | "9x39" | "6.8x43" | "7.92x33" => Profile::new(0.25, 100.0),
+                "12.7x55" => Profile::new(0.45, 135.0),
+                "7.62x54" | "7.62x51" | "pkm" => Profile::new(0.34, 120.0),
                 "12x70" | "12x76" => Profile::new(0.43, 135.0),
                 "12.7x108" => Profile::new(0.60, 150.0),
                 "12.7x99" | "50bmg" => Profile::new(0.75, 170.0),
@@ -192,6 +195,7 @@ mod tests {
     #[test]
     fn ammo_must_resolve_to_one_known_family() {
         let ammo = |sections: &[&str]| Profile::from_ammo(&sections.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(ammo(&["ammo_5.56x45_ss190", "ammo_5.56x45_ap"]), Profile::new(0.19, 90.0));
         assert_eq!(ammo(&["ammo_12x70_buck", "ammo_12x76_zhekan"]), Profile::new(0.43, 135.0));
         assert_eq!(ammo(&["ammo_12.7x99_fmj"]), Profile::new(0.75, 170.0));
         assert_eq!(ammo(&["ammo_12.7x108", "ammo_12.7x99"]), Profile::default());

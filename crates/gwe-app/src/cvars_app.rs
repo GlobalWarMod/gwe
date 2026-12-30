@@ -357,6 +357,14 @@ pub fn new_registry() -> SharedCVars {
         "accessibility_reduced_motion", "0", CVarKind::Bool,
         "Reduce decorative camera motion",
     ).flags(CVarFlags::new().archive()));
+    registry.register(CVarDef::new(
+        "audio_flyby_volume", "100", CVarKind::Int { min: 0, max: 100 },
+        "Bullet flyby volume in percent",
+    ).flags(CVarFlags::new().archive()));
+    registry.register(CVarDef::new(
+        "audio_blast_muffle", "1", CVarKind::Bool,
+        "Temporarily lower environmental audio after nearby blasts",
+    ).flags(CVarFlags::new().archive()));
     register_weather_cvars(&mut registry);
     std::sync::Arc::new(std::sync::Mutex::new(registry))
 }
