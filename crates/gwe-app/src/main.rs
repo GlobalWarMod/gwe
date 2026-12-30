@@ -4172,7 +4172,7 @@ fn run_headless(
         let automatic = (cfg.net_auto_move && stress.is_none()).then_some(cfg.charged_jump);
         let predicted = net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
         if predicted {
-            player_frame::receive_props(net.as_mut(), prop.as_mut(), player.as_mut())?;
+            player_frame::receive_props(net.as_mut(), prop.as_mut(), player.as_mut(), items.as_ref().map(items_app::ItemsApp::actor))?;
         }
         let environment = items.as_ref().filter(|_| net.is_none()).map(items_app::ItemsApp::environment);
         if let Some(pl) = player.as_mut().filter(|_| sim.is_none() || predicted) {
@@ -7315,7 +7315,7 @@ fn run_windowed(
                     let player_zone = gwe_profiler::zone!("frame/player");
                     let predicted = st.net.as_ref().is_some_and(|s| s.role() == net_app::NetRole::Client);
                     if predicted {
-                        if let Err(e) = player_frame::receive_props(st.net.as_mut(), st.prop.as_mut(), st.player.as_mut()) {
+                        if let Err(e) = player_frame::receive_props(st.net.as_mut(), st.prop.as_mut(), st.player.as_mut(), st.items.as_ref().map(items_app::ItemsApp::actor)) {
                             record_first_error(&error, e);
                             return finish(&mut state, wref, ExitReason::Fatal);
                         }
