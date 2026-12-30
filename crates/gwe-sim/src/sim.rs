@@ -11367,6 +11367,25 @@ return mod
         }
     }
 
+    #[test]
+    #[ignore = "requires GWE_ROOT and Factory, exercises multi-block contact tasks"]
+    fn factory_contact_blocks_cover_sparse_tail_on_two_workers() {
+        let root = std::env::var("GWE_ROOT").unwrap();
+        let count = 32_768 + 17;
+        let mut sim = WorldSim::new(&level_config(&root, "factory", count)).unwrap();
+        assert_eq!(sim.agent_count(), count);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        pool.install(|| {
+            for removed in [None, Some(1), Some(2048)] {
+                if let Some(i) = removed { assert!(sim.remove_agent(i)); }
+                sim.tick();
+                let actual = sim.contact_agents.iter().map(|a| a.agent);
+                let expected = (0..count).filter(|&i| !sim.agents[i].removed);
+                assert!(actual.eq(expected), "each live slot must occur once, in source order");
+            }
+        });
+    }
+
     /// Plan 55 N1: labx8 with 5 000 / 10 000 agents (more than the 3 656
     /// primary sampled XZ cells) places non-overlapping capsules in the
     /// default mode: zero overlapping pairs, zero unsupported and zero
