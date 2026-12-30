@@ -212,6 +212,15 @@ impl DialogApp {
         if text.is_empty() {
             return String::new();
         }
+        if text == "gwe_dynamic_intro" {
+            if let Some((task, item, count, reward, _)) = self.dialogs.live_delivery() {
+                let key = format!("{task}_fetch_about");
+                let intro = self.strings.resolve(&key).or_else(|| self.strings.resolve(text)).unwrap_or(text);
+                let terms = self.strings.resolve("gwe_dynamic_terms").unwrap_or("{item} × {count} / {reward}")
+                    .replace("{item}", &item).replace("{count}", &count.to_string()).replace("{reward}", &reward.to_string());
+                return collapse_ws(&format!("{} {}", intro.replace("%s", &item), terms));
+            }
+        }
         match self.strings.resolve(text) {
             Some(value) => collapse_ws(value),
             None => collapse_ws(text),

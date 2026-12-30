@@ -1244,7 +1244,7 @@ pub fn cli_cvars_from_args(args: &[String]) -> Result<Vec<(String, String)>, Str
             }
             // ---- game / sim -------------------------------------------------
             "--play" => set("g_play", "1".into()),
-            "--sim" => set("g_sim", "1".into()),
+            "--sim" | "--lua-campaign" => set("g_sim", "1".into()),
             "--sim-agents" => {
                 let v = take(&mut i, arg)?;
                 set("g_sim_agents", clamp_i32(&v, 0, 100000));
@@ -1658,6 +1658,7 @@ mod tests {
             ("--draw-colliders", "r_draw_colliders", "1"),
             ("--play", "g_play", "1"),
             ("--sim", "g_sim", "1"),
+            ("--lua-campaign", "g_sim", "1"),
             ("--combat", "g_sim_combat", "1"),
             ("--test-scene", "g_test_scene", "1"),
             ("--no-audio", "snd_enabled", "0"),

@@ -210,6 +210,7 @@ pub struct DialogStepInfo {
 /// [`DialogHost`] over the shared actor state + the pre-resolved script
 /// predicates of one call.
 struct HostState<'a> {
+    live: Option<&'a quests::live::Offer>,
     infos: &'a mut BTreeSet<String>,
     facts: &'a mut BTreeSet<String>,
     relation: &'a mut i32,
@@ -317,6 +318,9 @@ impl DialogHost for HostState<'_> {
     }
 
     fn predicate(&mut self, name: &str, args: &[&str]) -> Option<bool> {
+        if let Some(result) = quests::live::predicate(self, name, args) {
+            return Some(result);
+        }
         if let Some(result) = quests::offer::predicate(self, name, args) {
             return Some(result);
         }
@@ -328,6 +332,9 @@ impl DialogHost for HostState<'_> {
     }
 
     fn action(&mut self, name: &str, args: &[&str]) -> bool {
+        if quests::live::handles(name) {
+            return quests::live::apply(self, name, args);
+        }
         if quests::offer::handles(name) {
             return quests::offer::apply(self, name, args);
         }
@@ -423,6 +430,7 @@ struct HookReload {
 }
 
 struct DialogInner {
+    live: Option<quests::live::Offer>,
     world: Weak<RwLock<Arc<WorldView>>>,
     root: Option<PathBuf>,
     db: Option<Arc<DialogDb>>,
@@ -447,6 +455,7 @@ struct DialogInner {
 impl DialogInner {
     fn new(root: Option<PathBuf>, inventory: SharedInventory) -> Self {
         Self {
+            live: None,
             world: Weak::new(),
             root,
             db: None,
@@ -483,6 +492,7 @@ impl DialogInner {
         let mut relation = self.relation;
         self.inventory.exchange(|inventory| {
             let result = run(&mut HostState {
+                live: self.live.as_ref(),
                 infos: &mut infos,
                 facts: &mut facts,
                 relation: &mut relation,
@@ -504,6 +514,7 @@ impl DialogInner {
     /// Splits the mutable state into a [`HostState`] for one engine call.
     fn host<'a>(&'a mut self, resolved: &'a BTreeMap<String, bool>) -> HostState<'a> {
         HostState {
+            live: self.live.as_ref(),
             infos: &mut self.infos,
             facts: &mut self.facts,
             relation: &mut self.relation,
@@ -1039,7 +1050,7 @@ fn set_info_locked(infos: &mut BTreeSet<String>, id: &str, on: bool) -> Result<(
 fn require_exchange(events: &[DialogEvent]) -> Result<(), String> {
     for event in events {
         if let DialogEvent::ScriptAction { name, ok: false, .. } = event {
-            if quests::offer::handles(name) {
+            if quests::offer::handles(name) || quests::live::handles(name) {
                 return Err(format!("dialog quest refused: {name}"));
             }
         }
@@ -2086,6 +2097,9 @@ impl SharedDialogs {
         let mut guard = self.lock();
         let db = load_locked(&mut guard);
         let db_ref: &DialogDb = &db;
+        if id == "gwe_dynamic" && guard.live.is_none() {
+            return Err("no live quest giver".into());
+        }
         let (snapshot, events, active, calls) = guard.transact(speaker, resolved, |host| {
             let session = DialogSession::start(db_ref, host, id).map_err(error_text)?;
             require_exchange(session.log().events())?;
@@ -2124,7 +2138,7 @@ impl SharedDialogs {
         let inner = self.lock();
         // A live NPC lease has no stable identity across world installation.
         // Save its confirmed flags and inventory, never a resumable old reply.
-        let saved = inner.active.as_ref().filter(|a| a.speaker.is_none());
+        let saved = inner.active.as_ref().filter(|a| a.speaker.is_none() && a.id != "gwe_dynamic");
         match saved {
             Some(active) => {
                 w.bool(true);
@@ -2170,6 +2184,7 @@ impl SharedDialogs {
     /// one. The dialogue database and the script hook registries are kept.
     pub fn reset_state(&self) {
         let mut inner = self.lock();
+        inner.live = None;
         inner.active = None;
         inner.events.clear();
         inner.infos.clear();
@@ -2207,7 +2222,9 @@ impl SharedDialogs {
             None
         };
         let mut inner = self.lock();
+        inner.live = None;
         inner.active = active.filter(|a| {
+            if a.id == "gwe_dynamic" { return false; }
             let Some(key) = key else { return false };
             let db = load_locked(&mut inner);
             let matches = graph_key(&db, &a.id) == Some(key) &&

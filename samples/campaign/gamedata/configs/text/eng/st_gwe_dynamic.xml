@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<string_table>
+    <string id="gwe_dynamic_intro"><text>I need supplies.</text></string>
+    <string id="gwe_dynamic_accept"><text>I will take the job.</text></string>
+    <string id="gwe_dynamic_deliver"><text>Here is your order.</text></string>
+    <string id="gwe_dynamic_exit"><text>See you.</text></string>
+    <string id="gwe_dynamic_taken"><text>Deal.</text></string>
+    <string id="gwe_dynamic_paid"><text>Thanks, here is your payment.</text></string>
+    <string id="gwe_dynamic_terms"><text>{item} × {count} · {reward} rubles</text></string>
+</string_table>

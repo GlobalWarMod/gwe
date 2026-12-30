@@ -18,6 +18,8 @@ for src in source.rglob("*.xml"):
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not dst.exists():
         dst.write_bytes(src.read_bytes())
-if not re.search(rb"(?i)\bdialogs_gwe_supply\b", files):
+names = [b"dialogs_gwe_supply", b"dialogs_gwe_dynamic"]
+missing = [name for name in names if not re.search(rb"(?i)\b" + name + rb"\b", files)]
+if missing:
     end = section.start(1) + len(files)
-    config.write_bytes(data[:end] + b", dialogs_gwe_supply" + data[end:])
+    config.write_bytes(data[:end] + b", " + b", ".join(missing) + data[end:])

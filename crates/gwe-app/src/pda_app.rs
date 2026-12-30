@@ -681,6 +681,17 @@ impl PdaApp {
         {
             self.world_epoch = epoch;
             let mut entries = self.dialogs.quest_journal(None);
+            for entry in &mut entries {
+                if let Some((item, count)) = self.dialogs.delivery_requirement(&entry.id) {
+                    let terms = self.localized("gwe_dynamic_terms", "{item} × {count} / {reward}")
+                        .replace("{item}", &item)
+                        .replace("{count}", &count.to_string())
+                        .replace("{reward}", &entry.reward.to_string());
+                    let key = format!("{}_name", entry.id);
+                    entry.title = Some(self.localized(&key, "%s").replace("%s", &item));
+                    entry.description = Some(terms);
+                }
+            }
             entries.sort_by_key(|entry| entry.stage != "active");
             let opening = self.last_poll.is_none();
             self.last_poll = Some(now);
