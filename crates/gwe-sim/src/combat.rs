@@ -3781,8 +3781,8 @@ impl WorldSim {
     /// S1: «До записи проверять семантику временного результата, сохранять
     /// предыдущий рабочий слот при ошибке»).
     ///
-    /// An ally `last_attacker` (friendly fire, owner decision 2026-12-27) is
-    /// valid; an ally `target` or `los_candidate` is refused.
+    /// Friendly fire can set `last_attacker`. A target with the same parity
+    /// requires a confirmed contact with a dog.
     pub(crate) fn validate_combat_save_state(&self) -> Result<(), String> {
         let states: Vec<AgentCombat> = self.agents.iter().map(|a| a.combat).collect();
         validate_combat_states(
@@ -3831,10 +3831,9 @@ fn combat_alive_matches_hp(i: usize, alive: bool, hp: f32) -> Result<(), String>
 ///   `cover_until_tick` within `tick + cover_ticks`);
 /// * a dead agent keeps no target, candidate or attacker and no
 ///   retreat/panic/cover/timed action;
-/// * `target` and `los_candidate` are AI choices and may only point to another
-///   team — a target search, hearing, a squad alarm or a friendly hit never
-///   makes an ally a target; `last_attacker` only records who hit the agent,
-///   so an ally hit (friendly fire, plan 72 S1 / 70 B2) is valid there.
+/// * `target` and `los_candidate` normally refer to the opposing team. A
+///   confirmed mutant contact permits targeting a dog of either parity.
+///   `last_attacker` records friendly fire as well.
 fn validate_combat_states(
     states: &[AgentCombat],
     tick: u64,
