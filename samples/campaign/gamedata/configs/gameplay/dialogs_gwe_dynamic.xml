@@ -4,7 +4,7 @@
         <phrase_list>
             <phrase id="0">
                 <text>gwe_dynamic_intro</text>
-                <next>1</next><next>2</next><next>3</next>
+                <next>1</next><next>2</next><next>3</next><next>6</next><next>7</next><next>8</next>
             </phrase>
             <phrase id="1">
                 <precondition>gw_fetch.available</precondition>
@@ -21,6 +21,22 @@
             <phrase id="3"><text>gwe_dynamic_exit</text></phrase>
             <phrase id="4"><text>gwe_dynamic_taken</text></phrase>
             <phrase id="5"><text>gwe_dynamic_paid</text></phrase>
+            <phrase id="6">
+                <precondition>gw_fetch.more</precondition>
+                <text>gwe_dynamic_more</text>
+                <action>gw_fetch.next</action>
+                <next>1</next><next>2</next><next>3</next><next>6</next><next>7</next><next>8</next>
+            </phrase>
+            <phrase id="7">
+                <precondition>gw_fetch.active</precondition>
+                <text>gwe_dynamic_cancel</text>
+                <action>gw_fetch.cancel</action>
+            </phrase>
+            <phrase id="8">
+                <precondition>gw_stash.available</precondition>
+                <text>gwe_dynamic_stash</text>
+                <action>gw_stash.claim</action>
+            </phrase>
         </phrase_list>
     </dialog>
 </game_dialogs>

@@ -7,4 +7,9 @@
     <string id="gwe_dynamic_taken"><text>Deal.</text></string>
     <string id="gwe_dynamic_paid"><text>Thanks, here is your payment.</text></string>
     <string id="gwe_dynamic_terms"><text>{item} × {count} · {reward} rubles</text></string>
+    <string id="gwe_dynamic_more"><text>Any other work?</text></string>
+    <string id="gwe_dynamic_cancel"><text>Cancel the assignment.</text></string>
+    <string id="gwe_dynamic_stash"><text>Collect the stash.</text></string>
+    <string id="gwe_dynamic_bounty"><text>Target {item} · {reward} rubles</text></string>
+    <string id="gwe_dynamic_goods"><text>Item reward</text></string>
 </string_table>

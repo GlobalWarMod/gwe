@@ -7720,7 +7720,19 @@ fn run_windowed(
                         let stamp = st.owner.as_ref().map(|o| o.frame.campaign_stamp)
                             .or_else(|| st.sim.as_ref().map(campaign_stamp));
                         if let Some(ui) = st.ui_lua.as_ref() {
-                            ui.lua_dialogs().advance_quest_clock(stamp.map(|(_, ms)| ms));
+                            let dialogs=ui.lua_dialogs();
+                            dialogs.advance_quest_clock(stamp.map(|(_, ms)| ms));
+                            if cfg.lua_campaign || cfg.dialog.as_deref()==Some(live_dialog::ID) {
+                                let store=save_store_for_handler.borrow();
+                                if let (Some(level),Some(view))=(store.level(),frame_world.as_deref()) {
+                                    dialogs.observe_quest_actors(level, |id| {
+                                        let actor = view.agent(id as usize)
+                                            .filter(|a| a.identity.0 == id)
+                                            .or_else(|| view.agents().iter().find(|a| a.identity.0 == id))?;
+                                        Some((actor.identity.1, actor.alive))
+                                    });
+                                }
+                            }
                         }
                         let dt_weather = st.weather_cursor.advance(stamp, dt);
                         let WindowedState {
@@ -9578,6 +9590,13 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             if let Some(app) = ui_lua.as_mut() {
                 let dialogs = app.lua_dialogs();
                 app.enable_dialog(dialogs.clone());
+                if let Some(bridge) = sim.as_ref().and_then(|rt|rt.sim.lua()) {
+                    if let Ok(value)=bridge.api.eval("return gwe_campaign and gwe_campaign.task_labels") {
+                        if let (Some(labels),Some(panel))=(value.as_str(),app.dialog_mut()) {
+                            panel.set_task_labels(labels);
+                        }
+                    }
+                }
                 if let Some(profile) = cfg.dialog_profile.as_deref() {
                     let reasons = dialogs.available(&dialog_id, Some(profile));
                     let line = if reasons.is_empty() {

@@ -7,4 +7,9 @@
     <string id="gwe_dynamic_taken"><text>Договорились.</text></string>
     <string id="gwe_dynamic_paid"><text>Спасибо, держи оплату.</text></string>
     <string id="gwe_dynamic_terms"><text>{item} × {count} · {reward} руб.</text></string>
+    <string id="gwe_dynamic_more"><text>Есть другая работа?</text></string>
+    <string id="gwe_dynamic_cancel"><text>Отказываюсь от задания.</text></string>
+    <string id="gwe_dynamic_stash"><text>Забрать содержимое тайника.</text></string>
+    <string id="gwe_dynamic_bounty"><text>Цель {item} · {reward} руб.</text></string>
+    <string id="gwe_dynamic_goods"><text>Награда предметами</text></string>
 </string_table>
