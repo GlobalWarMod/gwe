@@ -18610,6 +18610,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn snow_cover_respects_normals_roofs_and_quality_in_both_paths() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else { return };
+        let (mut mesh, textures, batches) = test_world();
+        // Keep one upright control wall. Give the left quad a floor normal.
+        for vertex in mesh.vertices[..40].chunks_exact_mut(10) {
+            vertex[5..8].copy_from_slice(&[0., 1., 0.]);
+        }
+        let a = [-8., 4., -8.];
+        let b = [8., 4., -8.];
+        let c = [8., 4., 8.];
+        let d = [-8., 4., 8.];
+        let roof = crate::rain_cover::RainCover::from_triangles(
+            [-8., 0., -8., 8., 4., 8.], [[a, b, c], [a, c, d]],
+        ).unwrap();
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
+            r.set_snow_cover(8., 0);
+            let dry = render_bytes(&mut r, &device, 2);
+            r.set_snow_cover(8., 1);
+            let low = render_bytes(&mut r, &device, 2);
+            r.set_snow_cover(8., 2);
+            let high = render_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&dry, &low) > 200);
+            assert!(changed_pixels(&low, &high) > 100);
+            let mut sides = [0usize; 2];
+            for (a, b) in dry.chunks_exact(128 * 4).zip(high.chunks_exact(128 * 4)) {
+                sides[0] += changed_pixels(&a[..256], &b[..256]);
+                sides[1] += changed_pixels(&a[256..], &b[256..]);
+            }
+            assert_eq!(sides[0].min(sides[1]), 0, "wall stays dry");
+            r.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&roof)).unwrap();
+            assert!(render_bytes(&mut r, &device, 2) == dry);
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
+            r.set_snow_cover(0., 2);
+            assert!(render_bytes(&mut r, &device, 2) == dry);
+        }
+        r.set_climate_day(Some(200.));
+        r.set_sky_controls(crate::celestial::SkyControls { day: 88., ..Default::default() });
+        assert_eq!(r.sky_clock.controls.day, 200.);
+        r.set_climate_day(None);
+        assert_eq!(r.sky_clock.controls.day, 88.);
+    }
+
+    #[test]
     fn rain_cover_keeps_sheltered_materials_dry_in_both_paths() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {

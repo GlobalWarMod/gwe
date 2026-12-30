@@ -727,7 +727,7 @@ impl WeatherRuntime {
             }
         }
         let refresh = hour_changed || force || !self.sample_valid || self.profile_class.is_empty();
-        if calendar || refresh {
+        if refresh || (calendar && self.calendar_sample_hour != Some(hour)) {
             let built = match self.base_day.as_ref() {
                 Some(day) => day_at_into(&mut self.sample, day, hour),
                 None => false,
@@ -735,6 +735,7 @@ impl WeatherRuntime {
             self.sample_valid = built;
             if built {
                 if calendar {
+                    self.calendar_sample_hour = Some(hour);
                     let sampled = std::mem::replace(&mut self.sample, empty_weather());
                     self.apply_owned(renderer, &sampled);
                     self.apply_fx(renderer, &sampled);
