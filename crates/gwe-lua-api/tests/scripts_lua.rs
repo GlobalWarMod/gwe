@@ -838,6 +838,20 @@ fn campaign_bus_and_values_stay_local_to_the_vm() {
             assert(w.z == 3 and v.x == 4)
             assert(not pcall(function() v:set(1,2) end))
             assert(GetARGB(255,1,2,3) == 0xff010203)
+            assert(stalker_ids.action_script == 92 and stalker_ids.sound_script == 27)
+            assert(move.stand == 2 and look.fire_point == 10)
+            local p = net_packet()
+            p:w_u16(65535)
+            p:w_s32(-123)
+            p:w_float(-1.25)
+            p:w_stringZ("test")
+            assert(p:r_u16() == 65535 and p:r_s32() == -123)
+            assert(p:r_float() == -1.25 and p:r_stringZ() == "test")
+            assert(p:r_eof() and not pcall(function() p:r_u8() end))
+            local t = profile_timer()
+            t:start()
+            t:stop()
+            assert(t:time() >= 0)
         "#).unwrap();
     }
     std::fs::remove_dir_all(root).unwrap();

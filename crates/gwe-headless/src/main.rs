@@ -299,7 +299,7 @@ fn usage() -> String {
          \x20 --alife            World sim: enable the offline ALife world (off by default)\n\
          \x20 --alife-squads <N> World sim: synthetic squads in the ALife world, implies --alife (default {DEFAULT_ALIFE_SQUADS})\n\
          \x20 --alife-rate <T>   World sim: ticks per ALife step, 60 = 1 Hz (default {DEFAULT_ALIFE_RATE})\n\
-         \x20 --lua <module>     World sim: load Lua mod scripts/<module>/main.lua\n\
+         \x20 --lua <module>     World sim: gwe_campaign or Lua mod scripts/<module>/main.lua\n\
          \x20 --lua-events <N>   World sim: Lua event budget per tick (default {DEFAULT_LUA_EVENTS})\n\
          \x20 --lua-tick-interval <T> World sim: sim_tick interval in ticks, 0 = never (default {DEFAULT_LUA_TICK_INTERVAL})\n\
          \x20 --save-snapshot <path> World sim: save a snapshot after --ticks (or at --snapshot-tick)\n\
@@ -1383,8 +1383,11 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
     }
     if let Some(lua) = sim.lua() {
         println!(
-            "lua      : module={} vfs=scripts/{}/main.lua | events budget {}/tick | sim_tick every {} ticks | command budget {}/tick",
-            lua.module, lua.module, lua.event_budget, lua.tick_interval, lua.command_budget
+            "lua      : module={} source={} | events budget {}/tick | sim_tick every {} ticks | command budget {}/tick",
+            lua.module,
+            if lua.module == "gwe_campaign" { "embedded campaign + VFS".to_owned() }
+            else { format!("scripts/{}/main.lua", lua.module) },
+            lua.event_budget, lua.tick_interval, lua.command_budget
         );
     }
 

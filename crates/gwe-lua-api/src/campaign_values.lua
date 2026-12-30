@@ -1,0 +1,249 @@
+-- X-Ray values needed by the campaign script loader and local serializers.
+local clock_us = assert(__gwe_xray_time_us, "profile_timer requires a monotonic clock")
+local timer = {}
+timer.__index = timer
+
+function profile_timer(other)
+  assert(other == nil or getmetatable(other) == timer, "expected a profile_timer")
+  return setmetatable({
+    elapsed = other and other.elapsed or 0,
+    depth = other and other.depth or 0,
+    started = other and other.started,
+  }, timer)
+end
+
+function timer:start()
+  if self.depth == 0 then self.started = clock_us() end
+  self.depth = self.depth + 1
+end
+
+function timer:stop()
+  if self.depth == 0 then return end
+  self.depth = self.depth - 1
+  if self.depth == 0 then
+    self.elapsed = self.elapsed + math.max(0, clock_us() - self.started)
+    self.started = nil
+  end
+end
+
+function timer:time() return self.elapsed end
+function timer.__tostring(self) return tostring(self:time()) end
+function timer.__lt(a, b) return a.elapsed < b.elapsed end
+function timer.__add(a, b)
+  local result = profile_timer()
+  result.elapsed = a.elapsed + b.elapsed
+  return result
+end
+
+local packet = {}
+packet.__index = packet
+local packet_limit = 74 * 1024
+-- LuaJIT numbers represent every integer of magnitude below this exactly.
+local integer_limit = 2 ^ 53
+
+function net_packet()
+  return setmetatable({ bytes = "", cursor = 0 }, packet)
+end
+
+local function append(self, bytes)
+  assert(#self.bytes + #bytes < packet_limit, "net_packet capacity exceeded")
+  self.bytes = self.bytes .. bytes
+end
+
+local function encode_int(value, size)
+  assert(type(value) == "number" and value % 1 == 0 and math.abs(value) < integer_limit,
+    "net_packet requires an exactly representable integer")
+  local bytes = {}
+  for i = 1, size do
+    bytes[i] = string.char(value % 256)
+    value = math.floor(value / 256)
+  end
+  return table.concat(bytes)
+end
+
+local function decode_int(bytes, signed)
+  local value = 0
+  if signed and bytes:byte(#bytes) >= 128 then value = -1 end
+  for i = #bytes, 1, -1 do
+    value = value * 256 + bytes:byte(i)
+  end
+  assert(math.abs(value) < integer_limit, "net_packet integer is outside Lua's exact range")
+  return value
+end
+
+local function peek(self, size)
+  assert(self.cursor + size <= #self.bytes, "net_packet read past end")
+  return self.bytes:sub(self.cursor + 1, self.cursor + size)
+end
+
+for name, size in pairs({ u8 = 1, s8 = 1, u16 = 2, s16 = 2, u32 = 4, s32 = 4, u64 = 8, s64 = 8 }) do
+  local signed = name:sub(1, 1) == "s"
+  packet["w_" .. name] = function(self, value)
+    assert(size ~= 8 or signed or value >= 0, "net_packet u64 requires an unsigned integer")
+    append(self, encode_int(value, size))
+  end
+  packet["r_" .. name] = function(self)
+    local value = decode_int(peek(self, size), signed)
+    self.cursor = self.cursor + size
+    return value
+  end
+end
+
+function packet:w_begin(kind)
+  self.bytes = encode_int(kind, 2)
+  self.cursor = 0
+end
+
+function packet:r_begin()
+  assert(#self.bytes >= 2, "net_packet has no message header")
+  local kind = decode_int(self.bytes:sub(1, 2), false)
+  self.cursor = 2
+  -- A locally constructed packet has no receive timestamp.
+  return 0, kind
+end
+
+function packet:w_tell() return #self.bytes end
+function packet:r_tell() return self.cursor end
+function packet:r_elapsed() return #self.bytes - self.cursor end
+function packet:r_eof() return self.cursor == #self.bytes end
+function packet:r_seek(position)
+  assert(position % 1 == 0 and position >= 0 and position <= #self.bytes,
+    "net_packet read position is outside the packet")
+  self.cursor = position
+end
+function packet:r_advance(size)
+  assert(size >= 0, "net_packet advance must be nonnegative")
+  self:r_seek(self.cursor + size)
+end
+
+function packet:w_bool(value)
+  assert(type(value) == "boolean", "net_packet requires a boolean")
+  self:w_u8(value and 1 or 0)
+end
+function packet:r_bool() return self:r_u8() ~= 0 end
+
+function packet:w_stringZ(value)
+  local ending = value:find("\0", 1, true)
+  if ending then value = value:sub(1, ending - 1) end
+  append(self, value .. "\0")
+end
+
+function packet:r_stringZ()
+  local ending = self.bytes:find("\0", self.cursor + 1, true)
+  assert(ending, "net_packet string has no terminator")
+  local value = self.bytes:sub(self.cursor + 1, ending - 1)
+  self.cursor = ending
+  return value
+end
+
+-- LuaJIT lacks string.pack. Encode the packet's IEEE-754 binary32 fields.
+local fraction_scale = 2 ^ 23
+local function round_to_even(value)
+  local integer = math.floor(value)
+  local fraction = value - integer
+  if fraction > 0.5 or (fraction == 0.5 and integer % 2 == 1) then
+    return integer + 1
+  end
+  return integer
+end
+
+local function float_to_bits(value)
+  if value ~= value then return 255 * fraction_scale + fraction_scale / 2 end
+  local sign = 0
+  if value < 0 or (value == 0 and 1 / value < 0) then
+    sign = 2 ^ 31
+    value = -value
+  end
+  if value == math.huge then return sign + 255 * fraction_scale end
+  local fraction, exponent = math.frexp(value)
+  if exponent > 128 then return sign + 255 * fraction_scale end
+  if exponent < -125 or value == 0 then
+    return sign + round_to_even(math.ldexp(value, 149))
+  end
+  return sign + (exponent + 125) * fraction_scale + round_to_even(fraction * 2 * fraction_scale)
+end
+
+local function bits_to_float(bits)
+  local sign = bits >= 2 ^ 31 and -1 or 1
+  local exponent = math.floor(bits / fraction_scale) % 256
+  local fraction = bits % fraction_scale
+  if exponent == 0 then return sign * math.ldexp(fraction, -149) end
+  if exponent == 255 then return fraction == 0 and sign * math.huge or 0 / 0 end
+  return sign * math.ldexp(fraction + fraction_scale, exponent - 150)
+end
+
+function packet:w_float(value) self:w_u32(float_to_bits(value)) end
+function packet:r_float() return bits_to_float(self:r_u32()) end
+
+function packet:w_vec3(value)
+  append(self, encode_int(float_to_bits(value.x), 4)
+    .. encode_int(float_to_bits(value.y), 4)
+    .. encode_int(float_to_bits(value.z), 4))
+end
+
+function packet:r_vec3(target)
+  local bytes = peek(self, 12)
+  local x = bits_to_float(decode_int(bytes:sub(1, 4), false))
+  local y = bits_to_float(decode_int(bytes:sub(5, 8), false))
+  local z = bits_to_float(decode_int(bytes:sub(9, 12), false))
+  if target then
+    target.x, target.y, target.z = x, y, z
+  else
+    target = gwe.vector(x, y, z)
+  end
+  self.cursor = self.cursor + 12
+  return target
+end
+
+for _, size in ipairs({ 1, 2 }) do
+  local suffix = tostring(size * 8)
+  packet["w_chunk_open" .. suffix] = function(self)
+    local offset = #self.bytes
+    append(self, string.rep("\0", size))
+    return offset
+  end
+  packet["w_chunk_close" .. suffix] = function(self, offset)
+    local length = #self.bytes - offset - size
+    assert(offset % 1 == 0 and offset >= 0 and length >= 0 and length < 256 ^ size,
+      "net_packet chunk size or offset is invalid")
+    self.bytes = self.bytes:sub(1, offset) .. encode_int(length, size)
+      .. self.bytes:sub(offset + size + 1)
+  end
+end
+
+for _, method in ipairs({
+  "r_clientID", "w_clientID", "r_dir", "w_dir", "r_sdir", "w_sdir", "r_matrix", "w_matrix",
+  "r_angle8", "w_angle8", "r_angle16", "w_angle16",
+  "r_float_q8", "w_float_q8", "r_float_q16", "w_float_q16",
+}) do
+  packet[method] = function()
+    error("net_packet:" .. method .. " is unavailable in campaign compatibility", 2)
+  end
+end
+
+-- Some scripts construct particle descriptors at module load time. Retain the
+-- name and report attempts to use the renderer, which has no Lua binding here.
+local particles = {}
+particles.__index = particles
+local particle_warning = {}
+local report_particle_error = assert(error_log, "particles_object requires the compatibility logger")
+
+function particles_object(name)
+  assert(type(name) == "string" and name ~= "", "particles_object requires an effect name")
+  return setmetatable({ name = name }, particles)
+end
+
+function particles:playing() return false end
+
+for _, method in ipairs({
+  "play", "play_at_pos", "move_to", "looped", "load_path", "start_path",
+  "pause_path", "stop_path", "stop", "stop_deffered",
+}) do
+  particles[method] = function(self)
+    if not particle_warning[method] then
+      particle_warning[method] = true
+      report_particle_error("particles_object:" .. method .. " unavailable without a particle renderer: " .. self.name)
+    end
+    return nil, "particle renderer unavailable"
+  end
+end

@@ -74,3 +74,98 @@ fn installed_campaign_lifecycle() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires installed campaign resources under GWE_ROOT"]
+fn campaign_world() {
+    let mut previous: Option<WorldSim> = None;
+    for level in ["factory", "labx8", "factory"] {
+        let start = std::time::Instant::now();
+        let mut sim = WorldSim::new(&SimConfig {
+            root: std::env::var("GWE_ROOT").unwrap(),
+            level: level.into(),
+            agents: 16,
+            lua_module: Some("gwe_campaign".into()),
+            lua_tick_interval: 1,
+            hz: 60,
+            ..Default::default()
+        })
+        .unwrap();
+        let open = start.elapsed();
+        let travel = previous.is_some();
+        if let Some(source) = previous.take() {
+            let snapshot = source.save_snapshot().unwrap();
+            let t = std::time::Instant::now();
+            sim.stage_campaign_from(&source, &snapshot).unwrap();
+            println!("campaign stage {level} {:?}", t.elapsed());
+        }
+        let mut original = None;
+        for phase in 0..3 {
+            let api = &sim.lua().unwrap().api;
+            for name in [
+                "_g",
+                "utils",
+                "db",
+                "axr_main",
+                "modules",
+                "bind_stalker",
+                "task_manager",
+            ] {
+                assert!(api.script_namespace_loaded(name).unwrap(), "{name}");
+            }
+            api.eval(
+                r#"
+                first, updates = 0, 0
+                assert(event_bus.callback_errors() == 0)
+                assert(event_bus.callback_count("actor_on_first_update") >= 1)
+                RegisterScriptCallback("actor_on_first_update", function() first = first + 1 end)
+                RegisterScriptCallback("actor_on_update", function() updates = updates + 1 end)
+            "#,
+            )
+            .unwrap();
+            if phase == 0 && !travel {
+                api.eval(
+                    r#"
+                    local id = "simulation_task_1"
+                    local task = task_objects.CGeneralTask(id)
+                    assert(task and task.title ~= "TITLE_DOESNT_EXIST", "missing task definition")
+                    task:give_task()
+                    assert(task.t == db.actor:get_task(id, true))
+                    task.stage = 2
+                    task_manager.get_task_manager().task_info[id] = task
+                "#,
+                )
+                .unwrap();
+                api.eval("gw_tasks.load_state({gw_tasks={probe={stage=3, data={count=42}}}})")
+                    .unwrap();
+            } else {
+                api.eval("local t = task_manager.get_task_manager().task_info.simulation_task_1 assert(t.stage == 2 and t.t:get_id() == t.id and t.t == db.actor:get_task(t.id) and db.actor:is_active_task(t.t))").unwrap();
+                api.eval("local s = {} task_manager.save_state(s) assert(s.gw_tasks.probe.stage == 3 and s.gw_tasks.probe.data.count == 42)").unwrap();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..60 {
+                sim.tick();
+            }
+            let elapsed = t.elapsed();
+            let bridge = sim.lua().unwrap();
+            assert_eq!(bridge.events_failed, 0);
+            bridge
+                .api
+                .eval("assert(first == 1 and updates == 60 and task_manager.get_task_manager().task_info.simulation_task_1.check_time and gwe_campaign.events.actor_on_update.dispatches == 60 and gwe_campaign.events.actor_on_update.delivered >= 60)")
+                .unwrap();
+            assert_eq!(bridge.api.script_errors().unwrap(), Vec::<String>::new());
+            println!("campaign {level} phase={phase} open={open:?} ticks60={elapsed:?}");
+            if phase == 0 {
+                let t = std::time::Instant::now();
+                original = Some(sim.save_snapshot().unwrap());
+                println!("campaign save {level} {:?}", t.elapsed());
+            }
+            if phase < 2 {
+                let t = std::time::Instant::now();
+                sim.load_snapshot(original.as_ref().unwrap()).unwrap();
+                println!("campaign restore {level} {:?}", t.elapsed());
+            }
+        }
+        previous = Some(sim);
+    }
+}

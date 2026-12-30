@@ -422,18 +422,22 @@ impl WorldSim {
         // roster order. Two occluded neighbours must not starve the rest.
         let mut nearest = (f32::INFINITY, usize::MAX);
         let mut next = None;
+        let mut alternate = None;
         for (&i, _) in roster.range(dog.cursor..).chain(roster.range(..dog.cursor)).take(32) {
             dog.cursor = i + 1;
             let p = self.combat_ecs_pos(i);
             let d = dist_sq3(from, p);
             if d <= 25. * 25. && (p.y-from.y).abs() <= 2. {
                 if (d, i) < nearest { nearest = (d, i); }
-                next.get_or_insert(i);
+                if next.is_none() { next = Some(i); }
+                else if alternate.is_none() { alternate = Some(i); }
             }
         }
         let Some(next) = next else { return };
         dog.cursor = next + 1;
-        for i in std::iter::once(nearest.1).chain((next != nearest.1).then_some(next)) {
+        // Avoid wasting the second ray when the nearest is first in roster order.
+        let second = if next == nearest.1 { alternate } else { Some(next) };
+        for i in std::iter::once(nearest.1).chain(second) {
             let t = Resident { slot: i, generation: roster[&i].0 };
             if visible(t, 25.) {
                 dog.target = Some(t);
@@ -922,6 +926,23 @@ mod tests {
         assert_eq!(sim.life.civilians[&0].1.cursor, 1);
         assert_eq!(sim.life.civilians[&0].1.place, Some(0));
         assert_eq!(sim.agent_goal(0).unwrap().x, 0.0);
+    }
+
+    #[test]
+    fn hunting_dog_uses_second_ray_when_first_resident_is_nearest() {
+        use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as V};
+        let room = Room::new("second-ray");
+        let mut sim = room.world(3);
+        sim.physics.add_body(&BodyDesc::static_body(ColliderShape::cuboid(0.25, 2., 2.))
+            .at(V::new(2., 1., 0.))).unwrap();
+        for (i, x) in [0., 4., -8.].into_iter().enumerate() {
+            relocate(&mut sim, i, [x, 0.92, 0.]);
+            if i != 0 { sim.assign_civilian(i, None).unwrap(); }
+        }
+        sim.assign_hunting_dog(0, dog()).unwrap();
+        sim.physics.step(1. / 60.);
+        sim.tick();
+        assert_eq!(sim.life.dogs[&0].1.target.unwrap().slot, 2);
     }
 
     #[test]

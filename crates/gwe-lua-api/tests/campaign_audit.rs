@@ -16,6 +16,7 @@ fn campaign_execution_matrix() {
         "module\tloader\tcached_before\tresult\telapsed_us\tdiagnostic"
     )
     .unwrap();
+    let selected = std::env::var("GWE_AUDIT_MODULES").ok();
     let mut counts = [0usize; 4];
     for line in manifest
         .lines()
@@ -28,6 +29,9 @@ fn campaign_execution_matrix() {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_/-".contains(&c)));
         if name == "lua_help" || name.starts_with("gw_zone_tactics/") {
+            continue;
+        }
+        if selected.as_ref().is_some_and(|s| !s.split(',').any(|n| n == name)) {
             continue;
         }
         let api = LuaApi::open(
@@ -83,6 +87,10 @@ fn campaign_execution_matrix() {
         counts[0], counts[1], counts[2], counts[3]
     );
     assert!(counts[3] > 0);
+    if let Some(selected) = selected {
+        assert_eq!(counts[3], selected.split(',').count(), "missing audit target");
+    }
+    assert_eq!(counts[1] + counts[2], 0, "see GWE_AUDIT_OUT for failed modules");
 }
 
 #[test]

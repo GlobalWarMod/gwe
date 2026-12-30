@@ -1269,3 +1269,26 @@ fn strict_hooks_cannot_use_cached_io_or_advance_open_files() {
         api.eval("check_defaults(); check_file()").unwrap();
     }
 }
+
+#[test]
+fn journal_can_roll_back_more_strings_than_the_luajit_reference_stack() {
+    let root = TempRoot::new("campaign_journal");
+    let api = root.open();
+    api.eval(r#"
+        large = {}
+        for i = 1, 40000 do large["key" .. i] = "value" .. i end
+        local calls = 0
+        gwe.save.on_save(function(w)
+            calls = calls + 1
+            if calls == 1 then
+                large.key40000 = nil
+                error("intentional rollback")
+            end
+            assert(large.key40000 == "value40000")
+            w:u32(1)
+        end)
+    "#).unwrap();
+    let err = api.save().collect_save_sections_strict().unwrap_err().to_string();
+    assert!(err.contains("intentional rollback"), "{err}");
+    api.save().collect_save_sections_strict().unwrap();
+}
