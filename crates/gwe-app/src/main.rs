@@ -6486,7 +6486,7 @@ fn run_windowed(
                                     );
                                 }
                             }
-                            if cfg.dialog.as_deref() == Some(live_dialog::ID) {
+                            if st.net.is_none() && cfg.dialog.as_deref() == Some(live_dialog::ID) {
                                 let store = save_store_for_handler.borrow();
                                 match st.open_live_dialog(store.level(), true) {
                                     Ok(()) => route_input!(st.reconcile_input(&window, true)),
@@ -6646,7 +6646,12 @@ fn run_windowed(
                                 if pressed && !repeat {
                                     if st.ui_lua.is_some() {
                                         let result = if id == live_dialog::ID {
-                                            st.open_live_dialog(save_store_for_handler.borrow().level(), cfg.dialog.is_some())
+                                            if let Some(net) = st.net.as_mut() {
+                                                net.request_order(10);
+                                                Ok(())
+                                            } else {
+                                                st.open_live_dialog(save_store_for_handler.borrow().level(), cfg.dialog.is_some())
+                                            }
                                         } else {
                                             st.ui_lua.as_mut().unwrap().open_dialog(id)
                                         };
@@ -7189,6 +7194,33 @@ fn run_windowed(
                             cull::CullContext::picked(st.cull.as_mut(), &visuals);
                         }
                     }
+                    if cfg.lua_campaign || cfg.dialog.as_deref() == Some(live_dialog::ID) {
+                        if let (Some(net), Some(ui)) = (st.net.as_mut(), st.ui_lua.as_mut()) {
+                            if let Some(panel) = ui.dialog_mut() {
+                                if !net.is_connected() {
+                                    panel.orders_synced = false;
+                                    if panel.remote { panel.close_dialog(); }
+                                } else if !panel.orders_synced {
+                                    let action = if cfg.dialog.as_deref() == Some(live_dialog::ID) { 10 } else { 12 };
+                                    panel.orders_synced = net.request_order(action);
+                                } else if let Some(action) = panel.remote_reply.take() {
+                                    net.request_order(action);
+                                }
+                            }
+                            if let Some((open, success)) = net.receive_order(&ui.lua_dialogs()) {
+                                if open {
+                                    match ui.open_dialog(live_dialog::ID) {
+                                        Ok(()) => if let Some(panel) = ui.dialog_mut() { panel.remote = true; },
+                                        Err(e) => log::warn!("dialog: network order unavailable: {e}"),
+                                    }
+                                } else if let Some(panel) = ui.dialog_mut().filter(|p| p.remote) {
+                                    panel.close_dialog();
+                                }
+                                log::debug!("network order result open={open} success={success}");
+                                route_input!(st.reconcile_input(wref, true));
+                            }
+                        }
+                    }
                     // Wave 22C: apply queued client intents to the authoritative world and
                     // broadcast the resulting gameplay events; hide picked item visuals.
                     if let Some(session) = st.net.as_mut().filter(|_| st.sim.is_none() && !journey.packing()) {
@@ -7534,7 +7566,16 @@ fn run_windowed(
                                 _ => false,
                             }
                         } else {
-                            false
+                            let store = save_store_for_handler.borrow();
+                            match (store.level(), st.player.as_ref(), st.ui_lua.as_ref(), st.net.as_mut()) {
+                                (Some(level), Some(player), Some(ui), Some(net)) => {
+                                    let eye = player.controller.eye().to_array();
+                                    ui.lua_dialogs().pending_stashes(level).iter().any(|(_, p)| {
+                                        (0..3).map(|i| (p[i]-eye[i]).powi(2)).sum::<f32>() <= 4.84
+                                    }) && net.request_order(11)
+                                }
+                                _ => false,
+                            }
                         };
                         let used_prop = used_stash || match (st.player.as_ref(), st.prop.as_mut()) {
                             (Some(pl), Some(props)) if props_available => pl.physics_world(shared).is_some_and(|world| {
@@ -7762,8 +7803,8 @@ fn run_windowed(
                             .or_else(|| st.sim.as_ref().map(campaign_stamp));
                         if let Some(ui) = st.ui_lua.as_ref() {
                             let dialogs=ui.lua_dialogs();
-                            dialogs.advance_quest_clock(stamp.map(|(_, ms)| ms));
-                            if cfg.lua_campaign || cfg.dialog.as_deref()==Some(live_dialog::ID) {
+                            if st.net.is_none() { dialogs.advance_quest_clock(stamp.map(|(_, ms)| ms)); }
+                            if st.net.is_none() && (cfg.lua_campaign || cfg.dialog.as_deref()==Some(live_dialog::ID)) {
                                 let store=save_store_for_handler.borrow();
                                 if let (Some(level),Some(view))=(store.level(),frame_world.as_deref()) {
                                     dialogs.observe_quest_actors(level, |id| {
