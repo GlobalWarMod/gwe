@@ -173,6 +173,21 @@ fn order_loopback_private_delivery_stash_and_resume() {
             .unwrap()
             .set_peer_state(peer, floor_state(peer, pos));
     }
+    // A personal stash must stay pending if the grant would break the
+    // dedicated save boundary. Freeing space permits a single later claim.
+    let full: Vec<_> = (0..1024)
+        .map(|i| (format!("filler_{i:04}_{}", "x".repeat(36)), 1))
+        .collect();
+    host.authority_mut()
+        .items_mut()
+        .install_inventory(a, full.clone());
+    assert!(!exchange(&mut host, &mut alice, &sim, &ui, 11).1);
+    assert_eq!(inv.list(), full);
+    assert_eq!(ui.pending_stashes("factory"), boxes);
+    assert_eq!(inv.money(), paid);
+    host.authority_mut()
+        .items_mut()
+        .install_inventory(a, payout_stacks.clone());
     assert!(bob.request_order(11));
     assert!(exchange(&mut host, &mut alice, &sim, &ui, 11).1);
     assert!(ui.pending_stashes("factory").is_empty());
