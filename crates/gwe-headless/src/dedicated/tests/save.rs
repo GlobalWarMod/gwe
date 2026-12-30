@@ -974,3 +974,6 @@ fn dedicated_refused_save_is_reported_and_leaves_previous_slot_intact() {
 }
 #[path = "orders_restart.rs"]
 mod orders_restart;
+
+#[path = "orders_travel.rs"]
+mod orders_travel;
