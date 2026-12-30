@@ -1107,6 +1107,8 @@ mod tests {
             ("g_ice_npc_exit_reach", "4"),
             ("g_water_current_x", "5"),
             ("g_water_current_z", "5"),
+            ("g_swim_sound", "2"),
+            ("g_swim_sound_volume", "1.2"),
             ("g_ice_exit", "-1"),
             ("g_ice_exit_time", "0.29"),
             ("g_ice_exit_reach", "1.9"),
