@@ -467,18 +467,31 @@ impl SoundDirector {
     /// from [`DirectorConfig::max_shot_distance`]. There is no non-spatial
     /// variant: a shot without a known shooter position is never played.
     pub fn play_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
-        self.play_shot_with_priority(position, volume, PRIORITY_SHOT)
+        self.play_shot_with_priority(position, volume, PRIORITY_SHOT, None)
     }
 
     /// Starts the local player's own weapon shot: same positional shot, but
     /// with [`PRIORITY_PLAYER_SHOT`] so a full table of NPC shots (priority 6)
     /// cannot reject it (plan 73 A3: the oldest NPC shot is stolen instead).
     pub fn play_player_shot(&mut self, position: [f32; 3], volume: f32) -> bool {
-        self.play_shot_with_priority(position, volume, PRIORITY_PLAYER_SHOT)
+        self.play_shot_with_priority(position, volume, PRIORITY_PLAYER_SHOT, None)
     }
 
-    fn play_shot_with_priority(&mut self, position: [f32; 3], volume: f32, priority: i32) -> bool {
-        let Some(sound) = self.bank.sound(&self.cfg.shot_name) else {
+    /// Starts a local weapon-specific sample, falling back to the shared shot.
+    pub fn play_player_shot_role(&mut self, position: [f32; 3], volume: f32, role: &str) -> bool {
+        self.play_shot_with_priority(position, volume, PRIORITY_PLAYER_SHOT, Some(role))
+    }
+
+    fn play_shot_with_priority(
+        &mut self,
+        position: [f32; 3],
+        volume: f32,
+        priority: i32,
+        role: Option<&str>,
+    ) -> bool {
+        let sound = role.and_then(|role| self.bank.sound(role))
+            .or_else(|| self.bank.sound(&self.cfg.shot_name));
+        let Some(sound) = sound else {
             self.stats.missing_sounds += 1;
             return false;
         };

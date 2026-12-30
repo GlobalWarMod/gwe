@@ -80,6 +80,7 @@ fn step_frames(
     let aim = aim_down_range();
     for i in 0..frames {
         let input = WeaponInput {
+            aiming: false,
             fire: fire_every.map_or(false, |n| i % n == 0),
             reload: reload_at == Some(i),
         };
@@ -93,6 +94,41 @@ fn step_frames(
             fx,
             None,
         );
+    }
+}
+
+#[test]
+fn muzzle_flash_preserves_placement_and_tint_in_aim_and_suppressed_modes() {
+    let origin = [1., 2., 3.];
+    let direction = [0., 0., -1.];
+    let hip = shot_flash(origin, direction, false, false);
+    assert_eq!(hip, MuzzleFlash::new(origin, direction));
+    let ads = shot_flash(origin, direction, true, false);
+    let suppressed = shot_flash(origin, direction, true, true);
+    assert!(suppressed.size < ads.size && ads.size < hip.size);
+    assert!(suppressed.life < ads.life && ads.life < hip.life);
+    for flash in [ads, suppressed] {
+        assert_eq!(flash.pos, hip.pos);
+        assert_eq!(flash.direction, hip.direction);
+        assert_eq!(flash.color, hip.color);
+    }
+}
+
+#[test]
+fn weapon_audio_uses_inherited_local_samples() {
+    let Some(registry) = load_registry() else { return };
+    let pm = config::local_shot_samples(&registry, "wpn_pm_bas", false);
+    let ak = config::local_shot_samples(&registry, "wpn_ak74_n", false);
+    let heavy = config::local_shot_samples(&registry, "wpn_eft_ak50", false);
+    assert!(!pm.is_empty() && !ak.is_empty() && !heavy.is_empty());
+    assert_ne!(pm, ak);
+    assert_ne!(ak, heavy);
+    assert_eq!(
+        config::local_sample_path(r"weapons\test\attack, 0.8, 0.1").as_deref(),
+        Some("gamedata/sounds/weapons/test/attack.ogg"),
+    );
+    for path in ["../escape.wav", "/absolute.ogg", r"C:\sample.ogg", "unknown_alias"] {
+        assert!(config::local_sample_path(path).is_none());
     }
 }
 
@@ -297,7 +333,7 @@ fn fire_decrements_ammo_and_spawns_fx_on_miss() {
     let aim = aim_down_range();
 
     // One Fire edge -> one shot command -> one shot on the next weapon tick.
-    app.update(1.0 / 60.0, WeaponInput { fire: true, reload: false }, aim, &physics, None, None, &mut fx, None);
+    app.update(1.0 / 60.0, WeaponInput { aiming: false, fire: true, reload: false }, aim, &physics, None, None, &mut fx, None);
     assert_eq!(app.shots_fired(), 1);
     assert_eq!(app.ammo(), (7, 24));
     assert_eq!(app.manager().stats.shots, 1);
@@ -326,7 +362,7 @@ fn fire_decrements_ammo_and_spawns_fx_on_miss() {
     assert!((dx * dx + dy * dy).sqrt() < 1.0, "spread within the 0.6 deg cone");
 
     // Second press before the cooldown elapsed: rejected, no ammo lost.
-    app.update(1.0 / 60.0, WeaponInput { fire: true, reload: false }, aim, &physics, None, None, &mut fx, None);
+    app.update(1.0 / 60.0, WeaponInput { aiming: false, fire: true, reload: false }, aim, &physics, None, None, &mut fx, None);
     assert_eq!(app.shots_fired(), 1);
     assert_eq!(app.rejected(), 1);
     assert_eq!(app.ammo(), (7, 24));
@@ -337,7 +373,7 @@ fn fire_decrements_ammo_and_spawns_fx_on_miss() {
         step_frames(&mut app, &physics, &mut fx, 12, None, None);
         app.update(
             1.0 / 60.0,
-            WeaponInput { fire: true, reload: false },
+            WeaponInput { aiming: false, fire: true, reload: false },
             aim,
             &physics,
             None,
@@ -352,7 +388,7 @@ fn fire_decrements_ammo_and_spawns_fx_on_miss() {
     step_frames(&mut app, &physics, &mut fx, 12, None, None);
     app.update(
         1.0 / 60.0,
-        WeaponInput { fire: true, reload: false },
+        WeaponInput { aiming: false, fire: true, reload: false },
         aim,
         &physics,
         None,
@@ -380,7 +416,7 @@ impl WeaponFxSink for RefusingFx {
     fn impact(&mut self, _tick: u64, _i: ImpactFx) -> bool {
         false
     }
-    fn defer_shot(&mut self, _tick: u64, _o: [f32; 3]) -> bool {
+    fn defer_shot(&mut self, _tick: u64, _o: [f32; 3], _seed: u32) -> bool {
         false
     }
     fn defer_click(&mut self, _tick: u64, _r: &'static str) -> bool {
@@ -403,6 +439,7 @@ fn refused_fx_insertion_is_returned_and_counted() {
     app.update(
         1.0 / 60.0,
         WeaponInput {
+            aiming: false,
             fire: true,
             reload: false,
         },
@@ -430,11 +467,11 @@ fn reload_completes_and_moves_reserve_rounds() {
     let mut fx = RecordingFx::default();
     let aim = aim_down_range();
     // Fire one round: 8 -> 7.
-    app.update(1.0 / 60.0, WeaponInput { fire: true, reload: false }, aim, &physics, None, None, &mut fx, None);
+    app.update(1.0 / 60.0, WeaponInput { aiming: false, fire: true, reload: false }, aim, &physics, None, None, &mut fx, None);
     assert_eq!(app.ammo(), (7, 24));
 
     // Reload press queues the command; the same frame tick consumes it.
-    app.update(1.0 / 60.0, WeaponInput { fire: false, reload: true }, aim, &physics, None, None, &mut fx, None);
+    app.update(1.0 / 60.0, WeaponInput { aiming: false, fire: false, reload: true }, aim, &physics, None, None, &mut fx, None);
     assert_eq!(app.reloads_done(), 0);
     let shooter = app.manager().shooters[0];
     assert_ne!(shooter.reload_end_tick, NO_TICK, "reload should be running");
@@ -460,7 +497,7 @@ fn reload_completes_and_moves_reserve_rounds() {
     assert!(app.clicks_skipped >= 1);
 
     // Reload on a full magazine is rejected (`NothingToReload`).
-    app.update(1.0 / 60.0, WeaponInput { fire: false, reload: true }, aim, &physics, None, None, &mut fx, None);
+    app.update(1.0 / 60.0, WeaponInput { aiming: false, fire: false, reload: true }, aim, &physics, None, None, &mut fx, None);
     assert_eq!(app.rejected(), 1);
     assert_eq!(app.ammo(), (8, 23));
 }
@@ -580,7 +617,7 @@ fn close_wall_limits_flash_and_tracer_without_changing_the_bullet() {
         let mut fx = RecordingFx::default();
         app.update(
             1.0 / 60.0,
-            WeaponInput { fire: true, reload: false },
+            WeaponInput { aiming: false, fire: true, reload: false },
             aim_down_range(),
             &physics,
             None,
@@ -618,7 +655,7 @@ fn hitscan_against_test_physics_world_reports_level_impact() {
     let mut fx = RecordingFx::default();
     app.update(
         1.0 / 60.0,
-        WeaponInput { fire: true, reload: false },
+        WeaponInput { aiming: false, fire: true, reload: false },
         aim_down_range(),
         &physics,
         None,
@@ -652,7 +689,7 @@ fn hitscan_against_test_physics_world_reports_level_impact() {
     let impacts_before = fx.impacts.len();
     app.update(
         1.0 / 60.0,
-        WeaponInput { fire: true, reload: false },
+        WeaponInput { aiming: false, fire: true, reload: false },
         aim_down_range(),
         &empty,
         None,
@@ -799,7 +836,7 @@ fn stepping_before_presentation_preserves_confirmations_and_contacts() {
     split.feedback_profile = profile;
     let aim = aim_down_range();
     for frame in 0..180 {
-        let input = WeaponInput { fire: frame % 12 == 0, reload: frame == 110 };
+        let input = WeaponInput { aiming: false, fire: frame % 12 == 0, reload: frame == 110 };
         let dt = if frame % 7 == 0 { 0.045 } else { 0.009 };
         let baseline_plan = baseline.update(dt, input, aim, &physics, None, None, &mut expected, None);
         let plan = split.standalone_schedule(dt, false);
@@ -867,6 +904,7 @@ fn a_single_fire_press_fires_once_on_a_four_tick_catch_up() {
     let plan = app.update(
         0.067,
         WeaponInput {
+            aiming: false,
             fire: true,
             reload: false,
         },
@@ -903,6 +941,7 @@ fn a_zero_step_frame_keeps_the_fire_command_for_the_next_tick() {
     let first = app.update(
         0.008,
         WeaponInput {
+            aiming: false,
             fire: true,
             reload: false,
         },
@@ -1012,7 +1051,7 @@ fn standalone_pause_preserves_queued_fire_reload_and_auto_cadence() {
     let aim = aim_down_range();
     let queued = app.update(
         0.008,
-        WeaponInput { fire: true, reload: false },
+        WeaponInput { aiming: false, fire: true, reload: false },
         aim, &physics, None, None, &mut fx, None,
     );
     assert_eq!(queued.steps, 0);
@@ -1070,6 +1109,7 @@ fn zero_step_queued_fire_is_dropped_by_the_world_reset() {
     let plan = app.update(
         0.0,
         WeaponInput {
+            aiming: false,
             fire: true,
             reload: false,
         },
@@ -1131,7 +1171,7 @@ fn ui_takeover_cancels_the_zero_tick_shot_and_reload() {
     let physics = RapierPhysicsWorld::new();
     let mut fx = RecordingFx::default();
     let aim = aim_down_range();
-    let input = WeaponInput { fire: true, reload: true };
+    let input = WeaponInput { aiming: false, fire: true, reload: true };
     app.update(0., input, aim, &physics, None, None, &mut fx, None);
     assert_eq!(app.manager.pending_commands(), 2);
     app.cancel_input();
@@ -1163,7 +1203,7 @@ fn equipped_shot_tick_spends_only_confirmed_rounds_from_the_worn_copy() {
     app.bind_inventory(inv.clone());
     let physics = RapierPhysicsWorld::new();
     let mut fx = RecordingFx::default();
-    let fire = WeaponInput { fire: true, reload: false };
+    let fire = WeaponInput { aiming: false, fire: true, reload: false };
     let step = |app: &mut WeaponApp, fx: &mut RecordingFx, input| {
         app.update(1.0 / 60.0, input, aim_down_range(), &physics, None, None, fx, None);
     };
@@ -1208,7 +1248,7 @@ fn player_projectile_spends_once_and_delays_tracer() {
     let mut fx = RecordingFx::default();
     assert!(app.set_projectile_speed(600));
     for n in 0..8 {
-        app.update(1.0 / 60.0, WeaponInput { fire: n == 0, reload: false }, aim_down_range(), &physics, None, None, &mut fx, None);
+        app.update(1.0 / 60.0, WeaponInput { aiming: false, fire: n == 0, reload: false }, aim_down_range(), &physics, None, None, &mut fx, None);
         assert_eq!(app.ammo(), (7, 24));
         if n == 0 {
             assert!(fx.tracers.is_empty());

@@ -633,6 +633,21 @@ fn player_shot_is_accepted_when_the_table_is_full_of_npc_shots() {
     assert!(player_voice.spatial);
 }
 
+#[test]
+fn local_shot_role_chooses_one_sample_and_falls_back_when_missing() {
+    let engine = MockEngine::new();
+    let bank = bank_with(&["shot", "local_weapon_shot_0"]);
+    let local = bank.sound("local_weapon_shot_0").unwrap();
+    let shared = bank.sound("shot").unwrap();
+    let mut director = SoundDirector::new(engine.clone(), bank, DirectorConfig::default());
+    let position = [0.1, 0.0, -0.5];
+    assert!(director.play_player_shot_role(position, 0.9, "local_weapon_shot_0"));
+    assert!(director.play_player_shot_role(position, 0.9, "missing"));
+    let voices = engine.voices();
+    assert_eq!(voices.iter().map(|voice| voice.sound).collect::<Vec<_>>(), [local, shared]);
+    assert!(voices.iter().all(|voice| voice.priority == PRIORITY_PLAYER_SHOT));
+}
+
 /// Plan 73 A3: the ambient bed is stolen first (lowest priority) but is
 /// re-armed by the next update as soon as a slot is free; an explicit
 /// `stop_ambient` disables that.

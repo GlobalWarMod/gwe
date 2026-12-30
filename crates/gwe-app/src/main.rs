@@ -4027,7 +4027,7 @@ fn run_headless(
     } else {
         None
     };
-    let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root);
+    let mut trace_audio = audio_app::AudioApp::headless_trace(&cfg.root, cfg.no_audio, weapon.as_ref().map_or(&[], |w| w.shot_samples()));
     let start = Instant::now();
     let mut frames_done = 0u64;
     let mut motion = camera_motion::Motion::default();
@@ -4380,7 +4380,7 @@ fn run_headless(
                 weapon_app::aim_from_player(player)
             };
             let schedule = plan.unwrap_or_else(|| weapon.standalone_schedule(fixed_dt, false));
-            weapon.step_schedule(&schedule, weapon_app::WeaponInput::default(), aim, physics, Some(player.character));
+            weapon.step_schedule(&schedule, weapon_app::WeaponInput { aiming: cfg.viewmodel_aim, ..Default::default() }, aim, physics, Some(player.character));
             Some((schedule.steps, aim))
         });
         let visual = weapon.as_ref().map(weapon_app::WeaponApp::visual_frame);
@@ -4582,7 +4582,7 @@ fn run_headless(
                     }
                 }
                 if steps > 0 {
-                    weapon.present_schedule(aim, physics, muzzle, &mut fx, None);
+                    weapon.present_schedule(aim, physics, muzzle, &mut fx, trace_audio.as_mut());
                 }
             }
         }
@@ -5248,6 +5248,7 @@ fn frame_weapon_input(
     weapon_app::WeaponInput {
         fire: playing && !paused && !blocked && input.just_pressed(ActionId::Fire),
         reload: playing && !paused && !blocked && input.just_pressed(ActionId::Reload),
+        aiming: playing && !paused && !blocked && input.held(ActionId::Aim),
     }
 }
 
@@ -5729,7 +5730,7 @@ fn run_windowed(
     let net_slot: Rc<RefCell<Option<net_app::NetSession>>> = Rc::new(RefCell::new(net));
     let net_for_handler = net_slot.clone();
     let audio_for_handler: Rc<RefCell<Option<audio_app::AudioApp>>> = Rc::new(RefCell::new(
-        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume),
+        audio_app::AudioApp::start(&cfg.root, !cfg.no_audio, cfg.audio_volume, weapon.as_ref().map_or(&[], |w| w.shot_samples())),
     ));
     // World save store shared by the console host and the clean-exit `--save`.
     let save_store_for_handler = Rc::new(RefCell::new(save_store));
@@ -7481,7 +7482,7 @@ fn run_windowed(
                     // Plan 75 M3: `frame_weapon_input` keeps `fire` / `reload`
                     // false while an open host panel (HUD inventory / dialogue)
                     // blocks gameplay input: the weapon never sees the edge.
-                    let weapon_input = frame_weapon_input(&st.input, playing, paused, controls_blocked);
+                    let mut weapon_input = frame_weapon_input(&st.input, playing, paused, controls_blocked);
                     // Consume this frame's edge flags (jump / UI keys).
                     st.input.end_frame();
                     drop(player_zone);
@@ -7707,6 +7708,8 @@ fn run_windowed(
                             v.camera.far = far;
                         }
                     }
+                    weapon_input.aiming |= !paused && !controls_blocked
+                        && st.viewmodel.as_ref().is_some_and(|vm| vm.aim_active());
                     let local_steps = st.weapon.as_mut().zip(st.player.as_ref()).and_then(|(weapon, player)| {
                         let physics = player.physics_world(st.sim.as_ref().map(|rt| &rt.sim.physics))?;
                         let plan = world_plan.unwrap_or_else(|| weapon.standalone_schedule(dt_raw, paused));

@@ -549,6 +549,46 @@ mod tests {
         assert!((samples[samples.len() - 2] - samples[0]).abs() < 0.001);
     }
 
+    #[test]
+    #[ignore = "timing benchmark; run in release mode"]
+    fn combat_mixer_benchmark() {
+        const FRAMES: usize = 256;
+        const BLOCKS: usize = 4_096;
+        let pcm = const_audio(48_000, 1, 257, 0.02);
+        let budget = std::time::Duration::from_secs_f64(FRAMES as f64 / 48_000.0);
+        let run = |effects: bool| {
+            let mut mixer = stereo_mixer(32);
+            for id in 1..=29 {
+                assert!(mixer.play(voice(id).with_looping(true), Arc::clone(&pcm)));
+            }
+            let mut output = [0.; FRAMES * 2];
+            let mut timings = Vec::with_capacity(BLOCKS);
+            for block in 0..BLOCKS {
+                if effects && block % 120 == 0 {
+                    for id in 30..=32 {
+                        assert!(mixer.play(voice(id).with_looping(true), Arc::clone(&pcm)));
+                    }
+                    mixer.blast_muffle(0.7);
+                } else if effects && block % 120 == 20 {
+                    for id in 30..=32 {
+                        assert!(mixer.stop(VoiceId(id)));
+                    }
+                }
+                let start = std::time::Instant::now();
+                mixer.render(std::hint::black_box(&mut output));
+                timings.push(start.elapsed());
+            }
+            assert!(output.iter().all(|sample| sample.is_finite()));
+            let overruns = timings.iter().filter(|elapsed| **elapsed > budget).count();
+            timings.sort_unstable();
+            let percentile = |p: usize| timings[(BLOCKS * p).div_ceil(100) - 1].as_secs_f64() * 1e6;
+            eprintln!("combat effects={effects}: p95={:.2}us p99={:.2}us overruns={overruns}/{BLOCKS}",
+                percentile(95), percentile(99));
+        };
+        run(false);
+        run(true);
+    }
+
     fn voice(id: u64) -> VoiceDesc {
         VoiceDesc::new(VoiceId(id), SoundId(1))
     }
