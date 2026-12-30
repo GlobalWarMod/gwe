@@ -55,7 +55,11 @@ impl WorldSim {
             .map(|s| (s, Vec::new()))
             .collect();
         if !detached.is_empty() {
-            for (slot, agent) in self.agents.iter().enumerate() {
+            // Rotate the scan, not the allocation. Each detached squad still
+            // stores at most the configured number of candidates.
+            let start = roster_start(self.agents.len(), p.members, tick / p.interval);
+            for slot in (start..self.agents.len()).chain(0..start) {
+                let agent = &self.agents[slot];
                 if let Some(rows) = agent.squad.and_then(|id| detached.get_mut(&id)) {
                     if rows.len() < p.members && !agent.removed && agent.combat.alive {
                         rows.push(slot);
@@ -76,7 +80,9 @@ impl WorldSim {
             // detached travel groups require a scan, shared by all their members.
             let mut scanned = 0;
             let size = roster.map_or_else(|| detached[&squad].len(), |r| r.members.len());
-            for index in 0..size {
+            let start = roster_start(size, p.members, tick / p.interval);
+            for offset in 0..size {
+                let index = (start + offset) % size;
                 let i = if let Some(r) = roster {
                     let id = r.members[index] as usize;
                     let Some(&slot) = self.alife_member_slot.get(id) else {
@@ -240,4 +246,23 @@ fn independent_pairs_prefer_shared_contact_then_stable_id() {
     assert_eq!(best_pair(&rows), Some((3, 1, 4)));
     consume_pair(&mut rows, 3, 1, 4);
     assert_eq!(best_pair(&rows), None);
+}
+
+
+// Keep small squads in stable order. Slide by one to avoid an alias between
+// the squad size and the member budget after a snapshot restore.
+fn roster_start(size: usize, budget: usize, cycle: u64) -> usize {
+    if size <= budget { 0 } else { (cycle % size as u64) as usize }
+}
+
+#[test]
+fn oversized_roster_visits_every_member() {
+    assert_eq!(roster_start(0, 4, 17), 0);
+    assert_eq!(roster_start(4, 4, 17), 0);
+    let mut visits = [0; 12];
+    for cycle in 0..12 {
+        let start = roster_start(12, 4, cycle);
+        for offset in 0..4 { visits[(start + offset) % 12] += 1; }
+    }
+    assert_eq!(visits, [4; 12]);
 }

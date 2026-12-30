@@ -527,6 +527,20 @@ pub(super) fn bind_story(shared: &SharedDialogs, args: &[ScriptValue]) -> Script
     }
     let prefix = format!("{STORY_PREFIX}{name}|");
     let row = format!("{prefix}{level}|{slot}|{generation}");
+    // A respawn is an explicit compare-and-swap. Never let a delayed
+    // notification overwrite a newer assignment or resurrect a missing alias.
+    if args.len() == 7 {
+        let home = key(args, 4)?.to_ascii_lowercase();
+        let id = index_arg(args, 5)?;
+        let gen_id = index_arg(args, 6)?;
+        let expected = format!("{prefix}{home}|{id}|{gen_id}");
+        let mut inner = shared.lock();
+        if row.len() > MAX_DIALOG_TEXT_BYTES || !inner.facts.remove(&expected) {
+            return Ok(ScriptValue::Bool(false));
+        }
+        inner.facts.insert(row);
+        return Ok(ScriptValue::Bool(true));
+    }
     let mut inner = shared.lock();
     if let Some(old) = inner.facts.range(prefix.clone()..).next().filter(|s| s.starts_with(&prefix)) {
         return Ok(ScriptValue::Bool(old == &row));

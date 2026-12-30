@@ -15,6 +15,64 @@ pub(crate) fn strength(vars: &gwe_core::SharedCVars) -> f32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ShotClass {
+    #[default]
+    Unknown,
+    Pistol,
+    LargePistol,
+    LightRifle,
+    IntermediateRifle,
+    HeavyIntermediate,
+    FullPowerRifle,
+    Shotgun,
+    HeavyRifle,
+    Bmg,
+}
+
+impl ShotClass {
+    pub(crate) fn from_ammo(ammo: &[String]) -> Self {
+        fn classify(section: &str) -> Option<ShotClass> {
+            let code = section.strip_prefix("ammo_")?.split('_').next()?;
+            Some(match code {
+                "9x18" | "9x19" | "5.7x28" | "9x21" => ShotClass::Pistol,
+                "11.43x23" => ShotClass::LargePistol,
+                "5.45x39" | "5.56x45" => ShotClass::LightRifle,
+                "7.62x39" | "9x39" | "6.8x43" | "7.92x33" => ShotClass::IntermediateRifle,
+                "12.7x55" => ShotClass::HeavyIntermediate,
+                "7.62x54" | "7.62x51" | "pkm" => ShotClass::FullPowerRifle,
+                "12x70" | "12x76" => ShotClass::Shotgun,
+                "12.7x108" => ShotClass::HeavyRifle,
+                "12.7x99" | "50bmg" => ShotClass::Bmg,
+                _ => return None,
+            })
+        }
+        let Some(class) = ammo.first().and_then(|section| classify(section)) else {
+            return Self::Unknown;
+        };
+        if ammo.iter().all(|section| classify(section) == Some(class)) {
+            class
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub(crate) const fn camera_profile(self) -> Profile {
+        match self {
+            Self::Unknown => Profile::new(0.0, 0.0),
+            Self::Pistol => Profile::new(0.04, 65.0),
+            Self::LargePistol => Profile::new(0.08, 75.0),
+            Self::LightRifle => Profile::new(0.19, 90.0),
+            Self::IntermediateRifle => Profile::new(0.25, 100.0),
+            Self::HeavyIntermediate => Profile::new(0.45, 135.0),
+            Self::FullPowerRifle => Profile::new(0.34, 120.0),
+            Self::Shotgun => Profile::new(0.43, 135.0),
+            Self::HeavyRifle => Profile::new(0.60, 150.0),
+            Self::Bmg => Profile::new(0.75, 170.0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Profile {
     peak_deg: f32,
@@ -32,32 +90,6 @@ impl Profile {
         let duration = duration.trim().parse::<f32>().ok()?;
         ((0.0..=MAX_PITCH).contains(&peak) && (20.0..=200.0).contains(&duration))
             .then_some(Self::new(peak, duration))
-    }
-
-    pub(crate) fn from_ammo(ammo: &[String]) -> Self {
-        fn family(section: &str) -> Option<Profile> {
-            let code = section.strip_prefix("ammo_")?.split('_').next()?;
-            Some(match code {
-                "9x18" | "9x19" | "5.7x28" | "9x21" => Profile::new(0.04, 65.0),
-                "11.43x23" => Profile::new(0.08, 75.0),
-                "5.45x39" | "5.56x45" => Profile::new(0.19, 90.0),
-                "7.62x39" | "9x39" | "6.8x43" | "7.92x33" => Profile::new(0.25, 100.0),
-                "12.7x55" => Profile::new(0.45, 135.0),
-                "7.62x54" | "7.62x51" | "pkm" => Profile::new(0.34, 120.0),
-                "12x70" | "12x76" => Profile::new(0.43, 135.0),
-                "12.7x108" => Profile::new(0.60, 150.0),
-                "12.7x99" | "50bmg" => Profile::new(0.75, 170.0),
-                _ => return None,
-            })
-        }
-        let Some(profile) = ammo.first().and_then(|section| family(section)) else {
-            return Self::default();
-        };
-        if ammo.iter().all(|section| family(section) == Some(profile)) {
-            profile
-        } else {
-            Self::default()
-        }
     }
 
     fn sample(self, age_ms: f32) -> f32 {
@@ -194,7 +226,7 @@ mod tests {
 
     #[test]
     fn ammo_must_resolve_to_one_known_family() {
-        let ammo = |sections: &[&str]| Profile::from_ammo(&sections.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let ammo = |sections: &[&str]| ShotClass::from_ammo(&sections.iter().map(|s| s.to_string()).collect::<Vec<_>>()).camera_profile();
         assert_eq!(ammo(&["ammo_5.56x45_ss190", "ammo_5.56x45_ap"]), Profile::new(0.19, 90.0));
         assert_eq!(ammo(&["ammo_12x70_buck", "ammo_12x76_zhekan"]), Profile::new(0.43, 135.0));
         assert_eq!(ammo(&["ammo_12.7x99_fmj"]), Profile::new(0.75, 170.0));
@@ -235,6 +267,33 @@ mod tests {
         assert!(feedback.sample(Some(frame), 1, 1.0) > 0.0);
         frame.tick = 100;
         assert_eq!(feedback.sample(Some(frame), 1, 1.0), 0.0);
+    }
+
+    #[test]
+    fn kick_preserves_aim_projection_and_secondary_views() {
+        for size in [(1280, 720), (3440, 1440), (3840, 2160)] {
+            let mut views = gwe_render::default_views(size);
+            let original = *primary_mut(&mut views).unwrap();
+            let secondary: Vec<_> = views.iter().filter(|v| v.id != ViewId::PRIMARY)
+                .map(|v| v.camera.target).collect();
+            let mut frame = frame();
+            frame.tick = 2;
+            frame.shots.push(1, 1, Profile::new(0.75, 170.), frame.tick_seconds);
+            let (restore, offset) = Feedback::default().apply(&mut views, size, Some(frame), 1, 1.);
+            assert_eq!(restore.unwrap().target, original.target);
+            assert!(offset[1] > 0.);
+            let camera = primary_mut(&mut views).unwrap();
+            let ray = (original.target - original.position).normalize();
+            for distance in [1., 10., 100.] {
+                let p = camera.view_proj(size.0 as f32 / size.1 as f32)
+                    * (original.position + distance * ray).extend(1.);
+                let error_x = (p.x / p.w * 0.5 - offset[0]).abs() * size.0 as f32;
+                let error_y = (-p.y / p.w * 0.5 - offset[1]).abs() * size.1 as f32;
+                assert!(error_x < 0.1 && error_y < 0.1, "{size:?} {error_x} {error_y}");
+            }
+            assert!(views.iter().filter(|v| v.id != ViewId::PRIMARY)
+                .map(|v| v.camera.target).eq(secondary));
+        }
     }
 
     #[test]

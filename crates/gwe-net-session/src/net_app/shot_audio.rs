@@ -15,6 +15,7 @@ const MAX_AGE: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ConfirmedShot {
+    pub flight: Option<(u64, bool)>,
     pub source: PeerId,
     pub contact: Option<PeerId>,
     pub from: [f32; 3],
@@ -139,6 +140,15 @@ fn decode(data: &[u8]) -> Option<(u64, u64, Vec<ShotFlyby>)> {
     Some((tick, player_tick, flybys))
 }
 
+// Account for lag already visible on the replicated player timeline.
+// A late packet must not get a fresh 150 ms in the local audio queue.
+fn estimated_origin(now: Instant, latest: u64, sent: u64) -> Option<Instant> {
+    let ticks = latest.saturating_sub(sent);
+    let hz = u64::from(super::PLAYER_TICK_HZ);
+    if ticks > hz * MAX_AGE.as_millis() as u64 / 1000 { return None; }
+    now.checked_sub(Duration::from_nanos(ticks * 1_000_000_000 / hz))
+}
+
 impl NetSession {
     pub(super) fn send_shot_audio(&mut self, sim: &gwe_sim::sim::WorldSim) {
         if self.shot_audio.pending.is_empty() && sim.flight_segments().is_empty() {
@@ -154,6 +164,9 @@ impl NetSession {
         let shots: Vec<_> = pending
             .into_iter()
             .map(|shot| {
+                if let Some((id, _)) = shot.flight {
+                    return ((id & ((1 << 62) - 1)) | (1 << 62), shot);
+                }
                 self.shot_audio.serial = self.shot_audio.serial.wrapping_add(1);
                 (self.shot_audio.serial | (1 << 63), shot)
             })
@@ -176,7 +189,7 @@ impl NetSession {
             for &(bullet, shot) in &shots {
                 if shot.source != peer && shot.contact != Some(peer) {
                     if let Some((point, distance_sq)) =
-                        closest_pass(shot.from.into(), shot.to.into(), eye, false)
+                        closest_pass(shot.from.into(), shot.to.into(), eye, shot.flight.is_some_and(|(_, continues)| continues))
                     {
                         candidates.push((distance_sq, bullet, point));
                     }
@@ -269,14 +282,13 @@ impl NetSession {
         {
             if let Some((tick, player_tick, flybys)) = decode(bytes) {
                 let latest = self.remote_players.last_tick().raw();
-                let max_age = u64::from(super::PLAYER_TICK_HZ) * MAX_AGE.as_millis() as u64 / 1000;
-                if latest.saturating_sub(player_tick) <= max_age
-                    && self.shot_audio.last_tick.is_none_or(|last| tick > last)
+                let Some(origin) = estimated_origin(now, latest, player_tick) else { return true };
+                if self.shot_audio.last_tick.is_none_or(|last| tick > last)
                 {
                     self.shot_audio.last_tick = Some(tick);
                     self.shot_audio
                         .received
-                        .extend(flybys.into_iter().map(|pass| (now, pass)));
+                        .extend(flybys.into_iter().map(|pass| (origin, pass)));
                     Self::trim_shot_audio(&mut self.shot_audio.received, now);
                 }
             }
@@ -312,6 +324,20 @@ impl NetSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_packet_shares_its_expiry_with_the_audio_queue() {
+        let now = Instant::now();
+        assert_eq!(estimated_origin(now, 15, 16), Some(now));
+        assert_eq!(estimated_origin(now, 15, 5), None);
+        let origin = estimated_origin(now, 15, 9).unwrap();
+        let pass = ShotFlyby { tick: 9, bullet: 2, position: [1., 0., 0.], distance_sq: 1. };
+        let mut queue = vec![(origin, pass)];
+        NetSession::trim_shot_audio(&mut queue, now + Duration::from_millis(50));
+        assert_eq!(queue.len(), 1);
+        NetSession::trim_shot_audio(&mut queue, now + Duration::from_millis(51));
+        assert!(queue.is_empty());
+    }
 
     #[test]
     fn clipped_and_continuing_paths_only_report_completed_passes() {
@@ -363,6 +389,32 @@ mod tests {
         other.poll();
         assert!(other.take_shot_flybys().is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn guest_ray_ignores_own_mirror_and_identifies_the_host() {
+        use super::super::{players, tests::flat_session_players};
+        use gwe_physics_rapier::RapierPhysicsWorld;
+        let mut server = flat_session_players();
+        let peer = PeerId::FIRST_CLIENT;
+        server.add_peer(peer).unwrap();
+        let mut shooter = server.state_of(peer).unwrap();
+        shooter.yaw = 0.;
+        shooter.pitch = 0.;
+        let mut host = shooter;
+        host.position[2] -= 5.;
+        server.set_host_state(Some(host));
+        server.world_mut().step(1. / 60.);
+        let mut sim = RapierPhysicsWorld::with_gravity(gwe_physics::Vec3::ZERO);
+        let pose = players::collision_pose(&shooter, server.config()).unwrap();
+        players::sync_collision_poses(&mut sim, server.config(), &[pose]).unwrap();
+        sim.step(1. / 60.);
+        let (shot, victim) = server.trace_aimed_shot(shooter, 0., 0., &sim, 120.).unwrap();
+        assert_eq!(victim, Some(PeerId::SERVER));
+        assert_eq!(shot.contact, victim);
+        server.set_host_state(None);
+        server.world_mut().step(1. / 60.);
+        assert_eq!(server.trace_aimed_shot(shooter, 0., 0., &sim, 120.).unwrap().1, None);
     }
 
     #[test]

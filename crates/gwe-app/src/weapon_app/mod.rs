@@ -100,7 +100,7 @@ use gwe_render::{
 use crate::audio_app::AudioApp;
 
 use config::{resolve_setup, WeaponSetup, WEAPON_HZ};
-use crate::fire_feedback::{Profile, ShotWindow};
+use crate::fire_feedback::{Profile, ShotClass, ShotWindow};
 pub use config::WeaponError;
 pub use muzzle::{camera_muzzle_fallback, muzzle_from_viewmodel};
 
@@ -212,10 +212,23 @@ impl WeaponFxSink for RendererFx<'_> {
 fn shot_flash(
     muzzle: [f32; 3],
     direction: [f32; 3],
+    class: ShotClass,
     aiming: bool,
     suppressed: bool,
 ) -> MuzzleFlash {
     let mut flash = MuzzleFlash::new(muzzle, direction);
+    // Keep the strongest flash within the established light and smoke budget.
+    let (size, life) = match class {
+        ShotClass::Pistol => (0.50, 0.65),
+        ShotClass::LargePistol => (0.58, 0.70),
+        ShotClass::LightRifle => (0.72, 0.80),
+        ShotClass::IntermediateRifle => (0.80, 0.85),
+        ShotClass::FullPowerRifle => (0.88, 0.90),
+        ShotClass::HeavyIntermediate | ShotClass::Shotgun => (0.94, 0.95),
+        ShotClass::Unknown | ShotClass::HeavyRifle | ShotClass::Bmg => (1.0, 1.0),
+    };
+    flash.size *= size;
+    flash.life *= life;
     if aiming {
         flash.size *= 0.60;
         flash.life *= 0.75;
@@ -292,6 +305,7 @@ pub struct WeaponApp {
     visual_epoch: u64,
     visual_shot_tick: Option<u64>,
     feedback_profile: Profile,
+    shot_class: ShotClass,
     aiming: bool,
     suppressed: bool,
     suppressor: Option<DetachableSuppressor>,
@@ -470,13 +484,14 @@ impl WeaponApp {
     ) -> Result<Self, WeaponError> {
         let setup = resolve_setup(registry, section, root)?;
         let config = config::config_from_registry(registry, &setup.section, WEAPON_HZ)?;
+        let shot_class = ShotClass::from_ammo(&setup.ammo_class);
         let feedback_profile = registry.configs()
             .and_then(|db| db.value(&setup.section, "gwe_shot_camera"))
             .and_then(|value| Profile::parse(value).or_else(|| {
                 log::warn!("weapon: [{}] invalid gwe_shot_camera value {:?}", setup.section, value);
                 None
             }))
-            .unwrap_or_else(|| Profile::from_ammo(&setup.ammo_class));
+            .unwrap_or_else(|| shot_class.camera_profile());
         let suppressed = registry.configs()
             .and_then(|db| db.value(&setup.section, "silencer_status")) == Some("1");
         let shot_samples = [false, true].map(|mode| config::local_shot_samples(registry, &setup.section, mode));
@@ -505,6 +520,7 @@ impl WeaponApp {
             visual_epoch: 0,
             visual_shot_tick: None,
             feedback_profile,
+            shot_class,
             aiming: false,
             suppressed,
             suppressor: None,
@@ -746,7 +762,7 @@ impl WeaponApp {
         if dt > 0.0 {
             fx.advance(dt);
         }
-        self.step_schedule(plan, input, aim, physics, exclude_character);
+        self.step_schedule(plan, input, aim, physics, exclude_character, |_| {});
         if plan.steps > 0 {
             self.present_schedule(aim, physics, muzzle, fx, audio);
         }
@@ -760,6 +776,7 @@ impl WeaponApp {
         aim: WeaponAim,
         physics: &dyn PhysicsWorld,
         exclude_character: Option<CharacterId>,
+        mut on_segments: impl FnMut(&[gwe_headless::sim::FlightSegment]),
     ) {
         self.aiming = input.aiming;
         if let Some(suppressor) = self.suppressor.as_mut() {
@@ -775,6 +792,7 @@ impl WeaponApp {
         self.clock.restore(plan.last_tick, plan.remainder);
         for tick in plan.ticks() {
             self.step_tick(tick, aim, physics, exclude_character);
+            on_segments(self.manager.flight_segments());
         }
     }
 
@@ -1042,7 +1060,7 @@ impl WeaponApp {
                     muzzle.unwrap_or_else(|| camera_muzzle_fallback(origin, direction)),
                     contact,
                 );
-                let flash = shot_flash(muzzle_pos, direction, self.aiming, self.suppressed);
+                let flash = shot_flash(muzzle_pos, direction, self.shot_class, self.aiming, self.suppressed);
                 if fx.muzzle_flash(tick, flash) {
                     self.flashes_spawned += 1;
                 } else {

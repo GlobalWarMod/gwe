@@ -1189,3 +1189,22 @@ fn campaign_actor_binding_survives_reload_and_rejects_recycled_slots() {
     assert_eq!(fresh.story_actor("GUIDE"), Some(("factory".into(), 0, 3)));
     assert_eq!(fresh.story_actor("guid"), None);
 }
+
+#[test]
+fn campaign_respawn_requires_matching_identity_and_survives_reload() {
+    let (api, root) = api_with_branch("campaign_respawn");
+    api.eval(r#"
+        local q = gwe.quests
+        assert(not q.rebind_story("guide","factory",0,3,"labx8",7,1))
+        assert(q.bind_story("Guide","factory",0,3))
+        assert(not q.rebind_story("guide","factory",0,2,"labx8",7,1))
+        assert(q.rebind_story("GUIDE","FACTORY",0,3,"labx8",7,1))
+        assert(not q.rebind_story("guide","factory",0,3,"factory",0,4))
+    "#).unwrap();
+    let mut writer = gwe_save::Writer::new();
+    api.dialogs().encode_state(&mut writer);
+    let bytes = writer.into_vec();
+    let fresh = SharedDialogs::from_root(&root, SharedInventory::empty());
+    fresh.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+    assert_eq!(fresh.story_actor("guide"), Some(("labx8".into(), 7, 1)));
+}
