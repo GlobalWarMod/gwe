@@ -1172,3 +1172,20 @@ fn script_text_resolves_lua_replies_and_keeps_fallback_on_error() {
     "#).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn campaign_actor_binding_survives_reload_and_rejects_recycled_slots() {
+    let (api, root) = api_with_branch("campaign_binding");
+    api.eval(r#"
+        assert(gwe.quests.bind_story("Guide","factory",0,3))
+        assert(gwe.quests.bind_story("guide","factory",0,3))
+        assert(not gwe.quests.bind_story("guide","factory",0,4))
+    "#).unwrap();
+    let mut writer = gwe_save::Writer::new();
+    api.dialogs().encode_state(&mut writer);
+    let bytes = writer.into_vec();
+    let fresh = SharedDialogs::from_root(&root, SharedInventory::empty());
+    fresh.decode_state(&mut gwe_save::Reader::new(&bytes)).unwrap();
+    assert_eq!(fresh.story_actor("GUIDE"), Some(("factory".into(), 0, 3)));
+    assert_eq!(fresh.story_actor("guid"), None);
+}

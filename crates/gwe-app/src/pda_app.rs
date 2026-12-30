@@ -345,6 +345,17 @@ impl MapCatalog {
         self.story_actors.get(&target.to_ascii_lowercase())
     }
 
+    fn campaign_marker(
+        &self, dialogs: &SharedDialogs, entry: &QuestJournalEntry, world: Option<&MarkerWorld<'_>>,
+    ) -> Option<TargetPoint> {
+        if entry.stage == "active" {
+            if let Some((home, id, generation)) = entry.target.as_deref().and_then(|s| dialogs.story_actor(s)) {
+                return self.actor_marker(world?, &home, (id, generation));
+            }
+        }
+        self.resolve_marker(entry, world)
+    }
+
     fn resolve_marker(
         &self,
         entry: &QuestJournalEntry,
@@ -369,7 +380,10 @@ impl MapCatalog {
         } else {
             return self.marker(entry).cloned();
         };
-        let world = world?;
+        self.actor_marker(world?, home, identity)
+    }
+
+    fn actor_marker(&self, world: &MarkerWorld<'_>, home: &str, identity: (u32,u32)) -> Option<TargetPoint> {
         let position = world.position(home, identity)?;
         let [min_x, min_z, max_x, max_z] = self.levels.get(world.level)?.local_bounds?;
         if !(min_x..=max_x).contains(&position[0]) || !(min_z..=max_z).contains(&position[1]) {
@@ -604,7 +618,7 @@ impl PdaApp {
             let markers: Vec<_> = self
                 .entries
                 .iter()
-                .map(|entry| self.catalog.resolve_marker(entry, world.as_ref()))
+                .map(|entry| self.catalog.campaign_marker(&self.dialogs, entry, world.as_ref()))
                 .collect();
             if self.markers != markers {
                 self.markers = markers;
@@ -785,7 +799,7 @@ impl PdaApp {
             .map(|point| point.level.as_str())
             .or_else(|| {
                 if entry.target.as_deref().is_some_and(|target| {
-                    target.starts_with("npc:") || self.catalog.story_actor(target).is_some()
+                    target.starts_with("npc:") || self.catalog.story_actor(target).is_some() || self.dialogs.story_actor(target).is_some()
                 }) {
                     None
                 } else {
@@ -1135,16 +1149,11 @@ global_rect = 10,20,10,20
         .unwrap();
         assert_eq!(sections.section(STORY).unwrap().get("story_id"), Some(STORY));
 
-        let mut catalog = MapCatalog::load(root).unwrap();
-        // The campaign defines the story key. The slot here belongs to the test NPC.
-        catalog
-            .parse_story_actors(&format!(
-                "story_id,home_level,slot,generation\n{STORY},{HOME},1,3\n"
-            ))
-            .unwrap();
+        let catalog = MapCatalog::load(root).unwrap();
         let api = gwe_lua_api::LuaApi::open(root, gwe_lua_api::LuaApiConfig::default()).unwrap();
         api.eval(
             r#"
+            assert(gwe.quests.bind_story("esc_2_12_stalker_nimble", "l01_escape", 1, 3))
             gwe.dialogs.set_info("esc_2_12_order_in_process", true)
             assert(gwe.quests.accept_catalog("esc_2_12_nimble_items", "l01_escape"))
         "#,
@@ -1174,8 +1183,8 @@ global_rect = 10,20,10,20
                     row
                 })
             });
-            catalog.resolve_marker(
-                &journal(),
+            catalog.campaign_marker(
+                api.dialogs(), &journal(),
                 Some(&MarkerWorld {
                     level: HOME,
                     view,
