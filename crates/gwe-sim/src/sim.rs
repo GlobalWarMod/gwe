@@ -960,6 +960,8 @@ pub struct TickCounters {
     pub shots: u64,
     /// Shots that hit.
     pub hits: u64,
+    /// Damage contacts that did not consume a round (bites and physics).
+    pub non_ballistic_hits: u64,
     /// Sum of real damage applied by hits.
     pub damage_total: f64,
     /// Agents killed by real combat.
@@ -1045,6 +1047,7 @@ impl TickCounters {
         self.nav_path_steep += other.nav_path_steep;
         self.shots += other.shots;
         self.hits += other.hits;
+        self.non_ballistic_hits += other.non_ballistic_hits;
         self.damage_total += other.damage_total;
         self.deaths += other.deaths;
         self.combat_los += other.combat_los;

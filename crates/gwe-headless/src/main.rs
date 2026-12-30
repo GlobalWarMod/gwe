@@ -1200,23 +1200,34 @@ fn phases_all_ms(ph: &gwe_headless::sim::PhaseTimes, detail: &gwe_headless::sim:
         + detail.accounted_ms()
 }
 
-fn start_life_demo(sim: &mut WorldSim, root: &str, path: &str) -> Result<(), String> {
-    if sim.agent_count() < 5 {
-        return Err("the life demo needs at least five placed agents".into());
-    }
+fn start_life_demo(sim: &mut WorldSim, root: &str, path: &str) -> Result<[usize; 5], String> {
+    let n = sim.agent_count();
+    if n < 5 { return Err("the life demo needs at least five placed agents".into()); }
     let place = |slot| sim.agent_position(slot).map(|p| [p.x, p.y, p.z]);
-    let first = place(0).ok_or("missing first camp position")?;
-    let second = (1..sim.agent_count()).filter_map(place).find(|p| {
-        let distance = (p[0] - first[0]).powi(2) + (p[2] - first[2]).powi(2);
-        (2.25..=16.0).contains(&distance) && (p[1] - first[1]).abs() < 0.8
-    }).ok_or("no compatible second camp position near agent 0")?;
+    // Use real supported positions, not an arbitrary offset from slot zero.
+    let pair = |excluded: &[usize], low: f32, high: f32| {
+        (0..n.min(128)).filter(|i| !excluded.contains(i)).find_map(|i| {
+            let a = place(i)?;
+            (i+1..n).filter(|j| !excluded.contains(j)).find_map(|j| {
+                let b = place(j)?;
+                let distance = (b[0]-a[0]).powi(2) + (b[2]-a[2]).powi(2);
+                ((low*low..=high*high).contains(&distance) && (b[1]-a[1]).abs()<0.8)
+                    .then_some((i,j,a,b))
+            })
+        })
+    };
+    let (a,b,first,second) = pair(&[],1.5,4.0).ok_or("no compatible camp pair")?;
+    let (dog,prey,_,_) = pair(&[a,b],0.5,1.3).or_else(|| pair(&[a,b],0.5,15.0))
+        .ok_or("no nearby dog and prey pair")?;
+    let patrol = (0..n).find(|i| ![a,b,dog,prey].contains(i)).ok_or("missing patrol actor")?;
     sim.add_camp_place(first)?;
     sim.add_camp_place(second)?;
     sim.configure_campaign_clock(12 * 3_600_000, 1).map_err(str::to_owned)?;
-    sim.assign_civilian(0, None)?;
-    sim.assign_civilian(1, None)?;
-    sim.assign_civilian(2, Some(path))?;
-    sim.assign_dog(3, gwe_sim::sim::DogProfile::load_dog_cute(root)?, Some(4))
+    sim.assign_civilian(a, None)?;
+    sim.assign_civilian(b, None)?;
+    sim.assign_civilian(patrol, Some(path))?;
+    sim.assign_dog(dog, gwe_sim::sim::DogProfile::load_dog_cute(root)?, Some(prey))?;
+    Ok([a,b,patrol,dog,prey])
 }
 
 fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
@@ -1256,10 +1267,14 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         }
     };
     sim.set_synthetic_stress(config.sim_synthetic_stress);
+    let mut demo = None;
     if let Some(path) = config.sim_life_demo.as_deref().filter(|_| config.load_snapshot.is_none()) {
-        if let Err(error) = start_life_demo(&mut sim, &config.root, path) {
+        match start_life_demo(&mut sim, &config.root, path) {
+            Ok(slots) => demo = Some(slots),
+            Err(error) => {
             eprintln!("error: {error}");
             return ExitCode::from(2);
+            }
         }
     }
     let build = sim.build.clone();
@@ -1465,10 +1480,10 @@ fn run_world_sim(config: &Config, pool_threads: usize) -> ExitCode {
         }
     }
     let total = total_start.elapsed();
-    if config.sim_life_demo.is_some() {
+    if let Some([a,b,patrol,dog,prey]) = demo {
         println!("life     : camp={:?}/{:?} patrol={:?} bite={:?} prey_hp={:.1}",
-            sim.civilian_duty(0), sim.civilian_duty(1), sim.civilian_duty(2),
-            sim.dog_pose(3), sim.agent_hp(4));
+            sim.civilian_duty(a), sim.civilian_duty(b), sim.civilian_duty(patrol),
+            sim.dog_pose(dog), sim.agent_hp(prey));
     }
     let total_ms = total.as_secs_f64() * 1e3;
     let ticks = config.ticks.max(1) as f64;

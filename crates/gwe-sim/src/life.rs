@@ -666,6 +666,7 @@ impl WorldSim {
                             self.tick,
                             counters,
                         );
+                        counters.non_ballistic_hits += 1;
                         counters.damage_total += f64::from(before - after);
                     } else {
                         self.apply_physics_damage(target.slot, dog.profile.damage);

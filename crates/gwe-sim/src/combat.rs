@@ -191,7 +191,7 @@ pub(crate) const SECTION_COMBAT: u32 = 6;
 /// [`validate_combat_states`]: the reader enforces it on load, the writer gate
 /// ([`WorldSim::validate_combat_save_state`]) before a snapshot is encoded, so
 /// a payload the reader would reject is never written (plan 72 S1, 70 B2).
-const COMBAT_SECTION_VERSION: u32 = 6;
+const COMBAT_SECTION_VERSION: u32 = 7;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
 
@@ -376,6 +376,7 @@ pub(crate) struct CombatSnapshot {
     alive_counts: [u32; 2],
     shots: u64,
     hits: u64,
+    non_ballistic_hits: u64,
     damage_total: f64,
     deaths: u64,
     combat_los: u64,
@@ -3151,7 +3152,9 @@ impl WorldSim {
     pub(crate) fn encode_combat_section(&self) -> Result<Vec<u8>, SnapshotError> {
         let n = self.agents.len();
         let mut w = Writer::with_capacity(64 + n * 48);
-        w.u32(COMBAT_SECTION_VERSION);
+        // Preserve the v6 payload for worlds with purely ballistic damage.
+        let physical = self.counters.non_ballistic_hits;
+        w.u32(if physical == 0 { 6 } else { COMBAT_SECTION_VERSION });
         w.bool(self.combat.enabled);
         w.f32(self.combat.range_override);
         w.f32(self.combat.damage_override);
@@ -3203,6 +3206,7 @@ impl WorldSim {
         w.u64(0); // sensors_ns_sum
         w.u64(0); // fire_ns_sum
         w.u64(0); // measured_ticks
+        if physical != 0 { w.u64(physical); }
         Ok(w.finish())
     }
 
@@ -3355,6 +3359,8 @@ impl WorldSim {
         let sensors_ns_sum = r.u64().map_err(err)?;
         let fire_ns_sum = r.u64().map_err(err)?;
         let measured_ticks = r.u64().map_err(err)?;
+        let non_ballistic_hits = if version >= 7 { r.u64().map_err(err)? } else { 0 };
+        let contacts = hits.checked_add(non_ballistic_hits).ok_or("Combat hit count overflow")?;
         if !r.is_empty() {
             return Err(format!(
                 "cannot restore combat state: Combat section has {} trailing bytes",
@@ -3376,9 +3382,9 @@ impl WorldSim {
                 "Combat section hits {hits} exceed shots {shots}"
             ));
         }
-        if deaths > hits {
+        if deaths > contacts {
             return Err(format!(
-                "Combat section deaths {deaths} exceed hits {hits}"
+                "Combat section deaths {deaths} exceed hits {contacts}"
             ));
         }
         if combat_los_blocked > combat_los {
@@ -3391,9 +3397,9 @@ impl WorldSim {
                 "Combat section measured_ticks {measured_ticks} exceeds the snapshot tick {tick}"
             ));
         }
-        if (hits == 0 && damage_total != 0.0) || (hits > 0 && damage_total <= 0.0) {
+        if (contacts == 0 && damage_total != 0.0) || (contacts > 0 && damage_total <= 0.0) {
             return Err(format!(
-                "Combat section damage_total {damage_total} does not match {hits} hit(s)"
+                "Combat section damage_total {damage_total} does not match {contacts} hit(s)"
             ));
         }
         let mut alive_counts = [0u32; 2];
@@ -3407,6 +3413,7 @@ impl WorldSim {
             alive_counts,
             shots,
             hits,
+            non_ballistic_hits,
             damage_total,
             deaths,
             combat_los,
@@ -3446,6 +3453,7 @@ impl WorldSim {
         self.combat.covers = snap.covers;
         self.counters.shots = snap.shots;
         self.counters.hits = snap.hits;
+        self.counters.non_ballistic_hits = snap.non_ballistic_hits;
         self.counters.damage_total = snap.damage_total;
         self.counters.deaths = snap.deaths;
         self.counters.combat_los = snap.combat_los;
@@ -3720,6 +3728,8 @@ impl WorldSim {
         if shot {
             self.counters.shots += 1;
             self.counters.hits += 1;
+        } else {
+            self.counters.non_ballistic_hits += 1;
         }
         self.counters.damage_total += f64::from(amount);
         let tick = self.tick;

@@ -217,6 +217,42 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires GWE_ROOT with the Factory and Lab X8 campaign assets"]
+    fn real_radiation_fields() {
+        let root = std::path::PathBuf::from(std::env::var("GWE_ROOT").unwrap());
+        let configs = ConfigDb::load(&root);
+        for (level, expected) in [("factory", 1), ("labx8", 6)] {
+            let bytes = std::fs::read(root.join("gamedata/levels").join(level).join("level.spawn")).unwrap();
+            let spawn = SpawnFile::parse_level_spawn(&bytes).unwrap();
+            let index = Fields::from_spawn(&configs, &spawn);
+            assert_eq!(index.fields.len(), expected, "{level}");
+            let mut samples = Vec::new();
+            for field in &index.fields {
+                for shape in &field.shapes {
+                    let center = match shape {
+                        TriggerShape::Sphere(c, _) | TriggerShape::Box([_, _, _, c]) => *c,
+                    };
+                    let pos = field.origin + field.inverse_rotation.transpose() * Vec3::from_array(center);
+                    assert!(index.dose_per_second(pos) > 0.0, "{level} {pos:?}");
+                    for dx in -32..=32 {
+                        let query = pos + Vec3::X * dx as f32;
+                        let full: f64 = index.fields.iter().map(|f| f.dose_per_second(query)).sum();
+                        assert!((index.dose_per_second(query) - full).abs() < 1e-8);
+                        samples.push(query);
+                    }
+                }
+            }
+            assert!(!samples.is_empty());
+            let start = std::time::Instant::now();
+            for i in 0..100_000 {
+                std::hint::black_box(index.dose_per_second(samples[i % samples.len()]));
+            }
+            println!("radiation {level} fields={expected} samples={} ns/query={:.1}",
+                samples.len(), start.elapsed().as_nanos() as f64 / 100_000.);
+        }
+    }
+
+    #[test]
     fn index_matches_full_scan_at_cell_boundaries() {
         let mut fields = Fields::default();
         for x in [-48.0, -16.0, 0.0, 16.0, 32.0] {

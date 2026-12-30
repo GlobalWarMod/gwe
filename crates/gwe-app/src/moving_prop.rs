@@ -780,7 +780,8 @@ mod tests {
         host_world.set_body_transform(crate_id, crate_pose).unwrap();
         host_world.step(1. / 60.);
         let snapshot = host.encode_network_state(&host_world).unwrap();
-        assert_eq!(snapshot.len(), 6 + 6 + 33 + 2);
+        // PRP3 ends with active grenade and recent blast counts.
+        assert_eq!(snapshot.len(), 6 + 6 + 33 + 2 + 2);
 
         // A bad spawn or truncated record cannot move the valid door earlier in the payload.
         let mut foreign = snapshot.clone();

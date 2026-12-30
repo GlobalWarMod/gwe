@@ -1351,6 +1351,7 @@ fn decode_counters(data: &[u8]) -> Result<(TickCounters, PhaseTimes, u64), Snaps
         // Real-combat counters live in the optional `Combat` section (wave 12).
         shots: 0,
         hits: 0,
+        non_ballistic_hits: 0,
         damage_total: 0.0,
         deaths: 0,
         combat_los: 0,
