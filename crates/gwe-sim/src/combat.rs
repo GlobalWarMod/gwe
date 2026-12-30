@@ -1539,7 +1539,7 @@ impl WorldSim {
     }
 
     /// Drops the current target, clears combat facts and optionally replans.
-    fn combat_drop_target(&mut self, i: usize, replan: bool) {
+    pub(super) fn combat_drop_target(&mut self, i: usize, replan: bool) {
         self.clear_combat_target(i);
         if let Some(brain) = self.brains.brain_mut(i) {
             brain.ws.clear_fact(npc::F_ALERT);
@@ -1722,7 +1722,7 @@ impl WorldSim {
     /// ([`Self::combat_hostile`]) is never taken as a target and the call is a
     /// no-op.
     fn combat_acquire(&mut self, i: usize, t: usize, tick: u64, counters: &mut TickCounters) {
-        if !self.combat_hostile(i, t) {
+        if self.agent_is_dog(i) || !self.combat_hostile(i, t) {
             return;
         }
         #[cfg(test)]
