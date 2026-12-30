@@ -517,6 +517,7 @@ impl World {
                 let local = self.player.as_mut().map(|pl| crate::player_frame::WorldInput {
                     prop: None,
                     player: Some(pl),
+                    actor: None,
                     input: input.movement,
                     auto: input.auto,
                     host: None,

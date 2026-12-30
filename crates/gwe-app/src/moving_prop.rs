@@ -338,13 +338,14 @@ impl Props {
         &mut self,
         world: &mut RapierPhysicsWorld,
         aim: Option<WeaponAim>,
+        local_actor: Option<&gwe_lua_api::SharedActor>,
     ) -> Result<(), String> {
         self.carry(world, aim)?;
         for p in &mut self.bodies {
             p.before_tick(world)?;
         }
         if let Some(grenades) = &mut self.grenades {
-            grenades.tick(world, aim);
+            grenades.tick(world, aim, local_actor);
         }
         Ok(())
     }
@@ -356,7 +357,7 @@ impl Props {
         aim: Option<WeaponAim>,
     ) -> Result<(), String> {
         for _ in 0..steps {
-            self.before_tick(world, aim)?;
+            self.before_tick(world, aim, None)?;
             world.step(1. / 60.);
         }
         Ok(())

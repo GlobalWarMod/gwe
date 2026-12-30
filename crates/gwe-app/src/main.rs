@@ -4068,6 +4068,12 @@ fn run_headless(
                 return Err(err);
             }
         }
+        if let (Some(session), Some(items)) = (net.as_mut(), items.as_mut()) {
+            while let Some(spawn) = session.take_picked_grenade() {
+                let visuals = items.hide_picked_grenade(spawn);
+                cull::CullContext::picked(cull.as_mut(), &visuals);
+            }
+        }
         if let Some(session) = net.as_mut().filter(|_| sim.is_none() && !journey.packing()) {
             let picked = session.service_world(None);
             cull::CullContext::picked(cull.as_mut(), &picked);
@@ -4075,6 +4081,7 @@ fn run_headless(
         if let Some(lua_ui) = ui_lua.as_mut() {
             if let Some(hud) = lua_ui.hud_mut() {
                 hud.set_net_indicator(net.as_ref().and_then(|session| session.net_indicator()));
+                hud.set_grenade_stock(net.as_ref().and_then(|session| session.grenade_stock()));
             }
             lua_ui.pump_net();
         }
@@ -4193,6 +4200,7 @@ fn run_headless(
             let input = player_frame::WorldInput {
                 prop: prop.as_mut(),
                 player: player.as_mut().filter(|_| !predicted),
+                actor: items.as_ref().map(items_app::ItemsApp::actor),
                 host: net.as_mut().filter(|_| !predicted),
                 cull: cull.as_mut(),
                 environment: environment.as_ref(),
@@ -7071,6 +7079,9 @@ fn run_windowed(
                         if let Some(lua_ui) = st.ui_lua.as_mut() {
                             if let Some(hud) = lua_ui.hud_mut() {
                                 hud.set_net_indicator(indicator);
+                                hud.set_grenade_stock(
+                                    st.net.as_ref().and_then(|session| session.grenade_stock()),
+                                );
                             }
                             lua_ui.pump_net();
                         }
@@ -7485,6 +7496,7 @@ fn run_windowed(
                             let input = player_frame::WorldInput {
                                 prop: st.prop.as_mut(),
                                 player: st.player.as_mut().filter(|_| !predicted),
+                                actor: st.items.as_ref().map(items_app::ItemsApp::actor),
                                 host: net.as_mut().filter(|_| !predicted),
                                 cull: st.cull.as_mut(),
                                 environment: environment.as_ref(),
