@@ -276,6 +276,12 @@ impl Renderer {
             let aspect = size.0 as f32 / size.1.max(1) as f32;
             data[..16].copy_from_slice(&prev.camera.view_proj(aspect).to_cols_array());
             data[17] = now.time - prev.time;
+            // Only a stopped camera gets a temporary floor on history
+            // confidence. A moving or invalid frame never receives it.
+            if h.recovery.remaining > 0 && h.recovery.remaining < RECOVERY_FRAMES {
+                data[23] = rejection * f32::from(h.recovery.remaining)
+                    / f32::from(RECOVERY_FRAMES - 1);
+            }
             // A frozen view must keep accumulating across all eight march
             // phases, even if inverse projection has a small round-off error.
             if now.has_motion(prev) {
@@ -563,15 +569,14 @@ mod tests {
                 .map(|(x, y)| difference(&x[..3], &y[..3]))
                 .sum()
         };
-        let before = rgb_difference(&legacy, &fresh);
-        let after = rgb_difference(&corrected, &fresh);
-        // The very first fixed frame must neither inherit the old trail
-        // nor replace most of the sky with one noisy march phase.
+        // Measure the discontinuity from the final moving frame. A single
+        // unfiltered jitter phase is a bound on the jump, not the desired
+        // output of temporal integration on a stationary camera.
         assert_eq!(last_moving.len(), corrected.len());
         let jump = rgb_difference(&last_moving, &corrected);
         let unfiltered = rgb_difference(&last_moving, &fresh);
-        eprintln!("cloud history stop RGB jump {jump} of {unfiltered}, residual {before} -> {after}");
-        assert!(jump > 0 && 5 * jump < 2 * unfiltered);
-        assert!(after < before, "stop RGB residual {before} -> {after}");
+        let previous = rgb_difference(&last_moving, &legacy);
+        eprintln!("cloud history stop RGB jump {previous} -> {jump} of {unfiltered}");
+        assert!(jump > 0 && jump < previous && 5 * jump < 2 * unfiltered);
     }
 }
