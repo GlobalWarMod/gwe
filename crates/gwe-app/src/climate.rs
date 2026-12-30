@@ -245,6 +245,18 @@ pub(crate) fn register(registry: &mut CVars) {
             "Snow retained on leaf and branch cutouts",
         ),
         (
+            "r_season_foliage",
+            "1",
+            Bool,
+            "Change deciduous leaves with the seasonal calendar",
+        ),
+        (
+            "r_season_foliage_strength",
+            "1",
+            Float { min: 0., max: 1. },
+            "Strength of seasonal foliage colour and thinning",
+        ),
+        (
             "r_snow_particles",
             "1",
             Float { min: 0.0, max: 1.0 },
@@ -293,6 +305,8 @@ pub(crate) struct ClimateSettings {
     particles: f32,
     canopy: f32,
     foliage: f32,
+    seasonal_leaves: bool,
+    seasonal_leaves_strength: f32,
 }
 impl ClimateSettings {
     pub(crate) fn read(reg: &CVars) -> Self {
@@ -343,6 +357,8 @@ impl ClimateSettings {
             particles: f("r_snow_particles", 1.),
             canopy: f("r_snow_canopy", 0.68),
             foliage: f("r_snow_foliage", 0.85),
+            seasonal_leaves: reg.get_bool("r_season_foliage").unwrap_or(true),
+            seasonal_leaves_strength: f("r_season_foliage_strength", 1.),
         }
     }
 
@@ -591,6 +607,7 @@ impl ClimateRuntime {
                 ..Default::default()
             };
             renderer.set_climate_day(None);
+            renderer.set_seasonal_leaves([0.; 4], 0.);
             renderer.set_snowfall(0., 1.);
             renderer.set_snow_cover(0., 0, 0., 0.);
             renderer.set_water_ice([0.; 3], 0);
@@ -650,6 +667,12 @@ impl ClimateRuntime {
                 rain_threshold: cfg.rain_threshold,
             },
         );
+        let leaves_strength = if underground || !cfg.seasonal_leaves {
+            0.
+        } else {
+            cfg.seasonal_leaves_strength
+        };
+        renderer.set_seasonal_leaves(thermal.season, leaves_strength);
         self.flux = if underground { 0. } else { density };
         let solid = thermal.snow_fraction;
         let reset = now.reset || self.snow.initial != Some(cfg.initial);

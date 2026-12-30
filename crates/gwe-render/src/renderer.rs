@@ -1642,6 +1642,9 @@ pub struct Renderer {
     /// Group 1 of the world pipeline: per-material textures (base, lightmap,
     /// detail), samplers and the material uniform.
     world_texture_layout: BindGroupLayout,
+    seasonal_leaves_uniform: Buffer,
+    unseasonal_leaves_uniform: Buffer,
+    seasonal_leaves: [f32; 4],
     /// World geometry pipeline (opaque + alpha-test): same lighting as
     /// `scene_pipeline`, double sided (X-Ray level geometry is D3D9-compiled
     /// and its winding is not re-validated), per-material bind group in
@@ -2659,6 +2662,11 @@ impl Renderer {
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::UniformBuffer,
                 },
+                BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
             ],
         })?;
         // Skinned instances: binding 0 = instance uniform (model + tint),
@@ -2987,6 +2995,17 @@ impl Renderer {
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
         device.write_buffer(&cutaway_uniform, 0, &[0u8; CUTAWAY_UNIFORM_BYTES as usize]);
+        let leaf_uniform = |label| {
+            let buffer = device.create_buffer(&BufferDesc::new(
+                label,
+                16,
+                BufferUsage::UNIFORM | BufferUsage::COPY_DST,
+            ))?;
+            device.write_buffer(&buffer, 0, &[0; 16]);
+            Ok::<_, RhiError>(buffer)
+        };
+        let seasonal_leaves_uniform = leaf_uniform("seasonal-leaves")?;
+        let unseasonal_leaves_uniform = leaf_uniform("unseasonal-leaves")?;
         // UI viewport uniform: physical pixel size of the Primary target.
         let ui_uniform = device.create_buffer(&BufferDesc::new(
             "ui-viewport",
@@ -4902,6 +4921,9 @@ impl Renderer {
             scene_pipeline,
             world_layout,
             world_texture_layout,
+            seasonal_leaves_uniform,
+            unseasonal_leaves_uniform,
+            seasonal_leaves: [0.; 4],
             world_pipeline,
             world_blend_pipeline,
             world_additive_pipeline,
@@ -5479,7 +5501,7 @@ impl Renderer {
             "world-white",
             &WorldTexture::rgba8(1, 1, vec![255, 255, 255, 255]),
         )?;
-        let mut material_map: HashMap<[u32; 14], u32> = HashMap::new();
+        let mut material_map: HashMap<[u32; 15], u32> = HashMap::new();
         let mut bump_materials = 0u32;
         let mut bump_encodings = [0u32; 3];
         let mut spec_materials = 0u32;
@@ -5504,7 +5526,9 @@ impl Renderer {
             let blend_code = b.blend.code();
             // Every render-relevant material field, `water` (wave 20B) included.
             let foliage = rain_cover.is_some_and(|c| c.is_foliage(b.index_start));
-            let key: [u32; 14] = [
+            let seasonal = b.seasonal_leaves && b.blend == WorldBlendMode::AlphaTest;
+            let key: [u32; 15] = [
+                seasonal as u32,
                 foliage as u32,
                 b.texture,
                 b.lightmap,
@@ -5640,6 +5664,18 @@ impl Renderer {
                                     buffer: self.snow_track_buffer.clone(),
                                     offset: 0,
                                     size: crate::snow_tracks::GPU_BYTES as u64,
+                                },
+                            },
+                            BindGroupEntry {
+                                binding: 12,
+                                resource: BindingResource::UniformBuffer {
+                                    buffer: if seasonal {
+                                        self.seasonal_leaves_uniform.clone()
+                                    } else {
+                                        self.unseasonal_leaves_uniform.clone()
+                                    },
+                                    offset: 0,
+                                    size: 16,
                                 },
                             },
                         ],
@@ -7503,6 +7539,21 @@ impl Renderer {
                 self.snow_visible = visible;
                 self.env_visual_dirty = true;
             }
+        }
+    }
+
+    /// Apply visual weights from the calendar's winter, spring, summer and autumn.
+    pub fn set_seasonal_leaves(&mut self, season: [f32; 4], strength: f32) {
+        let [winter, spring, _, autumn] = season;
+        let next = [
+            spring * strength,
+            autumn * strength,
+            winter * strength,
+            (0.25 * winter + 0.06 * autumn) * strength,
+        ];
+        if self.seasonal_leaves != next {
+            self.seasonal_leaves = next;
+            write_uniform_f32(&*self.device, &self.seasonal_leaves_uniform, &next, &mut [0; 16]);
         }
     }
 

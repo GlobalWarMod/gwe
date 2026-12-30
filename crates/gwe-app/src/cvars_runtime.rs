@@ -222,6 +222,8 @@ const TRACKED_CVARS: &[&str] = &[
     "snd_snow_steps",
     "r_snow_canopy",
     "r_snow_foliage",
+    "r_season_foliage",
+    "r_season_foliage_strength",
     "r_snow_quality",
     "r_snow_mesh",
     "r_snow_mesh_height",
@@ -306,7 +308,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_temperature_override"
         | "g_ground_tau" | "g_rain_temperature"
         | "g_snow_rate" | "g_snow_melt"
-        | "r_snow_canopy" | "r_snow_foliage"
+        | "r_snow_canopy" | "r_snow_foliage" | "r_season_foliage" | "r_season_foliage_strength"
         | "g_snow_history" | "g_snow_npc_radius" | "g_snow_npc_budget"
         | "g_snow_compaction" | "g_snow_slowdown" | "r_snow_tracks" | "snd_snow_steps"
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
