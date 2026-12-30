@@ -5,7 +5,16 @@ use crate::climate_temperature::{ClimateTemperature, ThermalConfig, ThermalSampl
 use gwe_core::{CVarDef, CVarFlags, CVarKind::*, CVars};
 use gwe_render::Renderer;
 
+pub const SNOW_STATE: &str = "g_snow_state";
+pub const STATE_MAX: usize = 4096;
+
 pub(crate) fn register(registry: &mut CVars) {
+    registry.register(CVarDef::new(
+        SNOW_STATE,
+        "",
+        StrBytes { max_len: STATE_MAX },
+        "Saved climate, snow mass and local footprints (internal, not archived)",
+    ));
     for (name, default, kind, help) in [
         (
             "g_seasons",
@@ -89,6 +98,30 @@ pub(crate) fn register(registry: &mut CVars) {
             "Initial fresh snow depth in cm, changing it resets the layer",
         ),
         (
+            "g_snow_slowdown",
+            "0.1",
+            Float { min: 0., max: 0.2 },
+            "Maximum offline speed loss in deep loose snow",
+        ),
+        (
+            "g_snow_compaction",
+            "0.4",
+            Float { min: 0., max: 1. },
+            "Fraction of loose snow packed per grounded contact",
+        ),
+        (
+            "snd_snow_steps",
+            "1",
+            Float { min: 0., max: 1. },
+            "Mix snow with ground footsteps for the player and nearby NPCs",
+        ),
+        (
+            "r_snow_tracks",
+            "1",
+            Float { min: 0., max: 1. },
+            "Footprint relief strength, independent of movement",
+        ),
+        (
             "r_snow_quality",
             "2",
             Int { min: 0, max: 2 },
@@ -130,6 +163,10 @@ pub(crate) struct ClimateSettings {
     rate: f32,
     melt: f32,
     initial: f32,
+    slowdown: f32,
+    compaction: f32,
+    relief: f32,
+    step_gain: f32,
     quality: u8,
     particles: f32,
     canopy: f32,
@@ -154,6 +191,10 @@ impl ClimateSettings {
             rate: f("g_snow_rate", 4.),
             melt: f("g_snow_melt", 0.3),
             initial: f("g_snow_initial", 0.),
+            slowdown: f("g_snow_slowdown", 0.1),
+            compaction: f("g_snow_compaction", 0.4),
+            relief: f("r_snow_tracks", 1.),
+            step_gain: f("snd_snow_steps", 1.),
             quality: reg.get_i32("r_snow_quality").unwrap_or(2) as u8,
             particles: f("r_snow_particles", 1.),
             canopy: f("r_snow_canopy", 0.68),
@@ -192,8 +233,47 @@ impl Snowpack {
     }
 }
 
+struct Resume {
+    water: f64,
+    ground: f32,
+    year: f64,
+    marks: String,
+}
+
+fn parse_snapshot(src: &str) -> Option<Resume> {
+    let mut fields = src.split(';');
+    if fields.next()? != "v1" {
+        return None;
+    }
+    let water = fields.next()?.parse::<f64>().ok()?;
+    let ground = fields.next()?.parse::<f32>().ok()?;
+    let year = fields.next()?.parse::<f64>().ok()?;
+    let marks = fields.next()?;
+    if fields.next().is_some()
+        || !(0.0..=100.0).contains(&water)
+        || !(-150.0..=150.0).contains(&ground)
+        || !(0.0..31536000.).contains(&year)
+        || !gwe_render::snow_tracks::SnowTracks::valid_snapshot(marks, water as f32)
+    {
+        return None;
+    }
+    Some(Resume {
+        water,
+        ground,
+        year,
+        marks: marks.to_owned(),
+    })
+}
+
+pub fn valid_snapshot(src: &str) -> bool {
+    src.is_empty() || parse_snapshot(src).is_some()
+}
+
 #[derive(Default)]
 pub(crate) struct ClimateRuntime {
+    pub tracks: gwe_render::snow_tracks::SnowTracks,
+    primed: bool,
+    pending: Option<Resume>,
     pub stamp: Option<(u64, u128)>,
     clock: ClimateClock,
     calendar: Option<CalendarSample>,
@@ -205,6 +285,44 @@ pub(crate) struct ClimateRuntime {
     flux: f32,
 }
 impl ClimateRuntime {
+    pub fn load(&mut self, cvars: &gwe_core::SharedCVars, force: bool) {
+        if self.primed && !force {
+            return;
+        }
+        self.primed = true;
+        let reg = crate::cvars_app::lock(cvars);
+        self.pending = reg.get(SNOW_STATE).and_then(parse_snapshot);
+        if force || self.pending.is_some() {
+            self.clock = Default::default();
+            self.snow = Default::default();
+            self.thermal = None;
+            self.tracks.update(0., 0., 0., 0., true);
+        }
+    }
+
+    pub fn sync(&self, cvars: &gwe_core::SharedCVars) {
+        if !self.primed || self.pending.is_some() {
+            return;
+        }
+        let state = match self.thermal {
+            Some(ref sample) => format!(
+                "v1;{};{};{};{}",
+                self.snow.water_mm,
+                sample.ground,
+                self.clock.year_seconds,
+                self.tracks.snapshot()
+            ),
+            None => String::new(),
+        };
+        if let Err(e) = crate::cvars_app::lock(cvars).set(SNOW_STATE, &state) {
+            log::warn!("climate save failed: {e}");
+        }
+    }
+
+    pub fn step_gain(&self) -> f32 {
+        self.settings.map_or(0., |s| s.step_gain)
+    }
+
     pub fn hour(&self) -> Option<f32> {
         self.calendar.as_ref().map(|s| s.hour)
     }
@@ -222,7 +340,13 @@ impl ClimateRuntime {
             if self.calendar.is_none() {
                 return false;
             }
-            *self = Self::default();
+            self.tracks.update(0., 0., 0., 0., true);
+            renderer.sync_snow_tracks();
+            *self = Self {
+                tracks: self.tracks.clone(),
+                primed: true,
+                ..Default::default()
+            };
             renderer.set_climate_day(None);
             renderer.set_snowfall(0., 1.);
             renderer.set_snow_cover(0., 0, 0., 0.);
@@ -234,6 +358,10 @@ impl ClimateRuntime {
         } else {
             cycle
         };
+        if let Some(saved) = &self.pending {
+            self.clock.resume = Some(saved.year);
+            self.temperature.ground = Some(saved.ground);
+        }
         let now = self.clock.advance(
             self.stamp,
             dt,
@@ -260,7 +388,7 @@ impl ClimateRuntime {
             now.day,
             now.hour,
             now.elapsed,
-            now.reset,
+            now.reset && self.pending.is_none(),
             ThermalConfig {
                 seed: self.seed,
                 offset: cfg.offset,
@@ -273,7 +401,11 @@ impl ClimateRuntime {
         );
         self.flux = if underground { 0. } else { density };
         let solid = thermal.snow_fraction;
-        if !underground {
+        let reset = now.reset || self.snow.initial != Some(cfg.initial);
+        if let Some(saved) = &self.pending {
+            self.snow.initial = Some(cfg.initial);
+            self.snow.water_mm = saved.water;
+        } else if !underground {
             self.snow.advance(
                 cfg,
                 now.elapsed,
@@ -283,6 +415,24 @@ impl ClimateRuntime {
                 thermal.ground,
             );
         }
+        let mass = if underground {
+            0.
+        } else {
+            self.snow.water_mm as f32
+        };
+        self.tracks.update(
+            mass,
+            cfg.compaction,
+            cfg.slowdown,
+            if cfg.quality > 0 { cfg.relief } else { 0. },
+            reset,
+        );
+        if let Some(saved) = self.pending.take() {
+            if !underground {
+                self.tracks.restore(&saved.marks);
+            }
+        }
+        renderer.sync_snow_tracks();
         renderer.set_snowfall(solid, cfg.particles);
         renderer.set_snow_cover(
             if underground {
@@ -305,7 +455,8 @@ impl ClimateRuntime {
     pub fn summary(&self) -> Option<String> {
         let now = self.calendar.as_ref()?;
         let s = self.thermal.as_ref()?;
-        Some(format!("climate: day {} hour {:.4} air {:.3} ground {:.3} rain {:.4} snow {:.4} depth_cm {:.5} seasons {:.3}/{:.3}/{:.3}/{:.3}",
+        let (contacts, marks, uploads) = self.tracks.stats();
+        Some(format!("climate: day {} hour {:.4} air {:.3} ground {:.3} rain {:.4} snow {:.4} depth_cm {:.5} seasons {:.3}/{:.3}/{:.3}/{:.3} contacts {contacts} marks {marks} uploads {uploads}",
             now.day.floor(),now.hour,s.air,s.ground,self.flux*(1.-s.snow_fraction),self.flux*s.snow_fraction,
             self.snow.water_mm,s.season[0],s.season[1],s.season[2],s.season[3]))
     }
@@ -336,6 +487,10 @@ mod tests {
             ("g_snow_rate", "101"),
             ("g_snow_melt", "-1"),
             ("g_snow_initial", "-1"),
+            ("g_snow_compaction", "1.1"),
+            ("g_snow_slowdown", "0.21"),
+            ("r_snow_tracks", "-0.1"),
+            ("snd_snow_steps", "1.1"),
             ("r_snow_quality", "3"),
             ("r_snow_particles", "1.1"),
             ("r_snow_foliage", "-0.1"),

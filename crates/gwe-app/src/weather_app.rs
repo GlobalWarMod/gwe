@@ -85,12 +85,12 @@ fn registry_key(cvars: &SharedCVars) -> usize {
 /// A repeated load of the same slot (even with a byte-identical state
 /// string) gets a new generation and is applied again.
 pub(crate) fn note_load_state(cvars: &SharedCVars, state: &str) {
-    if state.is_empty() {
-        return;
-    }
-    let gen = LOAD_EVENT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    // Static weather and pre-climate saves still need to replace the snow
+    // layer. Publish the generation while holding the map lock so that a
+    // concurrent frame cannot acknowledge it before its entry is installed.
     let events = LOAD_EVENTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = events.lock().unwrap_or_else(|poison| poison.into_inner());
+    let gen = LOAD_EVENT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let key = registry_key(cvars);
     if map.len() >= MAX_PENDING_LOADS && !map.contains_key(&key) {
         if let Some(oldest) = map
@@ -456,6 +456,7 @@ impl WeatherRuntime {
         // A load committed after the last frame: restore it first so a save
         // in the same tick captures the loaded state.
         self.consume_pending_load(cvars);
+        self.climate.sync(cvars);
         let _ = self.apply_pending_load();
         let Some(m) = self.dynamic.as_ref() else {
             return;
@@ -488,8 +489,10 @@ impl WeatherRuntime {
         let events = LOAD_EVENTS.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = events.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some((entry_gen, state)) = map.remove(&registry_key(cvars)) {
+            drop(map);
             if entry_gen > self.created_load_gen && entry_gen > self.last_applied_load_gen {
-                self.pending_load = Some((entry_gen, state));
+                self.climate.load(cvars, true);
+                self.pending_load = (!state.is_empty()).then_some((entry_gen, state));
                 self.surface_wetness = None;
             }
         }
@@ -514,6 +517,10 @@ impl WeatherRuntime {
         generation: u64,
     ) -> bool {
         let _z = gwe_profiler::zone!("weather/frame");
+        if opts.climate.enabled || self.climate.hour().is_some() {
+            self.consume_pending_load(cvars);
+            self.climate.load(cvars, false);
+        }
         let leaving = self.climate.begin(renderer, opts, dt, self.cycle_secs);
         let calendar_hour = self.climate.hour();
         if leaving {

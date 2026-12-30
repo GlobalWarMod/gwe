@@ -217,6 +217,10 @@ pub const WEATHER_CVARS: &[&str] = &[
     "r_weather_dynamic_hold",
     "r_weather_dynamic_blend",
     crate::weather_app::DYNAMIC_STATE_CVAR,
+    "g_seasons", "g_calendar_start_day", "g_calendar_day_seconds",
+    "g_temperature_offset", "g_temperature_override", "g_ground_tau", "g_rain_temperature",
+    "g_snow_rate", "g_snow_melt", "g_snow_initial", "g_snow_compaction", "g_snow_slowdown",
+    crate::climate::SNOW_STATE,
 ];
 
 /// Default slot used by quick save / load (`--save` without a name in the
