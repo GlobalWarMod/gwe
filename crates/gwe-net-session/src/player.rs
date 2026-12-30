@@ -6894,17 +6894,29 @@ jump_speed = 1\n";
         assert!(ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, &held).is_none());
         assert_eq!(ice.loadings.get(), 0);
 
-        for lose_ice in [false, true] {
+        for cancel in ["reverse", "lose ice", "blocked", "freeze"] {
             let mut world = test_world();
             let (mut ctrl, character) = exit_test_player(&mut world);
             let mut ice = ExitTestIce::new();
             assert!(ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, &held).is_some());
             let feet = ctrl.player.position;
-            if lose_ice {
-                ice.edge = -3.0;
+            match cancel {
+                "lose ice" => ice.edge = -3.0,
+                "blocked" => {
+                    let underside = feet.y + 2.0 * ctrl.cfg.capsule_center_offset() + 0.001;
+                    add_static_box(
+                        &mut world,
+                        Vec3::new(0.0, underside + 0.05, 0.0),
+                        Vec3::new(1.0, 0.05, 0.6),
+                    );
+                    world.step(FIXED_DT);
+                }
+                "freeze" => ice.edge = 0.0,
+                _ => {}
             }
-            let input = if lose_ice { held } else { PlayerInput { forward: -1.0, ..held } };
-            assert!(ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, &input).is_none());
+            let input = if cancel == "reverse" { PlayerInput { forward: -1.0, ..held } } else { held };
+            assert!(ice_exit_tick(&mut world, &mut ctrl, character, &water, &ice, &input).is_none(),
+                "climb continued after {cancel}");
             assert_eq!(ctrl.player.position, feet);
             assert!(ctrl.swim.ice_exit.is_none() && ctrl.swim.exit_consumed);
             assert_eq!(ctrl.player.velocity, Vec3::ZERO);
