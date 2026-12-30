@@ -100,7 +100,7 @@ impl NetSession {
     /// datagram loss and the per-world serial allows the receiver to skip older snapshots.
     pub(super) fn note_prop_join(&mut self, peer: PeerId) {
         if self.props_enabled() {
-            self.props.audio_start.insert(peer, self.world_ms.unwrap_or(0));
+            self.props.audio_start.entry(peer).or_insert(self.world_ms.unwrap_or(0));
         }
     }
 
