@@ -1336,7 +1336,8 @@ impl AnimationStateMachine {
 
     /// Places the current clip at `time` seconds (wrapped into the clip
     /// duration), keeping the state and dropping any fade; used to
-    /// decorrelate actors seeded with a phase offset.
+    /// decorrelate actors seeded with a phase offset. Seeking to the held
+    /// end of a one-shot consumes its completion without emitting an event.
     pub fn seek(&mut self, lib: &AnimLibrary, time: f32) {
         let clip = lib.clip(self.clip_state);
         let dur = clip.duration.max(0.0);
@@ -1347,7 +1348,8 @@ impl AnimationStateMachine {
         };
         self.fading = false;
         self.fade_elapsed = 0.0;
-        self.end_emitted = false;
+        self.end_emitted = self.state.is_oneshot()
+            && self.time >= (dur - 1.0 / SAMPLE_FPS).max(0.0);
         self.prev_clip_state = self.clip_state;
         self.prev_time = self.time;
         self.prev_rate = self.rate;
