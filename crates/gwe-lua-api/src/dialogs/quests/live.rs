@@ -118,16 +118,16 @@ impl SharedDialogs {
         if !valid_key(level) {
             return;
         }
-        stash::prepare(&mut inner, level);
         let target = format!("npc:{slot}:{generation}");
         if inner.supplies.is_none() {
-            if let Some(root) = inner.root.as_deref() {
-                match dynamic::Catalog::load(root) {
+            if let Some(root) = inner.root.clone() {
+                match dynamic::Catalog::load(&root, &mut inner.stashes) {
                     Ok(data) => inner.supplies = Some(data),
                     Err(e) => log::warn!("supplies catalog unavailable: {e}"),
                 }
             }
         }
+        stash::prepare(&mut inner, level);
         // Keep the first offer stable through reopen. A completed cycle changes
         // the seed only when the player is allowed to accept another job.
         let cycle = records(&inner.facts)

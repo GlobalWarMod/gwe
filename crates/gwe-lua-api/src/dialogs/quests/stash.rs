@@ -14,6 +14,16 @@ pub(in crate::dialogs) struct Catalog {
 }
 
 impl Catalog {
+    // Reuse the expanded system.ltx while building dynamic offers.
+    pub(super) fn prepare_data(&mut self, root: &AssetRoot, system: &LtxDocument) {
+        if self.data.is_none() {
+            match Data::load(root, system) {
+                Ok(data) => self.data = Some(data),
+                Err(e) => log::warn!("quest stash data unavailable: {e}"),
+            }
+        }
+    }
+
     pub(in crate::dialogs) fn invalidate_level(&mut self) {
         self.level.clear();
         self.boxes.clear();
@@ -36,8 +46,7 @@ struct Loot {
 }
 
 impl Data {
-    fn load(root: &AssetRoot) -> Result<Self, String> {
-        let ini = LtxDocument::load(root, "configs/system.ltx").map_err(|e| e.to_string())?;
+    fn load(root: &AssetRoot, ini: &LtxDocument) -> Result<Self, String> {
         let exclusions = LtxDocument::load(root, "configs/plugins/coc_treasure_manager.ltx")
             .map_err(|e| e.to_string())?;
         let exclusions = exclusions.section("ignore_sections");
@@ -222,7 +231,8 @@ pub(in crate::dialogs) fn prepare(inner: &mut DialogInner, level: &str) {
     let result = (|| {
         let root = AssetRoot::open(root).map_err(|e| e.to_string())?;
         if inner.stashes.data.is_none() {
-            inner.stashes.data = Some(Data::load(&root)?);
+            let ini = LtxDocument::load(&root, "configs/system.ltx").map_err(|e| e.to_string())?;
+            inner.stashes.data = Some(Data::load(&root, &ini)?);
         }
         let bytes = root
             .read(&format!("levels/{level}/level.spawn"))
