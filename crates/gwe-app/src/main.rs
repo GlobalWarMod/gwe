@@ -439,6 +439,7 @@ struct Config {
     /// disabled (zero cost, default).
     weapon: Option<String>,
     weapon_scope: Option<String>,
+    weapon_suppressor: Option<String>,
     weapon_laser: Option<String>,
     /// `--weapon-auto <ticks>`: synthetic firing every N weapon ticks (auto
     /// reload when empty; tests/benches; `0` = off, default).
@@ -598,6 +599,7 @@ impl Default for Config {
             body_shadow: false,
             weapon: None,
             weapon_scope: None,
+            weapon_suppressor: None,
             weapon_laser: None,
             weapon_auto: 0,
             projectile_speed: 0,
@@ -659,6 +661,7 @@ fn print_help() {
     println!("  --viewmodel <ogf>    HUD weapon viewmodel OGF relative to gamedata/meshes (e.g. dynamics/weapons/wpn_9a91/wpn_9a91.ogf); hands profile auto-attached from [actor] player_hud_section (configs/creatures/actor.ltx) unless --hud-suit/--hud-item* is given; off by default (zero cost)");
     println!("  --viewmodel-aim      force aim mode for the viewmodel (scope bone centred in NDC 0,0; deterministic screenshots)");
     println!("  --weapon <section>   local player weapon from the item registry (e.g. wpn_ak74_n): stats + HUD model from its visual when --viewmodel is absent; Action::Fire single shot, Action::Reload, bullet FX + shot sound; off by default (zero cost)");
+    println!("  --weapon-suppressor <section>  configure a compatible suppressor (--weapon); toggle with weapon_suppressor_attached");
     println!("  --weapon-laser <section>  mount a laser alongside the sight (--laser enables the beam)");
     println!("  --weapon-scope <section>  mount a compatible sight or laser module (--laser) on the HUD weapon (--play --weapon)");
     println!("  --weapon-camera-ray  fire synthetic shots from the headless --camera override");
@@ -1317,6 +1320,13 @@ fn parse_args_from<I: Iterator<Item = String>>(
                 cfg.weapon = Some(
                     viewmodel_app::validate_section_name(&value)
                         .map_err(|e| format!("bad --weapon: {e}"))?,
+                );
+            }
+            "--weapon-suppressor" => {
+                let value = next("--weapon-suppressor")?;
+                cfg.weapon_suppressor = Some(
+                    viewmodel_app::validate_section_name(&value)
+                        .map_err(|e| format!("bad --weapon-suppressor: {e}"))?,
                 );
             }
             "--weapon-scope" => {
@@ -2123,6 +2133,9 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.laser && cfg.viewmodel.is_none() && cfg.hud_item.is_none() && cfg.weapon.is_none() {
         return Err("--laser requires --viewmodel".to_string());
+    }
+    if cfg.weapon_suppressor.is_some() && cfg.weapon.is_none() {
+        return Err("--weapon-suppressor requires --weapon".into());
     }
     if cfg.weapon_scope.is_some() || cfg.weapon_laser.is_some() {
         if cfg.weapon.is_none() || !cfg.play || cfg.demo_views {
@@ -9240,6 +9253,12 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             Ok(mut w) => {
                 if let Some(weapon) = w.as_mut() {
                     assert!(weapon.set_projectile_speed(cfg.projectile_speed));
+                    if let Some(section) = cfg.weapon_suppressor.as_deref() {
+                        if let Err(e) = weapon.configure_suppressor(&cfg.root, section, cvars.clone()) {
+                            eprintln!("error: --weapon-suppressor: {e}");
+                            std::process::exit(2);
+                        }
+                    }
                 }
                 if let (Some(weapon), Some(items)) = (w.as_mut(), items_app.as_ref()) {
                     weapon.bind_inventory(items.shared_inventory());
@@ -10416,6 +10435,12 @@ mod tests {
         assert_eq!(both.weapon_laser.as_deref(), Some("lsa_1"));
         assert!(both.laser);
         assert!(parse(&["--weapon-laser", "lsa_1"]).is_err());
+        assert!(parse(&["--weapon-suppressor", "wpn_sil_atg"]).is_err());
+        assert_eq!(
+            parse(&["--weapon", "wpn_ak74_n", "--weapon-suppressor", "wpn_sil_atg"])
+                .unwrap().weapon_suppressor.as_deref(),
+            Some("wpn_sil_atg"),
+        );
         assert!(parse(&["--play", "--weapon", "wpn_m4_ru556", "--weapon-laser", "../bad"]).is_err());
         assert!(parse(&scope[1..]).is_err());
         assert!(parse(&scope[3..]).is_err());
