@@ -4,7 +4,7 @@ import io
 import struct
 import unittest
 
-from mt_scheduler import correlate, dispatch, threads
+from mt_scheduler import correlate, dispatch, joins, threads
 
 
 def process(pid, states):
@@ -46,6 +46,14 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(result.getvalue().splitlines()[-1], "7,1,12,10,0x340000000,1,0,1,1,0,0")
         with self.assertRaises(ValueError):
             dispatch([], io.StringIO())
+
+    def test_joins_preserve_missing_batches_and_zero(self):
+        result = io.StringIO()
+        joins(["sim dispatch: tick=3", "sim joins: tick=4 sim_ns=12 enter_ns=1 "
+               "return_ns=0 grid_ns=3 world_ns=0"], result)
+        self.assertEqual(result.getvalue().splitlines()[-1], "4,12,1,0,,,3,,0")
+        with self.assertRaises(ValueError):
+            joins([], io.StringIO())
 
     def test_malformed_record(self):
         valid = process(12, [1])

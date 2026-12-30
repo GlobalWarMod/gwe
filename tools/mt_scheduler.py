@@ -3,7 +3,8 @@
 python tools/mt_scheduler.py samples.csv path/to/gwe.exe [arguments...]
 python tools/mt_scheduler.py --summary samples.csv run.log
 python tools/mt_scheduler.py --dispatch run.log
-The last command reads built-in dispatch counters without an external sampler.
+python tools/mt_scheduler.py --joins run.log
+The last two commands read built-in counters without an external sampler.
 Set GWE_MT_PHASE_TICKS=60 and use --profile metrics to correlate the slow
 tick log. Ready means runnable at the sampling instant. A sample is not a
 context switch event or a measurement of how long a thread was preempted.
@@ -161,10 +162,27 @@ def dispatch(log, output):
         raise ValueError("no dispatch data: use Windows, --profile metrics and GWE_MT_PHASE_TICKS=60")
 
 
+def joins(log, output):
+    """Emit measured post-job gaps only. Empty columns denote absent batches."""
+    columns = ("tick", "sim_ns", "enter_ns", "return_ns", "fire_ns", "steer_ns",
+               "grid_ns", "solve_ns", "world_ns")
+    writer = csv.DictWriter(output, fieldnames=columns, lineterminator="\n")
+    writer.writeheader()
+    found = False
+    for line in log:
+        if not line.startswith("sim joins: "):
+            continue
+        row = dict(item.split("=", 1) for item in line.split() if "=" in item)
+        writer.writerow({k: int(row[k]) for k in columns if k in row})
+        found = True
+    if not found:
+        raise ValueError("no joins: use --profile metrics and GWE_MT_PHASE_TICKS=60")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--dispatch":
+    if len(sys.argv) == 3 and sys.argv[1] in ("--dispatch", "--joins"):
         with open(sys.argv[2], encoding="utf-8", errors="replace") as log:
-            dispatch(log, sys.stdout)
+            (joins if sys.argv[1] == "--joins" else dispatch)(log, sys.stdout)
         sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "--summary":
         with open(sys.argv[2], encoding="utf-8", newline="") as samples:

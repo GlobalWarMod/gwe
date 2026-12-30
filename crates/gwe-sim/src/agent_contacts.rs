@@ -453,6 +453,10 @@ impl AgentContacts {
         report
     }
 
+    pub(crate) fn batch_times(&self) -> [dispatch::Times; 2] {
+        [self.grid_times, self.solve_times]
+    }
+
     pub(crate) fn reset_dispatch(&mut self) {
         self.grid_times = None;
         self.solve_times = None;

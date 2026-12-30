@@ -3780,7 +3780,9 @@ impl WorldSim {
         if self.lua.is_none() && crowd_parallel(self.agents.len())
             && rayon::current_thread_index().is_none()
         {
-            return dispatch::tick(|| self.tick_inner(start));
+            let (counters, handoff) = dispatch::tick(|| self.tick_inner(start));
+            self.slow_ticks.handoff(self.tick, handoff);
+            return counters;
         }
         self.tick_inner(start)
     }
@@ -4010,6 +4012,15 @@ impl WorldSim {
         #[cfg(windows)]
         if let Some(profile) = profile {
             self.slow_ticks.dispatch.finish(profile, self.tick, tick_ns);
+        }
+        if self.slow_ticks.collect_joins() {
+            let [grid, solve] = self.contacts.batch_times();
+            self.slow_ticks.joins(
+                self.tick,
+                tick_ns,
+                [self.fire_times, self.steer_times, grid, solve],
+                overlap.as_ref(),
+            );
         }
         let contact_ns = self.contact_frame_ns;
         let mut detail = PhaseDetail {

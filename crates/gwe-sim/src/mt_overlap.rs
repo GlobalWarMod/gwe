@@ -148,8 +148,33 @@ impl std::fmt::Display for SlowTick {
     }
 }
 
+// End of the last recorded job -> caller back from Rayon. Batch tails
+// include the reduction and scheduling, not just time off the CPU.
+struct Joins {
+    tick: u64,
+    ns: u64,
+    handoff: Option<[u64; 2]>,
+    batches: [Option<u64>; 5],
+}
+
+impl std::fmt::Display for Joins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "tick={} sim_ns={}", self.tick, self.ns)?;
+        if let Some([start, tail]) = self.handoff {
+            write!(f, " enter_ns={start} return_ns={tail}")?;
+        }
+        for (name, value) in ["fire", "steer", "grid", "solve", "world"].into_iter().zip(self.batches) {
+            if let Some(ns) = value {
+                write!(f, " {name}_ns={ns}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct History {
+    joins: std::collections::VecDeque<Joins>,
     rows: Vec<SlowTick>,
     #[cfg(windows)]
     pub(super) dispatch: super::mt_dispatch::History,
@@ -162,6 +187,7 @@ impl History {
             .and_then(|v| v.parse::<usize>().ok())
             .is_some_and(|v| (1..=4096).contains(&v));
         Self {
+            joins: Default::default(),
             rows: Vec::with_capacity(if enabled { 24 } else { 0 }),
             #[cfg(windows)]
             dispatch: Default::default(),
@@ -170,13 +196,43 @@ impl History {
 
     pub(super) fn clear(&mut self) {
         self.rows.clear();
+        self.joins.clear();
         #[cfg(windows)]
         self.dispatch.clear();
     }
 
+    pub(super) fn collect_joins(&self) -> bool {
+        self.rows.capacity() != 0 && gwe_profiler::mode().collects_metrics()
+    }
+
+    pub(super) fn joins(
+        &mut self,
+        tick: u64,
+        ns: u64,
+        batches: [crate::agent_contacts::dispatch::Times; 4],
+        world: Option<&Overlap>,
+    ) {
+        let [fire, steer, grid, solve] = batches.map(|b| b.map(|times| times[4]));
+        if self.joins.len() == 4096 {
+            self.joins.pop_front();
+        }
+        self.joins.push_back(Joins {
+            tick,
+            ns,
+            handoff: None,
+            batches: [fire, steer, grid, solve, world.map(|w| w.tail)],
+        });
+    }
+
+    pub(super) fn handoff(&mut self, tick: u64, times: [u64; 2]) {
+        if let Some(row) = self.joins.back_mut().filter(|row| row.tick == tick) {
+            row.handoff = Some(times);
+        }
+    }
+
     #[cfg(windows)]
     pub(super) fn profile(&self) -> Option<super::mt_dispatch::Scope> {
-        if self.rows.capacity() == 0 || !gwe_profiler::mode().collects_metrics() {
+        if !self.collect_joins() {
             return None;
         }
         super::mt_dispatch::Scope::begin()
@@ -208,8 +264,11 @@ impl History {
 impl Drop for History {
     fn drop(&mut self) {
         use std::io::Write;
-        if !self.rows.is_empty() && !std::thread::panicking() {
-            let mut out = std::io::stdout().lock();
+        if !(self.rows.is_empty() && self.joins.is_empty()) && !std::thread::panicking() {
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            for row in &self.joins {
+                let _ = writeln!(out, "sim joins: {row}");
+            }
             for row in &self.rows {
                 let _ = writeln!(out, "sim slow: {row}");
             }
@@ -224,6 +283,7 @@ mod tests {
     #[test]
     fn slow_ticks_are_bounded_and_keep_the_same_batch_data() {
         let mut history = History {
+            joins: Default::default(),
             rows: Vec::with_capacity(2),
             #[cfg(windows)]
             dispatch: Default::default(),
@@ -259,6 +319,23 @@ mod tests {
         assert!(history.rows[1].to_string().contains("coordinator=gwe-rayon-7 end_unix_ns=988"));
         history.clear();
         assert!(history.rows.is_empty());
+    }
+
+    #[test]
+    fn joins_keep_measured_zero_separate_from_absent_batches() {
+        let mut history = History::default();
+        for tick in 1..=4097 {
+            history.joins(tick, 10, [None, Some([0; 8]), None, None], None);
+        }
+        assert_eq!(history.joins.len(), 4096);
+        assert_eq!(history.joins.front().unwrap().tick, 2);
+        history.handoff(4096, [7, 8]);
+        assert!(history.joins.back().unwrap().handoff.is_none());
+        history.handoff(4097, [2, 0]);
+        assert_eq!(history.joins.back().unwrap().to_string(),
+            "tick=4097 sim_ns=10 enter_ns=2 return_ns=0 steer_ns=0");
+        history.clear();
+        assert!(history.joins.is_empty());
     }
 
     #[test]

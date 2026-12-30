@@ -25,7 +25,7 @@ pub(crate) fn in_pool<T: Send>(op: impl FnOnce() -> T + Send) -> T {
 
 /// Keep the outer frame on its owner. Only record a queue delay when a
 /// handoff actually took place, separately from any nested batch timings.
-pub(crate) fn tick<T: Send>(op: impl FnOnce() -> T + Send) -> T {
+pub(crate) fn tick<T: Send>(op: impl FnOnce() -> T + Send) -> (T, [u64; 2]) {
     handoff(["mt/tick/first_start_ms", "mt/tick/join_tail_ms"], || {
         let _worker = gwe_profiler::tracy_zone!(rayon, "worker/sim/tick");
         op()
@@ -38,10 +38,10 @@ pub(crate) fn motion<T: Send>(op: impl FnOnce() -> T + Send) -> T {
     handoff(["mt/motion/first_start_ms", "mt/motion/join_tail_ms"], || {
         let _worker = gwe_profiler::tracy_zone!(rayon, "worker/sim/motion");
         op()
-    })
+    }).0
 }
 
-fn handoff<T: Send>(names: [&'static str; 2], op: impl FnOnce() -> T + Send) -> T {
+fn handoff<T: Send>(names: [&'static str; 2], op: impl FnOnce() -> T + Send) -> (T, [u64; 2]) {
     let clock = Dispatch::begin();
     let (result, start, end) = in_pool(|| {
         let start = clock.now();
@@ -49,13 +49,14 @@ fn handoff<T: Send>(names: [&'static str; 2], op: impl FnOnce() -> T + Send) -> 
         (result, start, clock.now())
     });
     let joined = clock.now();
+    let times = [start, joined.saturating_sub(end)];
     if gwe_profiler::enabled() {
-        for (name, value) in names.into_iter().zip([start, joined.saturating_sub(end)]) {
+        for (name, value) in names.into_iter().zip(times) {
             gwe_profiler::record_ns(name, value);
             gwe_profiler::plot(name, value as f64 * 1e-6);
         }
     }
-    result
+    (result, times)
 }
 
 impl Dispatch {
