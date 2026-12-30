@@ -482,6 +482,40 @@ struct FanHit {
     blocked: bool,
 }
 
+// A Fast query over the single static terrain has exactly one possible
+// collider. Use the same posed mesh ray cast and strict TOI cutoff as the
+// one-leaf Rapier pipeline, without redoing the handle and filter lookups.
+#[derive(Clone, Copy)]
+struct WalkMesh<'a> {
+    handle: ColliderHandle,
+    pose: &'a Pose,
+    shape: &'a rapier3d::parry::shape::TriMesh,
+}
+
+impl<'a> WalkMesh<'a> {
+    fn get(colliders: &'a ColliderSet, handle: Option<ColliderHandle>) -> Option<Self> {
+        let handle = handle?;
+        let co = &colliders[handle];
+        Some(Self { handle, pose: co.position(), shape: co.shape().as_trimesh()? })
+    }
+}
+
+#[inline]
+fn walk_ray(
+    mesh: Option<WalkMesh<'_>>,
+    queries: &QueryPipeline<'_>,
+    ray: &Ray,
+    limit: f32,
+) -> Option<(ColliderHandle, RayIntersection)> {
+    use rapier3d::parry::query::RayCast;
+    if let Some(mesh) = mesh {
+        let hit = mesh.shape.cast_ray_and_get_normal(mesh.pose, ray, limit, true)?;
+        (hit.time_of_impact < limit).then_some((mesh.handle, hit))
+    } else {
+        queries.cast_ray_and_get_normal(ray, limit, true)
+    }
+}
+
 /// Read-only view of the world used to resolve character moves. All members are shared
 /// references into `Sync` data, so a `MoveCtx` can be sent to rayon workers; every worker
 /// builds its own [`QueryPipeline`] (four references, no allocation) per character.
@@ -490,7 +524,7 @@ struct MoveCtx<'a> {
     guard_walk: bool,
     probes: Option<&'a TerrainProbes>,
     terrain: Option<&'a BroadPhaseBvh>,
-    mesh: Option<&'a rapier3d::parry::shape::TriMesh>,
+    mesh: Option<WalkMesh<'a>>,
     dispatcher: &'a dyn QueryDispatcher,
     bodies: &'a RigidBodySet,
     colliders: &'a ColliderSet,
@@ -907,7 +941,7 @@ impl MoveCtx<'_> {
                 let center = pos + vertical.shift;
                 let half = hh.min(0.46);
                 if let (Some(mesh), Some(probes)) = (self.mesh, self.probes) {
-                    terrain_capsule(mesh, Some(&probes.walk), center, half, r)
+                    terrain_capsule(mesh.shape, Some(&probes.walk), center, half, r)
                 } else {
                     let pose = Pose::from_translation(center);
                     let shape = Capsule::new_y(half, r);
@@ -1043,7 +1077,7 @@ impl MoveCtx<'_> {
                         // An upward correction must also fit under the ceiling above.
                         let room = if rise_ok && shift > 0.0 {
                             let ray = Ray::new(pos + up * hh, up);
-                            match queries.cast_ray_and_get_normal(&ray, shift + r + o, true) {
+                            match walk_ray(self.mesh, queries, &ray, shift + r + o) {
                                 Some((_, inter)) => (inter.time_of_impact - r - o).max(0.0),
                                 None => shift,
                             }
@@ -1081,7 +1115,7 @@ impl MoveCtx<'_> {
         } else if dy_apply > 0.0 {
             // Ceiling check when moving up: the ray starts at the top sphere centre.
             let ray = Ray::new(pos + up * hh, up);
-            if let Some((_, inter)) = queries.cast_ray_and_get_normal(&ray, dy_apply + r + o, true)
+            if let Some((_, inter)) = walk_ray(self.mesh, queries, &ray, dy_apply + r + o)
             {
                 dy_apply = dy_apply.min((inter.time_of_impact - r - o).max(0.0));
             }
@@ -1164,7 +1198,7 @@ impl MoveCtx<'_> {
                 pos.min(end) - extent,
                 pos.max(end) + extent,
             );
-            if mesh.bvh().intersect_aabb(&bounds).next().is_none() {
+            if mesh.shape.bvh().intersect_aabb(&bounds).next().is_none() {
                 return fan;
             }
         }
@@ -1182,7 +1216,7 @@ impl MoveCtx<'_> {
             let origin = pos + up * y + lat;
             let mut passed_walkable = false;
             let Some((handle, inter)) =
-                cast_ray_skipping(queries, origin, dir, max_toi, |_, inter| {
+                cast_ray_skipping(self.mesh, queries, origin, dir, max_toi, |_, inter| {
                     let n = inter.normal;
                     // Walkable floors are climbed by the vertical pass, not blocked
                     // horizontally: keep looking behind them.
@@ -1239,7 +1273,7 @@ impl MoveCtx<'_> {
             // A steep first face cannot be ignored in favour of a lower floor.
             let query = || {
                 let ray = Ray::new(pos, -up);
-                queries.cast_ray_and_get_normal(&ray, look, true)
+                walk_ray(self.mesh, queries, &ray, look)
                     .map(|(h, hit)| (hit.time_of_impact, hit.normal, h, false))
             };
             return if let Some(probes) = self.probes {
@@ -1252,14 +1286,14 @@ impl MoveCtx<'_> {
                 query()
             };
         }
-        if let Some((handle, inter)) = cast_ray_skipping(queries, pos, -up, look, accept) {
+        if let Some((handle, inter)) = cast_ray_skipping(self.mesh, queries, pos, -up, look, accept) {
             return Some((inter.time_of_impact, inter.normal, handle, false));
         }
         let side = lateral_axis(up) * GROUND_FALLBACK_OFFSET;
         let side2 = up.cross(side);
         let mut best: Option<(f32, Vector, ColliderHandle, bool)> = None;
         for origin in [pos + side, pos - side, pos + side2, pos - side2] {
-            let Some((handle, inter)) = cast_ray_skipping(queries, origin, -up, look, accept)
+            let Some((handle, inter)) = cast_ray_skipping(self.mesh, queries, origin, -up, look, accept)
             else {
                 continue;
             };
@@ -1309,9 +1343,7 @@ impl MoveCtx<'_> {
         let reach = need + min_step_width.max(r);
         // 1) Head room: the top sphere centre must be able to rise by `step_h`.
         let head_ray = Ray::new(pos + up * hh, up);
-        if queries
-            .cast_ray_and_get_normal(&head_ray, step_h + r + 0.01, true)
-            .is_some()
+        if walk_ray(self.mesh, queries, &head_ray, step_h + r + 0.01).is_some()
         {
             return None;
         }
@@ -1320,6 +1352,7 @@ impl MoveCtx<'_> {
         let foot = raised - up * hh;
         let mut passed_walkable = false;
         if let Some((_, inter)) = cast_ray_skipping(
+            self.mesh,
             queries,
             foot,
             dir,
@@ -1346,6 +1379,7 @@ impl MoveCtx<'_> {
         }
         // 3) Landing surface below the raised destination: it must be walkable.
         let (drop, normal) = cast_ray_skipping(
+            self.mesh,
             queries,
             foot + dir * reach,
             -up,
@@ -1412,6 +1446,7 @@ fn lateral_axis(up: Vector) -> Vector {
 /// that starts inside a solid stays unconstrained instead of reporting the exit surface of
 /// the shape it is embedded in.
 fn cast_ray_skipping(
+    mesh: Option<WalkMesh<'_>>,
     queries: &QueryPipeline<'_>,
     origin: Vector,
     dir: Vector,
@@ -1425,7 +1460,7 @@ fn cast_ray_skipping(
         if remaining <= 1.0e-4 {
             break;
         }
-        let Some((handle, mut inter)) = queries.cast_ray_and_get_normal(&ray, remaining, true) else {
+        let Some((handle, mut inter)) = walk_ray(mesh, queries, &ray, remaining) else {
             return None;
         };
         // Filters and callers use the original ray's parameter space.
@@ -2857,6 +2892,15 @@ impl RapierPhysicsWorld {
         (self.colliders[handle].position() == &Pose::IDENTITY).then_some(handle)
     }
 
+    fn walk_mesh_handle(&self) -> Option<ColliderHandle> {
+        let handle = self.movement_mesh()?;
+        let co = &self.colliders[handle];
+        if !QueryFilter::default().groups(GAMEPLAY_GROUPS).test(&self.bodies, handle, co) {
+            return None;
+        }
+        Some(handle)
+    }
+
     fn cache_movement(&self) -> bool {
         self.terrain.is_some() && self.characters.len() >= TERRAIN_PROBE_THRESHOLD
     }
@@ -2868,7 +2912,7 @@ impl RapierPhysicsWorld {
             guard_walk: self.guard_walk,
             probes: self.cache_movement().then_some(&self.terrain_probes),
             terrain: self.terrain.as_deref(),
-            mesh: self.movement_mesh().and_then(|h| self.colliders[h].shape().as_trimesh()),
+            mesh: WalkMesh::get(&self.colliders, self.walk_mesh_handle()),
             dispatcher: self.narrow_phase.query_dispatcher(),
             bodies: &self.bodies,
             colliders: &self.colliders,
@@ -3958,7 +4002,7 @@ impl RapierPhysicsWorld {
                 guard_walk: self.guard_walk,
                 probes: self.cache_movement().then_some(&self.terrain_probes),
                 terrain: self.terrain.as_deref(),
-                mesh: self.movement_mesh().and_then(|h| self.colliders[h].shape().as_trimesh()),
+                mesh: WalkMesh::get(&self.colliders, self.walk_mesh_handle()),
                 dispatcher: self.narrow_phase.query_dispatcher(),
                 bodies: &self.bodies,
                 colliders: &self.colliders,
@@ -4115,7 +4159,7 @@ impl RapierPhysicsWorld {
                 guard_walk: self.guard_walk,
                 probes: self.cache_movement().then_some(&self.terrain_probes),
                 terrain: self.terrain.as_deref(),
-                mesh: self.movement_mesh().and_then(|h| self.colliders[h].shape().as_trimesh()),
+                mesh: WalkMesh::get(&self.colliders, self.walk_mesh_handle()),
                 dispatcher: self.narrow_phase.query_dispatcher(),
                 bodies: &self.bodies,
                 colliders: &self.colliders,
@@ -4455,6 +4499,24 @@ mod stage4_contacts {
         let cached = world.move_ctx();
         let mut reference = world.move_ctx();
         reference.probes = None;
+        reference.mesh = None;
+        assert!(cached.mesh.is_some());
+        let q = cached.filtered_pipeline(entry.body, &|_, _| true);
+        let point = |(h, hit): (ColliderHandle, RayIntersection)| {
+            (h, hit.time_of_impact.to_bits(), hit.normal.to_array().map(f32::to_bits))
+        };
+        // Hit exactly at the range limit, just beyond, at seams and outside the mesh.
+        for x in [-4., -1., 0., 1., 4., 5.] {
+            for dir in [-Vector::Y, Vector::X, -Vector::X] {
+                let ray = Ray::new(Vector::new(x, 1., 0.), dir);
+                for limit in [0.99999, 1., 1.00001, 7.] {
+                    assert_eq!(
+                        walk_ray(cached.mesh, &q, &ray, limit).map(point),
+                        q.cast_ray_and_get_normal(&ray, limit, true).map(point)
+                    );
+                }
+            }
+        }
         let run = |ctx: &MoveCtx<'_>, state, velocity| {
             let req = CharacterMoveRequest::new(id, velocity);
             let result = ctx.compute_move(&entry.setup(), state, to_vec(velocity), dt, false);
@@ -4618,7 +4680,7 @@ mod stage4_contacts {
         let q = world.query_pipeline(QueryFilter::default().groups(GAMEPLAY_GROUPS));
         let cast = |range| {
             let mut n = 0;
-            cast_ray_skipping(&q, Vector::ZERO, Vector::X, range, |_, _| {
+            cast_ray_skipping(None, &q, Vector::ZERO, Vector::X, range, |_, _| {
                 n += 1;
                 n == 3
             })
