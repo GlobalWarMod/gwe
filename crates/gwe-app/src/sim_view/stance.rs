@@ -168,6 +168,7 @@ pub(super) struct Batch {
     pose: LocalPose,
     globals: Vec<Mat4>,
     feet: Option<[Option<usize>; 2]>,
+    hands: Option<[Option<usize>; 2]>,
 }
 impl Batch {
     pub(super) fn skin<'a>(&'a self, slot: usize, base: &'a [Mat4]) -> &'a [Mat4] {
@@ -202,6 +203,7 @@ impl Batch {
                 .map(|tag| skeleton.bones().iter().position(|b| b.name.contains(tag)))
         });
         let mut nearest = Nearest::default();
+        let mut swimmers = Nearest::default();
         let mut previous_rows = [None; LIMIT];
         let mut previous_len = 0;
         for (i, &id) in ids.iter().enumerate() {
@@ -212,6 +214,17 @@ impl Batch {
             let Some(actor) = world.agent(id) else {
                 continue;
             };
+            if actor.swimming {
+                if eligible && actor.alive {
+                    swimmers.insert(Candidate {
+                        id,
+                        slot: i,
+                        distance: distance_squared.sqrt(),
+                        ..Default::default()
+                    });
+                }
+                continue;
+            }
             let previous_weight = previous
                 .iter()
                 .flatten()
@@ -457,6 +470,99 @@ impl Batch {
                 }
             }
         }
+        // Use the remaining close-up correction slots for treading water. No
+        // terrain rays or extra poses on dry land. Keep the shared cache intact.
+        for row in &swimmers.rows[..swimmers.len.min(LIMIT - corrected)] {
+            let i = row.slot;
+            let hands = *self.hands.get_or_insert_with(|| {
+                ["bip01_l_hand", "bip01_r_hand"].map(|name| skeleton.find_bone(name))
+            });
+            let header = world.header();
+            let tick_dt = if header.dt > 0. { header.dt } else { 1. / 60. };
+            let time = ((header.tick as f64 + f64::from(header.alpha))
+                * f64::from(tick_dt) * 4.8 + row.id as f64 * 2.4)
+                .rem_euclid(std::f64::consts::TAU) as f32;
+            let (sweep, reach) = time.sin_cos();
+            // The generic airborne animation folds the torso into a jump.
+            // Start the stroke from a level, unarmed body instead.
+            let mut afloat = SimPose::default();
+            afloat.base.clip = gwe_anim::AnimState::Idle;
+            sample_view_pose_into(lib, skeleton, &afloat, mask, &mut self.scratch, &mut self.pose);
+            self.globals.resize(skeleton.bone_count(), Mat4::IDENTITY);
+            compute_global_matrices(skeleton, &self.pose, &mut self.globals);
+            let mut solved = false;
+            for hand in hands.into_iter().flatten() {
+                let Some(elbow) = skeleton.parent(hand) else { continue };
+                let Some(arm) = skeleton.parent(elbow) else { continue };
+                let shoulder = self.globals[arm].w_axis.truncate();
+                let side = skeleton.bind_global(arm).w_axis.x.signum();
+                // Sweep out, press down, recover close to the chest. The pole
+                // keeps the elbow on the same side throughout the stroke.
+                let wrist = shoulder + Vec3::new(
+                    side * (0.13 + 0.22 * sweep),
+                    -0.14 - 0.10 * sweep,
+                    0.32 + 0.16 * reach,
+                );
+                let pole = shoulder + Vec3::new(side * 0.45, -0.24, -0.1);
+                solved |= gwe_anim::solve_two_bone_ik_with(
+                    skeleton, &mut self.pose, arm, elbow, hand, wrist, pole, 1., &mut self.globals,
+                );
+            }
+            if solved {
+                let skin = &mut self.corrected[corrected];
+                skin.resize(skeleton.bone_count(), Mat4::IDENTITY);
+                compute_skin_matrices(skeleton, &self.pose, skin);
+                let lean = Mat4::from_translation(Vec3::Y * (1.42 + 0.018 * reach))
+                    * Mat4::from_rotation_x(0.28 + 0.04 * sweep)
+                    * Mat4::from_translation(Vec3::NEG_Y * 1.42);
+                for bone in skin {
+                    *bone = lean * *bone;
+                }
+                self.corrected_slots[corrected] = Some(i);
+                corrected += 1;
+            }
+        }
+    }
+}
+#[test]
+#[ignore = "requires installed NPC skeleton"]
+fn real_swim_stroke_moves_hands_without_mutating_the_walk_cache() {
+    use crate::world_view::{AgentView, WorldViewStore};
+    let v = super::SimNpcView::load(&std::env::var("GWE_TEST_ROOT").unwrap(), 1).unwrap();
+    let sk = &v.model.skeleton;
+    let lib = &v.model.library;
+    let mask = v.layer_mask.weights();
+    let pose = SimPose::default();
+    let mut skins = [Vec::new()];
+    LayeredScratch::default().sample_view_skinning(lib, sk, &pose, mask, &mut skins[0]);
+    let mut batch = Batch::default();
+    let mut world = WorldViewStore::new(1);
+    let mut wrists = Vec::new();
+    for frame in [1, 21, 41] {
+        let w = world.publish(frame, 0., 1, |_| Some(AgentView {
+            alive: true,
+            swimming: frame < 41,
+            ..Default::default()
+        }));
+        batch.apply(
+            Some(w), None, frame, 1. / 60., Vec3::ZERO, |_| true, &[0], &[Mat4::IDENTITY],
+            &[pose], &skins, sk, lib, mask,
+        );
+        let skin = batch.skin(0, &skins[0]);
+        assert!(skin.iter().all(|m| m.is_finite()));
+        assert!(batch.pending.0.iter().all(Option::is_none));
+        if frame == 41 {
+            assert_eq!(skin, &skins[0]);
+        } else {
+            assert_ne!(skin, &skins[0]);
+            wrists.push(["bip01_l_hand", "bip01_r_hand"].map(|name| {
+                let i = sk.find_bone(name).unwrap();
+                (skin[i] * sk.bind_global(i)).w_axis.truncate()
+            }));
+        }
+    }
+    for hand in 0..2 {
+        assert!(wrists[0][hand].distance(wrists[1][hand]) > 0.08);
     }
 }
 #[test]

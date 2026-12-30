@@ -203,6 +203,17 @@ const TRACKED_CVARS: &[&str] = &[
     "g_swim_depth",
     "g_swim_speed",
     "g_swim_vertical",
+    "g_swim_npc",
+    "g_swim_npc_depth",
+    "g_swim_npc_speed",
+    "g_swim_npc_vertical",
+    "g_ice_exit",
+    "g_ice_exit_time",
+    "g_ice_exit_reach",
+    "g_buoyancy",
+    "g_buoyancy_density",
+    "g_buoyancy_drag",
+    "g_buoyancy_angular_drag",
     "g_ice_npc",
     "g_ice_npc_kg",
     "g_ice_npc_budget",
@@ -328,6 +339,17 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_swim_depth"
         | "g_swim_speed"
         | "g_swim_vertical"
+        | "g_swim_npc"
+        | "g_swim_npc_depth"
+        | "g_swim_npc_speed"
+        | "g_swim_npc_vertical"
+        | "g_ice_exit"
+        | "g_ice_exit_time"
+        | "g_ice_exit_reach"
+        | "g_buoyancy"
+        | "g_buoyancy_density"
+        | "g_buoyancy_drag"
+        | "g_buoyancy_angular_drag"
         | "g_ice_npc"
         | "g_ice_npc_kg"
         | "g_ice_npc_budget"

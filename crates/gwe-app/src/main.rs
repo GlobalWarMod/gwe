@@ -151,6 +151,7 @@ struct Config {
     crowd: gwe_render::CrowdOptions,
     npc_models: Vec<String>,
     npc_gear: Vec<String>,
+    npc_face_material: bool,
     /// First-person play mode (`--play`): player physics on `level.cform`,
     /// mouse look, WASD movement and the player camera.
     play: bool,
@@ -486,6 +487,7 @@ impl Default for Config {
             crowd: Default::default(),
             npc_models: Vec::new(),
             npc_gear: Vec::new(),
+            npc_face_material: true,
             play: false,
             demo_views: false,
             optic_views: true,
@@ -673,7 +675,7 @@ fn print_help() {
     println!("  --3d-scopes / --no-3d-scopes   switch supported sights between PiP and 2D (default PiP, live g_3d_scopes)");
     println!("  --demo-views         show the diagnostic ScopeLens and RearView insets during play");
     println!("  --stress-cameras 1|3 select total views for --play (one primary or all demo views)");
-    println!("  --stress-water player|npc|prop,X,Z,FRAME  offline water contact route");
+    println!("  --stress-water player|npc|prop,X,Z,FRAME[,HEIGHT]  offline water contact route, height in metres");
     println!("  --stress-platform     moving foot support in offline --headless --play --body-rig --npcs 0");
     println!("  --stress-tape <csv>  deterministic movement commands, one per local headless tick");
     println!("  --stress-trace <csv> write headless tick, pose, selection and submit timings (metrics)");
@@ -9367,11 +9369,13 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
             },
         }
     }
+    cfg.npc_face_material = cvars_app::lock(&cvars).get_bool("r_npc_face_material").unwrap_or(true);
     cfg.optimize_water = cvars_app::lock(&cvars).get_bool("g_water_fast").unwrap_or(true);
     cfg.prepare_local_ice = cfg.play && !cfg.net_host && cfg.net_connect.is_none()
         && (cfg.load.is_some() || {
             let reg = cvars_app::lock(&cvars);
-            reg.get_bool("g_ice_support").unwrap_or(false) || reg.get_bool("g_swim").unwrap_or(false)
+            ["g_ice_support", "g_swim", "g_swim_npc", "g_buoyancy"]
+                .iter().any(|key| reg.get_bool(key).unwrap_or(false))
         });
     let actual_level: Option<String> = assets.as_ref().map(|a| a.level_name.clone());
     let mut save_store = save_app::SaveStore::new(&cfg.root, actual_level.as_deref());
@@ -10511,6 +10515,9 @@ fn load_display(
                 Ok(mut v) => {
                     cancel.check()?;
                     v.model.load_outfits(cfg, cancel)?;
+                    if cfg.npc_face_material {
+                        v.model.prepare_face(&cfg.root);
+                    }
                     for line in v.report() {
                         println!("  {line}");
                         log::info!("{line}");
