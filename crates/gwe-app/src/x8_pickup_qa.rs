@@ -30,7 +30,10 @@ pub(crate) fn prepare(
         return Err("no supported player pose on the approach to the documents".into());
     }
     let mut system = player::PlayerSystem::new_shared_at(world, config, center, rt.sim.foliage.clone(), water)?;
-    system.controller.face_point(glam::Vec3::from_array(document.position));
+    let target = glam::Vec3::from_array(document.position);
+    system.controller.face_point(target);
+    let offset = target - system.controller.eye();
+    system.controller.player.pitch = player::clamp_pitch(offset.y.atan2(offset.x.hypot(offset.z)), config.max_pitch);
     let candidate = items.pickup_candidate(system.controller.eye().to_array(), system.controller.player.yaw, Some(world), None);
     if !candidate.is_some_and(|index| items.world()[index].spawn_id == document.spawn_id) {
         return Err("the documents are not the first reachable pickup from the QA start".into());
