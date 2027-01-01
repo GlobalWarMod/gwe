@@ -1,0 +1,165 @@
+use super::{collect_visual, load_ogf_texture};
+use glam::{Mat4, Vec3};
+use gwe_anim::Skeleton;
+use gwe_assets::{AssetRoot, LtxDocument};
+use gwe_assets_xray::ogf::OgfFile;
+use gwe_render::{SkinnedMesh, WorldTexture};
+
+pub(super) const MASK: u64 = 1 << 63;
+const CONFIG: &str = "configs/weapons/AR/w_m16a2.ltx";
+const SECTION: &str = "wpn_m16a2";
+const BODY_TEXTURE: &str = "wpn\\w_stcop\\wpn_m16a2";
+
+pub(super) struct PreviewWeapon {
+    pub mesh: SkinnedMesh,
+    pub texture: WorldTexture,
+    pub path: String,
+    joints: [usize; 3],
+    offset: Mat4,
+}
+
+impl PreviewWeapon {
+    pub fn load(root: &AssetRoot, skeleton: &Skeleton) -> Result<Self, String> {
+        let stalker = LtxDocument::load(root, "configs/creatures/m_stalker.ltx")
+            .map_err(|e| e.to_string())?;
+        let bone = |key| -> Result<usize, String> {
+            stalker
+                .get("stalker", key)
+                .and_then(|name| skeleton.find_bone(name))
+                .ok_or_else(|| format!("missing stalker {key} in the preview skeleton"))
+        };
+        let joints = [
+            bone("weapon_bone0")?,
+            bone("weapon_bone1")?,
+            bone("weapon_bone2")?,
+        ];
+        let config = LtxDocument::load(root, CONFIG).map_err(|e| e.to_string())?;
+        let path = config
+            .get(SECTION, "visual")
+            .and_then(crate::statics::visual_virtual_path)
+            .ok_or("missing M16A2 world visual")?;
+        let position = vector(&config, "position")?;
+        let [h, p, b] = vector(&config, "orientation")?.map(f32::to_radians);
+        let offset = crate::statics::hpb_matrix(position, [p, h, b]);
+
+        let bytes = root.read(&path).map_err(|e| e.to_string())?;
+        let ogf = OgfFile::parse(&bytes).map_err(|e| e.to_string())?;
+        let count = skeleton.bone_count();
+        let mut mesh = SkinnedMesh {
+            bone_count: (count + 1) as u32,
+            ..Default::default()
+        };
+        let mut textures = Vec::new();
+        let mut notes = Vec::new();
+        // This world OGF contains the detached silencer as a separate surface.
+        for child in ogf.children.iter().filter(|node| {
+            node.texture.as_ref().is_some_and(|texture| {
+                texture
+                    .textures
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(BODY_TEXTURE))
+            })
+        }) {
+            collect_visual(
+                child,
+                ogf.bones.len().max(1),
+                &mut mesh.vertices,
+                &mut mesh.indices,
+                &mut textures,
+                &mut notes,
+            )?;
+        }
+        // The extra palette matrix transforms rigid weapon-local vertices directly.
+        super::outfits::bind_gear(&mut mesh, count, Mat4::IDENTITY);
+        mesh.validate()?;
+        let (_, texture) = load_ogf_texture(root, &textures, &mut notes)
+            .ok_or("no compatible M16A2 diffuse texture")?;
+        Ok(Self {
+            mesh,
+            texture,
+            path,
+            joints,
+            offset,
+        })
+    }
+
+    pub fn transform(&self, skeleton: &Skeleton, palette: &[Mat4], reload: bool) -> Mat4 {
+        let joint = |index| palette[index] * skeleton.bind_global(index);
+        let [right, left, reload_left] = self.joints;
+        let support = if reload { reload_left } else { left };
+        grip_transform(joint(right), joint(support)) * self.offset
+    }
+}
+
+fn vector(config: &LtxDocument, key: &str) -> Result<[f32; 3], String> {
+    let value = config.get(SECTION, key).unwrap_or_default();
+    let values = value
+        .split(',')
+        .map(|v| v.trim().parse::<f32>())
+        .collect::<Result<Vec<_>, _>>();
+    if let Ok(values) = values {
+        if let [x, y, z] = values.as_slice() {
+            if values.iter().all(|v| v.is_finite()) {
+                return Ok([*x, *y, *z]);
+            }
+        }
+    }
+    Err(format!("invalid {key} for {SECTION}: {value:?}"))
+}
+
+fn grip_transform(right: Mat4, support: Mat4) -> Mat4 {
+    // CWeapon::UpdateXFormFromOwner: +Z follows the support bone, with
+    // the right-hand bone's +Y setting the roll of the rifle.
+    let origin = right.w_axis.truncate();
+    let Some(forward) = (support.w_axis.truncate() - origin).try_normalize() else {
+        return Mat4::from_translation(origin);
+    };
+    let side = right.y_axis.truncate().cross(forward);
+    let Some(up) = forward.cross(side).try_normalize() else {
+        return Mat4::from_translation(origin);
+    };
+    Mat4::from_cols(
+        side.extend(0.0),
+        up.extend(0.0),
+        forward.extend(0.0),
+        origin.extend(1.0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grip_uses_the_right_finger_origin_and_the_support_finger_direction() {
+        let origin = Vec3::new(1.0, 2.0, 3.0);
+        let right = Mat4::from_translation(origin);
+        let support = Mat4::from_translation(origin + Vec3::X);
+        let grip = grip_transform(right, support);
+        assert_eq!(grip.transform_point3(Vec3::ZERO), origin);
+        assert_eq!(grip.transform_vector3(Vec3::Z), Vec3::X);
+        assert_eq!(grip.transform_vector3(Vec3::Y), Vec3::Y);
+        assert_eq!(grip_transform(right, right), right);
+    }
+
+    #[test]
+    #[ignore = "requires installed NPC and M16A2 assets"]
+    fn real_smartcover_weapon_loads_as_rigid_npc_gear() {
+        let path = std::env::var("GWE_TEST_ROOT").unwrap();
+        let root = AssetRoot::open(path).unwrap();
+        let ogf = OgfFile::parse(&root.read(super::super::HERO_OGF).unwrap()).unwrap();
+        let skeleton = Skeleton::from_ogf(&ogf).unwrap();
+        let weapon = PreviewWeapon::load(&root, &skeleton).unwrap();
+        let count = skeleton.bone_count();
+        assert_eq!(weapon.mesh.bone_count as usize, count + 1);
+        assert!(weapon
+            .mesh
+            .vertices
+            .iter()
+            .all(|v| v.bones[0] as usize == count));
+        let palette = vec![Mat4::IDENTITY; count];
+        let grip = weapon.transform(&skeleton, &palette, false);
+        assert!(grip.is_finite());
+        assert_ne!(grip, weapon.transform(&skeleton, &palette, true));
+    }
+}

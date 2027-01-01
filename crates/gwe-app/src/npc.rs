@@ -28,6 +28,7 @@
 
 mod cover;
 mod outfits;
+mod preview_weapon;
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -828,6 +829,7 @@ pub(crate) fn state_counts_line<T: Copy + Into<u64>>(counts: &[T; AnimState::COU
 pub struct NpcSystem {
     pub(crate) model: NpcModel,
     cover_preview: Option<cover::Preview>,
+    preview_weapon: Option<preview_weapon::PreviewWeapon>,
     actors: Vec<Actor>,
     palettes: Vec<Vec<Mat4>>,
     /// Reused per-frame model matrices of the actors (no allocation once warm).
@@ -868,7 +870,7 @@ impl NpcSystem {
     /// profiles and their own state machines.
     pub fn load(root_path: &str, count: usize) -> Result<Self, String> {
         let preview = count > 0 && std::env::var("GWE_SMARTCOVER_PREVIEW").as_deref() == Ok("1");
-        let model = if preview {
+        let mut model = if preview {
             NpcModel::load_with_cover(root_path, true)?
         } else {
             NpcModel::load(root_path)?
@@ -876,7 +878,16 @@ impl NpcSystem {
         let cover_preview = preview
             .then(|| cover::Preview::new(&model.cover))
             .transpose()?;
-        let bone_count = model.skeleton.bone_count();
+        let preview_weapon = if preview {
+            let root = AssetRoot::open(root_path).map_err(|e| format!("asset root: {e}"))?;
+            let weapon = preview_weapon::PreviewWeapon::load(&root, &model.skeleton)
+                .map_err(|e| format!("SmartCover preview weapon: {e}"))?;
+            model.mesh.bone_count = weapon.mesh.bone_count;
+            Some(weapon)
+        } else {
+            None
+        };
+        let bone_count = model.mesh.bone_count as usize;
         let layer_profile = LayerProfile::UPPER_BODY;
         // Plan 63/G4: the actor count is validated against the skinned batch
         // storage limits (44 620 poses for a 47-bone mesh) before any actor or
@@ -902,6 +913,7 @@ impl NpcSystem {
         Ok(Self {
             model,
             cover_preview,
+            preview_weapon,
             actors,
             palettes,
             elapsed: 0.0,
@@ -1081,6 +1093,21 @@ impl NpcSystem {
             stats.texture_height
         ));
         self.model.outfits.attach(renderer, report, cancel, 1)?;
+        if let Some(weapon) = &self.preview_weapon {
+            renderer
+                .add_skinned_part(
+                    preview_weapon::MASK,
+                    &weapon.mesh,
+                    &weapon.texture,
+                    gwe_render::SkinnedMaterial::opaque(),
+                )
+                .map_err(|e| format!("SmartCover preview weapon upload: {e}"))?;
+            report.push(format!(
+                "npc SmartCover preview weapon: {} ({} triangles, actor 0)",
+                weapon.path,
+                weapon.mesh.indices.len() / 3
+            ));
+        }
         self.placed = true;
         self.focus = focus;
         self.ground = ground;
@@ -1259,6 +1286,17 @@ impl NpcSystem {
                 );
             }
         }
+        if let (Some(weapon), Some(preview)) = (&self.preview_weapon, &self.cover_preview) {
+            let transform = weapon.transform(
+                &self.model.skeleton,
+                &self.palettes[0],
+                preview.reloading(&self.model.cover),
+            );
+            self.palettes[0].push(transform);
+            for palette in &mut self.palettes[1..] {
+                palette.push(Mat4::IDENTITY);
+            }
+        }
         self.last_sample_ms = t.elapsed().as_secs_f64() * 1000.0;
     }
 
@@ -1284,6 +1322,9 @@ impl NpcSystem {
             skin: &[],
         };
         self.model.outfits.select((0..n).map(|i| i as u64));
+        if self.front_placed && self.preview_weapon.is_some() {
+            self.model.outfits.selection[0].1 |= preview_weapon::MASK;
+        }
         if n <= STACK_ACTORS {
             let mut instances = [template; STACK_ACTORS];
             for i in 0..n {
@@ -1329,7 +1370,7 @@ impl NpcSystem {
         }
         // Plan 63/G4: validate the batch need of the actual actor count before
         // sampling poses; on refusal publish an empty batch generation.
-        let bones = self.model.skeleton.bone_count();
+        let bones = self.model.mesh.bone_count as usize;
         if let Err(e) = crate::sim_view::check_skinned_batch_need(self.actors.len(), bones) {
             if self.placed {
                 let _ = renderer.set_skinned_batch(&[]);
@@ -1349,7 +1390,8 @@ impl NpcSystem {
         let upload_ms = t.elapsed().as_secs_f64() * 1000.0;
         if self.placed && self.front_placed {
             if let Some(preview) = &mut self.cover_preview {
-                preview.log_uploaded(&self.model.cover, &self.palettes[0]);
+                let bones = self.model.skeleton.bone_count();
+                preview.log_uploaded(&self.model.cover, &self.palettes[0][..bones]);
             }
         }
         self.updates += 1;

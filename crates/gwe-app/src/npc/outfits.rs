@@ -1,7 +1,7 @@
 //! Optional bodies and rigid gear, authored in the rig's bind space.
 //! A mask selects mesh ranges without allocating a second animation palette.
 use super::{collect_visual, load_ogf_texture, NpcModel};
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use gwe_anim::Skeleton;
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::ogf::OgfFile;
@@ -127,14 +127,16 @@ impl NpcModel {
             .iter()
             .map(|s| (false, s))
             .chain(cfg.npc_gear.iter().map(|s| (true, s)));
+        let bone_count = self.mesh.bone_count;
+        let max_parts = if bone_count as usize > self.skeleton.bone_count() { 62 } else { 63 };
         for (gear, spec) in requests {
             cancel.check()?;
-            if self.outfits.parts.len() == 63 {
+            if self.outfits.parts.len() == max_parts {
                 self.report
-                    .push("crowd: at most 63 additional parts".into());
+                    .push(format!("crowd: at most {max_parts} additional parts"));
                 break;
             }
-            match part(&root, &self.skeleton, gear, spec, cfg.crowd.vertex_limit) {
+            match part(&root, &self.skeleton, bone_count, gear, spec, cfg.crowd.vertex_limit) {
                 Ok(p) => self.outfits.parts.push(p),
                 Err(e) => self
                     .report
@@ -148,6 +150,7 @@ impl NpcModel {
 fn part(
     root: &AssetRoot,
     rig: &Skeleton,
+    bone_count: u32,
     gear: bool,
     spec: &str,
     limit: u32,
@@ -173,7 +176,7 @@ fn part(
     let bytes = root.read(path).map_err(|e| e.to_string())?;
     let ogf = OgfFile::parse(&bytes).map_err(|e| e.to_string())?;
     let mut mesh = SkinnedMesh {
-        bone_count: rig.bone_count() as u32,
+        bone_count,
         ..Default::default()
     };
     let mut textures = Vec::new();
@@ -200,17 +203,7 @@ fn part(
     if let Some(b) = joint {
         // Gear vertices are relative to the socket, not to the world origin.
         // skin[b] = current_global[b] * inverse_bind[b].
-        let bind = rig.bind_global(b);
-        for v in &mut mesh.vertices {
-            v.position = bind
-                .transform_point3(Vec3::from_array(v.position))
-                .to_array();
-            v.normal = bind
-                .transform_vector3(Vec3::from_array(v.normal))
-                .to_array();
-            v.bones = [b as u16, 0, 0, 0];
-            v.weights = [1., 0., 0., 0.];
-        }
+        bind_gear(&mut mesh, b, rig.bind_global(b));
     } else if let Some(src) = source {
         // Convert once from each source bone's local bind frame. This is
         // linear blend skinning at the target bind pose. Subsequent frames
@@ -262,6 +255,15 @@ fn part(
         texture,
         gear,
     })
+}
+
+pub(super) fn bind_gear(mesh: &mut SkinnedMesh, bone: usize, bind: Mat4) {
+    for v in &mut mesh.vertices {
+        v.position = bind.transform_point3(Vec3::from_array(v.position)).to_array();
+        v.normal = bind.transform_vector3(Vec3::from_array(v.normal)).to_array();
+        v.bones = [bone as u16, 0, 0, 0];
+        v.weights = [1., 0., 0., 0.];
+    }
 }
 
 #[cfg(test)]
