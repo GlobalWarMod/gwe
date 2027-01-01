@@ -5869,6 +5869,12 @@ fn run_windowed(
     // commands `registry_list` / `registry_owner`, never by the frame path.
     let registry_for_handler = Rc::new(registries);
     let mut state: Option<Box<WindowedState>> = None;
+    // Opt-in two-window acceptance capture. Observe the actual host or
+    // replicated world, never manufacture fire or PDA state on the client.
+    let inspect_camp = cfg.screenshot.is_some()
+        && std::env::var("GWE_CAPTURE_LIVING_WORLD").as_deref() == Ok("1");
+    let mut camp_started = None;
+    let mut pda_started = None;
     let mut monitor_dpi = 1.0;
     let mut first_control = false;
     let mut autosave_timer = save_app::AutosaveTimer::new();
@@ -7881,6 +7887,9 @@ fn run_windowed(
                     let camps = remote_camps.or_else(|| {
                         frame_world.as_deref().map(world_view::WorldView::lit_campfires)
                     });
+                    let inspection_fire = if inspect_camp {
+                        camps.and_then(|rows| rows.first()).copied()
+                    } else { None };
                     st.renderer.set_campfire_lights(
                         camps.into_iter().flatten().map(|fire| fire.position),
                     );
@@ -8344,6 +8353,47 @@ fn run_windowed(
                             log::warn!("ui resize rebuild failed: {e}");
                         }
                     }
+                    let mut living_capture = None;
+                    if inspect_camp {
+                        if let Some(fire) = inspection_fire {
+                            let start = *camp_started.get_or_insert_with(|| {
+                                log::info!("living capture camp={} position={:?}", fire.id, fire.position);
+                                st.frames_done
+                            });
+                            let age = st.frames_done.saturating_sub(start);
+                            if age == 8 {
+                                living_capture = Some("camp");
+                            }
+                            if age == 12 {
+                                if st.ui_lua.is_none() {
+                                    match ui_lua_app::LuaUiApp::load_overlay_only(
+                                        &cfg.root, &cfg.ui_lang, bindings.clone(), lazy_items.clone(),
+                                        lazy_inventory.clone(), lazy_actor.clone(), cvars_for_handler.clone(),
+                                    ) {
+                                        Ok(mut ui) => {
+                                            ui.set_user_scale(cfg.lua_ui_scale);
+                                            st.ui_lua = Some(ui);
+                                        }
+                                        Err(e) => log::warn!("living capture PDA: {e}"),
+                                    }
+                                }
+                                if let Some(ui) = st.ui_lua.as_mut() {
+                                    if !ui.pda_open() { ui.toggle_pda(); }
+                                }
+                            }
+                            if age >= 12 && st.ui_lua.as_ref().is_some_and(|ui| ui.pda_open()) {
+                                let reports = st.net.as_ref().filter(|n| n.role() == net_app::NetRole::Client)
+                                    .map(|n| n.remote_squad_reports())
+                                    .or_else(|| frame_world.as_deref().map(world_view::WorldView::squad_reports))
+                                    .unwrap_or_default();
+                                if !reports.is_empty() && pda_started.is_none() && age >= 25 {
+                                    log::info!("living capture reports={reports:?}");
+                                    living_capture = Some("pda");
+                                    pda_started = Some(std::time::Instant::now());
+                                }
+                            }
+                        }
+                    }
                     // Host UI pass: the Lua screen / HUD / dialogue plus the
                     // console panel and the statistics overlay (`sync_panels`
                     // applies `r_showfps` and rebuilds the panels only when
@@ -8494,6 +8544,16 @@ fn run_windowed(
                         rendered_camera.zip(fire_feedback::primary_mut(st.renderer.views_mut()))
                     {
                         *primary = rendered;
+                    }
+                    if inspect_camp {
+                        if let Some(fire) = inspection_fire {
+                            if let Some(camera) = fire_feedback::primary_mut(st.renderer.views_mut()) {
+                                let at = glam::Vec3::from_array(fire.position);
+                                *camera = gwe_render::Camera::look_at(
+                                    at + glam::Vec3::new(1.7, 1.6, 2.0), at, 55.0,
+                                );
+                            }
+                        }
                     }
                     st.weather.climate.breath(
                         &mut st.renderer, st.ui_lua.as_ref(),
@@ -8735,7 +8795,7 @@ fn run_windowed(
                         Ok(report) => {
                             let stats_zone = gwe_profiler::zone!("frame/statistics");
                             st.frames_done += 1;
-                            if let Some(tag) = st.sim_view.as_mut().and_then(|v| v.take_grip_capture()) {
+                            if let Some(tag) = living_capture.map(str::to_owned).or_else(|| st.sim_view.as_mut().and_then(|v| v.take_grip_capture())) {
                                 if let Some(path) = cfg.screenshot.as_deref() {
                                     st.device.poll(true);
                                     let result = st.device.read_texture(st.renderer.primary_texture())
@@ -8872,7 +8932,7 @@ fn run_windowed(
                             if probe_done { GPU_PLAYED.store(true, std::sync::atomic::Ordering::Relaxed); }
                             #[cfg(not(test))]
                             let probe_done = false;
-                            if probe_done || (cfg.frames > 0 && st.frames_done >= cfg.frames) {
+                            if probe_done || pda_started.is_some_and(|t| t.elapsed().as_secs() >= 6) || (cfg.frames > 0 && st.frames_done >= cfg.frames) {
                                 // Exit right after present: complete the
                                 // attempt (limiter skipped) before leaving.
                                 if let Some(dist) = attempt.finish(
