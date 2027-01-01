@@ -243,3 +243,91 @@ fn loopback_resync_after_client_join_mid_stream() {
     client.shutdown();
     host.shutdown();
 }
+
+
+#[test]
+fn npc_cover_round_trip_tracks_life_and_pose_clock() {
+    use gwe_configs::cover_profiles::{CoverPose, CoverProfile};
+
+    let identity = identity();
+    let mut host = NetSession::host(0, 1, "Host", identity.clone()).expect("host");
+    let mut client = NetSession::client(&loopback_addr(&host), "Client", identity)
+        .expect("client");
+    assert!(pump_until(&mut host, &mut [&mut client], |host, clients| {
+        host.joined_count() == 1 && clients[0].is_connected()
+    }));
+
+    let mut object = object(npc_key((7, 1)), 4.0, 100.0);
+    object.state.npc = Some(gwe_net::NpcPresentation {
+        slot: 7,
+        generation: 1,
+        motion_epoch: 2,
+        weapon: 0xb310_21fa_59c0_ae07,
+        cover: Some(gwe_net::NpcCover { profile: 4, yaw: -0.75, since_tick: 1 }),
+        reload_window: Some((1, 60)),
+        ammo: 3,
+        aiming: true,
+    });
+
+    fn wait_for(
+        host: &mut NetSession,
+        client: &mut NetSession,
+        tick: &mut u64,
+        object: &ReplicatedObject,
+        ready: impl Fn(&NetSession) -> bool,
+    ) {
+        for _ in 0..300 {
+            host.poll();
+            host.replicate_tick(Tick::new(*tick), std::slice::from_ref(object));
+            *tick += 1;
+            client.poll();
+            if ready(client) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("NPC presentation did not converge");
+    }
+
+    let mut tick = 2;
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().any(|npc| npc.cover.is_some())
+    });
+    let npc = client.remote_npcs().next().unwrap();
+    assert_eq!((npc.slot, npc.generation), (7, 1));
+    assert_eq!(npc.position, [4.0, 0.0, 0.0]);
+    assert_eq!(npc.cover, Some(CoverPose {
+        profile: CoverProfile::TreeLeft, yaw: -0.75, since_tick: 1,
+    }));
+    assert_eq!(npc.weapon, 0xb310_21fa_59c0_ae07);
+    assert_eq!(npc.reload_window, Some((1, 60)));
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().any(|current| current.tick > npc.tick)
+    });
+
+    let change_tick = tick;
+    object.state.npc.as_mut().unwrap().cover = Some(gwe_net::NpcCover {
+        profile: 3, yaw: 1.0, since_tick: change_tick,
+    });
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().any(|npc| npc.cover == Some(CoverPose {
+            profile: CoverProfile::CornerRight, yaw: 1.0, since_tick: change_tick,
+        }))
+    });
+
+    object.state.npc.as_mut().unwrap().cover = None;
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().any(|npc| npc.cover.is_none())
+    });
+
+    object.state.flags &= !FLAG_ALIVE;
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().next().is_none()
+    });
+    object.key = npc_key((7, 2));
+    object.state.npc.as_mut().unwrap().generation = 2;
+    object.state.flags |= FLAG_ALIVE;
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().any(|npc| npc.generation == 2 && npc.cover.is_none())
+    });
+}

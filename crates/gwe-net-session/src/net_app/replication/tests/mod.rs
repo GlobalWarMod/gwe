@@ -32,6 +32,7 @@ fn state(x: f32, hp: f32) -> ObjectState {
         anim_phase: 0.25,
         hp,
         flags: FLAG_ALIVE,
+        npc: None,
     }
 }
 
@@ -75,6 +76,7 @@ fn network_objects(count: usize) -> Vec<ReplicatedObject> {
                     anim_phase: 0.25,
                     hp: 100.0,
                     flags: FLAG_ALIVE | FLAG_MOVING,
+                    npc: None,
                 },
                 sector: None,
             }

@@ -43,6 +43,7 @@ fn r1_objects(count: usize) -> Vec<ReplicatedObject> {
                     anim_phase: 0.25,
                     hp: 100.0,
                     flags: FLAG_ALIVE | FLAG_MOVING,
+                    npc: None,
                 },
                 sector: None,
             }
@@ -63,6 +64,7 @@ fn item_object(key: u64) -> ReplicatedObject {
             anim_phase: 0.0,
             hp: 0.0,
             flags: 0,
+            npc: None,
         },
         sector: None,
     }

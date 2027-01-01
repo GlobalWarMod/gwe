@@ -93,8 +93,18 @@ impl SpawnRecord {
     pub fn encode(&self, w: &mut NetWriter) {
         w.write_varint_u32(self.object_id);
         w.write_u16_le(self.kind);
-        w.write_varint_u32(u32::from(NetFieldMask::ALL.bits()));
-        write_object_fields(w, &self.state, NetFieldMask::ALL);
+        let mask = self.field_mask();
+        w.write_varint_u32(u32::from(mask.bits()));
+        write_object_fields(w, &self.state, mask);
+    }
+
+    /// All fields present in this spawn record.
+    pub fn field_mask(&self) -> NetFieldMask {
+        if self.state.npc.is_some() {
+            NetFieldMask::ALL
+        } else {
+            NetFieldMask::COMMON
+        }
     }
 
     /// Reads a record written by [`SpawnRecord::encode`]; reserved object ids are rejected.
@@ -177,6 +187,9 @@ pub fn diff_mask(base: &ObjectState, next: &ObjectState) -> NetFieldMask {
     }
     if base.flags != next.flags {
         bits |= NetFieldMask::FLAGS.bits();
+    }
+    if base.npc != next.npc {
+        bits |= NetFieldMask::NPC.bits();
     }
     NetFieldMask(bits)
 }
@@ -429,6 +442,7 @@ mod tests {
             anim_phase: 0.5,
             hp: 123.4,
             flags: 0x00AB_CDEF,
+            npc: None,
         }
     }
 
@@ -518,11 +532,11 @@ mod tests {
         let mut w = NetWriter::new();
         w.write_varint_u32(5);
         w.write_u16_le(1);
-        w.write_varint_u32(0x40);
+        w.write_varint_u32(0x80);
         let bytes = w.into_vec();
         assert_eq!(
             SpawnRecord::decode(&mut NetReader::new(&bytes)),
-            Err(NetError::InvalidFieldMask(0x40))
+            Err(NetError::InvalidFieldMask(0x80))
         );
     }
 
@@ -590,7 +604,7 @@ mod tests {
         all.anim_phase = 0.0;
         all.hp = 0.0;
         all.flags = 0;
-        assert_eq!(diff_mask(&base, &all), NetFieldMask::ALL);
+        assert_eq!(diff_mask(&base, &all), NetFieldMask::COMMON);
     }
 
     #[test]

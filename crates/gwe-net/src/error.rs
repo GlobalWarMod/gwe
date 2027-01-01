@@ -29,6 +29,8 @@ pub enum NetError {
     InvalidRejectCode(u8),
     /// A [`NetFieldMask`](crate::delta::NetFieldMask) had bits outside [`NetFieldMask::ALL`](crate::delta::NetFieldMask::ALL).
     InvalidFieldMask(u16),
+    /// An NPC presentation field was outside its wire domain.
+    InvalidNpcPresentation,
     /// A string was not valid UTF-8.
     InvalidUtf8,
     /// The packet protocol version differs from [`PROTOCOL_VERSION`](crate::PROTOCOL_VERSION).
@@ -113,6 +115,7 @@ impl fmt::Display for NetError {
             NetError::InvalidChannel(raw) => write!(f, "unknown channel {raw}"),
             NetError::UnknownMessageTag(raw) => write!(f, "unknown message tag {raw}"),
             NetError::InvalidRejectCode(raw) => write!(f, "unknown reject code {raw}"),
+            NetError::InvalidNpcPresentation => write!(f, "invalid NPC presentation"),
             NetError::InvalidFieldMask(raw) => write!(f, "invalid field mask {raw:#06x}"),
             NetError::InvalidUtf8 => f.write_str("invalid UTF-8 string"),
             NetError::UnsupportedProtocol { found, supported } => write!(

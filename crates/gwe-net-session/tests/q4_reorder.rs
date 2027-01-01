@@ -36,6 +36,7 @@ fn object(kind: u16, hp: f32) -> ReplicatedObject {
             anim_phase: 0.0,
             hp,
             flags: if kind == KIND_NPC { FLAG_ALIVE } else { 0 },
+            npc: None,
         },
         sector: None,
     }

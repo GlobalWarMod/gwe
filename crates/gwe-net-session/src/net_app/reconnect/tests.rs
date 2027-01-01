@@ -96,6 +96,7 @@ fn npc_object(key: u64, x: f32) -> replication::ReplicatedObject {
             anim_phase: 0.0,
             hp: 100.0,
             flags: replication::FLAG_ALIVE,
+            npc: None,
         },
         sector: None,
     }

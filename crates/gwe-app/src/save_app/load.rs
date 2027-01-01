@@ -1486,6 +1486,7 @@ mod tests {
             anim_phase: 0.25,
             hp: 100.0,
             flags: 0b11,
+            npc: None,
         }
     }
 
