@@ -9,7 +9,7 @@ use crate::{
 };
 
 const DEFAULT_BUDGET_KIB: u32 = 192;
-const LAYER_BYTES: usize = 32;
+const LAYER_BYTES: usize = 48;
 
 #[derive(Default)]
 pub(super) struct Layer {
@@ -265,7 +265,7 @@ struct Gpu {
     pipeline: Pipeline,
     group: BindGroup,
     deferred: bool,
-    last: [f32; 8],
+    last: [f32; 12],
     count: u32,
 }
 
@@ -303,9 +303,11 @@ impl Gpu {
         };
         let buffers = [geometry()?, geometry()?];
         let uniform = buffer("snow-layer", LAYER_BYTES as u64, BufferUsage::UNIFORM)?;
+        let world = r.world.as_ref().expect("snow mesh needs static world cover");
         let slots = [
             (0, &uniform, LAYER_BYTES as u64),
             (8, &r.cutaway_uniform, CUTAWAY_UNIFORM_BYTES),
+            (10, &world.rain_cover_grid, 16),
             (11, &r.snow_track_buffer, GPU_BYTES as u64),
         ];
         let layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
@@ -321,6 +323,11 @@ impl Gpu {
                     },
                     ty: BindingType::UniformBuffer,
                 })
+                .chain([BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::Texture2DUnfilterable,
+                }])
                 .collect(),
         })?;
         let group = device.create_bind_group(&BindGroupDesc {
@@ -336,6 +343,10 @@ impl Gpu {
                         size,
                     },
                 })
+                .chain([BindGroupEntry {
+                    binding: 9,
+                    resource: BindingResource::Texture(world.rain_cover_texture.clone()),
+                }])
                 .collect(),
         })?;
         let mut layouts = vec![r.world_layout.clone(), layout];
@@ -399,7 +410,7 @@ impl Gpu {
             pipeline,
             group,
             deferred,
-            last: [0.; 8],
+            last: [0.; 12],
             count: 0,
         })
     }
@@ -578,7 +589,8 @@ impl Renderer {
 
     pub(super) fn prepare_snow_mesh(&mut self) {
         let s = &self.snow_mesh;
-        if s.quality == 0 || s.gain * s.depth < 0.003 || self.underground || s.failed {
+        let max_depth = s.depth + f32::from(self.snow_drift_half_cm) * 0.005;
+        if s.quality == 0 || s.gain * max_depth < 0.003 || self.underground || s.failed {
             self.snow_mesh.gpu = None;
             return;
         }
@@ -618,6 +630,10 @@ impl Renderer {
                 s.canopy,
                 s.quality as f32,
                 self.snow_visible as u8 as f32,
+                f32::from(self.snow_drift_half_cm) * 0.005,
+                0.,
+                0.,
+                0.,
             ];
             if g.last != values {
                 self.device

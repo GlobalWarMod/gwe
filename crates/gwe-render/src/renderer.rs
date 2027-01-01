@@ -1150,7 +1150,8 @@ struct WorldGpu {
     vb: Buffer,
     ib: Buffer,
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
-    _rain_cover_grid: Buffer,
+    rain_cover_grid: Buffer,
+    rain_cover_texture: TextureResource,
     // Keep queued uniform writes alive until the first submitted frame.
     _shore: Option<(gwe_rhi::TextureResource, Buffer)>,
     rain_cover_group: BindGroup,
@@ -2020,6 +2021,7 @@ pub struct Renderer {
     original_sky_day: Option<f32>,
     leaf_litter: f32,
     snow_cover: [f32; 2],
+    snow_drift_half_cm: u8,
     snow_mesh: snow_mesh::Layer,
     snow_tracks: crate::snow_tracks::SnowTracks,
     snow_track_buffer: Buffer,
@@ -5288,6 +5290,7 @@ impl Renderer {
         original_sky_day: None,
         leaf_litter: 0.,
         snow_cover: [0.; 2],
+        snow_drift_half_cm: 0,
         snow_mesh: Default::default(),
         snow_tracks: Default::default(),
         snow_track_buffer,
@@ -6145,7 +6148,8 @@ impl Renderer {
             },
             vb,
             ib,
-            _rain_cover_grid: rain_cover_grid,
+            rain_cover_grid,
+            rain_cover_texture: rain_cover_texture.clone(),
             _shore: shore,
             rain_cover_group,
             runoff_cover: rain_cover.filter(|_| !self.underground)
@@ -7871,6 +7875,16 @@ impl Renderer {
         }
     }
 
+    /// Extra depth in centimetres beside obstacles. The static cover grid
+    /// provides their distance and height in both snow rendering paths.
+    pub fn set_snow_drift(&mut self, cm: f32) {
+        let next = if cm.is_finite() { (cm.clamp(0., 15.5) * 2.).round() as u8 } else { 0 };
+        if self.snow_drift_half_cm != next {
+            self.snow_drift_half_cm = next;
+            self.env_visual_dirty = true;
+        }
+    }
+
     /// While playing an event, pause the renderer's hourly weather override.
     pub fn set_weather_event(&mut self, glow: Option<f32>) {
         self.sky_clock.effect = glow;
@@ -9398,7 +9412,9 @@ impl Renderer {
         if !self.underground {
             let slot = crate::weather_visual::DYNAMIC_COVER_START + 2;
             packed[slot..slot + 2].copy_from_slice(&self.snow_cover);
-            if self.snow_visible { packed[slot + 1] += 262144.; }
+            let tracks = u32::from(self.snow_visible) << 18;
+            let drift = u32::from(self.snow_drift_half_cm) << 19;
+            packed[slot + 1] += (tracks | drift) as f32;
         }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();
