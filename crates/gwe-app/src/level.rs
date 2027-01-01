@@ -48,6 +48,7 @@ pub struct LevelAssets {
     pub registry: Option<gwe_items::ItemRegistry>,
     pub spawn: Option<gwe_alife::spawn::SpawnFile>,
     pub(crate) npc_openable_doors: HashSet<u32>,
+    pub(crate) door_boxes: std::collections::HashMap<u32, [f32; 6]>,
     /// Material textures, indexed by [`MaterialBatch::texture`].
     pub textures: Vec<WorldTexture>,
     /// Material draw ranges of [`LevelAssets::mesh`], one per base texture.
@@ -3086,6 +3087,7 @@ fn load_inner(
         registry: Some(registry),
         spawn: statics_stats.spawn,
         npc_openable_doors,
+        door_boxes: statics_stats.door_boxes,
         textures,
         batches,
         visuals: visual_draws,
