@@ -66,6 +66,39 @@ const MIN_CELL_METRES: f32 = 0.5;
 const MAX_EDGE: u32 = 1024;
 const MAX_CELL_TESTS: u64 = 32_000_000;
 const NO_ROOF: f32 = -1.0e20;
+const RAIN_DEPTH: f32 = 0.025;
+const RUNOFF_PASSES: usize = 12;
+
+// Equal-area cells hold depth in metres. Exchange water across each shared
+// edge using surface head, so a filled pocket can spill over a shallow sill.
+fn runoff_depths(floors: &[f32], shore: Option<&[u8]>, width: usize, cell: f32) -> Vec<f32> {
+    let active = |i: usize| floors[i] > NO_ROOF && shore.is_none_or(|water| water[i] == 0);
+    let mut depth: Vec<f32> = (0..floors.len())
+        .map(|i| if active(i) { RAIN_DEPTH } else { 0.0 })
+        .collect();
+    let mut next = depth.clone();
+    for _ in 0..RUNOFF_PASSES {
+        next.copy_from_slice(&depth);
+        for i in 0..floors.len() {
+            if !active(i) { continue; }
+            let right = (i % width + 1 < width).then_some(i + 1);
+            let down = (i + width < floors.len()).then_some(i + width);
+            for j in [right, down].into_iter().flatten() {
+                if !active(j) { continue; }
+                let rise = floors[i] - floors[j];
+                // Large steps in the top-down height field usually separate
+                // roofs, walkways and the ground beneath them.
+                if rise.abs() > cell * 0.75 { continue; }
+                let head = rise + depth[i] - depth[j];
+                let flow = (0.25 * head).clamp(-0.25 * depth[j], 0.25 * depth[i]);
+                next[i] -= flow;
+                next[j] += flow;
+            }
+        }
+        std::mem::swap(&mut depth, &mut next);
+    }
+    depth
+}
 
 /// The highest static obstruction over each column of the map. This models
 /// vertical rain on static materials. It remains valid without camera data.
@@ -77,6 +110,7 @@ pub struct RainCover {
     pub(crate) heights: std::sync::Arc<Vec<f32>>,
     // Optional second plane excludes leaves, never solid roofs below them.
     solid: Option<std::sync::Arc<Vec<f32>>>,
+    runoff: std::sync::Arc<Vec<f32>>,
     foliage_batches: Vec<u32>,
     // Chamfer distance from the edge of authored water, one byte per cell.
     shore: Option<std::sync::Arc<Vec<u8>>>,
@@ -121,6 +155,7 @@ impl RainCover {
             size,
             grid: [origin[0], origin[1], inv_cell, cell * 0.65],
             solid: None,
+            runoff: Default::default(),
             shore: None,
             water_runs: Default::default(),
             foliage_batches: Vec::new(),
@@ -206,9 +241,18 @@ impl RainCover {
             cover.water_runs = runs.into();
             cover.shore = Some(field.into());
         }
+        if !heights.iter().any(|&h| h > NO_ROOF) {
+            return None;
+        }
+        cover.runoff = runoff_depths(
+            solid_plane.as_deref().unwrap_or(&heights),
+            cover.shore.as_deref().map(Vec::as_slice),
+            size[0] as usize,
+            cell,
+        ).into();
         cover.heights = heights.into();
         cover.solid = solid_plane.map(Into::into);
-        cover.heights.iter().any(|&h| h > NO_ROOF).then_some(cover)
+        Some(cover)
     }
 
     /// Start indices survive sorting opaque and cutout batches for upload.
@@ -301,12 +345,14 @@ impl RainCover {
         let size = cover.map_or([1, 1], |c| c.size);
         let heights = cover.map_or(&[NO_ROOF][..], |c| c.heights.as_slice());
         let solid = cover.and_then(|c| c.solid.as_deref().map(Vec::as_slice)).unwrap_or_default();
-        let pixels: Vec<_> = heights.iter().chain(solid).flat_map(|h| h.to_le_bytes()).collect();
+        let runoff = cover.map_or(&[0.0][..], |c| c.runoff.as_slice());
+        let pixels: Vec<_> = heights.iter().chain(solid).chain(runoff)
+            .flat_map(|h| h.to_le_bytes()).collect();
         let texture = device.create_texture_with_data(
             &TextureDesc::new(
                 "rain-cover",
                 size[0],
-                if solid.is_empty() { size[1] } else { size[1] * 2 },
+                size[1] * if solid.is_empty() { 2 } else { 3 },
                 Format::R32Float,
                 TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
             ),
@@ -318,7 +364,7 @@ impl RainCover {
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
         let mut grid = cover.map_or([0.0; 4], |c| c.grid);
-        // Negative bias marks a stacked, two-plane atlas in rain_cover.wgsl.
+        // Negative bias marks an extra solid plane before the runoff plane.
         if !solid.is_empty() { grid[3] = -grid[3]; }
         let packed: Vec<_> = grid.iter()
             .flat_map(|v| v.to_le_bytes())
@@ -352,6 +398,26 @@ fn shore_distance(field: &mut [u8], width: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runoff_drains_high_ground_and_conserves_water_across_a_sill() {
+        let ground = [0.09, 0.01, 0.019, 0.0, 0.04];
+        let depth = runoff_depths(&ground, None, ground.len(), 0.5);
+        assert!(depth[0] < RAIN_DEPTH * 0.1);
+        assert!(depth[3] > depth[1]);
+        assert!((depth.iter().sum::<f32>() - RAIN_DEPTH * 5.0).abs() < 1e-6);
+        assert!(depth.iter().all(|&d| d >= 0.0));
+    }
+
+    #[test]
+    fn runoff_keeps_flat_depth_and_respects_missing_ground_water_and_roof_steps() {
+        let ground = [0.0, 0.0, NO_ROOF, 1.0, 0.0, 0.0];
+        let water = [0, 0, 0, 0, 0, 16];
+        assert_eq!(
+            runoff_depths(&ground, Some(&water), 3, 0.5),
+            [RAIN_DEPTH, RAIN_DEPTH, 0.0, RAIN_DEPTH, RAIN_DEPTH, 0.0]
+        );
+    }
 
     #[test]
     fn shore_is_metric_symmetric_and_does_not_wrap_rows() {
