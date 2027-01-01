@@ -608,40 +608,6 @@ impl WorldSim {
         None
     }
 
-    /// Presentation pose for a live navigation cover hold, when nearby geometry
-    /// matches the authored low-wall posture.
-    pub fn agent_cover_pose(&self, slot: usize) -> Option<gwe_configs::cover_profiles::CoverPose> {
-        use gwe_configs::cover_profiles::{CoverPose, CoverProfile};
-        use gwe_configs::zone_tactics::Mode;
-
-        let policy = self.combat.zone_policy?;
-        if policy.mode != Mode::Combat || !policy.temporary_covers {
-            return None;
-        }
-        let agent = self.agents.get(slot)?;
-        let state = &agent.combat;
-        let maneuver = state.maneuver?;
-        if maneuver.support.is_some()
-            || agent.removed
-            || !state.alive
-            || self.tick >= state.cover_until_tick
-        {
-            return None;
-        }
-        let threat = self.agents.get(maneuver.threat as usize)?;
-        if threat.removed || !threat.combat.alive {
-            return None;
-        }
-        let enemy = self.combat_ecs_pos(maneuver.threat as usize);
-        let profile = CoverProfile::LowWall;
-        let bearing = low_wall_bearing(&self.physics, maneuver.destination, enemy)?;
-        Some(CoverPose {
-            profile,
-            yaw: profile.entry_yaw(bearing),
-            since_tick: state.cover_until_tick.saturating_sub(self.combat.timing.cover_ticks),
-        })
-    }
-
     fn combat_protected(&self, threat: Vec3, position: Vec3, counters: &mut TickCounters) -> bool {
         let eye = threat + Vec3::new(0.0, COMBAT_EYE_HEIGHT, 0.0);
         [0.0, COMBAT_EYE_HEIGHT].into_iter().all(|height| {
@@ -712,47 +678,6 @@ impl WorldSim {
         }) && record_los(los_ray_blocked(&self.physics, from, to), counters)
             && record_los(combat_ray(&self.physics, from, to), counters)
     }
-}
-
-fn low_wall_bearing(physics: &impl PhysicsWorld, own: Vec3, enemy: Vec3) -> Option<f32> {
-    let toward = Vec3::new(enemy.x - own.x, 0., enemy.z - own.z).try_normalize()?;
-    // The hold already requires protection from the threat. Check that the
-    // nearby surface also fits the low-wall animation and leaves space above.
-    let reach = 1.25;
-    let wall = physics.cast_ray_world(own, toward, reach);
-    let facing = -wall.normal;
-    if !wall.hit
-        || wall.distance < 0.35
-        || facing.y.abs() > 0.25
-        || facing.dot(toward) < 0.85
-        || physics.cast_ray_world(own + Vec3::Y * 0.82, toward, reach).hit
-    {
-        return None;
-    }
-    Some(facing.x.atan2(facing.z))
-}
-
-#[cfg(test)]
-#[test]
-fn tactical_low_wall_requires_near_vertical_cover_and_clear_top() {
-    let scene = |x, height| {
-        let mut world = RapierPhysicsWorld::new();
-        world
-            .add_body(
-                &BodyDesc::static_body(ColliderShape::cuboid(0.1, height, 2.0))
-                    .at(Vec3::new(x, height, 0.0)),
-            )
-            .unwrap();
-        world.step(1.0 / 60.0);
-        world
-    };
-    let own = Vec3::Y;
-    let enemy = own + Vec3::X * 5.0;
-    let low = low_wall_bearing(&scene(1.0, 0.75), own, enemy).unwrap();
-    assert!((low - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
-    assert!(low_wall_bearing(&scene(1.0, 1.5), own, enemy).is_none());
-    assert!(low_wall_bearing(&scene(2.0, 0.75), own, enemy).is_none());
-    assert!(low_wall_bearing(&scene(0.2, 0.75), own, enemy).is_none());
 }
 
 fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {

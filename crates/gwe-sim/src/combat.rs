@@ -81,6 +81,8 @@ use crate::attitude;
 
 use super::*;
 
+#[path = "combat/cover.rs"]
+mod cover;
 #[path = "combat/mutant_support.rs"]
 mod mutant_support;
 #[path = "combat/tactics.rs"]
@@ -365,6 +367,7 @@ pub(crate) struct AgentCombat {
     lane_step: Option<LaneStep>,
     /// Tick until which an agent holds its verified cover.
     pub cover_until_tick: u64,
+    cover_probe: Option<cover::Probe>,
     /// Tick when the pending LOS candidate was first seen (plan 58, C2: age
     /// priority of the target-search queue; serialized since Combat section
     /// version 3, plan 67 W2).
@@ -404,6 +407,7 @@ impl AgentCombat {
             lane_blocker: None,
             lane_step: None,
             cover_until_tick: 0,
+            cover_probe: None,
             candidate_since_tick: 0,
             contact_checked_tick: 0,
             maneuver: None,
@@ -418,6 +422,7 @@ impl AgentCombat {
     fn clear_maneuver(&mut self) {
         self.maneuver = None;
         self.cover_until_tick = 0;
+        self.cover_probe = None;
     }
 }
 
@@ -3794,6 +3799,7 @@ impl WorldSim {
                 lane_blocker: None,
                 lane_step: None,
                 cover_until_tick,
+                cover_probe: None,
                 candidate_since_tick,
                 contact_checked_tick,
                 maneuver,
