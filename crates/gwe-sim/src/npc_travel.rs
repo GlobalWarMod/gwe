@@ -2,6 +2,7 @@
 //! paths and physics never cross levels. The campaign owns packet delivery
 //! and maps the stable identity to a new (slot, generation) after admission.
 use super::*;
+use super::armament::NpcRank;
 use crate::attitude::{AttitudeState, ATTITUDE_MAX, ATTITUDE_MIN};
 
 struct Packet {
@@ -13,13 +14,16 @@ struct Packet {
     rng: u64,
     shot_age: u64,
     damage_age: u64,
+    rank: Option<NpcRank>,
 }
 
 impl Packet {
     fn decode(b: &[u8]) -> Result<Self, String> {
-        if b.len() != 48 || &b[..4] != b"NPC1" {
-            return Err("invalid NPC travel packet".into());
-        }
+        let rank = match (b.get(..4), b.len()) {
+            (Some(b"NPC1"), 48) => None,
+            (Some(b"NPC2"), 49) => Some(NpcRank::from_byte(b[48]).ok_or("invalid NPC travel rank")?),
+            _ => return Err("invalid NPC travel packet".into()),
+        };
         let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
         let long = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
         let p = Self {
@@ -31,6 +35,7 @@ impl Packet {
             rng: long(24),
             shot_age: long(32),
             damage_age: long(40),
+            rank,
         };
         if p.generation == 0
             || !p.hp.is_finite()
@@ -95,8 +100,9 @@ impl WorldSim {
             .get::<Agent>(a.entity)
             .ok_or("missing NPC entity")?
             .hp;
-        let mut b = Vec::with_capacity(48);
-        b.extend_from_slice(b"NPC1");
+        let rank = self.npc_rank(index);
+        let mut b = Vec::with_capacity(48 + rank.is_some() as usize);
+        b.extend_from_slice(if rank.is_some() { b"NPC2" } else { b"NPC1" });
         for x in [
             a.id,
             a.generation,
@@ -112,6 +118,9 @@ impl WorldSim {
             self.tick.saturating_sub(a.combat.last_damaged_tick),
         ] {
             b.extend_from_slice(&x.to_le_bytes());
+        }
+        if let Some(rank) = rank {
+            b.push(rank as u8);
         }
         Self::validate_npc_packet(&b)?;
         Ok(b)
@@ -404,6 +413,9 @@ impl WorldSim {
                 brain.ws.set_num(npc::N_HP, p.hp);
                 brain.ws.set_num(npc::N_AMMO, p.ammo as f32);
             }
+            if let Some(rank) = p.rank {
+                self.armament.travellers.insert(i, rank);
+            }
             result.push(i);
         }
         Ok(result)
@@ -640,4 +652,21 @@ fn npc_travel_tick_budget() {
             samples[512], samples[534], samples[539], samples.iter().filter(|&&ms| ms > 1000./60.).count(),
             d.contacts_ms, phases.world_step_ms, phases.move_batch_ms, d.orders_ms+d.workload_ms);
     }
+}
+
+#[test]
+fn npc_travel_rank_packet_backward_compatibility() {
+    let mut bytes = vec![0; 48];
+    bytes[..4].copy_from_slice(b"NPC1");
+    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&100f32.to_le_bytes());
+    assert_eq!(Packet::decode(&bytes).unwrap().rank, None);
+
+    bytes[..4].copy_from_slice(b"NPC2");
+    bytes.push(NpcRank::Veteran as u8);
+    assert_eq!(Packet::decode(&bytes).unwrap().rank, Some(NpcRank::Veteran));
+    bytes[48] = 8;
+    assert!(Packet::decode(&bytes).is_err());
+    bytes.pop();
+    assert!(Packet::decode(&bytes).is_err());
 }

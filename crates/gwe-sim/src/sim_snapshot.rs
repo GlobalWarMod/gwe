@@ -85,6 +85,7 @@ use gwe_world::snapshot::{
 use gwe_world::AgentState;
 
 use super::*;
+use super::armament::NpcRank;
 use gwe_goap::WorldState;
 use gwe_goap::{ActionId, GoalId};
 
@@ -316,6 +317,8 @@ struct AlifeSection {
     order_cursor: u32,
     member_slots: Vec<u32>,
     member_generations: Vec<u32>,
+    member_ranks: Vec<NpcRank>,
+    traveller_ranks: std::collections::BTreeMap<usize, NpcRank>,
     squad_last_pos: Vec<[f32; 3]>,
     squad_last_state: Vec<u8>,
     squad_last_leader: Vec<(u32, u32)>,
@@ -1745,6 +1748,18 @@ fn encode_alife_section_bytes(sec: &AlifeSection) -> Vec<u8> {
         w.u64(sec.campaign_epoch_ms);
         w.u32(sec.campaign_scale);
     }
+    if !sec.member_ranks.is_empty() || !sec.traveller_ranks.is_empty() {
+        w.u32(u32::from_le_bytes(*b"RNK1"));
+        w.u32(sec.member_ranks.len() as u32);
+        for &rank in &sec.member_ranks {
+            w.u8(rank as u8);
+        }
+        w.u32(sec.traveller_ranks.len() as u32);
+        for (&slot, &rank) in &sec.traveller_ranks {
+            w.u32(slot as u32);
+            w.u8(rank as u8);
+        }
+    }
     w.finish()
 }
 
@@ -2375,6 +2390,8 @@ impl WorldSim {
             order_cursor: self.alife_order_cursor.min(u32::MAX as usize) as u32,
             member_slots: self.alife_member_slot.clone(),
             member_generations: self.alife_member_generation.clone(),
+            member_ranks: self.armament.ranks.clone(),
+            traveller_ranks: self.armament.travellers.clone(),
             squad_last_pos: self.alife_squad_last_pos.clone(),
             squad_last_state: self.alife_squad_last_state.clone(),
             squad_last_leader: self.alife_squad_last_leader.clone(),
@@ -2986,24 +3003,47 @@ impl WorldSim {
             let gen = r.u32()?;
             squad_last_leader.push((id, gen));
         }
-        let (campaign_epoch_ms, campaign_scale) = if r.remaining() == 16 {
-            if r.u32()? != u32::from_le_bytes(*b"CLK1") {
-                return Err(SnapshotError::InvalidData("unknown campaign clock".into()));
-            }
-            let epoch = r.u64()?;
-            let scale = r.u32()?;
-            if !(1..=60).contains(&scale) {
+        let mut campaign_epoch_ms = 0;
+        let mut campaign_scale = 1;
+        let mut member_ranks = Vec::new();
+        let mut traveller_ranks = std::collections::BTreeMap::new();
+        let mut extension = if r.is_empty() { None } else { Some(r.u32()?.to_le_bytes()) };
+        if extension == Some(*b"CLK1") {
+            campaign_epoch_ms = r.u64()?;
+            campaign_scale = r.u32()?;
+            if !(1..=60).contains(&campaign_scale) {
                 return Err(SnapshotError::InvalidData("invalid campaign scale".into()));
             }
-            (epoch, scale)
-        } else {
-            (0, 1)
-        };
-        if !r.is_empty() {
-            return Err(SnapshotError::InvalidData(format!(
-                "Alife section has {} trailing bytes",
-                r.remaining()
-            )));
+            extension = if r.is_empty() { None } else { Some(r.u32()?.to_le_bytes()) };
+        }
+        if extension == Some(*b"RNK1") {
+            let count = r.u32()? as usize;
+            if count != members_len {
+                return Err(SnapshotError::InvalidData("invalid ALife rank count".into()));
+            }
+            let read_rank = |r: &mut Reader<'_>| {
+                NpcRank::from_byte(r.u8()?)
+                    .ok_or_else(|| SnapshotError::InvalidData("invalid NPC rank".into()))
+            };
+            member_ranks.reserve(count.min(1024));
+            for _ in 0..count {
+                member_ranks.push(read_rank(&mut r)?);
+            }
+            let count = r.u32()? as usize;
+            if count > self.agents.len() {
+                return Err(SnapshotError::InvalidData("invalid traveller rank count".into()));
+            }
+            for _ in 0..count {
+                let slot = r.u32()? as usize;
+                let rank = read_rank(&mut r)?;
+                if slot >= self.agents.len() || traveller_ranks.insert(slot, rank).is_some() {
+                    return Err(SnapshotError::InvalidData("invalid traveller rank slot".into()));
+                }
+            }
+            extension = None;
+        }
+        if extension.is_some() || !r.is_empty() {
+            return Err(SnapshotError::InvalidData("unknown ALife section extension".into()));
         }
         if enabled != self.alife.is_some() {
             return Err(SnapshotError::InvalidData(format!(
@@ -3034,6 +3074,8 @@ impl WorldSim {
             order_cursor,
             member_slots,
             member_generations,
+            member_ranks,
+            traveller_ranks,
             squad_last_pos,
             squad_last_state,
             squad_last_leader,
@@ -3225,6 +3267,11 @@ impl WorldSim {
         let alife = self
             .decode_alife_section(section(SECTION_ALIFE, "Alife")?)
             .map_err(snap_err)?;
+        if alife.traveller_ranks.keys().any(|&slot| sim.agents[slot].removed)
+            || alife.member_slots.iter().any(|&slot| alife.traveller_ranks.contains_key(&(slot as usize)))
+        {
+            return Err("invalid traveller rank binding".into());
+        }
         let lua = self
             .decode_lua_section(section(SECTION_LUA, "Lua")?)
             .map_err(snap_err)?;
@@ -4160,6 +4207,11 @@ impl WorldSim {
         self.alife_order_cursor = d.alife.order_cursor as usize;
         self.alife_member_slot = d.alife.member_slots.clone();
         self.alife_member_generation = d.alife.member_generations.clone();
+        self.armament.ranks = d.alife.member_ranks.clone();
+        // Pre-rank snapshots always equipped ALife members as novices.
+        self.armament.ranks.resize(self.alife_member_slot.len(), NpcRank::Novice);
+        self.armament.travellers = d.alife.traveller_ranks.clone();
+        self.rebuild_alife_armament();
         self.alife_squad_last_pos = d.alife.squad_last_pos.clone();
         self.alife_squad_last_state = d.alife.squad_last_state.clone();
         self.alife_squad_last_leader = d.alife.squad_last_leader.clone();

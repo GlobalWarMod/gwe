@@ -1,13 +1,65 @@
-//! Initial ALife equipment is derived from persistent member identity, never
-//! from the transient online slot. Explicit equip events take precedence.
+//! Resource-backed ranks and equipment for persistent ALife members.
 use super::*;
 use gwe_configs::zone_tactics::{Mode, WeaponProfile};
 use std::collections::BTreeMap;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(super) enum NpcRank {
+    #[default]
+    Novice,
+    Trainee,
+    Experienced,
+    Professional,
+    Veteran,
+    Expert,
+    Master,
+    Legend,
+}
+
+impl NpcRank {
+    const ALL: [Self; 8] = [
+        Self::Novice,
+        Self::Trainee,
+        Self::Experienced,
+        Self::Professional,
+        Self::Veteran,
+        Self::Expert,
+        Self::Master,
+        Self::Legend,
+    ];
+
+    pub(super) fn from_byte(byte: u8) -> Option<Self> {
+        Self::ALL.get(byte as usize).copied()
+    }
+
+    fn from_spawn(name: &str) -> Option<Self> {
+        // GW's generic spawn sections use the legacy name for this rank.
+        let name = if name == "regular" { "trainee" } else { name };
+        Self::ALL.into_iter().find(|r| r.name() == name)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Novice => "novice",
+            Self::Trainee => "trainee",
+            Self::Experienced => "experienced",
+            Self::Professional => "professional",
+            Self::Veteran => "veteran",
+            Self::Expert => "expert",
+            Self::Master => "master",
+            Self::Legend => "legend",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Armament {
+    pub(super) ranks: Vec<NpcRank>,
+    pub(super) travellers: BTreeMap<usize, NpcRank>,
     members: Vec<Option<(u32, usize)>>,
     weapons: Vec<(String, WeaponProfile)>,
+    tables: BTreeMap<String, BTreeMap<NpcRank, Vec<(usize, u32)>>>,
 }
 
 fn choices(line: &str) -> Vec<(&str, u32)> {
@@ -24,19 +76,106 @@ fn choices(line: &str) -> Vec<(&str, u32)> {
     out
 }
 
+fn rank_thresholds(root: &AssetRoot) -> Vec<(i32, NpcRank)> {
+    let Ok(text) = root.read_text("configs/creatures/game_relations.ltx") else {
+        return Vec::new();
+    };
+    let config = gwe_assets::LtxDocument::parse_raw(&text);
+    let Some(rating) = config.get("game_relations", "rating") else {
+        return Vec::new();
+    };
+    let mut fields = rating.split(',').map(str::trim);
+    let mut out = Vec::new();
+    let mut minimum = 0;
+    while let Some(rank) = fields.next().and_then(NpcRank::from_spawn) {
+        out.push((minimum, rank));
+        let Some(next) = fields.next().and_then(|field| field.parse::<i32>().ok()) else {
+            break;
+        };
+        if next <= minimum {
+            break;
+        }
+        minimum = next;
+    }
+    out
+}
+
+fn profile_points(text: &str) -> BTreeMap<&str, i32> {
+    fn element<'a>(block: &'a str, open: &str, close: &str) -> Option<&'a str> {
+        Some(block.split_once(open)?.1.split_once(close)?.0.trim())
+    }
+    let mut profiles = BTreeMap::new();
+    // These descriptions contain X-Ray #include directives. Read just the
+    // two scalar elements from each specific_character record.
+    for block in text.split("<specific_character ").skip(1) {
+        let Some((block, _)) = block.split_once("</specific_character>") else {
+            continue;
+        };
+        let Some(profile) = element(block, "<class>", "</class>") else {
+            continue;
+        };
+        let Some(points) = element(block, "<rank>", "</rank>").and_then(|v| v.parse().ok()) else {
+            continue;
+        };
+        profiles.entry(profile).or_insert(points);
+    }
+    profiles
+}
+
+fn spawn_ranks(root: &AssetRoot, faction: &str, thresholds: &[(i32, NpcRank)]) -> Vec<NpcRank> {
+    let file = match faction {
+        "army" => "military",
+        "dolg" => "duty",
+        name => name,
+    };
+    let path = format!("configs/creatures/spawn_sections/spawn_sections_sim_default_{file}.ltx");
+    let Ok(text) = root.read_text(&path) else {
+        return Vec::new();
+    };
+    let config = gwe_assets::LtxDocument::parse_raw(&text);
+    let descriptions = root
+        .read_text(&format!(
+            "configs/gameplay/character_desc_general_{faction}.xml"
+        ))
+        .unwrap_or_default();
+    let points = profile_points(&descriptions);
+    let prefix = format!("sim_default_{file}_");
+    config
+        .sections()
+        .iter()
+        .filter_map(|section| {
+            // Exclude named bosses, traders and other special profiles.
+            let suffix = section.name.strip_prefix(&prefix)?;
+            let number = suffix.strip_prefix("zelen_").unwrap_or(suffix);
+            number.parse::<u32>().ok()?;
+            section
+                .get("character_profile")
+                .and_then(|profile| points.get(profile))
+                .and_then(|points| {
+                    thresholds
+                        .iter()
+                        .rev()
+                        .find(|(minimum, _)| points >= minimum)
+                })
+                .map(|&(_, rank)| rank)
+                .or_else(|| NpcRank::from_spawn(section.get("spec_rank")?))
+        })
+        .collect()
+}
+
 impl WorldSim {
     pub(super) fn load_alife_armament(&mut self, root: &AssetRoot) {
         let Some(bridge) = &self.alife else { return };
-        if !self
+        let combat = self
             .combat
             .zone_policy
-            .is_some_and(|p| p.mode == Mode::Combat)
-        {
-            return;
-        }
+            .is_some_and(|p| p.mode == Mode::Combat);
         let mut db = None;
-        let mut by_faction = BTreeMap::new();
-        let mut equipment = Armament::default();
+        let mut pools = BTreeMap::new();
+        let thresholds = rank_thresholds(root);
+        self.armament
+            .ranks
+            .resize(self.alife_member_slot.len(), NpcRank::Novice);
         for squad in bridge.world.squads() {
             let faction = squad.faction.as_str();
             if !faction
@@ -45,65 +184,106 @@ impl WorldSim {
             {
                 continue;
             }
-            let table = by_faction.entry(faction).or_insert_with(|| {
-                let mut table = Vec::new();
-                let path = format!("configs/misc/armament/{faction}.ltx");
-                let Ok(text) = root.read_text(&path) else {
-                    return table;
-                };
-                let doc = gwe_assets::LtxDocument::parse_raw(&text);
-                // Synthetic ALife has no individual rank yet.
-                let Some(line) = doc.get("novice", "random_0") else {
-                    return table;
-                };
-                for (name, weight) in choices(line) {
-                    let configs = db.get_or_insert_with(|| {
-                        gwe_configs::ConfigDb::load(std::path::Path::new(&self.config_root))
-                    });
-                    if configs.section(name).is_none() {
-                        continue;
+            let ranks = pools.entry(faction).or_insert_with(|| {
+                if combat {
+                    let mut tables = BTreeMap::new();
+                    let path = format!("configs/misc/armament/{faction}.ltx");
+                    if let Ok(text) = root.read_text(&path) {
+                        let doc = gwe_assets::LtxDocument::parse_raw(&text);
+                        for rank in NpcRank::ALL {
+                            let Some(line) = doc.get(rank.name(), "random_0") else {
+                                continue;
+                            };
+                            let mut table = Vec::new();
+                            for (name, weight) in choices(line) {
+                                let configs = db.get_or_insert_with(|| {
+                                    gwe_configs::ConfigDb::load(std::path::Path::new(
+                                        &self.config_root,
+                                    ))
+                                });
+                                if configs.section(name).is_some() {
+                                    table.push((self.armament.weapons.len(), weight));
+                                    self.armament.weapons.push((
+                                        name.into(),
+                                        WeaponProfile::from_section(configs, name),
+                                    ));
+                                }
+                            }
+                            if !table.is_empty() {
+                                tables.insert(rank, table);
+                            }
+                        }
                     }
-                    table.push((equipment.weapons.len(), weight));
-                    equipment
-                        .weapons
-                        .push((name.into(), WeaponProfile::from_section(configs, name)));
+                    self.armament.tables.insert(faction.into(), tables);
                 }
-                table
+                spawn_ranks(root, faction, &thresholds)
             });
-            let total: u64 = table.iter().map(|&(_, w)| u64::from(w)).sum();
-            if total == 0 {
-                continue;
+            if !ranks.is_empty() {
+                for &member in &squad.members {
+                    if let Some(rank) = self.armament.ranks.get_mut(member as usize) {
+                        // Use a different multiplier from the weapon roll.
+                        let roll = member.wrapping_add(1).wrapping_mul(0x85ebca6b);
+                        *rank = ranks[(u64::from(roll) * ranks.len() as u64 >> 32) as usize];
+                    }
+                }
             }
+        }
+        self.rebuild_alife_armament();
+    }
+
+    pub(super) fn rebuild_alife_armament(&mut self) {
+        self.armament.members.clear();
+        let Some(bridge) = &self.alife else { return };
+        for squad in bridge.world.squads() {
+            let Some(tables) = self.armament.tables.get(&squad.faction) else {
+                continue;
+            };
             for &member in &squad.members {
+                let m = member as usize;
+                let Some(rank) = self.armament.ranks.get(m) else {
+                    continue;
+                };
+                let Some(table) = tables.get(rank).or_else(|| tables.get(&NpcRank::Novice)) else {
+                    continue;
+                };
+                let total: u64 = table.iter().map(|&(_, w)| u64::from(w)).sum();
                 let mut roll = u64::from(member.wrapping_mul(0x9e3779b9)) * total >> 32;
-                for &(index, weight) in table.iter() {
+                for &(index, weight) in table {
                     if roll < u64::from(weight) {
-                        let m = member as usize;
-                        if m >= self.alife_member_slot.len() {
-                            break;
+                        if self.armament.members.len() <= m {
+                            self.armament.members.resize(m + 1, None);
                         }
-                        if equipment.members.len() <= m {
-                            equipment.members.resize(m + 1, None);
-                        }
-                        equipment.members[m] = Some((squad.id, index));
+                        self.armament.members[m] = Some((squad.id, index));
                         break;
                     }
                     roll -= u64::from(weight);
                 }
             }
         }
-        self.armament = equipment;
+    }
+
+    fn bound_alife_member(&self, slot: usize) -> Option<usize> {
+        let member = *self.alife_slot_member.get(slot)? as usize;
+        let agent = self.agents.get(slot)?;
+        if agent.removed
+            || *self.alife_member_generation.get(member)? != agent.generation
+            || *self.alife_member_slot.get(member)? as usize != slot
+        {
+            return None;
+        }
+        Some(member)
+    }
+
+    pub(super) fn npc_rank(&self, slot: usize) -> Option<NpcRank> {
+        self.bound_alife_member(slot)
+            .and_then(|member| self.armament.ranks.get(member).copied())
+            .or_else(|| self.armament.travellers.get(&slot).copied())
     }
 
     fn initial_armament(&self, slot: usize) -> Option<&(String, WeaponProfile)> {
-        let member = *self.alife_slot_member.get(slot)? as usize;
+        let member = self.bound_alife_member(slot)?;
         let (squad, index) = (*self.armament.members.get(member)?)?;
-        let agent = self.agents.get(slot)?;
-        if agent.removed
-            || agent.squad != Some(squad)
-            || self.alife_member_generation[member] != agent.generation
-            || self.alife_member_slot[member] as usize != slot
-        {
+        if self.agents[slot].squad != Some(squad) {
             return None;
         }
         self.armament.weapons.get(index)

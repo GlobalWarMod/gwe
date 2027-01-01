@@ -5284,6 +5284,7 @@ mod tests {
         let mut source = WorldSim::new(&src).unwrap();
         source.combat.zone_policy = Some(policy);
         source.form_travel_party(&[0, 2]).unwrap();
+        source.armament.travellers.insert(0, armament::NpcRank::Veteran);
         source.tick();
         let mut source = WorldSim::from_snapshot(&src, &source.save_snapshot().unwrap()).unwrap();
         source.combat.zone_policy = Some(policy);
@@ -5299,8 +5300,12 @@ mod tests {
         let p = dest.agent_position(1).unwrap();
         let slots = dest.import_party(&members, [p.x, p.y - spawn_layout::CAPSULE_CENTER, p.z]).unwrap();
         assert_eq!(slots.len(), 2);
+        assert_eq!(dest.npc_rank(slots[0]), Some(armament::NpcRank::Veteran));
+        assert_eq!(dest.npc_rank(slots[1]), None);
         let mut restored = WorldSim::from_snapshot(&dst, &dest.save_snapshot().unwrap()).unwrap();
         restored.combat.zone_policy = Some(policy);
+        assert_eq!(restored.npc_rank(slots[0]), Some(armament::NpcRank::Veteran));
+        assert_eq!(restored.npc_rank(slots[1]), None);
         for &slot in &slots {
             assert_eq!(restored.party_size(slot), Ok(2));
             assert!(restored.agents[slot].combat.maneuver.is_none());
