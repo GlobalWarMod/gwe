@@ -1096,7 +1096,11 @@ impl Pass<'_> {
                 continue;
             }
             // Horizontal separation required to reach the capsule distance target.
-            let req_h = (MIN_SEPARATION * MIN_SEPARATION - dy * dy).sqrt();
+            let req_h = if dy == 0.0 {
+                MIN_SEPARATION
+            } else {
+                (SEPARATION_SQ - dy * dy).sqrt()
+            };
             let dist_h = dh2.sqrt();
             if dist_h >= req_h - PENETRATION_EPS {
                 continue;
@@ -1186,7 +1190,13 @@ impl Pass<'_> {
             // the solved height, movement budget and static collision checks.
             // Only successful shifts change the distance used by both
             // retreat attempts and the final veto.
-            let mut distance = capsule_distance(positions[ii], positions[jj]);
+            // Most successful shifts already clear both the retreat
+            // threshold and the smaller physical diameter.
+            let solved_sq = capsule_distance_sq(positions[ii], positions[jj]);
+            if solved_sq >= SEPARATION_SQ {
+                continue;
+            }
+            let mut distance = solved_sq.sqrt();
             for (k, other) in [(ii, jj), (jj, ii)] {
                 let current = positions[k];
                 if distance >= MIN_SEPARATION - RESIDUAL_EPS {
@@ -1998,6 +2008,7 @@ mod tests {
 
     #[test]
     fn squared_pair_thresholds_preserve_strict_rounded_distance_tests() {
+        assert_eq!(SEPARATION_SQ.sqrt(), MIN_SEPARATION);
         for (limit, square) in [
             (CROSSING_LIMIT, CROSSING_SQ),
             (MIN_SEPARATION, SEPARATION_SQ),
