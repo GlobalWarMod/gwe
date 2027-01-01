@@ -3937,6 +3937,7 @@ impl WorldSim {
                 let _z = gwe_profiler::zone!("sim/combat_fire");
                 self.combat_fire(tick, &mut counters);
                 self.combat_tactics(tick, &mut counters);
+                self.combat_cover_profiles(tick, &mut counters);
             }
             combat_fire_ns = t.elapsed().as_nanos() as u64;
             self.combat.record_times(combat_sensors_ns, combat_fire_ns);

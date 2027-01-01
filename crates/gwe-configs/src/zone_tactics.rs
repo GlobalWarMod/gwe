@@ -63,6 +63,10 @@ pub struct Policy {
     pub cover_radius: f32,
     /// Enable animated poses in temporary cover.
     pub temporary_covers: bool,
+    /// Maximum simultaneous temporary cover poses on this level.
+    pub cover_limit: usize,
+    /// Minimum time between probes of the same held reservation.
+    pub cover_interval: u64,
 }
 
 impl Policy {
@@ -207,6 +211,12 @@ impl Policy {
             flank_step: number("flank_step", 18.)?,
             cover_radius: number("cover_radius", 18.)?,
             temporary_covers: doc.get(SQUAD, "temporary_covers") != Some("false"),
+            cover_limit: if doc.get(SQUAD, "cover_limit").is_some() {
+                count("cover_limit", 64)?
+            } else {
+                6
+            },
+            cover_interval: duration("cover_interval_ms", 600)?,
         })
     }
 }
@@ -230,6 +240,8 @@ mod tests {
         assert_eq!((p.mode, p.interval), (Mode::Off, 92));
         assert_eq!((p.pairs, p.role_ttl), (1, 275));
         assert_eq!(p.contact_ticks, 183);
+        assert_eq!((p.cover_limit, p.cover_interval), (6, 37));
+        assert!(Policy::parse(&PROFILE.replace("cover_limit = 6", "cover_limit = 65"), 60).is_err());
         assert!(p.monster_help);
         assert_eq!(p.monster_help_dist, 70.0);
         assert!(Policy::parse(&PROFILE.replace("monster_help_dist = 70", "monster_help_dist = 0"), 60).is_err());

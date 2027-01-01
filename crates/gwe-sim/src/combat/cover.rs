@@ -1,0 +1,332 @@
+use gwe_configs::cover_profiles::{CoverPose, CoverProfile};
+use gwe_configs::zone_tactics::Mode;
+use gwe_physics::RaycastResult;
+
+use super::*;
+
+const PROBES_PER_TICK: usize = 4;
+const RAYS_PER_PROBE: usize = 16;
+const REACH: f32 = 1.8;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Probe {
+    next_tick: u64,
+    pose: Option<CoverPose>,
+}
+
+impl WorldSim {
+    fn cover_profiles_enabled(&self) -> bool {
+        self.combat
+            .zone_policy
+            .is_some_and(|policy| policy.mode == Mode::Combat && policy.temporary_covers)
+    }
+
+    fn held_cover(&self, slot: usize, tick: u64) -> Option<Maneuver> {
+        let agent = self.agents.get(slot)?;
+        let state = &agent.combat;
+        let maneuver = state.maneuver?;
+        let threat = self.agents.get(maneuver.threat as usize)?;
+        (maneuver.support.is_none()
+            && !agent.removed
+            && state.alive
+            && state.target.is_none_or(|target| target == maneuver.threat)
+            && !threat.removed
+            && threat.combat.alive
+            && tick < state.cover_until_tick)
+            .then_some(maneuver)
+    }
+
+    /// Cached presentation pose of the slot's current held reservation.
+    pub fn agent_cover_pose(&self, slot: usize) -> Option<CoverPose> {
+        if !self.cover_profiles_enabled() {
+            return None;
+        }
+        self.held_cover(slot, self.tick)?;
+        self.agents[slot].combat.cover_probe?.pose
+    }
+
+    pub(in crate::sim) fn combat_cover_profiles(&mut self, tick: u64, counters: &mut TickCounters) {
+        if !self.cover_profiles_enabled() {
+            return;
+        }
+        let policy = self.combat.zone_policy.unwrap();
+        let _zone = gwe_profiler::zone!("combat/cover_profiles");
+        // Prioritize lease refreshes, then oldest deferred candidates, with a
+        // stable slot tiebreaker. The bounded prefix needs no per-tick allocation.
+        let mut requests = [(true, u64::MAX, usize::MAX); PROBES_PER_TICK];
+        let mut occupied = 0;
+        for &slot in self.combat.tactical_slots.iter().flatten() {
+            if self.held_cover(slot, tick).is_none() {
+                continue;
+            }
+            let state = &self.agents[slot].combat;
+            let probe = state.cover_probe;
+            let occupied_here = probe.is_some_and(|probe| probe.pose.is_some());
+            occupied += usize::from(occupied_here);
+            let due = probe.map_or(
+                state
+                    .cover_until_tick
+                    .saturating_sub(self.combat.timing.cover_ticks),
+                |probe| probe.next_tick,
+            );
+            if due <= tick {
+                let request = (!occupied_here, due, slot);
+                if request < requests[PROBES_PER_TICK - 1] {
+                    requests[PROBES_PER_TICK - 1] = request;
+                    requests.sort_unstable();
+                }
+            }
+        }
+
+        for (new, _, slot) in requests.into_iter().take_while(|r| r.2 != usize::MAX) {
+            if new && occupied >= policy.cover_limit {
+                break;
+            }
+            let maneuver = self.held_cover(slot, tick).unwrap();
+            let enemy = self.combat_ecs_pos(maneuver.threat as usize);
+            let position = self.combat_ecs_pos(slot);
+            let mut geometry = Geometry {
+                physics: &self.physics,
+                counters,
+                left: RAYS_PER_PROBE,
+            };
+            let nav_step = |step: Vec3| {
+                let floor = position.y - self.nav_y_offset;
+                let filter = NodeFilter::floor(floor, NAV_ARRIVAL_HEIGHT.min(0.35));
+                self.nav.as_ref().is_some_and(|graph| {
+                    graph
+                        .nearest_node_filtered([step.x, floor, step.z], 0.45, &filter)
+                        .is_some_and(|node| {
+                            graph.can_reach_with_options(maneuver.node, node, &self.nav_options)
+                                == Some(true)
+                                && !self.combat.tactical_slots.iter().flatten().any(|&other| {
+                                    other != slot
+                                        && self.agents[other]
+                                            .combat
+                                            .maneuver
+                                            .is_some_and(|maneuver| maneuver.node == node)
+                                })
+                        })
+                })
+            };
+            let result = classify(&mut geometry, position, enemy, nav_step);
+            let state = &mut self.agents[slot].combat;
+            let previous = state.cover_probe.and_then(|probe| probe.pose);
+            let pose = result.map(|(profile, yaw)| CoverPose {
+                profile,
+                yaw,
+                since_tick: previous
+                    .filter(|pose| pose.profile == profile)
+                    .map_or(tick, |pose| pose.since_tick),
+            });
+            occupied -= usize::from(!new);
+            occupied += usize::from(pose.is_some());
+            state.cover_probe = Some(Probe {
+                next_tick: tick.saturating_add(policy.cover_interval.max(1)),
+                pose,
+            });
+        }
+    }
+}
+
+struct Geometry<'a, P> {
+    physics: &'a P,
+    counters: &'a mut TickCounters,
+    left: usize,
+}
+
+impl<P: PhysicsWorld> Geometry<'_, P> {
+    fn ray(&mut self, origin: Vec3, direction: Vec3, length: f32) -> Option<RaycastResult> {
+        self.left = self.left.checked_sub(1)?;
+        let hit = self.physics.cast_ray_world(origin, direction, length);
+        self.counters.raycasts += 1;
+        self.counters.ray_hits += u64::from(hit.hit);
+        Some(hit)
+    }
+
+    fn clear(&mut self, from: Vec3, to: Vec3) -> bool {
+        let delta = to - from;
+        self.ray(from, delta, delta.length())
+            .is_some_and(|hit| !hit.hit)
+    }
+}
+
+fn classify(
+    geometry: &mut Geometry<'_, impl PhysicsWorld>,
+    own: Vec3,
+    enemy: Vec3,
+    nav_step: impl Fn(Vec3) -> bool,
+) -> Option<(CoverProfile, f32)> {
+    let toward = Vec3::new(enemy.x - own.x, 0., enemy.z - own.z).try_normalize()?;
+    let right = Vec3::new(toward.z, 0., -toward.x);
+    let point = |side: f32, up: f32| own + right * side + Vec3::Y * up;
+    let eye = point(0., COMBAT_EYE_HEIGHT);
+    let target = enemy + Vec3::Y * COMBAT_EYE_HEIGHT;
+    let front = geometry.ray(own, toward, REACH)?;
+    if !front.hit || !(0.35..=REACH).contains(&front.distance) || front.normal.y.abs() > 0.25 {
+        return None;
+    }
+
+    let standing = point(0., 0.82);
+    let upper = geometry.ray(standing, toward, REACH)?;
+    if !upper.hit && -front.normal.dot(toward) >= 0.85 {
+        let broad = [-0.32, 0.32].into_iter().all(|side| {
+            geometry
+                .ray(point(side, 0.), toward, REACH)
+                .is_some_and(|hit| {
+                    hit.hit
+                        && (hit.distance - front.distance).abs() <= 0.4
+                        && hit.normal.dot(front.normal) >= 0.9
+                })
+        });
+        if broad && geometry.clear(standing, target) {
+            let chest = geometry.ray(point(0., 0.30), toward, REACH)?;
+            if chest.hit {
+                return Some((CoverProfile::LowWall, yaw(-front.normal)));
+            }
+            if geometry.clear(standing, standing - toward * 1.2) {
+                return Some((CoverProfile::LowBlock, yaw(-front.normal)));
+            }
+        }
+        return None;
+    }
+
+    if upper.hit {
+        let curved = [-0.16, 0.16].into_iter().all(|side| {
+            geometry
+                .ray(point(side, 0.82), toward, REACH)
+                .is_some_and(|hit| {
+                    hit.hit
+                        && hit.body == upper.body
+                        && (hit.distance - upper.distance).abs() <= 0.3
+                        && (hit.normal - upper.normal).dot(right) * side.signum() >= 0.20
+                })
+        });
+        if curved {
+            // The tree families enter facing away from the trunk. Their
+            // authored left is therefore the right side of the fire bearing.
+            for (side, profile) in [
+                (0.9, CoverProfile::TreeLeft),
+                (-0.9, CoverProfile::TreeRight),
+            ] {
+                let step = point(side, 0.);
+                let exposed = point(side, COMBAT_EYE_HEIGHT);
+                if nav_step(step) && geometry.clear(eye, exposed) && geometry.clear(exposed, target)
+                {
+                    return Some((profile, profile.entry_yaw(yaw(toward))));
+                }
+            }
+            return None;
+        }
+    }
+
+    let face = -front.normal;
+    let face = Vec3::new(face.x, 0., face.z).try_normalize()?;
+    for (side, profile) in [
+        (-0.65, CoverProfile::CornerLeft),
+        (0.65, CoverProfile::CornerRight),
+    ] {
+        let fire = yaw(face) + profile.fire_offset();
+        let sector = Vec3::new(fire.sin(), 0., fire.cos());
+        let exposed = point(side, COMBAT_EYE_HEIGHT);
+        if sector.dot(toward) >= 0.75
+            && geometry.clear(eye, exposed)
+            && geometry.clear(exposed, target)
+        {
+            return Some((profile, yaw(face)));
+        }
+    }
+    None
+}
+
+fn yaw(direction: Vec3) -> f32 {
+    direction.x.atan2(direction.z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(shape: ColliderShape, at: Vec3) -> RapierPhysicsWorld {
+        let mut world = RapierPhysicsWorld::new();
+        world
+            .add_body(&BodyDesc::static_body(shape).at(at))
+            .unwrap();
+        world.step(1.0 / 60.0);
+        world
+    }
+
+    fn sample(
+        world: &RapierPhysicsWorld,
+        available: impl Fn(Vec3) -> bool,
+    ) -> Option<(CoverProfile, f32)> {
+        let mut counts = TickCounters::default();
+        let mut geometry = Geometry {
+            physics: world,
+            counters: &mut counts,
+            left: RAYS_PER_PROBE,
+        };
+        let pose = classify(&mut geometry, Vec3::Y, Vec3::Y + Vec3::Z * 8., available);
+        assert!(counts.raycasts <= RAYS_PER_PROBE as u64);
+        pose
+    }
+
+    #[test]
+    fn temporary_cover_profiles_distinguish_low_surfaces_and_clearance() {
+        for (height, expected) in [(0.75, CoverProfile::LowWall), (0.6, CoverProfile::LowBlock)] {
+            let world = scene(
+                ColliderShape::cuboid(2., height, 0.1),
+                Vec3::new(0., height, 1.),
+            );
+            assert_eq!(sample(&world, |_| true), Some((expected, 0.)));
+        }
+        let wall = scene(ColliderShape::cuboid(2., 1.5, 0.1), Vec3::new(0., 1.5, 1.));
+        let distant = scene(
+            ColliderShape::cuboid(2., 0.75, 0.1),
+            Vec3::new(0., 0.75, 3.),
+        );
+        let close = scene(
+            ColliderShape::cuboid(2., 0.75, 0.1),
+            Vec3::new(0., 0.75, 0.2),
+        );
+        for world in [&wall, &distant, &close] {
+            assert_eq!(sample(world, |_| true), None);
+        }
+    }
+
+    #[test]
+    fn temporary_cover_profiles_resolve_mirrored_exposure() {
+        for (x, profile) in [
+            (0.5, CoverProfile::CornerLeft),
+            (-0.5, CoverProfile::CornerRight),
+        ] {
+            let corner = scene(ColliderShape::cuboid(0.65, 1.5, 0.1), Vec3::new(x, 1.5, 1.));
+            assert_eq!(sample(&corner, |_| true), Some((profile, 0.)));
+        }
+        let trunk = scene(ColliderShape::capsule(1.2, 0.35), Vec3::new(0., 1.45, 1.));
+        for (side, profile) in [(1., CoverProfile::TreeLeft), (-1., CoverProfile::TreeRight)] {
+            let result = sample(&trunk, |step| step.x * side > 0.).unwrap();
+            assert_eq!(result, (profile, profile.entry_yaw(0.)));
+        }
+        assert_eq!(sample(&trunk, |_| false), None);
+    }
+
+    #[test]
+    fn temporary_cover_probe_stops_when_ray_budget_is_exhausted() {
+        let world = scene(
+            ColliderShape::cuboid(2., 0.75, 0.1),
+            Vec3::new(0., 0.75, 1.),
+        );
+        let mut counts = TickCounters::default();
+        let mut geometry = Geometry {
+            physics: &world,
+            counters: &mut counts,
+            left: 3,
+        };
+        assert_eq!(
+            classify(&mut geometry, Vec3::Y, Vec3::Y + Vec3::Z * 8., |_| true),
+            None
+        );
+        assert_eq!(counts.raycasts, 3);
+    }
+}
