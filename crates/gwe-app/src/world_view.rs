@@ -67,6 +67,14 @@ pub struct AgentView {
 
 type History = Option<((u32, u32), u32)>;
 
+pub(crate) fn equipment_enabled(alife: bool) -> bool {
+    match std::env::var("GWE_LIVE_NPC_GRIP").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => alife,
+    }
+}
+
 pub(crate) fn live_npc_grip_enabled() -> bool {
     std::env::var("GWE_LIVE_NPC_GRIP").as_deref() == Ok("1")
 }
@@ -527,7 +535,7 @@ pub struct WorldViewStore {
     contact_ranges: Vec<Vec<NpcContact>>,
     weapon_ids: HashMap<Arc<str>, u32>,
     weapon_names: Arc<Vec<Arc<str>>>,
-    publish_weapons: bool,
+    pub(crate) publish_weapons: bool,
     skipped: u64,
     /// The next accepted publication starts a new history (a publication was
     /// skipped or the epoch changed).

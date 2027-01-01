@@ -1196,6 +1196,10 @@ pub struct SimNpcView {
 impl SimNpcView {
     /// Loads the hero model (mesh + skeleton + idle/run clips) once.
     pub fn load(root_path: &str, max_instances: usize) -> Result<Self, String> {
+        Self::load_equipped(root_path, max_instances, crate::world_view::live_npc_grip_enabled())
+    }
+
+    pub fn load_equipped(root_path: &str, max_instances: usize, equipped: bool) -> Result<Self, String> {
         let model = NpcModel::load(root_path)?;
         let own_texture = model.has_own_texture();
         let walk_vref = model
@@ -1221,7 +1225,7 @@ impl SimNpcView {
         let mut mask_cache = LayerMaskCache::new();
         let layer_mask = layer_mask_for(&mut mask_cache, &model, layer_profile);
         let ragdoll_rig = crate::moving_prop::ragdolls::Rig::new(&model.skeleton);
-        let weapons = if crate::world_view::live_npc_grip_enabled() {
+        let weapons = if equipped {
             check_skinned_batch_need(max_instances, model.skeleton.bone_count() + 1)?;
             let root = gwe_assets::AssetRoot::open(root_path).map_err(|e| e.to_string())?;
             Some(weapons::Weapons::new(root, &model.skeleton)?)
@@ -1465,6 +1469,7 @@ impl SimNpcView {
     /// Update the diagnostic eye before world, foliage and NPC visibility.
     pub(crate) fn follow_live_weapon(&mut self, world: &WorldView, renderer: &mut Renderer) {
         if let Some(weapons) = &mut self.weapons {
+            if !weapons.inspect { return; }
             let eye = SimCull::from_primary(renderer, 0.0).eye;
             weapons.camera(world, eye, renderer);
         }

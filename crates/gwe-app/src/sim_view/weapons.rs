@@ -13,6 +13,7 @@ use crate::world_view::WorldView;
 
 #[derive(Clone, Copy)]
 struct Equipped {
+    stock: Option<stock::StockContact>,
     grip: Grip,
     single_handed: bool,
     mask: u64,
@@ -55,6 +56,10 @@ impl Loader {
                                 section: section.clone(),
                                 path: weapon.path,
                                 equipped: Equipped {
+                                    stock: stock::StockContact::from_weapon(
+                                        &section,
+                                        &weapon.parts,
+                                    ),
                                     grip: weapon.grip,
                                     single_handed: matches!(
                                         value("single_handed"),
@@ -92,7 +97,11 @@ impl Loader {
     }
 }
 
+mod fingers;
+mod stock;
+
 pub(super) struct Weapons {
+    arms: Option<stock::StockArms>,
     loader: Option<Loader>,
     upload: Option<Upload>,
     libraries: [AnimLibrary; 4],
@@ -101,6 +110,7 @@ pub(super) struct Weapons {
     first_bit: usize,
     next_bit: usize,
     palettes: Vec<Vec<Mat4>>,
+    pub(super) inspect: bool,
     filter: Option<String>,
     focus: Option<(u64, (u32, u32))>,
 }
@@ -144,6 +154,7 @@ impl Weapons {
                 library(false, true)?,
             ],
             scratch: LayeredScratch::default(),
+            arms: stock::StockArms::new(skeleton),
             loader: Loader::start(root, skeleton.clone())
                 .map_err(|e| log::warn!("live npc weapon loader: {e}"))
                 .ok(),
@@ -152,6 +163,7 @@ impl Weapons {
             first_bit: END_BIT,
             next_bit: END_BIT,
             palettes: Vec::new(),
+            inspect: crate::world_view::live_npc_grip_enabled(),
             filter: std::env::var("GWE_LIVE_NPC_SECTION")
                 .ok()
                 .filter(|s| !s.is_empty()),
@@ -202,7 +214,10 @@ impl Weapons {
             }
         }
         let upload = self.upload.as_mut().expect("completed weapon load");
-        if self.next_bit < END_BIT {
+        if upload.parts.len() > END_BIT.saturating_sub(self.next_bit) {
+            // Reserve enough bits for the complete model before the first upload.
+            upload.equipped.mask = 0;
+        } else if self.next_bit < END_BIT {
             let _z = gwe_profiler::zone!("npc/weapon_publish");
             let (mesh, texture) = upload.parts.next().expect("nonempty weapon surfaces");
             // Register the new part before the crowd submits its replacement batch.
@@ -215,7 +230,11 @@ impl Weapons {
                     upload.equipped.mask |= bit;
                     self.next_bit += 1;
                 }
-                Err(e) => log::warn!("live npc weapon {} surface: {e}", upload.section),
+                Err(e) => {
+                    log::warn!("live npc weapon {} surface: {e}", upload.section);
+                    upload.equipped.mask = 0;
+                    upload.parts = Vec::new().into_iter();
+                }
             }
             if self.next_bit < END_BIT && !upload.parts.as_slice().is_empty() {
                 return;
@@ -398,6 +417,9 @@ impl Weapons {
         skeleton: &Skeleton,
         pose: &[Mat4],
     ) {
+        let palette = &mut self.palettes[index];
+        palette.clear();
+        palette.extend_from_slice(pose);
         let mut matrix = Mat4::IDENTITY;
         if let Some((world, equipped)) = world.and_then(|world| {
             let section = world.npc_weapon_section(slot)?;
@@ -411,11 +433,20 @@ impl Weapons {
             if transform.is_finite() {
                 matrix = transform;
                 selection.1 |= equipped.mask;
+                if let Some(agent) = world
+                    .agent(slot)
+                    .filter(|a| a.alive && !a.swimming && !reload && equipped.slot != 0)
+                {
+                    // The grip references finger joints, so adjust digits only after attachment.
+                    fingers::apply(skeleton, palette, pose, equipped.slot == 1);
+                    if agent.aiming && agent.grounded && !equipped.single_handed {
+                        if let (Some(arms), Some(contact)) = (&self.arms, equipped.stock) {
+                            matrix = arms.apply(contact, skeleton, palette, matrix);
+                        }
+                    }
+                }
             }
         }
-        let palette = &mut self.palettes[index];
-        palette.clear();
-        palette.extend_from_slice(pose);
         palette.push(matrix);
     }
 

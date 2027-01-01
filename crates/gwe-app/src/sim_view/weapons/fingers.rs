@@ -39,11 +39,11 @@ fn grip_key(name: &str, pistol: bool) -> Option<[i16; 4]> {
 
 /// Restore the authored curl in the final live NPC skin palette. Keep the
 /// animated joint offsets and inherit the final arm pose, including any IK.
-pub(super) fn apply(skeleton: &Skeleton, pose: &mut [Mat4], pistol: bool) {
+pub(super) fn apply(skeleton: &Skeleton, pose: &mut [Mat4], original: &[Mat4], pistol: bool) {
     let Some(pose) = pose.get_mut(..skeleton.bone_count()) else {
         return;
     };
-    let original = pose.to_vec();
+    debug_assert!(original.len() >= pose.len());
     for &index in skeleton.topo_order() {
         let Some(parent) = skeleton.parent(index) else {
             continue;
@@ -128,7 +128,7 @@ mod tests {
         let original = pose.clone();
         let weapon = Mat4::from_translation(Vec3::new(0.0, 1.0, 2.0));
         pose.push(weapon);
-        apply(&skeleton, &mut pose, true);
+        apply(&skeleton, &mut pose, &original, true);
 
         assert_eq!(pose[RIGHT_HAND], hand);
         assert_eq!(pose[RIGHT_INDEX], hand);
@@ -156,7 +156,8 @@ mod tests {
         pose[LEFT_INDEX..].fill(animated_index);
         let index_pivot = joint(&skeleton, &pose, LEFT_INDEX).w_axis;
 
-        apply(&skeleton, &mut pose, false);
+        let original = pose.clone();
+        apply(&skeleton, &mut pose, &original, false);
 
         assert_eq!(pose[LEFT_HAND], palm);
         assert!(joint(&skeleton, &pose, LEFT_INDEX)
