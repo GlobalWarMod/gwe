@@ -97,6 +97,7 @@ struct Lock {
     point: Vec3,
     ground_y: Option<f32>,
     normal: Vec3,
+    support_weight: f32,
     lod_weight: f32,
 }
 impl Lock {
@@ -113,6 +114,7 @@ fn anchor(old: Option<Lock>, key: Key, frame: u64, point: Vec3) -> Lock {
         frame,
         ground_y: keep.and_then(|x| x.ground_y),
         normal: keep.map_or(Vec3::Y, |x| x.normal),
+        support_weight: keep.map_or(0., |x| x.support_weight),
         point: keep.map_or(point, |x| x.point),
         lod_weight: 0.,
     }
@@ -403,17 +405,22 @@ impl Batch {
                         Some(scene) => probe.cast(scene),
                         None => self.contacts.lookup(probe),
                     };
-                    let (rise, normal) = contact.unwrap_or((0., Vec3::Y));
-                    // Filter the height of the planted world point. Filtering
-                    // the offset would make the sole trail changes in actor Y.
-                    lock.ground_y = match (lock.ground_y, contact) {
-                        (None, None) => None,
-                        (old_y, _) => {
-                            let y = old_y.unwrap_or(base_y);
-                            Some(y + (base_y + rise - y) * blend)
+                    if let Some((rise, normal)) = contact {
+                        // Filter the planted world height so the sole does not
+                        // trail changes in the actor's height.
+                        let y = lock.ground_y.unwrap_or(base_y);
+                        lock.ground_y = Some(y + (base_y + rise - y) * blend);
+                        lock.normal = lock.normal.lerp(normal, blend).normalize();
+                        lock.support_weight = 1.;
+                    } else {
+                        // A stance mark alone cannot plant a boot beyond a
+                        // ledge. Fade a previous hit using its last plane.
+                        lock.support_weight = (lock.support_weight - fade_step).max(0.);
+                        if lock.support_weight == 0. {
+                            lock.ground_y = None;
+                            lock.normal = Vec3::Y;
                         }
-                    };
-                    lock.normal = lock.normal.lerp(normal, blend).normalize();
+                    }
                     lock
                 } else {
                     let Some(old) = old.filter(|x| x.continues(key, frame, point)) else {
@@ -428,7 +435,7 @@ impl Batch {
                 let delta = Vec3::Y * rise + (lock.point - point) * Vec3::new(1., 0., 1.);
                 let weight = ((end - time).min(time - start) * 20.).clamp(0., 1.)
                     * ((MAX_DISTANCE - candidate.distance) / 4.).clamp(0., 1.)
-                    * lod_weight;
+                    * lod_weight.min(lock.support_weight);
                 pelvis_y += rise * weight;
                 total += weight;
                 legs[side] = Some((hip, knee, foot, local, delta, lock.normal, weight));
@@ -711,6 +718,7 @@ fn stance_shortlist_keeps_a_farther_single_for_the_last_ray() {
 #[ignore = "requires installed NPC skeleton and marked walk clip"]
 fn real_stance_reduces_horizontal_slip() {
     use crate::world_view::{AgentView, WorldViewStore};
+    use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as V};
     let root = std::env::var("GWE_TEST_ROOT").unwrap();
     let v = super::SimNpcView::load(&root, 1).unwrap();
     let sk = &v.model.skeleton;
@@ -731,7 +739,15 @@ fn real_stance_reduces_horizontal_slip() {
     let foot = sk.find_bone("bip01_l_foot").unwrap();
     let ankle = |skin: &[Mat4]| (skin[foot] * sk.bind_global(foot)).w_axis.truncate();
     let base = ankle(&skins[0]);
+    let mut floor = gwe_physics_rapier::RapierPhysicsWorld::new();
+    floor
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(2., 0.05, 2.)).at(V::new(0., -0.05, 0.)),
+        )
+        .unwrap();
+    floor.step(1. / 60.);
     let mut batch = Batch::default();
+    let mut ledge = Batch::default();
     let mut world = WorldViewStore::new(1);
     let mut error = 0.;
     for i in 1..=4 {
@@ -743,21 +759,25 @@ fn real_stance_reduces_horizontal_slip() {
             })
         });
         let shift = if i == 4 { Vec3::X * 0.04 } else { Vec3::ZERO };
-        batch.apply(
-            Some(w),
-            None,
-            i,
-            1. / 60.,
-            Vec3::ZERO,
-            |_| true,
-            &[0],
-            &[Mat4::from_translation(shift)],
-            &[view],
-            &skins,
-            sk,
-            lib,
-            mask,
-        );
+        batch.contacts = batch.pending.resolve(&floor);
+        for sample in [&mut batch, &mut ledge] {
+            sample.apply(
+                Some(w),
+                None,
+                i,
+                1. / 60.,
+                Vec3::ZERO,
+                |_| true,
+                &[0],
+                &[Mat4::from_translation(shift)],
+                &[view],
+                &skins,
+                sk,
+                lib,
+                mask,
+            );
+        }
+        assert_eq!(ankle(ledge.skin(0, &skins[0])), base);
         error = (ankle(batch.skin(0, &skins[0])) + shift - base).length();
     }
     eprintln!("stance drift: 40 -> {:.2} mm", error * 1000.);
@@ -770,7 +790,6 @@ fn real_stance_reduces_horizontal_slip() {
         assert!(corrected.transform_vector3(axis)
             .abs_diff_eq(skins[0][foot].transform_vector3(axis), 0.0001));
     }
-    use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Vec3 as V};
     let mut scene = gwe_physics_rapier::RapierPhysicsWorld::new();
     scene
         .add_body(
@@ -1148,7 +1167,7 @@ fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
                     .unwrap();
                 let weight = ((end - view.base.time).min(view.base.time - lock.key.start) * 20.)
                     .clamp(0., 1.)
-                    * lock.lod_weight;
+                    * lock.lod_weight.min(lock.support_weight);
                 let tilt = glam::Quat::IDENTITY
                     .slerp(glam::Quat::from_rotation_arc(Vec3::Y, lock.normal), weight);
                 for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
