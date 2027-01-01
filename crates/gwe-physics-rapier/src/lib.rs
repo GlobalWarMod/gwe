@@ -2002,7 +2002,9 @@ impl CrowdStep {
             return Self::MOTION_BLOCK;
         }
         let rows = n / width / 28;
-        (rows / 16 * 16).clamp(48, Self::MOTION_BLOCK)
+        // Keep at least one full cache line of decision bytes per claim.
+        // Smaller claims amplify queue traffic on medium crowds.
+        (rows / 16 * 16).clamp(64, Self::MOTION_BLOCK)
     }
 
     // All timestamps are relative to the same batch. A long block and
@@ -4828,47 +4830,54 @@ impl RapierPhysicsWorld {
                         let dispatch = self.crowd.worker_dispatch.prepare(samples.len());
                         #[cfg(not(windows))]
                         let dispatch = std::iter::repeat(());
-                        // A worker claims one disjoint block at a time. Only
-                        // advance the slice iterators under the lock. A slow
-                        // cast cannot hold up the remaining unclaimed work.
                         let jobs = blocks.zip(samples.iter_mut()).zip(dispatch).map(
-                            |((((((slots, reqs), chars), out), flags), time), probe)| {
-                                (slots, reqs, chars, out, flags, time, probe)
+                            |((((((slots, reqs), chars), out), flags), time), _probe)| move || {
+                                let begin = elapsed();
+                                let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense");
+                                let len = slots.len();
+                                let mut run = |range: std::ops::Range<usize>| {
+                                    for i in range {
+                                        (out[i], flags[i]) = resolve(&mut slots[i], &reqs[i], &mut chars[i]);
+                                    }
+                                };
+                                #[cfg(windows)]
+                                if let Some(probe) = _probe {
+                                    probe.measure(len, run);
+                                } else {
+                                    run(0..len);
+                                }
+                                #[cfg(not(windows))]
+                                run(0..len);
+                                *time = (begin, elapsed());
                             },
                         );
-                        let pending = std::sync::Mutex::new(jobs);
-                        // Use the caller for one of the drainers. Do not
-                        // enqueue a job just to wait for it to be stolen.
-                        let drain = || loop {
-                            let next = pending.lock().unwrap().next();
-                            let Some((slots, reqs, chars, out, flags, time, _probe)) = next else {
-                                break;
-                            };
-                            let begin = elapsed();
-                            let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/compute_dense");
-                            let len = slots.len();
-                            let mut run = |range: std::ops::Range<usize>| {
-                                for i in range {
-                                    (out[i], flags[i]) = resolve(&mut slots[i], &reqs[i], &mut chars[i]);
+                        if dense_len <= 16_384 && workers >= 8 {
+                            // At most 256 blocks. Let Rayon steal them directly
+                            // without serializing every claim on a shared lock.
+                            rayon::in_place_scope(|scope| {
+                                let mut jobs = jobs;
+                                let first = jobs.next().expect("nonempty dense batch");
+                                for job in jobs {
+                                    scope.spawn(move |_| job());
                                 }
+                                first();
+                            });
+                        } else {
+                            // Bound task creation for large queues. Release the
+                            // iterator lock before running any collision query.
+                            let pending = std::sync::Mutex::new(jobs);
+                            let drain = || loop {
+                                let next = pending.lock().unwrap().next();
+                                let Some(job) = next else { break };
+                                job();
                             };
-                            #[cfg(windows)]
-                            if let Some(probe) = _probe {
-                                probe.measure(len, run);
-                            } else {
-                                run(0..len);
-                            }
-                            #[cfg(not(windows))]
-                            run(0..len);
-                            *time = (begin, elapsed());
-                        };
-                        rayon::in_place_scope(|scope| {
-                            for _ in 1..workers {
-                                scope.spawn(|_| drain());
-                            }
-                            drain();
-                        });
-                        drop(pending);
+                            rayon::in_place_scope(|scope| {
+                                for _ in 1..workers {
+                                    scope.spawn(|_| drain());
+                                }
+                                drain();
+                            });
+                        }
                         if start.is_some() {
                             let tail = CrowdStep::motion_tail(samples, elapsed());
                             #[cfg(windows)]

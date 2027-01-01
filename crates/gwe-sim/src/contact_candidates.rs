@@ -765,7 +765,7 @@ impl Workers {
     ) {
         let _z = gwe_profiler::zone!("contacts/filter_extra");
         let blocks = &mut self.blocks[..ranges];
-        blocks.par_iter_mut().for_each(|b| {
+        dispatch::for_each_lane(blocks.par_iter_mut(), |b| {
             let _z = gwe_profiler::tracy_zone!(rayon, "worker/contacts/filter_extra");
             b.extra.retain(|&pair| can_close(pair, positions, budget));
         });
