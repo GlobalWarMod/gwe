@@ -213,7 +213,14 @@ impl SimRuntime {
         } else {
             let mut sim = WorldSim::new_with_cform_and_ice(&cfg, prepared, prepare_ice)
                 .map_err(|e| format!("world sim: {e}"))?;
-            crate::pda_app::populate_residents(root, level, &mut sim)?;
+            if std::env::var("GWE_ESCAPE_DUEL").as_deref() == Ok("1") {
+                if level != "l01_escape" || agents != 2 || !combat || alife || campaign || cfg.hz != 60 {
+                    return Err("GWE_ESCAPE_DUEL requires l01_escape, --sim --sim-agents 2 --combat at 60 Hz".into());
+                }
+                sim.setup_escape_duel()?;
+            } else {
+                crate::pda_app::populate_residents(root, level, &mut sim)?;
+            }
             sim
         };
         Ok(Self {

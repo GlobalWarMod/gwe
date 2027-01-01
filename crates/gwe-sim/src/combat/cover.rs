@@ -294,6 +294,31 @@ fn yaw(direction: Vec3) -> f32 {
 
 
 impl WorldSim {
+    /// Places a hostile pair for QA on the real Cordon navigation mesh.
+    #[doc(hidden)]
+    pub fn setup_escape_duel(&mut self) -> Result<(), String> {
+        if !self.config_level.eq_ignore_ascii_case("l01_escape")
+            || self.tick != 0
+            || self.agents.len() != 2
+            || self.nav.as_ref().is_none()
+            || !self.cover_profiles_enabled()
+        {
+            return Err("Cordon duel requires a fresh l01_escape combat world with two NPCs, navigation and temporary covers".into());
+        }
+
+        let positions = [
+            Vec3::new(-189.70001, -18.983978, -163.1),
+            Vec3::new(-177.1, -19.08193, -172.20001),
+        ];
+        for (slot, position) in positions.into_iter().enumerate() {
+            if !self.remove_agent(slot) || !self.respawn_agent(slot, Some(position)) {
+                return Err(format!("Cordon duel spawn failed for slot {slot}"));
+            }
+        }
+        self.physics.step(self.dt);
+        Ok(())
+    }
+
     /// Collision floor shared by the combat regression and the windowed capture fixture.
     #[doc(hidden)]
     pub fn cover_capture_floor() -> CformMesh {
@@ -472,6 +497,130 @@ mod tests {
         assert!(held_ticks > 0, "no real held pose reached presentation");
     }
 
+    #[test]
+    #[ignore = "requires installed levels and an enabled Zone Tactics profile in GWE_ROOT"]
+    fn real_combat_cover_windows() {
+        let root = std::env::var("GWE_ROOT").expect("GWE_ROOT is required");
+        let level_override = std::env::var("GWE_COVER_LEVELS").ok();
+        let levels = level_override.as_deref().unwrap_or("factory,labx8");
+        let expected = std::env::var("GWE_COVER_EXPECT").ok()
+            .or_else(|| level_override.is_none().then(|| "CornerLeft".into()));
+        let ticks = std::env::var("GWE_COVER_TICKS")
+            .map_or(1200, |value| value.parse::<u64>().expect("invalid GWE_COVER_TICKS"));
+        let agents = std::env::var("GWE_COVER_AGENTS")
+            .map_or(1000, |value| value.parse::<usize>().expect("invalid GWE_COVER_AGENTS"));
+        assert!(ticks > 0 && agents > 0, "the scan needs agents and simulation ticks");
+        let mut completed = std::collections::BTreeSet::new();
+        for level in levels.split(',') {
+            let level = level.trim();
+            // Match the fixed-count plan and navigation budgets of the host.
+            let mut sim = WorldSim::new(&SimConfig {
+                root: root.clone(),
+                level: level.into(),
+                agents,
+                combat: true,
+                plan_budget_us: 0,
+                nav_budget_us: 0,
+                ..Default::default()
+            })
+            .unwrap_or_else(|err| panic!("level={level}: {err}"));
+            assert!(
+                sim.cover_profiles_enabled(),
+                "enable Zone Tactics combat covers in {root}"
+            );
+            assert!(sim.nav.as_ref().is_some(), "level={level} has no navigation");
+            let mut active = vec![None; sim.agents.len()];
+            println!(
+                "cover scan level={level} spawned={} requested={agents} ticks={ticks}",
+                active.len(),
+            );
+            for _ in 0..ticks {
+                sim.tick();
+                for (slot, previous) in active.iter_mut().enumerate() {
+                    let pose = sim.agent_cover_pose(slot);
+                    let key = pose.map(|pose| {
+                        (pose.profile, pose.since_tick, sim.agents[slot].generation)
+                    });
+                    if *previous == key {
+                        continue;
+                    }
+                    if let Some((profile, since, generation)) = *previous {
+                        completed.insert(profile);
+                        println!(
+                            "cover end level={level} slot={slot} generation={generation} \
+                             {profile:?} since={since} tick={} next={:?}",
+                            sim.tick, pose.map(|pose| pose.profile),
+                        );
+                    }
+                    if let Some(pose) = pose {
+                        assert!(pose.yaw.is_finite() && pose.since_tick < sim.tick);
+                        let maneuver = sim.agents[slot].combat.maneuver.unwrap();
+                        println!(
+                            "cover start level={level} slot={slot} actor={:?} {:?} since={} \
+                             tick={} threat={} position={:?} yaw={}",
+                            sim.agent_identity(slot).unwrap(), pose.profile, pose.since_tick,
+                            sim.tick, maneuver.threat,
+                            sim.combat_ecs_pos(slot), pose.yaw,
+                        );
+                    }
+                    *previous = key;
+                }
+            }
+        }
+        println!("completed natural cover windows: {completed:?}");
+        if let Some(expected) = expected {
+            for name in expected.split(',').map(str::trim) {
+                let profile = CoverProfile::ALL.into_iter()
+                    .find(|profile| format!("{profile:?}") == name)
+                    .unwrap_or_else(|| panic!("unknown GWE_COVER_EXPECT profile: {name}"));
+                assert!(completed.contains(&profile), "no completed {profile:?} window");
+            }
+        }
+    }
+
+
+    #[test]
+    #[ignore = "requires installed l01_escape and an enabled Zone Tactics profile in GWE_ROOT"]
+    fn real_escape_low_wall_duel() {
+        let mut sim = WorldSim::new(&SimConfig {
+            root: std::env::var("GWE_ROOT").expect("GWE_ROOT is required"),
+            level: "l01_escape".into(),
+            agents: 2,
+            combat: true,
+            plan_budget_us: 0,
+            nav_budget_us: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        sim.setup_escape_duel().unwrap();
+        let mut start = None;
+        let mut held_ticks = 0;
+        let mut shots = 0;
+        for _ in 0..400 {
+            shots += sim.tick().shots;
+            match sim.agent_cover_pose(0) {
+                Some(pose) if pose.profile == CoverProfile::LowWall => {
+                    if start.is_none() {
+                        assert!(shots > 0, "LowWall appeared before the first shot");
+                        assert!(pose.yaw.is_finite() && pose.since_tick < sim.tick);
+                        start = Some(pose.since_tick);
+                    }
+                    held_ticks += 1;
+                }
+                None if start.is_some() => {
+                    assert!(held_ticks > 1, "LowWall never held across ticks");
+                    assert!(sim.agents[0].combat.alive, "duel ended the pose by killing the NPC");
+                    println!(
+                        "cover duel level=l01_escape slot=0 LowWall since={} exit={} shots={shots}",
+                        start.unwrap(), sim.tick,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("duel did not complete a LowWall window, shots={shots}, held={held_ticks}");
+    }
 
     fn scene(shape: ColliderShape, at: Vec3) -> RapierPhysicsWorld {
         let mut world = RapierPhysicsWorld::new();

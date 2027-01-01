@@ -408,6 +408,7 @@ pub struct HostReplication {
     pub(super) clients: BTreeMap<PeerId, HostClient>,
     pub(super) last_publish: Option<Instant>,
     last_world_slot: Option<u128>,
+    pub(super) world_hz: u32,
     pub(super) next_builder: usize,
     pub(super) stats: HostReplicationStats,
     /// Monotonic publish counter (rate tiers and recently-changed tracking).
@@ -462,6 +463,7 @@ impl HostReplication {
             clients: BTreeMap::new(),
             last_publish: None,
             last_world_slot: None,
+            world_hz: super::super::PLAYER_TICK_HZ,
             next_builder: 0,
             stats: HostReplicationStats::default(),
             publish_seq: 0,
@@ -1061,6 +1063,7 @@ impl HostReplication {
             return false;
         }
         self.last_world_slot = Some(slot);
+        self.world_hz = hz.max(1);
         true
     }
 

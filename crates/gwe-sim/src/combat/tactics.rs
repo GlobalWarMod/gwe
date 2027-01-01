@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
-pub(super) const ARRIVAL_RADIUS: f32 = 0.30;
+const ARRIVAL_RADIUS: f32 = 0.30;
+const COORDINATED_TURN_RADIUS: f32 = 0.08;
 const MANEUVER_REACH: f32 = 18.0;
 const MAX_TURNS: usize = 6;
 const MANEUVER_DEADLINE_FACTOR: u64 = 6;
@@ -48,8 +49,18 @@ pub(super) enum FlankEnd {
 impl Maneuver {
     fn reached(self, own: Vec3) -> bool {
         let position = self.next_position();
-        horizontal_distance(own, position) <= ARRIVAL_RADIUS
+        horizontal_distance(own, position) <= self.arrival_radius()
             && (own.y - position.y).abs() <= NAV_ARRIVAL_HEIGHT
+    }
+
+    pub(super) fn arrival_radius(self) -> f32 {
+        // The next leg was validated from the turn itself. Keep coordinated
+        // movers close to that point before steering onto the next leg.
+        if self.pair.is_some() && self.turns_left != 0 {
+            COORDINATED_TURN_RADIUS
+        } else {
+            ARRIVAL_RADIUS
+        }
     }
 
     fn advance_turns(&mut self, own: Vec3) {
@@ -836,22 +847,39 @@ impl WorldSim {
     fn flank_leg_has_room(&self, from: Vec3, to: Vec3, counters: &mut TickCounters) -> bool {
         // Check the route and landing pose at capsule scale. Centerline
         // rays miss grazing walls, including those just beyond a nav node.
-        let radius = spawn_layout::CAPSULE_RADIUS;
-        let samples = (horizontal_distance(from, to) / radius).ceil().max(1.0) as u32;
+        let controller = npc_controller(from);
+        let radius = controller.radius;
+        let min_normal = controller.max_slope_climb_angle.cos();
+        let samples = (horizontal_distance(from, to) / (radius * 0.5)).ceil().max(1.0) as u32;
+        // Cover the controller's lateral gap.
+        // Keep the existing vertical allowance for low steps.
+        let margin = controller.offset;
+        let mut previous_y = from.y;
         (1..=samples).all(|step| {
             let point = from + (to - from) * (step as f32 / samples as f32);
-            let ground = self.physics.cast_ray_world(point, -Vec3::Y, CAPSULE_CENTER + MAX_DROP);
+            let origin = Vec3::new(point.x, previous_y, point.z);
+            let ground = self.physics.cast_ray_world(origin, -Vec3::Y, CAPSULE_CENTER + MAX_DROP);
             counters.raycasts += 1;
             counters.ray_hits += u64::from(ground.hit);
-            let center = if ground.hit {
-                if ground.normal.y < 0.7 {
-                    return false;
-                }
-                Vec3::new(point.x, ground.point.y + CAPSULE_CENTER, point.z)
-            } else {
-                point
-            };
-            !self.physics.capsule_blocked(center, FLANK_BODY_HALF_HEIGHT, radius)
+            if !ground.hit || ground.normal.y < min_normal {
+                return false;
+            }
+            // Use the resting capsule height of the NPC ground solver, which
+            // is higher on slopes than the flat nominal capsule height.
+            let y = ground.point.y + controller.half_height
+                + (radius + controller.offset) / ground.normal.y;
+            if !(-controller.snap_to_ground..=controller.max_step_height)
+                .contains(&(y - previous_y))
+            {
+                return false;
+            }
+            previous_y = y;
+            let center = Vec3::new(point.x, y, point.z);
+            !self.physics.capsule_blocked(
+                center,
+                FLANK_BODY_HALF_HEIGHT - margin,
+                radius + margin,
+            )
         })
     }
 }

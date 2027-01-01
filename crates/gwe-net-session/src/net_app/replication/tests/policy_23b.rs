@@ -761,3 +761,62 @@ fn distant_npc_finishes_turn_and_small_step_after_cover_then_returns_to_idle_rat
     far.state.position[0] += 0.02;
     assert!(host.replicate(Tick::new(25), &[far]).is_empty());
 }
+
+#[test]
+fn distant_idle_npc_shot_publishes_immediately_and_keeps_the_clock_through_recoil() {
+    let config = ReplicationConfig::default()
+        .with_send_budget_kbps(0.0)
+        .with_interest(1000.0, 0.0)
+        .with_near_fraction(0.5)
+        .with_rate_divisors(4, 12);
+    let mut host = HostReplication::new(config);
+    let mut client = ClientReplication::new();
+    host.client_joined(peer1());
+    let mut npc = object(2, 800.0, 100.0);
+    npc.state = idle(npc.state, 800.0);
+    npc.state.npc = Some(gwe_net::NpcPresentation { generation: 1, ..Default::default() });
+    for tick in (1..=22).step_by(3) {
+        if tick == 4 {
+            npc.state.npc.as_mut().unwrap().last_shot_tick = Some(3);
+        }
+        let snapshot_tick = Tick::new(tick);
+        let out = host.replicate(snapshot_tick, &[npc]);
+        assert!(!out.is_empty(), "missing snapshot {tick}");
+        apply_all(&mut client, &out);
+        assert_eq!(client.tick(), snapshot_tick);
+        assert!(host.ack_client(peer1(), snapshot_tick));
+    }
+    assert!(host.replicate(Tick::new(25), &[npc]).is_empty());
+}
+
+#[test]
+fn npc_shot_delivery_follows_cover_before_regular_motion_under_budget() {
+    let config = ReplicationConfig::default()
+        .with_interest(1000.0, 0.0)
+        .with_send_budget_kbps(64.0 * 20.0 / 1024.0);
+    let mut host = HostReplication::new(config);
+    let mut client = ClientReplication::new();
+    host.client_joined(peer1());
+    let mut objects = [object(1, 1.0, 100.0), object(2, 2.0, 100.0), object(3, 800.0, 100.0)];
+    for (slot, object) in objects.iter_mut().enumerate() {
+        object.state.npc = Some(gwe_net::NpcPresentation {
+            slot: slot as u32,
+            generation: 1,
+            ..Default::default()
+        });
+    }
+    apply_all(&mut client, &host.replicate(Tick::new(1), &objects));
+    assert!(host.ack_client(peer1(), Tick::new(1)));
+
+    objects[0].state.velocity = [3.0, 0.0, 0.0];
+    objects[1].state.npc.as_mut().unwrap().cover = Some(gwe_net::NpcCover {
+        profile: 1, yaw: 0.5, since_tick: 2,
+    });
+    objects[2].state.npc.as_mut().unwrap().last_shot_tick = Some(2);
+    apply_all(&mut client, &host.replicate(Tick::new(2), &objects));
+    assert_eq!(client.tick(), Tick::new(2));
+    let states: Vec<_> = client.objects().map(|(_, _, state)| *state).collect();
+    assert_eq!(states[0].velocity, [1.0, 0.0, 0.0]);
+    assert!(states[1].npc.unwrap().cover.is_some());
+    assert_eq!(states[2].npc.unwrap().last_shot_tick, Some(2));
+}

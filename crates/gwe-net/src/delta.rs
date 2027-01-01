@@ -203,6 +203,8 @@ pub struct NpcPresentation {
     pub motion_epoch: u32,
     pub weapon: u64,
     pub cover: Option<NpcCover>,
+    /// Completed simulation tick of the most recent shot, if any.
+    pub last_shot_tick: Option<u64>,
     pub reload_window: Option<(u64, u64)>,
     pub ammo: u32,
     pub aiming: bool,
@@ -286,6 +288,7 @@ pub fn write_object_fields(
                 w.write_f32(cover.yaw);
                 w.write_varint_u64(cover.since_tick);
             }
+            w.write_varint_u64(npc.last_shot_tick.unwrap_or(0));
             w.write_bool(npc.reload_window.is_some());
             if let Some((start, end)) = npc.reload_window {
                 w.write_varint_u64(start);
@@ -359,6 +362,8 @@ fn read_npc(r: &mut NetReader<'_>) -> Result<NpcPresentation, NetError> {
     } else {
         None
     };
+    let shot_tick = r.read_varint_u64()?;
+    let last_shot_tick = (shot_tick != 0).then_some(shot_tick);
     let reload_window = if r.read_bool()? {
         let start = r.read_varint_u64()?;
         let end = r.read_varint_u64()?;
@@ -375,6 +380,7 @@ fn read_npc(r: &mut NetReader<'_>) -> Result<NpcPresentation, NetError> {
         motion_epoch,
         weapon,
         cover,
+        last_shot_tick,
         reload_window,
         ammo,
         aiming,
@@ -747,6 +753,13 @@ impl DeltaReplica {
             object.apply(&mut state)?;
             updates.insert(object.object_id, state);
         }
+        for state in updates.values() {
+            if state.npc.and_then(|npc| npc.last_shot_tick)
+                .is_some_and(|tick| tick == 0 || tick > delta.tick.raw())
+            {
+                return Err(NetError::InvalidNpcPresentation);
+            }
+        }
         let applied = updates.len();
         if full {
             self.objects.clear();
@@ -855,6 +868,36 @@ mod tests {
         let bytes = encode_record(&state, NetFieldMask::NPC);
         DeltaReader::new(&bytes).unwrap().apply(&mut decoded).unwrap();
         assert_eq!(decoded.npc, Some(npc));
+    }
+
+    #[test]
+    fn npc_shot_tick_is_validated_against_the_snapshot_atomically() {
+        let mut state = full_state();
+        state.npc = Some(NpcPresentation {
+            slot: 1,
+            generation: 1,
+            last_shot_tick: Some(12),
+            ..Default::default()
+        });
+        let mut replica = DeltaReplica::new();
+        let mut full = SnapshotDelta::new(Tick::new(11), DeltaHeader::default());
+        full.spawns.push(SpawnRecord::new(42, 0, state));
+        assert_eq!(replica.apply(&full), Err(NetError::InvalidNpcPresentation));
+        assert_eq!(replica.tick(), Tick::ZERO);
+
+        full.tick = Tick::new(12);
+        replica.apply(&full).unwrap();
+        assert_eq!(replica.object(42).unwrap().npc.unwrap().last_shot_tick, Some(12));
+
+        let mut delta = SnapshotDelta::new(Tick::new(13), DeltaHeader {
+            base_tick: Tick::new(12),
+            ..Default::default()
+        });
+        state.npc.as_mut().unwrap().last_shot_tick = Some(14);
+        delta.objects.push(ObjectDelta::new(42, encode_record(&state, NetFieldMask::NPC)));
+        assert_eq!(replica.apply(&delta), Err(NetError::InvalidNpcPresentation));
+        assert_eq!(replica.tick(), Tick::new(12));
+        assert_eq!(replica.object(42).unwrap().npc.unwrap().last_shot_tick, Some(12));
     }
 
     #[test]
