@@ -400,6 +400,12 @@ pub(crate) fn register(registry: &mut CVars) {
             "Emit autumn leaves from nearby deciduous canopy geometry",
         ),
         (
+            "r_leaf_litter",
+            "1",
+            Float { min: 0., max: 1. },
+            "Ground coverage of fallen autumn leaves",
+        ),
+        (
             "r_snow_particles",
             "1",
             Float { min: 0.0, max: 1.0 },
@@ -449,6 +455,7 @@ pub(crate) struct ClimateSettings {
     particles: f32,
     canopy: f32,
     foliage: f32,
+    leaf_litter_strength: f32,
     seasonal_leaves: bool,
     seasonal_leaves_strength: f32,
     autumn_leaves: f32,
@@ -526,6 +533,7 @@ impl ClimateSettings {
             particles: f("r_snow_particles", 1.),
             canopy: f("r_snow_canopy", 0.68),
             foliage: f("r_snow_foliage", 0.85),
+            leaf_litter_strength: f("r_leaf_litter", 1.),
             seasonal_leaves: reg.get_bool("r_season_foliage").unwrap_or(true),
             seasonal_leaves_strength: f("r_season_foliage_strength", 1.),
             autumn_leaves: f("r_autumn_leaves", 1.),
@@ -570,6 +578,29 @@ impl Snowpack {
         let loss = cfg.melt * (0.6 * air.max(0.) + 0.4 * ground.max(0.));
         self.water_mm =
             (self.water_mm + (gain - loss) as f64 * seconds.max(0.) as f64 / 3600.).clamp(0., 100.);
+    }
+}
+
+// Build a full layer in one in-game hour at the autumn peak. Once the
+// drop subsides, the layer takes an in-game day to clear.
+#[derive(Default)]
+struct LeafLitter {
+    coverage: f64,
+}
+
+impl LeafLitter {
+    fn advance(&mut self, now: &CalendarSample, autumn: f32, underground: bool) {
+        if now.reset {
+            self.coverage = 0.;
+        } else if !underground {
+            let falling = ((f64::from(autumn) - 0.45) / 0.55).clamp(0., 1.);
+            let per_second = falling / 3600. - (1. - falling) / 86_400.;
+            self.coverage = (self.coverage + per_second * f64::from(now.elapsed)).clamp(0., 1.);
+        }
+    }
+
+    fn visible(&self, strength: f32, underground: bool) -> f32 {
+        if underground { 0. } else { self.coverage as f32 * strength }
     }
 }
 
@@ -674,6 +705,7 @@ pub(crate) struct ClimateRuntime {
     temperature: ClimateTemperature,
     thermal: Option<ThermalSample>,
     snow: Snowpack,
+    leaf_litter: LeafLitter,
     water_heat: Option<WaterHeat>,
     face: breath::FaceCover,
     settings: Option<ClimateSettings>,
@@ -691,6 +723,7 @@ impl ClimateRuntime {
         if force || self.pending.is_some() {
             self.clock = Default::default();
             self.snow = Default::default();
+            self.leaf_litter = Default::default();
             self.water_heat = None;
             self.tracks.reset_ice();
             if let Some(saved) = &self.pending {
@@ -799,6 +832,7 @@ impl ClimateRuntime {
             renderer.set_climate_day(None);
             renderer.set_seasonal_leaves([0.; 4], 0.);
             renderer.set_autumn_leaves(0.);
+            renderer.set_leaf_litter(0.);
             renderer.set_snowfall(0., 1.);
             renderer.set_snow_cover(0., 0, 0., 0.);
             renderer.set_water_ice([0.; 3], 0);
@@ -858,6 +892,8 @@ impl ClimateRuntime {
                 rain_threshold: cfg.rain_threshold,
             },
         );
+        self.leaf_litter.advance(now, thermal.season[3], underground);
+        renderer.set_leaf_litter(self.leaf_litter.visible(cfg.leaf_litter_strength, underground));
         let leaves_strength = if underground || !cfg.seasonal_leaves {
             0.
         } else {
@@ -1034,6 +1070,8 @@ mod tests {
             ("r_snow_foliage", "-0.1"),
             ("r_season_foliage_strength", "-0.01"),
             ("r_season_foliage_strength", "1.01"),
+            ("r_leaf_litter", "-0.01"),
+            ("r_leaf_litter", "1.01"),
             ("r_snow_canopy", "1.2"),
         ] {
             assert!(reg.set(k, v).is_err(), "{k}");
@@ -1045,6 +1083,29 @@ mod tests {
         assert!(live.enabled && live.seasonal_leaves);
         assert_eq!(live.override_c, Some(-5.));
         assert_eq!(live.seasonal_leaves_strength, 1.);
+    }
+
+    #[test]
+    fn leaf_litter_accumulates_and_clears_with_calendar_time() {
+        let mut layer = LeafLitter::default();
+        let mut time = CalendarSample { day: 285., hour: 12., elapsed: 900., reset: false };
+        layer.advance(&time, 1., false);
+        assert_eq!(layer.visible(1., false), 0.25);
+        assert_eq!(layer.visible(0.5, false), 0.125);
+        assert_eq!(layer.visible(0., false), 0.);
+        layer.advance(&time, 1., true);
+        assert_eq!(layer.visible(1., false), 0.25);
+        assert_eq!(layer.visible(1., true), 0.);
+
+        time.elapsed = 3600.;
+        layer.advance(&time, 1., false);
+        assert_eq!(layer.visible(1., false), 1.);
+        time.elapsed = 43_200.;
+        layer.advance(&time, 0., false);
+        assert_eq!(layer.visible(1., false), 0.5);
+        time.reset = true;
+        layer.advance(&time, 1., false);
+        assert_eq!(layer.visible(1., false), 0.);
     }
 
     #[test]
