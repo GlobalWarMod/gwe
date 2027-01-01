@@ -154,6 +154,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_rain_slant",
     "r_wet_drying",
     "r_puddle_runoff",
+    "r_puddle_layers",
     "r_puddle_dynamic",
     "r_puddle_depth",
     "r_puddle_shelter",
@@ -268,6 +269,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_leaf_drift",
     "r_snow_quality",
     "r_snow_drift",
+    "r_snow_drift_shape",
     "r_snow_mesh",
     "r_snow_mesh_height",
     "r_snow_mesh_tracks",
@@ -356,7 +358,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_snow_history" | "g_snow_npc_radius" | "g_snow_npc_budget"
         | "g_snow_compaction" | "g_snow_slowdown" | "r_snow_tracks" | "snd_snow_steps"
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
-        | "r_snow_drift" | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
+        | "r_snow_drift" | "r_snow_drift_shape" | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
         | "r_snow_mesh_budget_kib" | "g_water_freeze" | "g_ice_heat_exchange"
         | "g_swim"
         | "g_swim_depth"
@@ -423,7 +425,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_sky_multiscatter" | "r_aerial_perspective" | "r_fog_volume"
         | "r_terrain_stochastic" | "r_terrain_relief" | "r_wet_patches"
         | "r_rain_splashes" | "r_rain_slant" | "r_wet_drying"
-        | "r_puddle_runoff" | "r_puddle_dynamic" | "r_puddle_depth" | "r_puddle_shelter" | "r_puddle_fill_time" | "r_puddle_evaporation_time"
+        | "r_puddle_runoff" | "r_puddle_dynamic" | "r_puddle_layers" | "r_puddle_depth" | "r_puddle_shelter" | "r_puddle_fill_time" | "r_puddle_evaporation_time"
         | "r_sky_stars" | "r_sky_moon" | "r_moon_phase" | "r_sky_twilight" | "r_sky_palette"
         | "r_surge_light" | "r_cloud_physics" | "r_cloud_humidity" | "r_cloud_updraft" => ChangeKind::VisualOptions,
         "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" | "r_cloud_brightness" | "r_tree_wind" | "r_branch_wind" | "r_branch_spring" => ChangeKind::VisualOptions,
@@ -928,6 +930,7 @@ mod tests {
         let mut runtime = RuntimeCvars::new(&registry);
         for (name, value) in [
             ("r_snow_drift", "0.75"),
+            ("r_snow_drift_shape", "1"),
             ("r_snow_mesh", "2"),
             ("r_snow_mesh_height", "1.5"),
             ("r_snow_mesh_tracks", "0.5"),
@@ -1054,6 +1057,7 @@ mod tests {
             "r_rain_slant",
             "r_wet_drying",
             "r_puddle_runoff",
+            "r_puddle_layers",
             "r_puddle_dynamic",
             "r_puddle_depth",
             "r_puddle_shelter",

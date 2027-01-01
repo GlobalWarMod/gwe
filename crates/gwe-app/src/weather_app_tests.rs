@@ -619,7 +619,7 @@ mod d1_load_state {
     }
 
     #[test]
-    fn climate_load_twice_restores_mass_and_autonomous_clock_once_per_load() {
+    fn climate_load_twice_restores_snow_drifts_and_autonomous_clock() {
         let Some(root) = real_root() else { return };
         let _gpu = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut renderer) = test_renderer() else { return };
@@ -631,6 +631,7 @@ mod d1_load_state {
                 ("r_weather", "weather_default_rain"), ("r_weather_hour", "12"),
                 ("g_seasons", "1"), ("g_temperature_override", "-5"),
                 ("g_snow_initial", "3"), ("g_calendar_day_seconds", "120"),
+                ("r_snow_drift", "1"),
             ] {
                 reg.set(key, value).unwrap();
             }
@@ -640,7 +641,10 @@ mod d1_load_state {
         let expected = h.rt.climate.summary().unwrap();
         let state = h.save_state();
         let saved = cvars_app::lock(&h.cvars).get(crate::climate::SNOW_STATE).unwrap().to_owned();
-        assert!(saved.starts_with("v1;3."));
+        let (_, payload) = saved.split_once(';').unwrap();
+        let (drift, snow) = payload.split_once(';').unwrap();
+        assert!(drift.parse::<f64>().unwrap() > 1.8);
+        assert!(snow.starts_with("v1;3."));
         for _ in 0..2 {
             h.step_dt(&mut renderer, 1., true);
             assert_ne!(h.rt.climate.summary().unwrap(), expected);
@@ -648,6 +652,8 @@ mod d1_load_state {
             h.load_in_place(&state);
             h.step_dt(&mut renderer, 0., true);
             assert_eq!(h.rt.climate.summary().unwrap(), expected);
+            h.rt.sync_state(&h.cvars);
+            assert_eq!(cvars_app::lock(&h.cvars).get(crate::climate::SNOW_STATE), Some(saved.as_str()));
         }
     }
 
