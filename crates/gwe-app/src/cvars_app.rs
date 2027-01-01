@@ -101,6 +101,7 @@ pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
 pub(super) struct VisualOptions {
     pub impact_profiles: bool,
     pub smoke_flash: bool,
+    pub dynamic_model_light: bool,
     pub advanced: gwe_render::renderer::RayOptions,
     pub flags: u32,
     pub target_fps: u32,
@@ -127,6 +128,7 @@ impl VisualOptions {
             flags,
             impact_profiles: reg.get_bool("r_impact_profiles").unwrap_or(false),
             smoke_flash: reg.get_bool("r_smoke_flash").unwrap_or(false),
+            dynamic_model_light: reg.get_bool("r_dynamic_model_light").unwrap_or(false),
             detail: ["r_rt_npc_detail", "r_rt_gi_quality", "r_rt_reflection_quality"]
                 .map(|name| reg.get_i32(name).unwrap_or(1) as u32),
             strength: ["r_rt_gi_strength", "r_rt_reflection_strength"]
@@ -242,6 +244,7 @@ impl VisualOptions {
     pub fn apply(self, renderer: &mut gwe_render::Renderer) {
         renderer.set_visual_options(self.flags, self.target_fps);
         renderer.set_combat_fx_profiles(self.impact_profiles, self.smoke_flash);
+        renderer.set_dynamic_model_light(self.dynamic_model_light);
         renderer.set_cloud_brightness(self.cloud_brightness);
         renderer.set_tree_wind(self.tree_wind);
         renderer.set_branch_wind(self.branch_wind);
@@ -268,6 +271,8 @@ fn register_visual_cvars(reg: &mut CVars) {
     ] {
         reg.register(CVarDef::new(name, "0", CVarKind::Bool, description).flags(archive));
     }
+    reg.register(CVarDef::new("r_dynamic_model_light", "0", CVarKind::Bool,
+        "Sample baked local lighting for moving models in underground deferred views").flags(archive));
     reg.register(CVarDef::new("r_npc_face_material", "1", CVarKind::Bool,
         "Bind the separate NPC face texture at level load when available").flags(archive));
     reg.register(CVarDef::new("g_swim_sound", "1", CVarKind::Bool, "Swimming sounds").flags(archive));

@@ -379,6 +379,7 @@ fn run(
                     let underground = std::fs::read(catalogue).is_ok_and(|bytes|
                         gwe_net_session::player::underground_map(&String::from_utf8_lossy(&bytes), &data.level_name));
                     renderer.set_underground(underground);
+                    renderer.set_floor_probes(underground);
                     renderer.set_next_dynamic_ranges(dynamic_ranges);
                     let mut used = 0;
                     renderer

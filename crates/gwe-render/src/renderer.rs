@@ -112,9 +112,13 @@ pub fn prop_lighting(mesh: &WorldMesh, textures: &[WorldTexture], batches: &[Mat
         let light = probes.as_ref().map_or(glam::Vec3::ZERO, |p| {
             p.sample(glam::Vec3::from_array(position), glam::Vec3::ZERO)
         });
-        let [r, g, b] = light.to_array().map(|x| (x.clamp(0.075, 2.) * 127.5).round() as u32);
-        [(r | (g << 8) | (b << 16)) as f32, -65536.]
+        pack_prop_light(light)
     }
+}
+
+fn pack_prop_light(light: Vec3) -> [f32; 2] {
+    let [r, g, b] = light.to_array().map(|x| (x.clamp(0.075, 2.) * 127.5).round() as u32);
+    [(r | (g << 8) | (b << 16)) as f32, -65536.]
 }
 
 fn skin_tint(
@@ -122,9 +126,15 @@ fn skin_tint(
     env: &Environment,
     inst: &SkinnedInstance<'_>,
     underground: bool,
+    local_model_light: bool,
 ) -> [f32; 4] {
     if let Some(probes) = world.and_then(|w| w.floor_probes.as_ref()) {
-        return probes.tint(inst.model.w_axis.truncate(), inst.tint, env, underground);
+        let base = inst.model.w_axis.truncate();
+        return if local_model_light {
+            probes.model_tint(base, inst.tint, None)
+        } else {
+            probes.tint(base, inst.tint, env, underground)
+        };
     }
     let mut tint = inst.tint;
     tint[3] = tint[3].max(0.0);
@@ -1162,6 +1172,7 @@ struct WorldGpu {
     blockers: lamp_blockers::Blockers,
     floor_probes: Option<FloorProbes>,
     probe_cache: floor_probes::ProbeCache,
+    model_probe_cache: floor_probes::ProbeCache,
     vb: Buffer,
     ib: Buffer,
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
@@ -1848,6 +1859,7 @@ pub struct Renderer {
     history_weight: f32,
     visual_flags: u32,
     floor_probes: bool,
+    dynamic_model_light: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
     primary_size: (u32, u32),
@@ -2643,6 +2655,25 @@ impl Renderer {
     /// skinned models in the primary deferred view. Off by default.
     pub fn set_local_bounce(&mut self, enabled: bool) {
         self.local_bounce = enabled;
+    }
+
+    /// Use footprint probes for underground models in the deferred pass.
+    pub fn set_dynamic_model_light(&mut self, enabled: bool) {
+        self.dynamic_model_light = enabled;
+    }
+
+    pub fn dynamic_model_light(&self) -> bool {
+        self.dynamic_model_light && self.underground && self.deferred
+            && self.world.as_ref().is_some_and(|world| world.floor_probes.is_some())
+    }
+
+    /// Refresh the packed baked light on rigid meshes that own this UV channel.
+    pub fn moving_model_light(&self, base: Vec3) -> Option<[f32; 2]> {
+        if !self.dynamic_model_light || !self.underground || !self.deferred {
+            return None;
+        }
+        let probes = self.world.as_ref()?.floor_probes.as_ref()?;
+        Some(pack_prop_light(probes.sample_model(base)))
     }
 
     /// Build floor probes on the next world upload for deferred skin lighting.
@@ -5378,6 +5409,7 @@ impl Renderer {
             history_weight: 0.65,
             visual_flags: DEFAULT_VISUAL_FLAGS,
             floor_probes: false,
+            dynamic_model_light: false,
             deferred: false,
             gbuffer_pipelines: None,
             gbuffer: Vec::new(),
@@ -6248,14 +6280,14 @@ impl Renderer {
             }),
             dynamic_cover: Default::default(),
             blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps, &dynamic),
+            floor_probes: self.floor_probes
+                .then(|| FloorProbes::build_filtered(
+                    mesh, textures, batches, |tri| !dynamic.moving_triangle(tri),
+                )).flatten(),
             dynamic,
             rays,
             probe_cache: Default::default(),
-            floor_probes: if self.floor_probes {
-                FloorProbes::build(mesh, textures, batches)
-            } else {
-                None
-            },
+            model_probe_cache: Default::default(),
             vb,
             ib,
             rain_cover_grid,
@@ -7033,7 +7065,10 @@ impl Renderer {
             for c in 0..16 {
                 uniform[c * 4..c * 4 + 4].copy_from_slice(&model[c].to_le_bytes());
             }
-            let tint = skin_tint(self.world.as_ref(), &self.environment, inst, self.underground);
+            let tint = skin_tint(
+                self.world.as_ref(), &self.environment, inst, self.underground,
+                self.dynamic_model_light && self.underground && self.deferred,
+            );
             for c in 0..4 {
                 uniform[64 + c * 4..64 + c * 4 + 4].copy_from_slice(&tint[c].to_le_bytes());
             }
@@ -7221,7 +7256,16 @@ impl Renderer {
         instance: &SkinnedInstance<'_>,
     ) -> Result<(), RhiError> {
         let _z = gwe_profiler::zone!("render/hud_skinned_update");
-        self.hud_skinned.set_instance(layer, instance, &*self.device)?;
+        let mut tint = instance.tint;
+        if self.dynamic_model_light() && tint[3].is_finite() {
+            if let Some(WorldGpu { floor_probes: Some(probes), model_probe_cache, .. }) = &mut self.world {
+                // All first-person attachments share the actor's floor sample.
+                let base = self.views[PRIMARY_VIEW_INDEX].camera.position - Vec3::Y * 1.45;
+                tint = probes.model_tint(base, tint, Some(model_probe_cache));
+            }
+        }
+        let lit = SkinnedInstance { model: instance.model, skin: instance.skin, tint };
+        self.hud_skinned.set_instance(layer, &lit, &*self.device)?;
         if layer == HudLayer::Weapon && self.scope_materials.is_some() {
             self.set_lens_pose(Some(instance.model));
         }
@@ -7656,16 +7700,20 @@ impl Renderer {
             inst_stage.reserve(n * SKIN_INSTANCE_FLOATS);
             pal_stage.reserve(n * bones * SKIN_MATRIX_FLOATS);
             let cache_enabled = self.visual_flags & VISUAL_PROBE_CACHE != 0;
+            let local_light = self.dynamic_model_light && self.underground && self.deferred;
             for inst in instances {
                 let model: &[f32; 16] = inst.model.as_ref();
                 inst_stage.extend_from_slice(model);
                 let tint = match self.world.as_mut() {
+                    Some(WorldGpu { floor_probes: Some(probes), model_probe_cache, .. }) if local_light =>
+                        probes.model_tint(inst.model.w_axis.truncate(), inst.tint,
+                            cache_enabled.then_some(model_probe_cache)),
                     Some(WorldGpu { floor_probes: Some(probes), probe_cache, .. }) =>
                         probes.tint_with_cache(
                             inst.model.w_axis.truncate(), inst.tint, &self.environment,
                             self.underground, cache_enabled.then_some(probe_cache),
                         ),
-                    _ => skin_tint(None, &self.environment, inst, self.underground),
+                    _ => skin_tint(None, &self.environment, inst, self.underground, false),
                 };
                 inst_stage.extend_from_slice(&tint);
                 let skin = inst.skin;
