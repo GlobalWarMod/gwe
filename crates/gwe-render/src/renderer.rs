@@ -9198,7 +9198,9 @@ impl Renderer {
     /// (the frame stays bit-identical to a renderer without the system).
     pub fn set_weather_visual(&mut self, settings: WeatherVisualSettings) {
         self.weather_visual = settings.sanitized();
-        self.env_visual_dirty = true;
+        if !self.underground {
+            self.env_visual_dirty = true;
+        }
     }
 
     /// Multiplier for the simulation's drying clock, never for rain buildup.
@@ -9832,8 +9834,10 @@ impl Renderer {
         // Weather visual v2 (plan 38 §2): the extended environment uniform
         // (wetness + height fog) is rewritten while active (wet surface
         // ripples follow the animation clock) or after `set_weather_visual`
-        // changed the settings. Default settings write nothing here.
-        if self.flashlight || self.weather_visual.affects_env() || self.env_visual_dirty {
+        // changed the settings. Underground, the weather lanes are masked.
+        if self.flashlight || self.env_visual_dirty
+            || (!self.underground && self.weather_visual.affects_env())
+        {
             let env = self.environment;
             self.write_env_uniform(env);
             self.env_visual_dirty = false;
@@ -19585,6 +19589,13 @@ pub(crate) mod tests {
                 ..Environment::default()
             });
             assert!(dark == render_bytes(&mut r, &device, 2), "weather leaked indoors");
+            r.set_weather_visual(WeatherVisualSettings {
+                fog: wave24_fog(),
+                wetness: 1.0,
+                ..Default::default()
+            });
+            assert!(!r.env_visual_dirty);
+            assert!(dark == render_bytes(&mut r, &device, 2), "wetness or fog leaked indoors");
             r.set_flashlight(true);
             let lit = render_bytes(&mut r, &device, 2);
             let changed = changed_pixels(&dark, &lit);
@@ -19892,6 +19903,38 @@ pub(crate) mod tests {
         let world = renderer.world.as_ref().unwrap();
         assert!(world.runoff_field.is_none());
         assert!(!world.runoff_upload_failed);
+    }
+
+    #[test]
+    fn underground_world_ignores_rain_runoff_and_restored_grid() {
+        let _gpu = gpu_test_lock();
+        let Some((_, mut renderer)) = test_renderer() else { return };
+        let (mesh, textures, batches) = flat_world_quad(0.0, 0, WorldBlendMode::Opaque);
+        let cover = crate::rain_cover::RainCover::from_triangles(
+            [-1., 0., -1., 1., 1., 1.],
+            [[[-1., 0., -1.], [1., 0., -1.], [1., 0., 1.]]],
+        ).unwrap();
+        renderer.set_sky_controls(crate::celestial::SkyControls {
+            wet_patches: 1.0,
+            puddle_runoff: 1.0,
+            puddle_dynamic: true,
+            ..Default::default()
+        });
+        renderer.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&cover)).unwrap();
+        assert!(renderer.advance_rain_puddles(Some(1.0), 0.25) > 0.0);
+        let saved = renderer.puddle_runoff_snapshot().unwrap();
+
+        renderer.set_underground(true);
+        renderer.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&cover)).unwrap();
+        renderer.restore_puddle_runoff(Some(saved));
+        for _ in 0..4 {
+            assert_eq!(renderer.advance_rain_puddles(Some(1.0), 0.25), 0.0);
+        }
+        assert_eq!(renderer.runoff_film(), 0.0);
+        assert!(renderer.puddle_runoff_snapshot().is_none());
+        let world = renderer.world.as_ref().unwrap();
+        assert!(world.runoff_cover.is_none());
+        assert!(world.runoff_field.is_none());
     }
 
     #[test]
