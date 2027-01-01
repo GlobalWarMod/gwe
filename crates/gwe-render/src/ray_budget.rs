@@ -2,6 +2,32 @@ use crate::gpu_marks::HarvestOutcome;
 
 const RECOVERY: u16 = 60;
 
+// Cap only existing effects. Keep the requested settings as the ceiling and
+// restore them as the controller recovers; changing tiers needs no pipeline build.
+pub(super) fn effect_quality(
+    profile: u32,
+    budget: f32,
+    [diffuse, reflection]: [u32; 2],
+    bounces: u32,
+    dynamic: bool,
+) -> ([u32; 2], u32, bool) {
+    if profile == 0 || budget >= 1.0 {
+        return ([diffuse, reflection], bounces, dynamic);
+    }
+    let diffuse_limit = if profile == 3 && budget >= 0.75 { 2 } else { 1 };
+    let reflection_limit = match profile {
+        2 if budget >= 0.75 => 2,
+        _ if budget >= 0.5 => 1,
+        2 => 1,
+        _ => 0,
+    };
+    (
+        [diffuse.min(diffuse_limit), reflection.min(reflection_limit)],
+        bounces.min(diffuse_limit),
+        dynamic && (budget >= 0.75 || profile == 3 && budget >= 0.5),
+    )
+}
+
 #[derive(Default)]
 struct Guard {
     // GPU marks arrive several frames after submission. A new tier must
@@ -185,6 +211,17 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_profiles_cap_only_requested_quality() {
+        assert_eq!(effect_quality(0, 0.25, [2, 2], 2, true), ([2, 2], 2, true));
+        assert_eq!(effect_quality(1, 0.75, [2, 2], 2, true), ([1, 1], 1, true));
+        assert_eq!(effect_quality(2, 0.75, [2, 2], 2, true), ([1, 2], 1, true));
+        assert_eq!(effect_quality(3, 0.75, [2, 2], 2, true), ([2, 1], 2, true));
+        assert_eq!(effect_quality(3, 0.5, [2, 2], 2, true), ([1, 1], 1, true));
+        assert_eq!(effect_quality(1, 0.25, [0, 0], 0, false), ([0, 0], 0, false));
+        assert_eq!(effect_quality(1, 1.0, [2, 2], 2, true), ([2, 2], 2, true));
+    }
 
     fn sample(ms: f64) -> HarvestOutcome {
         HarvestOutcome {

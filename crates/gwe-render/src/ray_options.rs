@@ -41,6 +41,8 @@ pub struct RayOptions {
     pub denoiser: bool,
     /// Respond to sustained overload and delay failed quality retries.
     pub budget_guard: bool,
+    /// Effect priorities while the GPU budget is below full quality.
+    pub budget_profile: u32,
     /// Primary Lighting GPU budget in ms, zero disables this limit.
     pub budget_ms: f32,
     /// Volumetric lights: off, low, high, or high with shadowed sunlight.
@@ -71,6 +73,7 @@ impl Default for RayOptions {
             checkerboard: false,
             denoiser: false,
             budget_guard: false,
+            budget_profile: 0,
             budget_ms: 0.0,
             volume: 0,
             density: 1.0,
@@ -93,7 +96,7 @@ impl Renderer {
             }
         }
         self.ray_controller
-            .options_changed(next.budget_ms, next.budget_guard, self.frame_index);
+            .options_changed(next.budget_ms, next.budget_guard || next.budget_profile != 0, self.frame_index);
         let flags = self.visual_flags;
         if old.material_pbr != self.ray_options.material_pbr
             || old.variant(flags) != next.variant(flags)
