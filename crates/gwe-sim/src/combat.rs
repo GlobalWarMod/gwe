@@ -5378,6 +5378,7 @@ mod tests {
         let mut reference = None;
         let mut observed = None;
         let mut warmup = None;
+        let mut spawn = None;
         let mut cases = vec![
             (Mode::Off, true, true),
             (Mode::Observe, true, true),
@@ -5395,9 +5396,29 @@ mod tests {
         }
         for (mode, coordinate, guard_allies) in cases {
             let mut sim = WorldSim::new(&SimConfig {
-                root: std::env::var("GWE_ROOT").unwrap(), level: "factory".into(), agents: 1000,
-                combat: true, hz: 60, nav_budget_us: 0, plan_budget_us: 0, ..Default::default()
-            }).unwrap();
+                root: std::env::var("GWE_ROOT").unwrap(),
+                level: "factory".into(),
+                agents: 1000,
+                combat: true,
+                hz: 60,
+                nav_budget_us: 0,
+                plan_budget_us: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            let start = sim.snapshot();
+            assert_eq!(start.len(), 1000);
+            if let Some(expected) = &spawn {
+                assert_eq!(&start, expected);
+            } else {
+                println!(
+                    "zone seed={:#018x} agents={} first_spawn={:?}",
+                    sim.spawn_seed,
+                    start.len(),
+                    start[0]
+                );
+                spawn = Some(start);
+            }
             let matched = std::env::var_os("GWE_ZONE_MATCHED").is_some();
             sim.combat.zone_policy = Some(if matched {
                 Policy {mode: Mode::Off, ..profile}

@@ -1929,6 +1929,7 @@ pub struct WorldSim {
     pub tick: u64,
     /// Build measurements.
     pub build: BuildReport,
+    spawn_seed: u64,
     /// Accumulated counters since the last [`WorldSim::reset_stats`].
     pub counters: TickCounters,
     /// Accumulated phase times since the last [`WorldSim::reset_stats`].
@@ -2268,6 +2269,22 @@ impl WorldSim {
         prepared: Option<(&CformMesh, usize)>,
         prepare_ice: bool,
     ) -> Result<Self, String> {
+        // Explicit Factory QA override shared by the standalone test and the application.
+        let spawn_seed = if config.level.eq_ignore_ascii_case("factory") {
+            match std::env::var("GWE_ZONE_SEED") {
+                Ok(value) => match value.strip_prefix("0x") {
+                    Some(hex) => u64::from_str_radix(hex, 16),
+                    None => value.parse::<u64>(),
+                }
+                .map_err(|_| "GWE_ZONE_SEED must be a decimal or 0x-prefixed u64".to_owned())?,
+                Err(std::env::VarError::NotPresent) => Self::SPAWN_SEED,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err("GWE_ZONE_SEED must be a decimal or 0x-prefixed u64".to_owned());
+                }
+            }
+        } else {
+            Self::SPAWN_SEED
+        };
         if config.agents == 0 {
             return Err("--agents must be greater than zero".to_owned());
         }
@@ -2485,7 +2502,7 @@ impl WorldSim {
             &spawn_layout::SampleSpec {
                 want_points,
                 max_probes,
-                seed: Self::SPAWN_SEED,
+                seed: spawn_seed,
                 separation: WAYPOINT_SEPARATION,
             },
         );
@@ -2695,6 +2712,7 @@ impl WorldSim {
             hz: config.hz,
             tick: 0,
             build,
+            spawn_seed,
             counters: TickCounters::default(),
             times: PhaseTimes::default(),
             measured_ticks: 0,
@@ -3318,7 +3336,7 @@ impl WorldSim {
         let (search, fire) = combat::ray_limits(self.agents.len());
         format!(
             "sim inputs: spawn_seed={:#018x} los={} acquire={} fire_reserve={} stale={} fire_detail={}",
-            Self::SPAWN_SEED,
+            self.spawn_seed,
             search + fire,
             search,
             fire,
