@@ -754,6 +754,8 @@ mod tests {
             let src = load_shader("lighting.wgsl", motion, &vars)
                 .replace("RT_RADIUS_METRES", "16.0");
             assert!(src.contains("fn rt_reactive_tap("));
+            assert!(src.contains("speed < 24.0"));
+            assert!(src.contains("mix(0.55, 1.0, turn_guard)"));
             assert_eq!(
                 src.matches("rayQueryInitialize(").count(),
                 plain.matches("rayQueryInitialize(").count()
