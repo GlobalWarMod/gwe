@@ -5123,6 +5123,54 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires installed Factory and labx8"]
+    fn p2zt_party_save_travel_does_not_duplicate_members() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        let cfg = |level: &str| SimConfig {
+            root: std::env::var("GWE_TEST_ROOT").unwrap(),
+            level: level.into(),
+            agents: 8,
+            combat: true,
+            hz: 60,
+            ..Default::default()
+        };
+        let src = cfg("factory");
+        let dst = cfg("labx8");
+        let mut policy = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap();
+        policy.mode = Mode::Combat;
+        let mut source = WorldSim::new(&src).unwrap();
+        source.combat.zone_policy = Some(policy);
+        source.form_travel_party(&[0, 2]).unwrap();
+        source.tick();
+        let mut source = WorldSim::from_snapshot(&src, &source.save_snapshot().unwrap()).unwrap();
+        source.combat.zone_policy = Some(policy);
+        assert_eq!(source.party_size(0), Ok(2));
+        let members = source.export_party(0).unwrap();
+        assert!(source.export_party(0).is_err());
+        let check = RouteFileCheck::read(&src.root, &src.level, || false).unwrap();
+        let source_archive = source.travel_snapshot(check).unwrap();
+        let mut dest = WorldSim::new(&dst).unwrap();
+        dest.combat.zone_policy = Some(policy);
+        dest.reserve_travel_slots(4).unwrap();
+        let p = dest.agent_position(1).unwrap();
+        let slots = dest.import_party(&members, [p.x, p.y - spawn_layout::CAPSULE_CENTER, p.z]).unwrap();
+        assert_eq!(slots.len(), 2);
+        let mut restored = WorldSim::from_snapshot(&dst, &dest.save_snapshot().unwrap()).unwrap();
+        restored.combat.zone_policy = Some(policy);
+        for &slot in &slots {
+            assert_eq!(restored.party_size(slot), Ok(2));
+            assert!(restored.agents[slot].combat.maneuver.is_none());
+            assert_eq!(restored.agents[slot].combat.target, None);
+        }
+        restored.tick();
+        let mut old = WorldSim::from_snapshot(&src, &source_archive).unwrap();
+        old.combat.zone_policy = Some(policy);
+        old.tick();
+        assert!(old.agent_removed(0) && old.agent_removed(2));
+        assert!(old.escort_packets().unwrap().is_empty());
+    }
+
+    #[test]
     fn zone_field_rejects_out_of_range_covering_shot() {
         use gwe_configs::zone_tactics::{Mode, Policy};
         if !combat_assets_available() { return; }
