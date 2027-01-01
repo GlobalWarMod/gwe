@@ -30,7 +30,7 @@ mod cover;
 mod outfits;
 
 use std::f32::consts::TAU;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
@@ -575,9 +575,7 @@ pub struct NpcModel {
     /// feeds the layered upper-body mask and directional locomotion clips
     /// (plan 57 L3/L5). `None` when the OMF carried no parameters.
     pub sm_params: Option<SmParams>,
-    cover: OnceLock<cover::CoverAnimations>,
-    motion_refs: Vec<String>,
-    asset_root: AssetRoot,
+    cover: cover::CoverAnimations,
 }
 
 impl NpcModel {
@@ -696,6 +694,17 @@ impl NpcModel {
                 texture_names.join(", ")
             ));
         }
+        // Decode during model preparation, never on the first rendered hold.
+        let cover = match gwe_configs::zone_tactics::Policy::load(&root, 60) {
+            Ok(Some(p)) if p.mode == gwe_configs::zone_tactics::Mode::Combat && p.temporary_covers => {
+                cover::CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
+            }
+            Err(error) => {
+                log::warn!("npc: skipping SmartCover animations: {error}");
+                Default::default()
+            }
+            _ => Default::default(),
+        };
         report.push(format!(
             "npc load done: {:.1} ms total (CPU)",
             t_all.elapsed().as_secs_f64() * 1000.0
@@ -712,9 +721,7 @@ impl NpcModel {
             outfits: Default::default(),
             report,
             sm_params,
-            cover: OnceLock::new(),
-            motion_refs: ogf.motion_refs,
-            asset_root: root,
+            cover,
         })
     }
 
@@ -722,9 +729,7 @@ impl NpcModel {
         &self,
         profile: gwe_configs::cover_profiles::CoverProfile,
     ) -> Option<&cover::CoverClips> {
-        self.cover
-            .get_or_init(|| cover::CoverAnimations::load(&self.asset_root, &self.motion_refs, &self.skeleton))
-            .get(profile)
+        self.cover.get(profile)
     }
 
     /// Clip name the state machine plays for `state` (the fallback clip for a

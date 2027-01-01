@@ -42,9 +42,9 @@ impl WorldSim {
             && self.zone_member_available(supporter)
             && !self.combat_hostile(slot, supporter)
             && self.combat_hostile(supporter, target)
-            && self.combat_ecs_pos(supporter).distance_squared(self.combat_ecs_pos(target))
+            && (self.combat_ecs_pos(supporter) - self.combat_ecs_pos(target)).length_squared()
                 <= p.effective_fire_range(self.combat.weapons[supporter].range).powi(2)
-            && self.combat_ecs_pos(slot).distance_squared(self.combat_ecs_pos(supporter))
+            && (self.combat_ecs_pos(slot) - self.combat_ecs_pos(supporter)).length_squared()
                 <= p.radius.powi(2)
     }
 

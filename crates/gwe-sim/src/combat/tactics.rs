@@ -387,8 +387,8 @@ impl WorldSim {
                 if let (Some(squad), Some(threat)) = (agent.squad, state.target) {
                     if paired.is_some()
                         && (!self.combat_hostile(i, threat as usize)
-                            || self.combat_ecs_pos(i).distance_squared(self.combat_ecs_pos(threat as usize))
-                                > self.combat.weapons[i].range.powi(2))
+                            || (self.combat_ecs_pos(i) - self.combat_ecs_pos(threat as usize)).length_squared()
+                                > self.zone_combat().map_or(self.combat.weapons[i].range, |p| p.effective_fire_range(self.combat.weapons[i].range)).powi(2))
                     {
                         continue;
                     }
@@ -694,7 +694,7 @@ impl WorldSim {
 }
 
 fn low_wall_bearing(physics: &impl PhysicsWorld, own: Vec3, enemy: Vec3) -> Option<f32> {
-    let toward = ((enemy - own) * Vec3::new(1.0, 0.0, 1.0)).try_normalize()?;
+    let toward = Vec3::new(enemy.x - own.x, 0., enemy.z - own.z).try_normalize()?;
     // The hold already requires protection from the threat. Check that the
     // nearby surface also fits the low-wall animation and leaves space above.
     let reach = 1.25;
