@@ -670,7 +670,9 @@ impl Prop {
                 let max = (Vec3::from_slice(&bounds[3..]) - self.center).min(half);
                 let extent = (max - min) * 0.5;
                 (extent.is_finite() && extent.min_element() >= 0.01).then(|| {
-                    ((min + max) * 0.5, (extent - inset).max(Vec3::splat(0.005)))
+                    // Allow one extra centimetre for the visual pivot offset
+                    // from the authored hinge (Cordon trader frame).
+                    ((min + max) * 0.5, (extent - Vec3::splat(0.10)).max(Vec3::splat(0.005)))
                 })
             }).unwrap_or((Vec3::ZERO, fallback))
         });

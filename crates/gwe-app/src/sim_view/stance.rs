@@ -460,7 +460,12 @@ impl Batch {
                     .max(0.)
                     .sqrt();
                 let max_height = to_ankle.y + vertical;
-                pelvis_height = pelvis_height.min(max_height.max(-PELVIS_LIMIT));
+                // On steep ground the downhill foot can be more than 6 cm
+                // below the capsule. Fade the additional reach with contact
+                // strength and incline, preserving the flat-ground limit.
+                let incline = ((1. - normal.y) / 0.075).clamp(0., 1.);
+                let drop_limit = PELVIS_LIMIT + 0.105 * incline * weight;
+                pelvis_height = pelvis_height.min(max_height.max(-drop_limit));
             }
             let pelvis = Vec3::Y * pelvis_height;
             let mut solved = false;
@@ -1170,10 +1175,7 @@ fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
                 "stance ramp {angle:+.2} {pose}: ankle vertical error p95 {:.2} mm, max {:.2} mm",
                 p95 * 1000., max * 1000.
             );
-            // One idle boot still reaches the 60 mm pelvis limit on the
-            // descending side. Its error should stay below the old result.
-            let limit = if angle < 0. && pose == "idle" { 0.095 } else { 0.001 };
-            assert!(*max < limit);
+            assert!(*max < 0.001);
         }
         assert!(tilted.into_iter().all(|count| count > 4), "{tilted:?}");
         assert_eq!((batch.failed_feet, batch.invalid_feet), (0, 0));
