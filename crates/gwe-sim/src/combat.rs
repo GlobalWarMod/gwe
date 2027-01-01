@@ -220,7 +220,7 @@ pub(crate) const SECTION_COMBAT: u32 = 6;
 /// [`validate_combat_states`]: the reader enforces it on load, the writer gate
 /// ([`WorldSim::validate_combat_save_state`]) before a snapshot is encoded, so
 /// a payload the reader would reject is never written (plan 72 S1, 70 B2).
-const COMBAT_SECTION_VERSION: u32 = 8;
+const COMBAT_SECTION_VERSION: u32 = 9;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
 
@@ -366,6 +366,7 @@ pub(crate) struct AgentCombat {
     pressure_source: Option<u32>,
     supporting_until: u64,
     mutant_contact_until: u64,
+    zone_retry: Option<(NodeId, u64)>,
 }
 
 impl AgentCombat {
@@ -397,6 +398,7 @@ impl AgentCombat {
             pressure_source: None,
             supporting_until: 0,
             mutant_contact_until: 0,
+            zone_retry: None,
         }
     }
 
@@ -1886,8 +1888,12 @@ impl WorldSim {
         if let Some(record) = self.combat.tactics_metrics.as_mut().and_then(|m| m.first_contact.get_mut(i)) {
             record.0.get_or_insert(tick);
         }
+        let coordinated = self.zone_combat().is_some();
         let state = &mut self.agents[i].combat;
         let target = Some(t as u32);
+        if coordinated && state.target != target {
+            state.supporting_until = 0;
+        }
         if state.maneuver.is_some_and(|m| {
             target != Some(m.threat) && (m.support.is_some() || state.target == Some(m.threat))
         }) {
@@ -2437,6 +2443,7 @@ impl WorldSim {
             a.panic = false;
             a.cover_side = 0;
             a.clear_maneuver();
+            a.zone_retry = None;
             a.supporting_until = 0;
             a.suppressed_until = 0;
             a.pressure_source = None;
@@ -3537,8 +3544,13 @@ impl WorldSim {
         let mut w = Writer::with_capacity(64 + n * 48);
         // Preserve the v6 payload for worlds with purely ballistic damage.
         let physical = self.counters.non_ballistic_hits;
-        let version = if self.agents.iter().any(|a| a.combat.mutant_contact_until != 0) {
+        let version = if !level_archive && self.agents.iter().any(|a| {
+            a.combat.maneuver.is_some_and(|m| m.pair.is_some())
+                || a.combat.zone_retry.is_some_and(|(_, until)| self.tick < until)
+        }) {
             COMBAT_SECTION_VERSION
+        } else if self.agents.iter().any(|a| a.combat.mutant_contact_until != 0) {
+            8
         } else if physical != 0 {
             7
         } else {
@@ -3575,9 +3587,17 @@ impl WorldSim {
             // bounded combat queues.
             w.u64(c.candidate_since_tick);
             w.u64(c.contact_checked_tick);
-            tactics::encode(&mut w, c, level_archive);
+            tactics::encode(&mut w, c, version, level_archive);
             w.u64(c.aim_since);
             if version >= 8 { w.u64(c.mutant_contact_until); }
+            if version >= 9 {
+                let retry = c.zone_retry.filter(|&(_, until)| self.tick < until);
+                w.bool(retry.is_some());
+                if let Some((node, until)) = retry {
+                    w.u32(node);
+                    w.u64(until);
+                }
+            }
         }
         w.u64(self.counters.shots);
         w.u64(self.counters.hits);
@@ -3706,8 +3726,21 @@ impl WorldSim {
                 return Err("cannot restore combat state: aim starts in the future".into());
             }
             let mutant_contact_until = if version >= 8 { r.u64().map_err(err)? } else { 0 };
+            let zone_retry = if version >= 9 && r.bool().map_err(err)? {
+                let node = r.u32().map_err(err)?;
+                let until = r.u64().map_err(err)?;
+                if self.nav.as_ref().is_none_or(|graph| node as usize >= graph.node_count())
+                    || until <= tick || until > tick.saturating_add(60 * u64::from(self.hz))
+                {
+                    return Err("cannot restore combat state: invalid zone retry".into());
+                }
+                Some((node, until))
+            } else {
+                None
+            };
             states.push(AgentCombat {
                 mutant_contact_until,
+                zone_retry,
                 aim_since,
                 alive,
                 death_tick: u64::MAX,
@@ -5225,6 +5258,70 @@ mod tests {
         assert_eq!(combat.agents[0].combat.maneuver.unwrap().support,Some(2));
         combat.forget_combat_agent(2);
         assert!(combat.agents[0].combat.maneuver.is_none());
+    }
+
+    #[test]
+    fn zone_scheme_replans_immediately_when_covering_partner_changes_order() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() { return; }
+        let mut sim = tactical_test_world(5, false);
+        let mut policy = Policy::parse(
+            include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60,
+        ).unwrap();
+        policy.mode = Mode::Combat;
+        sim.combat.zone_policy = Some(policy);
+        let mut counters = TickCounters::default();
+        for i in [0, 2, 4] {
+            sim.agents[i].squad = Some(0);
+            sim.agents[i].combat.target = Some(1);
+        }
+        let y = sim.nav_y_offset;
+        place_agent(&mut sim, 4, 0., y, 0.);
+        begin_combat_tick(&mut sim, 10);
+        sim.combat_apply_position_fire(2, 1, 10);
+        sim.combat_apply_position_fire(4, 1, 10);
+        sim.combat_tactics(10, &mut counters);
+        assert_eq!(sim.agents[0].combat.maneuver.unwrap().support, Some(2));
+        sim.agents[2].order.active = true;
+        sim.agents[2].order.source = OrderSource::Lua;
+        begin_combat_tick(&mut sim, 11);
+        sim.combat_tactics(11, &mut counters);
+        assert_eq!(sim.agents[0].combat.maneuver.unwrap().support, Some(4));
+        assert!(sim.agents[2].combat.maneuver.is_none());
+    }
+
+    #[test]
+    fn zone_scheme_stuck_route_is_released_and_retry_is_saved() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() { return; }
+        let mut sim = tactical_test_world(3, false);
+        let mut policy = Policy::parse(
+            include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60,
+        ).unwrap();
+        policy.mode = Mode::Combat;
+        policy.stuck_ticks = 2;
+        sim.combat.zone_policy = Some(policy);
+        for i in [0, 2] {
+            sim.agents[i].squad = Some(0);
+            sim.agents[i].combat.target = Some(1);
+        }
+        let mut counters = TickCounters::default();
+        begin_combat_tick(&mut sim, 10);
+        sim.combat_apply_position_fire(2, 1, 10);
+        sim.combat_tactics(10, &mut counters);
+        let order = sim.agents[0].combat.maneuver.unwrap();
+        let bytes = sim.encode_combat_section(false).unwrap();
+        let snapshot = sim.decode_combat_section(Some(&bytes), 10, |_| false).unwrap().unwrap();
+        assert_eq!(snapshot.states[0].maneuver.unwrap().pair.unwrap().progress_tick, 10);
+
+        begin_combat_tick(&mut sim, 12);
+        sim.combat_tactics(12, &mut counters);
+        assert!(sim.agents[0].combat.maneuver.is_none());
+        let retry = Some((order.node, 12 + policy.retry_ticks));
+        assert_eq!(sim.agents[0].combat.zone_retry, retry);
+        let bytes = sim.encode_combat_section(false).unwrap();
+        let snapshot = sim.decode_combat_section(Some(&bytes), 12, |_| false).unwrap().unwrap();
+        assert_eq!(snapshot.states[0].zone_retry, retry);
     }
 
     #[test]
