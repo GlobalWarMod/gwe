@@ -993,6 +993,7 @@ fn append_spawn_statics(
     cancel: &crate::startup::Cancel,
     bias: u32,
     level_name: &str,
+    underground: bool,
     mesh: &mut WorldMesh,
     textures: &mut Vec<WorldTexture>,
     batches: &mut Vec<MaterialBatch>,
@@ -1081,6 +1082,8 @@ fn append_spawn_statics(
             crate::moving_prop::priority(&o.section, &o.name, class).unwrap_or(3)
         });
     }
+    // Sample the original level only. Props must never shadow their own probe.
+    let lighting = underground.then(|| gwe_render::renderer::prop_lighting(mesh, textures, batches));
     for (i, original) in spawn.objects.iter().enumerate() {
         let obj = ordered.get(i).copied().unwrap_or(original);
         cancel.check()?;
@@ -1142,6 +1145,7 @@ fn append_spawn_statics(
         let mut position = obj.position;
         if probe { position[1] += 0.65; }
         let mat = hpb_matrix(position, obj.angle);
+        let light = lighting.as_ref().map_or([0.; 2], |probe| probe(position));
         let aabb = transform_aabb(&mat, lo, hi);
         let mut any_part = false;
         for part in &model.parts {
@@ -1160,7 +1164,7 @@ fn append_spawn_statics(
                     Vec3::Y
                 };
                 mesh.vertices.extend_from_slice(&[
-                    p.x, p.y, p.z, v[6], v[7], n.x, n.y, n.z, 0.0, 0.0,
+                    p.x, p.y, p.z, v[6], v[7], n.x, n.y, n.z, light[0], light[1],
                 ]);
             }
             let key = (part.blend, part.texture.clone());
@@ -1513,6 +1517,7 @@ pub(crate) fn append_to_level(
     cancel: &crate::startup::Cancel,
     bias: u32,
     level_name: &str,
+    underground: bool,
     opts: StaticOptions,
     cform: Option<&CformMesh>,
     focus_center: [f32; 3],
@@ -1530,7 +1535,7 @@ pub(crate) fn append_to_level(
     let cull_map = !draws.is_empty() && !bounds.visuals.is_empty();
     if opts.statics {
         if let Err(e) = append_spawn_statics(
-            root, registry, cancel, bias, level_name, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, opts.prop_doors, opts.probe_box, opts.probe_boxes, &mut stats,
+            root, registry, cancel, bias, level_name, underground, mesh, textures, batches, bounds, draws, cull_map, opts.pbr, opts.prop_doors, opts.probe_box, opts.probe_boxes, &mut stats,
             report,
         ) {
             log::warn!("statics: {e}");
