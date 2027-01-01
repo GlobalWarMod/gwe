@@ -44,6 +44,8 @@ pub struct RayOptions {
     pub gi_fast_half: bool,
     /// Suppress high-contrast temporal outliers during relighting and camera motion.
     pub history_guard: f32,
+    /// Resolve near contacts with a smaller pixel-scaled bias.
+    pub contact_fine: bool,
     /// Respond to sustained overload and delay failed quality retries.
     pub budget_guard: bool,
     /// Effect priorities while the GPU budget is below full quality.
@@ -82,6 +84,7 @@ impl Default for RayOptions {
             denoiser: false,
             gi_fast_half: false,
             history_guard: 0.0,
+            contact_fine: false,
             budget_guard: false,
             budget_profile: 0,
             budget_ms: 0.0,

@@ -664,6 +664,7 @@ mod tests {
             let src = lighting_wgsl(hdr);
             assert_eq!(src.matches("fn local_volume(").count(), 1);
             assert!(src.contains("local_volume(world_pos, depth, n.y)"));
+            assert!(src.contains("contact_bias(0.014, pixel)"));
             assert!(src.contains("mix(fallback_y, world_pos.y, support)"));
             assert!(src.contains("volume_visibility(beam_depth,"));
             assert!(src.contains("volume_visibility(lamp_depth,"));
