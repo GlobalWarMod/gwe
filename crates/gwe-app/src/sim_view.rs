@@ -1224,7 +1224,7 @@ impl SimNpcView {
         let weapons = if crate::world_view::live_npc_grip_enabled() {
             check_skinned_batch_need(max_instances, model.skeleton.bone_count() + 1)?;
             let root = gwe_assets::AssetRoot::open(root_path).map_err(|e| e.to_string())?;
-            Some(weapons::Weapons::new(root))
+            Some(weapons::Weapons::new(root, &model.skeleton)?)
         } else {
             None
         };
@@ -1462,6 +1462,14 @@ impl SimNpcView {
         self.update_with_remote(dt, Some(sim), None, ragdolls, &[], cull, renderer)
     }
 
+    /// Update the diagnostic eye before world, foliage and NPC visibility.
+    pub(crate) fn follow_live_weapon(&mut self, world: &WorldView, renderer: &mut Renderer) {
+        if let Some(weapons) = &mut self.weapons {
+            let eye = SimCull::from_primary(renderer, 0.0).eye;
+            weapons.camera(world, eye, &self.model.skeleton, renderer);
+        }
+    }
+
     pub(crate) fn exchange_ground(&mut self, contacts: stance::Contacts) {
         self.stance.contacts = contacts;
         self.stance.pending = Default::default();
@@ -1493,15 +1501,6 @@ impl SimNpcView {
         if !self.placed {
             return Ok(SimNpcFrameStats::default());
         }
-        let cull = if let (Some(world), Some(weapons)) = (sim, &mut self.weapons) {
-            if weapons.camera(world, cull.eye, &self.model.skeleton, renderer) {
-                SimCull::from_primary(renderer, cull.max_distance)
-            } else {
-                cull
-            }
-        } else {
-            cull
-        };
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let alpha = sim.map_or(1.0, |view| view.header().alpha);
         self.elapsed += dt;
@@ -1848,7 +1847,12 @@ impl SimNpcView {
                 p.resize(bone_count, Mat4::IDENTITY);
             }
         }
-        if !self.dirty_slots.is_empty() {
+        if let Some(weapons) = &mut self.weapons {
+            let skeleton = &self.model.skeleton;
+            weapons.prepare(sim, &self.selected, skeleton, renderer);
+            weapons.sample(sim, &self.selected, skeleton, self.layer_mask.weights(),
+                &self.render_poses, &mut self.palettes, lib);
+        } else if !self.dirty_slots.is_empty() {
             let _zs = gwe_profiler::zone!("sim/npc_sample_batch");
             let lib = &self.model.library;
             let skeleton = &self.model.skeleton;
@@ -1955,7 +1959,7 @@ impl SimNpcView {
             };
             if let Some(weapons) = &mut self.weapons {
                 let skeleton = &self.model.skeleton;
-                weapons.prepare(sim, selected, skeleton, renderer);
+
                 for (i, (&slot, selection)) in selected.iter().zip(&mut self.model.outfits.selection).enumerate() {
                     weapons.skin(i, slot, selection, sim, skeleton, skin_for(i));
                 }

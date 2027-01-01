@@ -1428,8 +1428,11 @@ mod tests {
         assert_eq!(app.pickup_candidate(eye, yaw, None, None), Some(index));
         assert!(app.take_offline_pickup(index, true).is_none());
         assert_eq!(app.inventory.count(section), 0);
-        let picked = app.take_offline_pickup(index, false).unwrap();
+        let campaign = SharedInventory::default();
+        let picked = app.take_campaign_pickup(index, &campaign).unwrap().unwrap();
         assert_eq!(picked.visual_ids, vec![100, 101]);
+        assert!(app.take_campaign_pickup(index, &campaign).unwrap().is_none());
+        assert_eq!(campaign.count(section), 1);
         assert!(app.hidden_spawns().contains(&id));
         assert!(app.take_offline_pickup(index, false).is_none());
         assert_eq!(app.inventory.count(section), 1);

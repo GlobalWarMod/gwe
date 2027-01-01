@@ -8082,6 +8082,9 @@ fn run_windowed(
                         hud.set_crosshair_offset(crosshair_offset);
                         hud.set_detector_signal(detector_signal);
                     }
+                    if let (Some(sv), Some(view)) = (st.sim_view.as_mut(), frame_world.as_deref()) {
+                        sv.follow_live_weapon(view, &mut st.renderer);
+                    }
                     drop(camera_zone);
                     // 2b) per-view world culling (frustum + far distance).
                     if let Some(c) = st.cull.as_mut() {

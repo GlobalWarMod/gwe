@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use glam::{Mat4, Vec3};
-use gwe_anim::Skeleton;
+use gwe_anim::{AnimClipSet, AnimLibrary, AnimState, LayeredPoseView, LayeredScratch, Skeleton};
 use gwe_assets::AssetRoot;
 use gwe_configs::ConfigDb;
 use gwe_render::{Camera, Renderer, SkinnedMaterial, ViewId};
@@ -14,30 +14,64 @@ use crate::world_view::WorldView;
 struct Equipped {
     grip: Grip,
     mask: u64,
+    slot: usize,
 }
 
 pub(super) struct Weapons {
     root: AssetRoot,
     config: Option<ConfigDb>,
+    libraries: [AnimLibrary; 2],
+    scratch: LayeredScratch,
     equipment: HashMap<String, Option<Equipped>>,
     // Bit 63 is reserved for the optional face part.
     first_bit: usize,
     next_bit: usize,
     palettes: Vec<Vec<Mat4>>,
+    filter: Option<String>,
     focus: Option<(u64, (u32, u32))>,
 }
 
 impl Weapons {
-    pub(super) fn new(root: AssetRoot) -> Self {
-        Self {
+    pub(super) fn new(root: AssetRoot, skeleton: &Skeleton) -> Result<Self, String> {
+        let bytes = root
+            .read("meshes/actors/stalker_animation.omf")
+            .map_err(|e| e.to_string())?;
+        let omf = gwe_assets_xray::OmfFile::parse(&bytes).map_err(|e| e.to_string())?;
+        let library = |pistol: bool| -> Result<AnimLibrary, String> {
+            let mut set = AnimClipSet::DEFAULT;
+            for state in [AnimState::WalkAim, AnimState::RunAim] {
+                set.set_candidates(
+                    state,
+                    if pistol {
+                        &["norm_torso_1_aim_0"]
+                    } else {
+                        &["norm_torso_2_aim_0"]
+                    },
+                );
+            }
+            if !pistol {
+                set.set_candidates(AnimState::Fire, &["norm_torso_2_attack_0"]);
+                set.set_candidates(AnimState::Reload, &["norm_torso_2_reload_0"]);
+            }
+            let mut library =
+                AnimLibrary::from_omf_with(&omf, skeleton, &set).map_err(|e| e.to_string())?;
+            library.load_directions(&omf, skeleton);
+            Ok(library)
+        };
+        Ok(Self {
+            libraries: [library(true)?, library(false)?],
+            scratch: LayeredScratch::default(),
             root,
             config: None,
             equipment: HashMap::new(),
             first_bit: 63,
             next_bit: 63,
             palettes: Vec::new(),
+            filter: std::env::var("GWE_LIVE_NPC_SECTION")
+                .ok()
+                .filter(|s| !s.is_empty()),
             focus: None,
-        }
+        })
     }
 
     pub(super) fn attach(&mut self, first_bit: usize) {
@@ -80,6 +114,11 @@ impl Weapons {
                 (mask != 0).then(|| {
                     log::info!("live npc weapon {section}: {}", weapon.path);
                     Equipped {
+                        slot: match config.value(section, "animation_slot").map(str::trim) {
+                            Some("1") => 1,
+                            Some("2") => 2,
+                            _ => 0,
+                        },
                         grip: weapon.grip,
                         mask,
                     }
@@ -109,7 +148,11 @@ impl Weapons {
             .iter()
             .filter_map(|agent| {
                 let section = world.npc_weapon_section(agent.index as usize)?;
-                if !agent.grounded
+                if self
+                    .filter
+                    .as_deref()
+                    .is_some_and(|wanted| wanted != section)
+                    || !agent.grounded
                     || agent.swimming
                     || !capsule(agent.pair.curr.position).is_finite()
                     || self.equipment.get(section).is_some_and(Option::is_none)
@@ -184,6 +227,29 @@ impl Weapons {
         }
         if self.palettes.len() < selected.len() {
             self.palettes.resize_with(selected.len(), Vec::new);
+        }
+    }
+
+    // Pose caches are keyed by animation, not equipment. Recompose only in
+    // diagnostic mode, before stance, cover and ragdoll corrections.
+    pub(super) fn sample(
+        &mut self,
+        world: Option<&WorldView>,
+        selected: &[usize],
+        skeleton: &Skeleton,
+        mask: &[f32],
+        views: &[LayeredPoseView],
+        out: &mut [Vec<Mat4>],
+        fallback: &AnimLibrary,
+    ) {
+        for (i, &slot) in selected.iter().enumerate() {
+            let library = world
+                .and_then(|w| w.npc_weapon_section(slot))
+                .and_then(|section| self.equipment.get(section).copied().flatten())
+                .and_then(|item| item.slot.checked_sub(1))
+                .map_or(fallback, |index| &self.libraries[index]);
+            self.scratch
+                .sample_view_skinning(library, skeleton, &views[i], mask, &mut out[i]);
         }
     }
 
