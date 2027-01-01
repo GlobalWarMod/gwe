@@ -9811,6 +9811,9 @@ impl Renderer {
             if let Some(history) = &self.ray_history {
                 layouts.push(history.layout.clone());
                 vars.push(("ray_temporal", "1"));
+                if history.reflections {
+                    vars.push(("rt_reflection_temporal", "1"));
+                }
             }
         }
         let gather = rays.is_some() && self.visual_flags & VISUAL_RT_GI != 0
