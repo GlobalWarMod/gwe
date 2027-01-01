@@ -4099,6 +4099,9 @@ fn run_headless(
     let mut motion = camera_motion::Motion::default();
     let mut fire_camera = fire_feedback::Feedback::default();
     let mut actor_views = world_view::WorldViewStore::new(1);
+    let mut remote_npc_world = world_view::RemoteNpcWorld::new(
+        &cfg.root, world_view::equipment_enabled(cfg.net_connect.is_some()),
+    );
     let mut npc_snow = npc_snow::NpcSnow::default();
     let mut stress = stress::Replay::open(cfg)?;
     let mut last_frame = Instant::now();
@@ -4527,6 +4530,11 @@ fn run_headless(
                 .map(|view| view.camera.position),
             &weather_rt.climate.tracks,
         );
+        let remote_npcs = sim_view.as_ref().and_then(|_| remote_npc_world.update(net.as_ref()));
+        let npc_world = remote_npcs.or(published);
+        if let (Some(sv), Some(view)) = (sim_view.as_mut(), npc_world) {
+            sv.follow_live_weapon(view, &mut renderer);
+        }
         // 3b) per-view world culling (frustum + far distance).
         if let Some(c) = cull.as_mut() {
             if let Some(props) = &prop {
@@ -4571,9 +4579,18 @@ fn run_headless(
         last_frame = now;
         let frame_no = frames_done + 1;
         let verbose = frame_no <= 2 || frame_no % 10 == 0 || cfg.frames == frame_no;
-        if let (Some(sv), Some(view)) = (sim_view.as_mut(), published) {
+        if let Some(sv) = sim_view.as_mut() {
             let cull = sim_view::SimCull::from_primary(&renderer, cfg.sim_distance);
-            match sv.update(view.header().dt, view, prop.as_ref().map(|p| &p.ragdolls), cull, &mut renderer) {
+            let remote_actors = net.as_ref().map(|net| net.remote_views(net.session_ms())).unwrap_or_default();
+            match sv.update_with_remote(
+                npc_world.map_or(dt, |view| view.header().dt),
+                npc_world,
+                None,
+                prop.as_ref().map(|p| &p.ragdolls),
+                &remote_actors,
+                cull,
+                &mut renderer,
+            ) {
                 Ok(st) => {
                     if verbose {
                         log::debug!(
@@ -4748,6 +4765,14 @@ fn run_headless(
         let prepared = phase();
         let report = renderer.frame(None).map_err(rerr)?;
         let submitted = phase();
+        if let Some(tag) = sim_view.as_mut().and_then(|view| view.take_grip_capture()) {
+            if let Some(path) = cfg.screenshot.as_deref() {
+                device.poll(true);
+                let result = device.read_texture(renderer.primary_texture())
+                    .map_err(rerr).and_then(|data| save_png(&format!("{path}.{tag}.png"), &data));
+                if let Err(e) = result { log::warn!("capture {tag}: {e}"); }
+            }
+        }
         if let Some(replay) = stress.as_mut() {
             replay.record(
                 sim.as_ref().ok_or("stress run missing simulation")?,
@@ -5258,6 +5283,7 @@ struct WindowedState {
     /// Immutable published world versions for the render-side readers
     /// (plan 62 §4 T2): one publication per frame after the world steps.
     world_views: world_view::WorldViewStore,
+    remote_npc_world: world_view::RemoteNpcWorld,
     npc_snow: npc_snow::NpcSnow,
     /// Separate one-shot delivery. Reusing an NPC pose never repeats a sound.
     sim_shots: Option<sim_app::ShotFrame>,
@@ -6445,6 +6471,9 @@ fn run_windowed(
                             world: world_id,
                             world_generation: epoch,
                             world_views,
+                            remote_npc_world: world_view::RemoteNpcWorld::new(
+                                &cfg.root, world_view::equipment_enabled(cfg.net_connect.is_some()),
+                            ),
                             npc_snow: npc_snow::NpcSnow::default(),
                             sim_shots: (sim.is_some() && audio_for_handler.borrow().is_some())
                                 .then(sim_app::ShotFrame::default),
@@ -8114,7 +8143,10 @@ fn run_windowed(
                         hud.set_crosshair_offset(crosshair_offset);
                         hud.set_detector_signal(detector_signal);
                     }
-                    if let (Some(sv), Some(view)) = (st.sim_view.as_mut(), frame_world.as_deref()) {
+                    let remote_npcs = st.sim_view.as_ref()
+                        .and_then(|_| st.remote_npc_world.update(st.net.as_ref()));
+                    let npc_world = remote_npcs.or(frame_world.as_deref());
+                    if let (Some(sv), Some(view)) = (st.sim_view.as_mut(), npc_world) {
                         sv.follow_live_weapon(view, &mut st.renderer);
                     }
                     if inspect_camp {
@@ -8179,12 +8211,12 @@ fn run_windowed(
                             .as_ref()
                             .map(|session| session.remote_views(session.session_ms()))
                             .unwrap_or_default();
-                        if let (Some(sv), Some(view)) = (st.sim_view.as_mut(), frame_world.as_deref()) {
+                        if let Some(sv) = st.sim_view.as_mut() {
                             let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
                             sv.exchange_ground(st.owner.as_ref().map(|o| o.frame.npc_ground).unwrap_or_default());
                             match sv.update_with_remote(
                                 sdt,
-                                Some(view),
+                                npc_world,
                                 st.sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
                                 st.prop.as_ref().map(|p| &p.ragdolls),
                                 &remote_actors,
@@ -8202,26 +8234,6 @@ fn run_windowed(
                                     s.sample_ms,
                                     s.upload_ms,
                                     s.prep_ms()
-                                ),
-                                Err(e) => log::warn!("sim npc update failed: {e}"),
-                            }
-                        } else if let Some(sv) = st.sim_view.as_mut() {
-                            let cull = sim_view::SimCull::from_primary(&st.renderer, cfg.sim_distance);
-                            match sv.update_with_remote(
-                                sdt,
-                                None,
-                                None,
-                                None,
-                                &remote_actors,
-                                cull,
-                                &mut st.renderer,
-                            ) {
-                                Ok(s) => log::debug!(
-                                    "sim npcs (remote players only): {} rendered of {} actors | {} draw call | sample {:.4} ms",
-                                    s.count,
-                                    s.total_agents,
-                                    s.draw_calls,
-                                    s.sample_ms
                                 ),
                                 Err(e) => log::warn!("sim npc update failed: {e}"),
                             }
@@ -10689,7 +10701,7 @@ fn load_display(
         if cfg.sim_render > 0 && root_exists {
             let _z = gwe_profiler::zone!("assets/load_npcs");
             let t = Instant::now();
-            match sim_view::SimNpcView::load_equipped(&cfg.root, cfg.sim_render, world_view::equipment_enabled(cfg.travel_alife)) {
+            match sim_view::SimNpcView::load_equipped(&cfg.root, cfg.sim_render, world_view::equipment_enabled(cfg.travel_alife || cfg.net_connect.is_some())) {
                 Ok(mut v) => {
                     cancel.check()?;
                     v.model.load_outfits(cfg, cancel)?;
