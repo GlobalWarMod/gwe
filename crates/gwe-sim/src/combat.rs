@@ -5609,6 +5609,23 @@ mod tests {
     }
 
     #[test]
+    fn zone_command_prefers_live_leader_then_rank_without_masking_fresh_fire() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(5, false);
+        sim.armament.travellers.insert(2, armament::NpcRank::Veteran);
+        let id = sim.agents[4].id;
+        let generation = sim.agents[4].generation;
+        sim.alife_squad_last_leader = vec![(id, generation)];
+        assert!(sim.prefer_support(0, 4, 2));
+        sim.alife_squad_last_leader[0].1 = generation.wrapping_add(1);
+        assert!(sim.prefer_support(0, 2, 4));
+        sim.agents[4].combat.supporting_until = 100;
+        assert!(sim.prefer_support(0, 4, 2));
+    }
+
+    #[test]
     fn zone_fresh_covering_fire_wakes_squad_with_older_support() {
         use gwe_configs::zone_tactics::{Mode, Policy};
         if !combat_assets_available() {

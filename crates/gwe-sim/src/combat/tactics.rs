@@ -364,6 +364,27 @@ impl WorldSim {
         }
     }
 
+    // Compare only eligible shooters. Keep the freshest shot first so a new
+    // contact still wakes the squad. Never transfer command to a recycled slot.
+    pub(super) fn prefer_support(&self, squad: u32, slot: usize, current: usize) -> bool {
+        let a = &self.agents[slot];
+        let b = &self.agents[current];
+        if a.combat.supporting_until != b.combat.supporting_until {
+            return a.combat.supporting_until > b.combat.supporting_until;
+        }
+        let leader = self.alife_squad_last_leader.get(squad as usize).copied();
+        let priority = |i: usize| {
+            let member = &self.agents[i];
+            let key = (member.id, member.generation);
+            (
+                leader == Some(key),
+                self.npc_rank(i).unwrap_or_default(),
+                std::cmp::Reverse(key),
+            )
+        };
+        priority(slot) > priority(current)
+    }
+
     fn tactical_support(
         &self,
         active: &[Vec<usize>],
@@ -402,8 +423,8 @@ impl WorldSim {
                     // A shot from another squad member must wake the
                     // coordinator even if an older contact is still valid.
                     if paired.is_some()
-                        && state.supporting_until
-                            > self.agents[*gunner as usize].combat.supporting_until
+                        && *gunner != i as u32
+                        && self.prefer_support(squad, i, *gunner as usize)
                     {
                         *gunner = i as u32;
                     }
