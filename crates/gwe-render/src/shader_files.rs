@@ -773,6 +773,8 @@ mod tests {
         assert!(src.contains("s.w > 0.0 && abs(s.w - depth)"));
         assert!(src.contains("min(0.075,"));
         assert!(src.contains("falloff * falloff"));
+        assert_eq!(src.matches("result / max(total, support)").count(), 2);
+        assert!(src.contains("fract(maps.sampling.z) >= 0.25"));
     }
 
     #[test]

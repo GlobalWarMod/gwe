@@ -42,6 +42,8 @@ pub struct RayOptions {
     /// Depth-guided reconstruction of diffuse rays.
     pub denoiser: bool,
     pub gi_fast_half: bool,
+    /// Suppress isolated GI taps across depth boundaries.
+    pub gi_edge_guard: bool,
     /// Suppress high-contrast temporal outliers during relighting and camera motion.
     pub history_guard: f32,
     /// Respond to sustained overload and delay failed quality retries.
@@ -81,6 +83,7 @@ impl Default for RayOptions {
             checkerboard: false,
             denoiser: false,
             gi_fast_half: false,
+            gi_edge_guard: false,
             history_guard: 0.0,
             budget_guard: false,
             budget_profile: 0,
