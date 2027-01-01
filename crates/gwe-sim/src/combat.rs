@@ -743,7 +743,13 @@ impl CombatCtx {
         let queries = n.div_ceil(COMBAT_SENSE_STRIDE);
         self.search.queries.reserve(queries.saturating_sub(self.search.queries.len()));
         if self.los_chunks.is_empty() {
-            self.los_chunks.resize_with(n.div_ceil(LOS_CHUNK), LosChunk::default);
+            // The first two staggered scans can both be pending before
+            // the acquisition quota catches up. Keep slot order unchanged.
+            let expected = 2 * LOS_CHUNK.div_ceil(COMBAT_SENSE_STRIDE);
+            self.los_chunks.resize_with(n.div_ceil(LOS_CHUNK), || LosChunk {
+                pending: Vec::with_capacity(expected),
+                ..LosChunk::default()
+            });
         }
         if self.timed_steps.is_empty() {
             self.timed_steps.resize_with(count, Vec::new);
@@ -1616,7 +1622,8 @@ impl WorldSim {
             pending.fill(0);
             for (k, (p, live)) in pos.iter_mut().zip(alive).enumerate() {
                 let agent = &agents[base + k];
-                let position = world.get::<Position>(agent.entity);
+                let entity = world.get_entity(agent.entity).ok();
+                let position = entity.as_ref().and_then(|e| e.get::<Position>());
                 *p = position.map_or(Vec3::ZERO, |p| Vec3::new(p.0.x, p.0.y, p.0.z));
                 *live = agent.combat.alive as u8;
                 if !pending.is_empty() && agent.combat.los_candidate.is_some() {
@@ -1631,7 +1638,7 @@ impl WorldSim {
                             let dz = agent.point.z - p.z;
                             brain.ws.set_num(npc::N_DIST, (dx * dx + dz * dz).sqrt());
                         }
-                        let hp = world.get::<Agent>(agent.entity).map_or(0.0, |a| a.hp);
+                        let hp = entity.as_ref().and_then(|e| e.get::<Agent>()).map_or(0.0, |a| a.hp);
                         Self::sync_health_fact(brain, hp, threshold);
                     }
                 }

@@ -57,6 +57,16 @@ impl Grid {
         let (groups, tail) = alive.as_chunks::<8>();
         for (k, bytes) in groups.iter().enumerate() {
             let mut mask = u64::from_le_bytes(*bytes);
+            // Cold crowds are usually fully alive. Avoid eight dependent
+            // trailing-zero scans for a full block, preserving link order.
+            if mask == 0x0101_0101_0101_0101 {
+                for i in k * 8..k * 8 + 8 {
+                    if !insert(i) {
+                        return false;
+                    }
+                }
+                continue;
+            }
             while mask != 0 {
                 let lane = mask.trailing_zeros() as usize / 8;
                 if !insert(k * 8 + lane) {
@@ -191,6 +201,15 @@ impl Grid {
                 }
             };
             visit(x, z, &mut best);
+            // A target strictly inside the distance to every edge cannot
+            // be displaced by a target from the next ring, even on a tie.
+            let x0 = (x + self.origin.0) as f32 * SIDE;
+            let z0 = (z + self.origin.1) as f32 * SIDE;
+            let margin = (own.x - x0).min(x0 + SIDE - own.x)
+                .min(own.z - z0).min(z0 + SIDE - own.z);
+            if margin > 0. && best[K - 1].0 < margin * margin {
+                return best.map(|(_, id)| (id != EMPTY).then_some(id));
+            }
             for r in 1..=(COMBAT_SENSE_RANGE / SIDE).ceil() as i32 {
                 for dx in -r..=r {
                     visit(x + dx, z - r, &mut best);
@@ -367,6 +386,29 @@ mod tests {
         assert!(!grid.build(&p, &live));
         live.fill(0);
         assert!(!grid.build(&p, &live));
+    }
+
+    #[test]
+    fn full_blocks_relink_like_rebuild_and_interior_rank_matches_brute_force() {
+        let mut p: Vec<_> = (0..35).map(|i| Vec3::new(1.5 + i as f32 * 0.01, 0., 2.)).collect();
+        p[1].x = 4.;
+        let mut live = vec![1; p.len()];
+        let mut grid = Grid::default();
+        assert!(grid.build(&p, &live));
+        p[8].x = 4.25;
+        live[19] = 0;
+        assert!(grid.relink(&p, &live));
+        let mut reference = Grid::default();
+        assert!(reference.build(&p, &live));
+        assert_eq!(grid.heads, reference.heads);
+        for (i, &alive) in live.iter().enumerate() {
+            if alive == 0 {
+                continue;
+            }
+            assert_eq!(grid.next[i], reference.next[i]);
+            let ranked = |indexed| grid.nearest_k::<3>(indexed, &p, &live, i, |j| j != i);
+            assert_eq!(ranked(true), ranked(false));
+        }
     }
 
     #[test]
