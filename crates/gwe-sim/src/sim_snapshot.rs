@@ -7279,7 +7279,7 @@ return mod
         let combat_fixture =
             |sim: &mut WorldSim, label: &str, expect: &str, mutate: &dyn Fn(&mut WorldSim)| {
                 let saved_states: Vec<combat::AgentCombat> =
-                    sim.agents.iter().map(|a| a.combat).collect();
+                    sim.agents.iter().map(|a| a.combat.clone()).collect();
                 let saved_damage = sim.counters.damage_total;
                 let saved_shots = sim.counters.shots;
                 let saved_hits = sim.counters.hits;
@@ -7356,7 +7356,7 @@ return mod
         // 93/S3 (a hostile agent stays hostile after the load).
         {
             let saved_states: Vec<combat::AgentCombat> =
-                sim.agents.iter().map(|a| a.combat).collect();
+                sim.agents.iter().map(|a| a.combat.clone()).collect();
             let saved_attitude = sim.agents[0].attitude;
             sim.agents[0].combat.last_attacker = Some(2);
             sim.agents[0].attitude = crate::attitude::AttitudeState::hostile();
