@@ -285,7 +285,7 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_sky_lut", "0", 0.0, 1.0, "Atmospheric transmittance lookup"),
         ("r_sky_multiscatter", "0", 0.0, 1.0, "Multiple scattering of daylight"),
         ("r_aerial_perspective", "0", 0.0, 1.0, "Atmospheric colour on distant geometry"),
-        ("r_fog_volume", "0", 0.0, 1.0, "Local height fog variations"),
+        ("r_fog_volume", "0", 0.0, 1.0, "Patchy low mist around the height fog base (0 m when height fog is off)"),
         ("r_terrain_stochastic", "0", 0.0, 1.0, "Blend offset patches of the terrain detail texture"),
         ("r_terrain_relief", "0", 0.0, 1.0, "Filtered local terrain relief"),
         ("r_wet_patches", "0", 0.0, 1.0, "World-space puddles on level surfaces and a drained wet film on slopes"),

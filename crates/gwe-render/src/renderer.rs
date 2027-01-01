@@ -18524,6 +18524,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn local_mist_changes_low_rays_only_in_both_paths() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mesh, textures, batches) = test_world();
+        let mist = crate::celestial::SkyControls { fog_volume: 1.0, ..Default::default() };
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            for height in [0.0, 40.0] {
+                let mut elevated = mesh.clone();
+                for vertex in elevated.vertices.chunks_exact_mut(10) {
+                    vertex[1] += height;
+                }
+                r.set_world_batches(&elevated, &textures, &batches).unwrap();
+                r.views_mut()[0].camera = crate::Camera::look_at(
+                    Vec3::new(0.0, height + 1.0, 20.0),
+                    Vec3::new(0.0, height + 1.0, 0.0),
+                    16.0,
+                );
+                r.set_sky_controls(Default::default());
+                let clear = render_bytes(&mut r, &device, 2);
+                r.set_sky_controls(mist);
+                let fogged = render_bytes(&mut r, &device, 2);
+                if height == 0.0 {
+                    assert!(changed_pixels(&clear, &fogged) > 100, "low rays, deferred={deferred}");
+                } else {
+                    assert_eq!(clear, fogged, "rays entirely above the layer, deferred={deferred}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wave24_height_fog_changes_world_and_sky() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
