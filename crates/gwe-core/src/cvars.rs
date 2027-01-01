@@ -731,6 +731,8 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
         ("cutaway_radius", "1.5", Float { min: 0.05, max: 256.0 }, "Cutaway cut sphere radius (m)", arch),
         ("cutaway_rays", "both", Enum(&["up", "camera", "both"]), "Cutaway rays: up (roof above) | camera | both", arch),
         ("cutaway_recast_ms", "50", Int { min: 0, max: 10000 }, "Cutaway recast interval (ms; 0 = every frame)", arch),
+        ("cutaway_extra_probes", "0", Bool, "Probe cutaway shoulders and protect nearby inclined support", arch),
+        ("cutaway_cut_shadows", "0", Bool, "Apply hide-mode cuts to primary-view world shadow maps", arch),
         ("cutaway_max_height", "60.0", Float { min: 0.1, max: 1000.0 }, "Cutaway upward ray length (m)", arch),
         ("cutaway_max_targets", "8", Int { min: 0, max: 8 }, "Cutaway max selected targets (ray-cast targets)", arch),
         ("cutaway_max_points", "32", Int { min: 0, max: 32 }, "Cutaway max cut points per frame", arch),
