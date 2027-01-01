@@ -2002,7 +2002,9 @@ impl CrowdStep {
             return Self::MOTION_BLOCK;
         }
         let rows = n / width / 28;
-        (rows / 16 * 16).clamp(48, Self::MOTION_BLOCK)
+        // Keep at least one full cache line of decision bytes per claim.
+        // Smaller claims amplify queue traffic on medium crowds.
+        (rows / 16 * 16).clamp(64, Self::MOTION_BLOCK)
     }
 
     // All timestamps are relative to the same batch. A long block and

@@ -34,15 +34,15 @@ fn crowd_colliders_share_only_identical_capsule_geometry() {
 #[test]
 fn dense_motion_grain_keeps_full_blocks_when_enough_work_is_available() {
     assert_eq!(CrowdStep::motion_block(8191, 21), 128);
-    assert_eq!(CrowdStep::motion_block(8192, 21), 48);
-    assert_eq!(CrowdStep::motion_block(10_000, 21), 48);
-    assert_eq!(CrowdStep::motion_block(32_767, 24), 48);
+    assert_eq!(CrowdStep::motion_block(8192, 21), 64);
+    assert_eq!(CrowdStep::motion_block(10_000, 21), 64);
+    assert_eq!(CrowdStep::motion_block(32_767, 24), 64);
     assert_eq!(CrowdStep::motion_block(32_768, 4), 128);
     assert_eq!(CrowdStep::motion_block(32_768, 8), 128);
     assert_eq!(CrowdStep::motion_block(32_768, 16), 64);
     assert_eq!(CrowdStep::motion_block(50_000, 21), 80);
-    assert_eq!(CrowdStep::motion_block(50_000, 32), 48);
-    for rows in (64..=128).step_by(16) {
+    assert_eq!(CrowdStep::motion_block(50_000, 32), 64);
+    for rows in (80..=128).step_by(16) {
         assert_eq!(CrowdStep::motion_block(rows * 28 * 21 - 1, 21), rows - 16);
         assert_eq!(CrowdStep::motion_block(rows * 28 * 21, 21), rows);
     }
