@@ -58,7 +58,7 @@ pub(super) struct Armament {
     pub(super) ranks: Vec<NpcRank>,
     pub(super) travellers: BTreeMap<usize, NpcRank>,
     members: Vec<Option<(u32, usize)>>,
-    weapons: Vec<(String, WeaponProfile)>,
+    weapons: Vec<(String, Option<WeaponProfile>)>,
     tables: BTreeMap<String, BTreeMap<NpcRank, Vec<(usize, u32)>>>,
 }
 
@@ -173,6 +173,8 @@ impl WorldSim {
         let mut db = None;
         let mut pools = BTreeMap::new();
         let thresholds = rank_thresholds(root);
+        self.armament.weapons.clear();
+        self.armament.tables.clear();
         self.armament
             .ranks
             .resize(self.alife_member_slot.len(), NpcRank::Novice);
@@ -185,37 +187,38 @@ impl WorldSim {
                 continue;
             }
             let ranks = pools.entry(faction).or_insert_with(|| {
-                if combat {
-                    let mut tables = BTreeMap::new();
-                    let path = format!("configs/misc/armament/{faction}.ltx");
-                    if let Ok(text) = root.read_text(&path) {
-                        let doc = gwe_assets::LtxDocument::parse_raw(&text);
-                        for rank in NpcRank::ALL {
-                            let Some(line) = doc.get(rank.name(), "random_0") else {
-                                continue;
-                            };
-                            let mut table = Vec::new();
-                            for (name, weight) in choices(line) {
+                let mut tables = BTreeMap::new();
+                let path = format!("configs/misc/armament/{faction}.ltx");
+                if let Ok(text) = root.read_text(&path) {
+                    let doc = gwe_assets::LtxDocument::parse_raw(&text);
+                    for rank in NpcRank::ALL {
+                        let Some(line) = doc.get(rank.name(), "random_0") else {
+                            continue;
+                        };
+                        let mut table = Vec::new();
+                        for (name, weight) in choices(line) {
+                            let profile = if combat {
                                 let configs = db.get_or_insert_with(|| {
                                     gwe_configs::ConfigDb::load(std::path::Path::new(
                                         &self.config_root,
                                     ))
                                 });
-                                if configs.section(name).is_some() {
-                                    table.push((self.armament.weapons.len(), weight));
-                                    self.armament.weapons.push((
-                                        name.into(),
-                                        WeaponProfile::from_section(configs, name),
-                                    ));
+                                if configs.section(name).is_none() {
+                                    continue;
                                 }
-                            }
-                            if !table.is_empty() {
-                                tables.insert(rank, table);
-                            }
+                                Some(WeaponProfile::from_section(configs, name))
+                            } else {
+                                None
+                            };
+                            table.push((self.armament.weapons.len(), weight));
+                            self.armament.weapons.push((name.into(), profile));
+                        }
+                        if !table.is_empty() {
+                            tables.insert(rank, table);
                         }
                     }
-                    self.armament.tables.insert(faction.into(), tables);
                 }
+                self.armament.tables.insert(faction.into(), tables);
                 spawn_ranks(root, faction, &thresholds)
             });
             if !ranks.is_empty() {
@@ -280,7 +283,7 @@ impl WorldSim {
             .or_else(|| self.armament.travellers.get(&slot).copied())
     }
 
-    fn initial_armament(&self, slot: usize) -> Option<&(String, WeaponProfile)> {
+    fn initial_armament(&self, slot: usize) -> Option<&(String, Option<WeaponProfile>)> {
         let member = self.bound_alife_member(slot)?;
         let (squad, index) = (*self.armament.members.get(member)?)?;
         if self.agents[slot].squad != Some(squad) {
@@ -290,7 +293,13 @@ impl WorldSim {
     }
 
     pub(super) fn alife_weapon_profile(&self, slot: usize) -> Option<WeaponProfile> {
-        self.initial_armament(slot).map(|(_, p)| *p)
+        self.initial_armament(slot).and_then(|(_, profile)| *profile)
+    }
+
+    /// Primary weapon section assigned by the faction armament table to a live ALife NPC.
+    pub fn npc_weapon_section(&self, slot: usize) -> Option<&str> {
+        let (section, _) = self.initial_armament(slot)?;
+        self.alife_slot_live(slot).then_some(section.as_str())
     }
 }
 

@@ -9592,6 +9592,29 @@ return mod
 
     #[test]
     #[ignore = "requires installed labx8 and ALife data"]
+    fn live_alife_weapon_sections_are_available_with_tactics_off() {
+        let mut sim = WorldSim::new(&unified_config(256, None)).unwrap();
+        for _ in 0..4 {
+            sim.tick();
+        }
+        let (slot, section) = (0..sim.agent_count())
+            .find_map(|slot| Some((slot, sim.npc_weapon_section(slot)?.to_owned())))
+            .expect("a live ALife NPC has faction armament");
+        assert!(section.starts_with("wpn_"));
+        assert_eq!(sim.alife_weapon_profile(slot), None);
+        assert_eq!(sim.npc_weapon_section(usize::MAX), None);
+
+        let saved = sim.save_snapshot().unwrap();
+        sim.agents[slot].generation = sim.agents[slot].generation.wrapping_add(1);
+        assert_eq!(sim.npc_weapon_section(slot), None);
+        sim.load_snapshot(&saved).unwrap();
+        assert_eq!(sim.npc_weapon_section(slot), Some(section.as_str()));
+        assert!(sim.remove_agent(slot));
+        assert_eq!(sim.npc_weapon_section(slot), None);
+    }
+
+    #[test]
+    #[ignore = "requires installed labx8 and ALife data"]
     fn zone_alife_prefers_teammates_without_rewriting_teams() {
         use gwe_configs::zone_tactics::{Mode, Policy};
         let mut cfg = unified_config(256, None);
