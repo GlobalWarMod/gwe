@@ -2563,6 +2563,11 @@ fn apply_weather_textures(
             Err(e) => log::info!("rain streak texture: fx\\fx_rain: {e} — procedural streak fallback"),
         }
     }
+    if let Ok(texture) = level::load_world_texture(root, "textures/pfx/pfx_leaves_01.dds") {
+        if let Err(e) = renderer.set_autumn_leaf_texture(&texture) {
+            log::warn!("autumn leaf texture: upload failed: {e}");
+        }
+    }
 }
 
 /// Applies the sky / weather flags: `--no-sky` disables the procedural sky,
