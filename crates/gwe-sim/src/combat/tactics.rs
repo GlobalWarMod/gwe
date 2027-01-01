@@ -656,11 +656,17 @@ impl WorldSim {
     // A held shot may translate the shooter sideways along a verified leg.
     // Re-evaluate the firing lane on every attempt.
     pub(super) fn try_lane_step(&mut self, slot: usize, target: usize, tick: u64, preferred: i8, counters: &mut TickCounters) {
+        if self.zone_combat().is_none() {
+            return;
+        }
+        // A blocked firing lane invalidates this gunner's support even when
+        // no sidestep is possible. Only another confirmed shot can renew it.
+        self.agents[slot].combat.supporting_until = 0;
         let Some(graph) = self.nav.as_ref() else { return };
         let agent = &self.agents[slot];
         if agent.order.active || agent.combat.retreating || agent.combat.maneuver.is_some()
             || tick < agent.combat.suppressed_until || self.combat_is_panicking(slot)
-            || self.combat_is_healing(slot) || self.zone_combat().is_none() {
+            || self.combat_is_healing(slot) {
             return;
         }
         let from = self.combat_ecs_pos(slot);

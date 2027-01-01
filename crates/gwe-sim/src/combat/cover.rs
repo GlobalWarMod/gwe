@@ -12,6 +12,7 @@ const REACH: f32 = 1.8;
 pub(super) struct Probe {
     next_tick: u64,
     pose: Option<CoverPose>,
+    exit: Option<Vec3>,
 }
 
 impl WorldSim {
@@ -90,9 +91,32 @@ impl WorldSim {
                 counters,
                 left: RAYS_PER_PROBE,
             };
+            let mut search = std::mem::take(&mut self.combat.search);
             let nav_step = |step: Vec3| {
                 let floor = position.y - self.nav_y_offset;
                 let filter = NodeFilter::floor(floor, NAV_ARRIVAL_HEIGHT.min(0.35));
+                let clearance = crate::spawn_layout::SPAWN_MIN_SEPARATION;
+                let occupied = |point: Vec3| {
+                    let delta = point - step;
+                    delta.y.abs() <= policy.floor
+                        && delta.x * delta.x + delta.z * delta.z < clearance * clearance
+                };
+                let extent = Vec3::new(clearance, policy.floor, clearance);
+                let mut blocked = false;
+                search.visit_box_until(
+                    &self.combat.pos,
+                    &self.combat.scan_alive,
+                    step - extent,
+                    step + extent,
+                    |other| {
+                        blocked = other != slot && !self.agents[other].removed
+                            && self.agents[other].combat.alive && occupied(self.combat.pos[other]);
+                        blocked
+                    },
+                );
+                if blocked {
+                    return false;
+                }
                 self.nav.as_ref().is_some_and(|graph| {
                     graph
                         .nearest_node_filtered([step.x, floor, step.z], 0.45, &filter)
@@ -100,19 +124,21 @@ impl WorldSim {
                             graph.can_reach_with_options(maneuver.node, node, &self.nav_options)
                                 == Some(true)
                                 && !self.combat.tactical_slots.iter().flatten().any(|&other| {
-                                    other != slot
-                                        && self.agents[other]
-                                            .combat
-                                            .maneuver
-                                            .is_some_and(|maneuver| maneuver.node == node)
+                                    let state = &self.agents[other].combat;
+                                    other != slot && (state.maneuver.is_some_and(|maneuver| {
+                                        maneuver.node == node || occupied(maneuver.destination)
+                                    }) || (self.held_cover(other, tick).is_some()
+                                        && state.cover_probe.and_then(|probe| probe.exit)
+                                            .is_some_and(occupied)))
                                 })
                         })
                 })
             };
             let result = classify(&mut geometry, position, enemy, nav_step);
+            self.combat.search = search;
             let state = &mut self.agents[slot].combat;
             let previous = state.cover_probe.and_then(|probe| probe.pose);
-            let pose = result.map(|(profile, yaw)| CoverPose {
+            let pose = result.map(|(profile, yaw, _)| CoverPose {
                 profile,
                 yaw,
                 since_tick: previous
@@ -124,6 +150,7 @@ impl WorldSim {
             state.cover_probe = Some(Probe {
                 next_tick: tick.saturating_add(policy.cover_interval.max(1)),
                 pose,
+                exit: result.map(|(_, _, exit)| exit),
             });
         }
     }
@@ -155,8 +182,8 @@ fn classify(
     geometry: &mut Geometry<'_, impl PhysicsWorld>,
     own: Vec3,
     enemy: Vec3,
-    nav_step: impl Fn(Vec3) -> bool,
-) -> Option<(CoverProfile, f32)> {
+    mut nav_step: impl FnMut(Vec3) -> bool,
+) -> Option<(CoverProfile, f32, Vec3)> {
     let toward = Vec3::new(enemy.x - own.x, 0., enemy.z - own.z).try_normalize()?;
     let right = Vec3::new(toward.z, 0., -toward.x);
     let point = |side: f32, up: f32| own + right * side + Vec3::Y * up;
@@ -179,14 +206,16 @@ fn classify(
                         && hit.normal.dot(front.normal) >= 0.9
                 })
         });
-        if broad && geometry.clear(standing, target) {
+        let exit = own - toward * 1.2;
+        if broad && nav_step(exit) && geometry.clear(standing, target)
+            && geometry.clear(own, exit)
+            && geometry.clear(standing, exit + Vec3::Y * 0.82)
+        {
             let chest = geometry.ray(point(0., 0.30), toward, REACH)?;
             if chest.hit {
-                return Some((CoverProfile::LowWall, yaw(-front.normal)));
+                return Some((CoverProfile::LowWall, yaw(-front.normal), exit));
             }
-            if geometry.clear(standing, standing - toward * 1.2) {
-                return Some((CoverProfile::LowBlock, yaw(-front.normal)));
-            }
+            return Some((CoverProfile::LowBlock, yaw(-front.normal), exit));
         }
         return None;
     }
@@ -211,9 +240,10 @@ fn classify(
             ] {
                 let step = point(side, 0.);
                 let exposed = point(side, COMBAT_EYE_HEIGHT);
-                if nav_step(step) && geometry.clear(eye, exposed) && geometry.clear(exposed, target)
+                if nav_step(step) && geometry.clear(own, step)
+                    && geometry.clear(eye, exposed) && geometry.clear(exposed, target)
                 {
-                    return Some((profile, profile.entry_yaw(yaw(toward))));
+                    return Some((profile, profile.entry_yaw(yaw(toward)), step));
                 }
             }
             return None;
@@ -228,12 +258,15 @@ fn classify(
     ] {
         let fire = yaw(face) + profile.fire_offset();
         let sector = Vec3::new(fire.sin(), 0., fire.cos());
+        let step = point(side, 0.);
         let exposed = point(side, COMBAT_EYE_HEIGHT);
         if sector.dot(toward) >= 0.75
+            && nav_step(step)
+            && geometry.clear(own, step)
             && geometry.clear(eye, exposed)
             && geometry.clear(exposed, target)
         {
-            return Some((profile, yaw(face)));
+            return Some((profile, yaw(face), step));
         }
     }
     None
@@ -311,7 +344,7 @@ mod tests {
         };
         let pose = classify(&mut geometry, Vec3::Y, Vec3::Y + Vec3::Z * 8., available);
         assert!(counts.raycasts <= RAYS_PER_PROBE as u64);
-        pose
+        pose.map(|(profile, yaw, _)| (profile, yaw))
     }
 
     #[test]
@@ -322,6 +355,7 @@ mod tests {
                 Vec3::new(0., height, 1.),
             );
             assert_eq!(sample(&world, |_| true), Some((expected, 0.)));
+            assert_eq!(sample(&world, |_| false), None);
         }
         let wall = scene(ColliderShape::cuboid(2., 1.5, 0.1), Vec3::new(0., 1.5, 1.));
         let distant = scene(
@@ -345,6 +379,7 @@ mod tests {
         ] {
             let corner = scene(ColliderShape::cuboid(0.65, 1.5, 0.1), Vec3::new(x, 1.5, 1.));
             assert_eq!(sample(&corner, |_| true), Some((profile, 0.)));
+            assert_eq!(sample(&corner, |_| false), None);
         }
         let trunk = scene(ColliderShape::capsule(1.2, 0.35), Vec3::new(0., 1.45, 1.));
         for (side, profile) in [(1., CoverProfile::TreeLeft), (-1., CoverProfile::TreeRight)] {

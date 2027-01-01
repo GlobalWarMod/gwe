@@ -5253,6 +5253,8 @@ mod tests {
             sim.agents[i].combat.team = sim.agents[0].combat.team;
         }
         arm_fire_step(&mut sim, 0, 1, 3, test_weapon(45., 10., 0., 1));
+        sim.combat_mark_covering_fire(0, 0);
+        assert!(sim.agents[0].combat.supporting_until > 0);
         let y = sim.nav_y_offset;
         for (tick, z2, z3, shots) in [(1, 0., 2., 0), (2, 0., 2., 0), (3, 2., 0., 0), (4, 2., 2., 1)] {
             place_agent(&mut sim, 2, 2., y, z2);
@@ -5262,6 +5264,12 @@ mod tests {
             sim.combat_fire(tick, &mut counters);
             assert_eq!(counters.shots, shots);
             assert_eq!(sim.agent_ammo(0), if shots == 0 { 3 } else { 2 });
+            let support = sim.agents[0].combat.supporting_until;
+            if shots == 0 {
+                assert_eq!(support, 0);
+            } else {
+                assert!(support > tick);
+            }
         }
     }
 
