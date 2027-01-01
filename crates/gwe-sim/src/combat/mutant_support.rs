@@ -26,7 +26,7 @@ impl WorldSim {
     }
 
     pub(super) fn combat_expire_mutant_contact(&mut self, slot: usize, tick: u64) -> bool {
-        let c = self.agents[slot].combat;
+        let c = &self.agents[slot].combat;
         if c.mutant_contact_until == 0 {
             return false;
         }

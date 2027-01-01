@@ -1730,6 +1730,7 @@ dependencies = [
  "gwe-configs",
  "gwe-core",
  "gwe-goap",
+ "gwe-items",
  "gwe-lua-api",
  "gwe-nav",
  "gwe-physics",

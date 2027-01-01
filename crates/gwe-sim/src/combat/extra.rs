@@ -1,15 +1,41 @@
 use super::*;
 use gwe_configs::zone_tactics::Policy;
+use gwe_items::Inventory;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+const MEDKIT_SECTION: &str = "medkit";
+const AID_REACH: f32 = 2.5;
+const MEDKIT_ISSUE_BUDGET: usize = 8;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Medkit {
     #[default]
     Unissued,
     Treating,
     Spent,
+    Carried(Box<Inventory>),
+    Assisted,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+impl Medkit {
+    fn issue() -> Self {
+        let mut inventory = Box::new(Inventory::new());
+        inventory.add(MEDKIT_SECTION, 1);
+        Self::Carried(inventory)
+    }
+
+    fn consume(&mut self, next: Self) -> bool {
+        let Self::Carried(inventory) = self else {
+            return false;
+        };
+        if !inventory.remove(MEDKIT_SECTION, 1) {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub(super) struct NpcState {
     pub(super) downed: bool,
     zombie_recovery: bool,
@@ -22,6 +48,9 @@ impl NpcState {
         self.downed = false;
         self.zombie_recovery = false;
         self.finisher = None;
+        if self.medkit == Medkit::Assisted {
+            self.medkit = Medkit::Spent;
+        }
     }
 
     pub(super) fn retain_wound(&mut self, policy: Policy) {
@@ -41,7 +70,15 @@ impl NpcState {
     pub(super) fn encode(&self, w: &mut Writer, level_archive: bool) {
         w.bool(self.downed);
         w.bool(self.zombie_recovery);
-        w.u8(self.medkit as u8);
+        // Carried encodes the one standard item issued by Extra. Older
+        // Treating/Spent tags still represent a committed consumption.
+        w.u8(match self.medkit {
+            Medkit::Unissued => 0,
+            Medkit::Treating => 1,
+            Medkit::Spent => 2,
+            Medkit::Carried(_) => 3,
+            Medkit::Assisted => 4,
+        });
         let finisher = self.finisher.filter(|_| !level_archive);
         w.bool(finisher.is_some());
         if let Some((slot, generation, until)) = finisher {
@@ -57,6 +94,7 @@ impl NpcState {
         tick: u64,
         hz: u32,
         alive: bool,
+        version: u32,
     ) -> Result<Self, String> {
         let invalid = |_| String::from("cannot read combat Extra state");
         let downed = r.bool().map_err(invalid)?;
@@ -65,6 +103,8 @@ impl NpcState {
             0 => Medkit::Unissued,
             1 => Medkit::Treating,
             2 => Medkit::Spent,
+            3 if version >= 11 => Medkit::issue(),
+            4 if version >= 11 && downed && !zombie_recovery => Medkit::Assisted,
             _ => return Err("invalid combat medkit state".into()),
         };
         let finisher = if r.bool().map_err(invalid)? {
@@ -363,6 +403,29 @@ impl WorldSim {
             .saturating_add(combat.timing.approach_timeout_ticks)
     }
 
+    pub(super) fn extra_issue_medkits(&mut self, tick: u64) {
+        let Some(policy) = self.extra_policy().filter(|policy| policy.medkits) else {
+            return;
+        };
+        let count = self.agents.len();
+        if count == 0 {
+            return;
+        }
+        let start = (tick as usize).wrapping_mul(MEDKIT_ISSUE_BUDGET) % count;
+        for offset in 0..count.min(MEDKIT_ISSUE_BUDGET) {
+            let slot = (start + offset) % count;
+            let agent = &self.agents[slot];
+            if !agent.removed
+                && agent.combat.alive
+                && agent.combat.extra.medkit == Medkit::Unissued
+                && !self.agent_is_dog(slot)
+                && !(policy.zombied && self.extra_is_zombie(slot))
+            {
+                self.agents[slot].combat.extra.medkit = Medkit::issue();
+            }
+        }
+    }
+
     pub(super) fn extra_allow_heal(&mut self, slot: usize) -> bool {
         let Some(policy) = self.extra_policy() else {
             return true;
@@ -371,17 +434,83 @@ impl WorldSim {
             return true;
         }
         let kit = &mut self.agents[slot].combat.extra.medkit;
-        if *kit == Medkit::Unissued {
-            *kit = Medkit::Treating;
-        }
-        *kit == Medkit::Treating
+        matches!(kit, Medkit::Treating | Medkit::Assisted) || kit.consume(Medkit::Treating)
     }
 
     pub(super) fn extra_finish_heal(&mut self, slot: usize) {
         let kit = &mut self.agents[slot].combat.extra.medkit;
-        if *kit == Medkit::Treating {
+        if matches!(kit, Medkit::Treating | Medkit::Assisted) {
             *kit = Medkit::Spent;
         }
+    }
+
+    fn extra_accept_ally_aid(
+        &mut self,
+        target: usize,
+        tick: u64,
+        budget: &mut usize,
+        counters: &mut TickCounters,
+    ) -> bool {
+        let Some(policy) = self.extra_policy().filter(|policy| policy.medkits) else {
+            return false;
+        };
+        if *budget == 0 || self.agents[target].combat.extra.medkit != Medkit::Spent {
+            return false;
+        }
+        *budget -= 1;
+        let center = self.combat.pos[target];
+        let extent = Vec3::new(AID_REACH, policy.floor.min(AID_REACH), AID_REACH);
+        let squad = self.agent_squad(target);
+        let team = self.agents[target].combat.team;
+        let mut best: Option<(f32, usize)> = None;
+        let mut search = std::mem::take(&mut self.combat.search);
+        search.visit_box_until(
+            &self.combat.pos,
+            &self.combat.scan_alive,
+            center - extent,
+            center + extent,
+            |slot| {
+                let donor = &self.agents[slot];
+                let distance = self.combat_pos_dist(slot, target);
+                let compatible = match (squad, self.agent_squad(slot)) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => donor.combat.team == team,
+                    _ => false,
+                };
+                if slot != target
+                    && compatible
+                    && !donor.removed
+                    && donor.combat.alive
+                    && !donor.combat.extra.downed
+                    && donor.combat.target.is_none()
+                    && matches!(donor.combat.extra.medkit, Medkit::Carried(_))
+                    && !self.agent_is_dog(slot)
+                    && !(policy.zombied && self.extra_is_zombie(slot))
+                    && !self.combat_is_healing(slot)
+                    && !self.combat_is_panicking(slot)
+                    && tick.saturating_sub(donor.combat.last_damaged_tick)
+                        >= self.combat.timing.heal_safe_ticks
+                    && (self.combat.pos[slot].y - center.y).abs() <= extent.y
+                    && distance <= AID_REACH
+                    && best.is_none_or(|current| (distance, slot) < current)
+                {
+                    best = Some((distance, slot));
+                }
+                false
+            },
+        );
+        self.combat.search = search;
+        let Some((_, donor)) = best else {
+            return false;
+        };
+        let ray = combat_ray(&self.physics, self.combat.pos[donor], center);
+        if !record_los(ray, counters)
+            || !self.agents[donor].combat.extra.medkit.consume(Medkit::Spent)
+        {
+            return false;
+        }
+        self.agents[target].combat.extra.medkit = Medkit::Assisted;
+        true
     }
 
     pub(super) fn extra_recover_wounded(&mut self, tick: u64, counters: &mut TickCounters) {
@@ -392,6 +521,7 @@ impl WorldSim {
             return;
         }
         let mut finish_budget = 4;
+        let mut aid_budget = 4;
         let count = self.agents.len();
         for offset in 0..count {
             let slot = (offset + tick as usize) % count;
@@ -407,7 +537,9 @@ impl WorldSim {
                 self.combat.timing.heal_safe_ticks
             };
             if tick.saturating_sub(self.agents[slot].combat.last_damaged_tick) < safe_ticks
-                || (!zombie && !self.extra_allow_heal(slot))
+                || (!zombie
+                    && !self.extra_allow_heal(slot)
+                    && !self.extra_accept_ally_aid(slot, tick, &mut aid_budget, counters))
             {
                 continue;
             }
