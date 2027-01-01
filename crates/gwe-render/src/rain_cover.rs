@@ -169,7 +169,7 @@ impl RunoffField {
         self.next.copy_from_slice(&self.depth);
         for (i, &flags) in self.links.iter().enumerate() {
             let from = self.depth[i];
-            let mut exchange = |j| {
+            let mut exchange = |j: usize| {
                 let to = self.depth[j];
                 let head = floors[i] - floors[j] + from - to;
                 let flow = (0.25 * head).clamp(-0.25 * to, 0.25 * from);
