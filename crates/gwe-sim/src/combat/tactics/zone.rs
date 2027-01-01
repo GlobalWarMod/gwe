@@ -198,7 +198,12 @@ impl WorldSim {
                 {
                     continue;
                 }
-                candidates.push((target, leader, dist, a.id, a.generation, i));
+                // Move a shooter with an obstructed lane before interrupting
+                // another squad member who can already engage the target.
+                let blocked = a.combat.lane_step.is_some_and(|step| {
+                    step.target == target as usize && tick.saturating_sub(step.tick) <= 1
+                });
+                candidates.push((target, leader, !blocked, dist, a.id, a.generation, i));
                 if candidates.len() >= p.members.saturating_sub(1) {
                     break;
                 }
@@ -247,7 +252,7 @@ impl WorldSim {
                 ) else {
                     // A blocked route disqualifies this candidate only. Retry
                     // another member under the same global attempt budget.
-                    candidates.retain(|row| row.5 != i);
+                    candidates.retain(|row| row.6 != i);
                     self.combat.zone_stats[2] += 1;
                     continue;
                 };
@@ -275,16 +280,17 @@ impl WorldSim {
     }
 }
 
-// Target, supporter, squared distance, stable id, generation, slot.
-type Candidate = (u32, u32, f32, u32, u32, usize);
+// Target, supporter, free lane, squared distance, stable id, generation, slot.
+type Candidate = (u32, u32, bool, f32, u32, u32, usize);
 
 fn best_pair(rows: &[Candidate]) -> Option<(u32, u32, usize)> {
-    let &(target, leader, _, _, _, slot) = rows.iter().min_by_key(|c| {
+    let &(target, leader, _, _, _, _, slot) = rows.iter().min_by_key(|c| {
         (
             std::cmp::Reverse(rows.iter().filter(|x| x.0 == c.0).count()),
-            c.2.to_bits(),
-            c.3,
+            c.2,
+            c.3.to_bits(),
             c.4,
+            c.5,
         )
     })?;
     Some((target, leader, slot))
@@ -296,22 +302,27 @@ fn consume_pair(rows: &mut Vec<Candidate>, target: u32, leader: u32, slot: usize
         c.0 != target
             && c.1 != leader
             && c.1 as usize != slot
-            && c.5 != leader as usize
-            && c.5 != slot
+            && c.6 != leader as usize
+            && c.6 != slot
     });
 }
 
 #[test]
 fn independent_pairs_prefer_shared_contact_then_stable_id() {
     let mut rows = vec![
-        (3, 1, 1., 4, 1, 4),
-        (5, 2, 9., 8, 1, 8),
-        (5, 2, 9., 7, 1, 7),
-        (6, 7, 16., 9, 1, 9),
+        (3, 1, true, 1., 4, 1, 4),
+        (5, 2, true, 9., 8, 1, 8),
+        (5, 2, true, 9., 7, 1, 7),
+        (6, 7, true, 16., 9, 1, 9),
     ];
     assert_eq!(best_pair(&rows), Some((5, 2, 7)));
+    // A blocked member should be the one to move, without overriding
+    // the common-target priority or changing the supporter's role.
+    rows[1].2 = false;
+    assert_eq!(best_pair(&rows), Some((5, 2, 8)));
+    rows[1].2 = true;
     let mut retry = rows.clone();
-    retry.retain(|c| c.5 != 7);
+    retry.retain(|c| c.6 != 7);
     assert_eq!(best_pair(&retry), Some((3, 1, 4)));
     consume_pair(&mut rows, 5, 2, 7);
     assert_eq!(best_pair(&rows), Some((3, 1, 4)));

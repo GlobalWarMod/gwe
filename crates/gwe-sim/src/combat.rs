@@ -5103,6 +5103,7 @@ mod tests {
         use gwe_configs::zone_tactics::{Mode,Policy};
         let profile = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"),60).unwrap();
         let mut reference = None;
+        let mut observed = None;
         let mut cases = vec![
             (Mode::Off, true, true),
             (Mode::Observe, true, true),
@@ -5111,6 +5112,12 @@ mod tests {
         // Diagnostic controls only. Never change the installed player profile.
         if std::env::var_os("GWE_ZONE_CONTROLS").is_some() {
             cases.extend([(Mode::Combat, true, false), (Mode::Combat, false, true)]);
+        }
+        // Change the starting mode between repetitions to separate mode
+        // cost from CPU warm-up and concurrent jobs on the machine.
+        if let Ok(rotation) = std::env::var("GWE_ZONE_ROTATE") {
+            let count = cases.len();
+            cases.rotate_left(rotation.parse::<usize>().unwrap() % count);
         }
         for (mode, coordinate, guard_allies) in cases {
             let mut sim = WorldSim::new(&SimConfig {
@@ -5151,11 +5158,12 @@ mod tests {
             let state = (sim.snapshot(),sim.agents.iter().map(|a| (a.combat.alive,a.combat.target,a.combat.ammo)).collect::<Vec<_>>());
             match mode {
                 Mode::Off => {assert_eq!(counts,[0;4]); reference=Some(state);}
-                Mode::Observe => {assert_eq!(Some(state),reference); assert_eq!(counts[3],0); assert!(counts[0]>0);}
+                Mode::Observe => {observed = Some(state); assert_eq!(counts[3],0); assert!(counts[0]>0);}
                 Mode::Combat if !coordinate => assert_eq!(counts, [0; 4]),
                 Mode::Combat => {assert!(counts[1]>0); assert_eq!(counts[1],counts[2]+counts[3]);}
             }
         }
+        assert_eq!(observed, reference);
     }
 
     #[test]
@@ -5260,6 +5268,7 @@ mod tests {
         source.tick();
         let mut source = WorldSim::from_snapshot(&src, &source.save_snapshot().unwrap()).unwrap();
         source.combat.zone_policy = Some(policy);
+        source.advance_offline(60).unwrap();
         assert_eq!(source.party_size(0), Ok(2));
         let members = source.export_party(0).unwrap();
         assert!(source.export_party(0).is_err());
@@ -5281,6 +5290,7 @@ mod tests {
         restored.tick();
         let mut old = WorldSim::from_snapshot(&src, &source_archive).unwrap();
         old.combat.zone_policy = Some(policy);
+        old.advance_offline(60).unwrap();
         old.tick();
         assert!(old.agent_removed(0) && old.agent_removed(2));
         assert!(old.escort_packets().unwrap().is_empty());

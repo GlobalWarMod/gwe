@@ -486,9 +486,20 @@ impl WorldSim {
             let step = if support.is_some() { p.flank_step } else { p.cover_radius * 0.5 };
             [step.min(2.), step, step * 1.5, step * 2.]
         });
+        // Open the angle away from the gunner first. A route back towards
+        // their firing lane is only a fallback when the outer side is blocked.
+        let sides = if let (Some(_), Some(gunner)) = (policy, support) {
+            if (own - self.combat_ecs_pos(gunner as usize)).dot(lateral) < 0. {
+                [-1., 1.]
+            } else {
+                [1., -1.]
+            }
+        } else {
+            [1., -1.]
+        };
         for distance in distances {
             if policy.is_some_and(|p| support.is_none() && distance > p.cover_radius) { continue; }
-            for side in [1.0, -1.0] {
+            for side in sides {
                 let point = own + lateral * (side * distance);
                 let Some(node) =
                     graph.nearest_node_filtered([point.x, floor, point.z], 0.75, &filter)
