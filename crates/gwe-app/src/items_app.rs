@@ -714,13 +714,45 @@ impl ItemsApp {
         Some(self.take_pickup(index))
     }
 
+    /// Record authored quest pickups for the campaign VM as well as the local
+    /// player. Its task manager reads its own inventory, which is persisted
+    /// with campaign progress and transferred when the simulation changes maps.
+    pub(crate) fn take_campaign_pickup(
+        &mut self,
+        index: usize,
+        campaign: &SharedInventory,
+    ) -> Result<Option<Pickup>, String> {
+        let Some(item) = self.world.get(index).filter(|item| !item.taken) else {
+            return Ok(None);
+        };
+        let quest_item = self.items.registry().configs()
+            .and_then(|configs| configs.value(&item.section, "quest_item"))
+            .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "on" | "1"));
+        if !quest_item {
+            return Ok(Some(self.take_pickup(index)));
+        }
+
+        let old = campaign.count(&item.section);
+        let new = campaign.try_add(&item.section, item.count)?;
+        if let Err(error) = self.inventory.try_add(&item.section, item.count) {
+            campaign.remove(&item.section, new - old);
+            return Err(error);
+        }
+        Ok(Some(self.finish_pickup(index)))
+    }
+
     pub fn take_pickup(&mut self, index: usize) -> Pickup {
+        let item = &self.world[index];
+        self.inventory.add(&item.section, item.count);
+        self.finish_pickup(index)
+    }
+
+    fn finish_pickup(&mut self, index: usize) -> Pickup {
         let section = self.world[index].section.clone();
         let count = self.world[index].count;
         let visual_ids = self.mark_taken(index);
         let total = self.world.len();
 
-        self.inventory.add(&section, count);
         let weight = self.inventory.weight(self.items.registry());
         let money = self.inventory.money();
 
