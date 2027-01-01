@@ -205,8 +205,17 @@ impl SimRuntime {
             nav_budget_us: 0,
             ..SimConfig::default()
         };
-        let mut sim = WorldSim::new_with_cform_and_ice(&cfg, prepared, prepare_ice).map_err(|e| format!("world sim: {e}"))?;
-        crate::pda_app::populate_residents(root, level, &mut sim)?;
+        let sim = if let Some(profile) = crate::level::cover_capture_profile(level)? {
+            if agents != 2 || !combat || alife || campaign {
+                return Err("cover capture requires --sim --sim-agents 2 --combat".into());
+            }
+            WorldSim::new_cover_capture(&cfg, profile)?
+        } else {
+            let mut sim = WorldSim::new_with_cform_and_ice(&cfg, prepared, prepare_ice)
+                .map_err(|e| format!("world sim: {e}"))?;
+            crate::pda_app::populate_residents(root, level, &mut sim)?;
+            sim
+        };
         Ok(Self {
             sim,
             level: level.to_owned(),
