@@ -3,9 +3,13 @@ use super::*;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Lighting {
     pub env: Environment,
+    pub celestial: Option<(Environment, f32)>,
     pub torch: bool,
     pub underground: bool,
     pub flash: f32,
+    pub wetness: f32,
+    pub snow_depth: f32,
+    pub cloud_shadow: f32,
 }
 
 impl Lighting {
@@ -22,6 +26,29 @@ impl Lighting {
             && delta(self.env.ambient, last.env.ambient) < 0.04_f32.powi(2)
             && sun(self.env).distance_squared(sun(last.env)) < 0.08_f32.powi(2)
             && delta(self.env.sun_dir, last.env.sun_dir) < 0.05_f32.powi(2)
+    }
+
+    fn rejection(self, last: Self, guard: f32) -> f32 {
+        let guard = guard.clamp(0.0, 1.0);
+        if !guard.is_finite() || guard <= 0.0 || self.underground {
+            return 0.0;
+        }
+
+        let sun = |e: Environment| Vec3::from_array(e.sun_color) * e.sun_intensity;
+        let distance = |a, b| Vec3::from_array(a).distance(Vec3::from_array(b));
+        let (env, baked) = self.celestial.unwrap_or((self.env, 1.0));
+        let (last_env, last_baked) = last.celestial.unwrap_or((last.env, 1.0));
+        let change = ((self.flash - last.flash).abs() / 0.04)
+            .max(distance(env.ambient, last_env.ambient) / 0.04)
+            .max(sun(env).distance(sun(last_env)) / 0.08)
+            .max(distance(env.sun_dir, last_env.sun_dir) / 0.05)
+            .max((baked - last_baked).abs() / 0.08)
+            .max((self.wetness - last.wetness).abs() / 0.12)
+            .max((self.snow_depth - last.snow_depth).abs() / 1.2)
+            .max((self.cloud_shadow - last.cloud_shadow).abs() / 0.15);
+        // Keep small frame-to-frame weather interpolation below the dead zone.
+        let t = ((change - 0.05) / 0.95).clamp(0.0, 1.0);
+        guard * t * t * (3.0 - 2.0 * t)
     }
 }
 
@@ -265,6 +292,7 @@ impl History {
         aspect: f32,
         budget: f32,
         lighting: Lighting,
+        guard: f32,
         actors: &[crate::crowd::Actor],
         palettes: &[f32],
         rig: &local_skin::RayActors,
@@ -304,9 +332,10 @@ impl History {
                 objects.reset_motion();
             }
         }
-        if let Some((matrix, ..)) = prev {
+        if let Some((matrix, _, _, _, last)) = prev {
             data[..16].copy_from_slice(&matrix.to_cols_array());
             data[16] = 1.0;
+            data[19] = lighting.rejection(last, guard);
         }
         self.slot ^= 1;
         let used = upload_len(joints, data[18] as usize);
@@ -506,6 +535,71 @@ mod tests {
         ] {
             assert!(!change.stable(start));
             assert!(!start.stable(change));
+        }
+    }
+
+    #[test]
+    fn guard_fades_reuse_during_lighting_changes() {
+        let start = Lighting::default();
+        let mut next = start;
+        next.env.sun_intensity += 0.002;
+        assert_eq!(next.rejection(start, 1.0), 0.0);
+        next.env.sun_intensity += 0.02;
+        assert!(next.stable(start));
+        let rejection = next.rejection(start, 1.0);
+        assert!((0.2..0.8).contains(&rejection));
+        assert_eq!(next.rejection(start, 0.0), 0.0);
+        assert_eq!(next.rejection(start, 0.5), 0.5 * rejection);
+        assert_eq!(start.rejection(next, 1.0), rejection);
+        assert_eq!(next.rejection(next, 1.0), 0.0);
+    }
+
+    #[test]
+    fn weather_jumps_reject_history_outdoors() {
+        let start = Lighting::default();
+        for jump in [
+            Lighting {
+                wetness: 0.4,
+                ..start
+            },
+            Lighting {
+                snow_depth: 2.0,
+                ..start
+            },
+            Lighting {
+                cloud_shadow: 0.5,
+                ..start
+            },
+            Lighting {
+                celestial: Some((start.env, 0.8)),
+                ..start
+            },
+        ] {
+            assert!(jump.stable(start));
+            assert_eq!(jump.rejection(start, 1.0), 1.0);
+            assert_eq!(jump.rejection(start, 0.0), 0.0);
+            let indoors = |weather| Lighting {
+                underground: true,
+                ..weather
+            };
+            assert_eq!(indoors(jump).rejection(indoors(start), 1.0), 0.0);
+        }
+    }
+
+    #[test]
+    fn temporal_variants_use_lighting_rejection_before_reading_history() {
+        for variant in ["rt_temporal_reactive", "rt_motion_vectors", "rt_reflection_temporal"] {
+            let source = crate::shader_files::load_shader(
+                "ray_temporal.wgsl",
+                false,
+                &[(variant, "1")],
+            );
+            let consumers = if variant == "rt_reflection_temporal" { 2 } else { 1 };
+            assert_eq!(source.matches("1.0 - rt_history.state.w").count(), consumers);
+            assert_eq!(
+                source.matches("history_gain > 0.0 && rt_history.state.x > 0.5").count(),
+                consumers,
+            );
         }
     }
 
