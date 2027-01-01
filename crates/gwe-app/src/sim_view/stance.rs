@@ -1007,11 +1007,13 @@ fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
         let mut scene = gwe_physics_rapier::RapierPhysicsWorld::new();
         let normal = glam::Quat::from_rotation_x(angle) * Vec3::Y;
         let slope = |z: f32| -z * angle.tan();
-        // Put the top face through the origin.
+        // Raise the fixture to keep the ankle targets within chain reach.
+        // Negative clearance would otherwise mostly measure the reach clamp.
+        let ramp_height = 0.1;
         scene
             .add_body(
                 &BodyDesc::static_body(ColliderShape::cuboid(4., 0.05, 4.))
-                    .at(V::from_array((-0.05 * normal).to_array()))
+                    .at(V::from_array((Vec3::Y * ramp_height - 0.05 * normal).to_array()))
                     .with_rotation(Q::from_rotation_x(angle)),
             )
             .unwrap();
@@ -1052,7 +1054,7 @@ fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
                         .flatten()
                         .find(|lock| lock.key.foot == foot)
                         .unwrap();
-                    let planted_y = slope(lock.point.z);
+                    let planted_y = ramp_height + slope(lock.point.z);
                     let ankle =
                         |palette: &[Mat4]| (palette[foot] * sk.bind_global(foot)).w_axis.truncate();
                     let expected_y = planted_y + ankle(&skins[0]).y;
