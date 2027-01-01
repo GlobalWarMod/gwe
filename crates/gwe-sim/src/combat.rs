@@ -669,6 +669,8 @@ pub(super) struct TacticsMetrics {
     resumed_ticks: Vec<u64>,
     switched: usize,
     flank_arrivals: u64,
+    flank_assignments: u64,
+    flank_cancellations: std::collections::BTreeMap<tactics::FlankEnd, u64>,
 }
 
 /// SplitMix64 finalizer.
@@ -1715,10 +1717,10 @@ impl WorldSim {
                 state.contact_checked_tick = 0;
                 state.timed_action = NO_ACTION;
             }
-            let state = &mut self.agents[i].combat;
-            if state.maneuver.is_some_and(|m| m.threat == id || m.support == Some(id)) {
-                state.clear_maneuver();
+            if self.agents[i].combat.maneuver.is_some_and(|m| m.threat == id || m.support == Some(id)) {
+                self.combat_cancel_maneuver(i, tactics::FlankEnd::ParticipantRemoved);
             }
+            let state = &mut self.agents[i].combat;
             if state.los_candidate == Some(id) {
                 state.los_candidate = None;
                 state.candidate_since_tick = 0;
@@ -1753,10 +1755,11 @@ impl WorldSim {
 
     fn clear_combat_target(&mut self, i: usize) {
         self.extra_release_finish(i);
-        let state = &mut self.agents[i].combat;
+        let state = &self.agents[i].combat;
         if state.maneuver.is_some_and(|m| m.support.is_some() || state.target == Some(m.threat)) {
-            state.clear_maneuver();
+            self.combat_cancel_maneuver(i, tactics::FlankEnd::TargetLost);
         }
+        let state = &mut self.agents[i].combat;
         state.target = None;
         state.mutant_contact_until = 0;
         state.supporting_until = 0;
@@ -1810,10 +1813,10 @@ impl WorldSim {
             return;
         }
         let hold = if hp > wounded { self.combat.timing.shock_ticks } else { full };
+        self.combat_cancel_maneuver(victim, tactics::FlankEnd::Panic);
         {
             let c = &mut self.agents[victim].combat;
             c.panic = true;
-            c.clear_maneuver();
             c.panic_until_tick = tick.saturating_add(hold);
         }
         self.combat.panics += 1;
@@ -1995,8 +1998,9 @@ impl WorldSim {
         if state.maneuver.is_some_and(|m| {
             target != Some(m.threat) && (m.support.is_some() || state.target == Some(m.threat))
         }) {
-            state.clear_maneuver();
+            self.combat_cancel_maneuver(i, tactics::FlankEnd::TargetChanged);
         }
+        let state = &mut self.agents[i].combat;
         state.target = target;
         state.los_candidate = None;
         // Never restart weapon cooldown on enemy acquisition.
@@ -2588,6 +2592,7 @@ impl WorldSim {
         self.extra_release_finish(victim);
         self.forget_squad_threats(victim);
         let entity = self.agents[victim].entity;
+        self.combat_cancel_maneuver(victim, tactics::FlankEnd::Death);
         {
             let a = &mut self.agents[victim].combat;
             a.alive = false;
@@ -2606,7 +2611,6 @@ impl WorldSim {
             a.timed_action = NO_ACTION;
             a.panic = false;
             a.cover_side = 0;
-            a.clear_maneuver();
             a.zone_retry = None;
             a.supporting_until = 0;
             a.suppressed_until = 0;
@@ -5355,8 +5359,16 @@ mod tests {
     fn real_factory_zone_modes() {
         use gwe_configs::zone_tactics::{Mode,Policy};
         let profile = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"),60).unwrap();
+        let ticks = std::env::var("GWE_ZONE_TICKS").map_or(240, |value| {
+            value.parse::<usize>().expect("GWE_ZONE_TICKS must be a positive tick count")
+        });
+        assert!(ticks > 0);
+        let pending_flanks = |sim: &WorldSim| {
+            sim.agents.iter().filter(|a| a.combat.maneuver.is_some_and(|m| m.support.is_some())).count() as u64
+        };
         let mut reference = None;
         let mut observed = None;
+        let mut warmup = None;
         let mut cases = vec![
             (Mode::Off, true, true),
             (Mode::Observe, true, true),
@@ -5377,8 +5389,22 @@ mod tests {
                 root: std::env::var("GWE_ROOT").unwrap(), level: "factory".into(), agents: 1000,
                 combat: true, hz: 60, nav_budget_us: 0, plan_budget_us: 0, ..Default::default()
             }).unwrap();
-            sim.combat.zone_policy = Some(Policy {mode, coordinate, guard_allies, ..profile});
+            let matched = std::env::var_os("GWE_ZONE_MATCHED").is_some();
+            sim.combat.zone_policy = Some(if matched {
+                Policy {mode: Mode::Off, ..profile}
+            } else {
+                Policy {mode, coordinate, guard_allies, ..profile}
+            });
             for _ in 0..30 {sim.tick();}
+            if matched {
+                let start = sim.snapshot();
+                if let Some(expected) = &warmup {
+                    assert_eq!(&start, expected);
+                } else {
+                    warmup = Some(start);
+                }
+            }
+            sim.combat.zone_policy = Some(Policy {mode, coordinate, guard_allies, ..profile});
             // Deterministic detached squads of up to twelve allies with a shared first contact.
             let mut teams = std::collections::BTreeMap::new();
             for agent in &mut sim.agents {
@@ -5390,8 +5416,9 @@ mod tests {
             }
             sim.combat.tactics_metrics = Some(TacticsMetrics::default());
             sim.reset_stats();
-            let mut elapsed = Vec::with_capacity(240);
-            for _ in 0..240 {
+            let initial_pending = pending_flanks(&sim);
+            let mut elapsed = Vec::with_capacity(ticks);
+            for _ in 0..ticks {
                 let t = std::time::Instant::now();
                 sim.tick();
                 elapsed.push(t.elapsed().as_micros());
@@ -5403,11 +5430,16 @@ mod tests {
             delays.sort_unstable();
             let p95 = delays.get((delays.len() * 95).div_ceil(100).saturating_sub(1));
             println!("zone resume={} p95_ticks={p95:?} switched={} pending={}", delays.len(), m.switched, m.blocked_since.len());
-            println!("zone mode={mode:?} p50_us={} p95_us={} groups_pairs_rejected_committed={counts:?} held_fire={} flank_arrivals={}",elapsed[119],elapsed[227],m.held_fire,m.flank_arrivals);
+            let percentile = |p: usize| elapsed[(ticks * p).div_ceil(100) - 1];
+            let pending = pending_flanks(&sim);
+            println!("zone mode={mode:?} ticks={ticks} p50_us={} p95_us={} groups_pairs_rejected_committed={counts:?} held_fire={}", percentile(50), percentile(95), m.held_fire);
+            println!("zone flank_assignments={} initial_pending={initial_pending} flank_arrivals={} pending_flanks={pending} cancellations={:?}",
+                m.flank_assignments, m.flank_arrivals, m.flank_cancellations);
+            assert_eq!(initial_pending + m.flank_assignments,
+                m.flank_arrivals + pending + m.flank_cancellations.values().sum::<u64>());
             let (sensors, fire) = sim.combat_phase_avg_ms();
-            let pending = sim.agents.iter().filter(|a| a.combat.maneuver.is_some_and(|m| m.support.is_some())).count();
-            println!("zone coordinate={coordinate} guard={guard_allies} sensors_ms={sensors:.4} fire_ms={fire:.4} shots={} los={} pending_flanks={pending} p99_us={}",
-                sim.counters.shots, sim.counters.combat_los, elapsed[237]);
+            println!("zone coordinate={coordinate} guard={guard_allies} sensors_ms={sensors:.4} fire_ms={fire:.4} shots={} los={} p99_us={}",
+                sim.counters.shots, sim.counters.combat_los, percentile(99));
             let state = (sim.snapshot(),sim.agents.iter().map(|a| (a.combat.alive,a.combat.target,a.combat.ammo)).collect::<Vec<_>>());
             match mode {
                 Mode::Off => {assert_eq!(counts,[0;4]); reference=Some(state);}
@@ -5872,6 +5904,56 @@ mod tests {
         sim.combat_tactics(11, &mut counters);
         assert_eq!(sim.agents[0].combat.maneuver.unwrap().support, Some(4));
         assert!(sim.agents[2].combat.maneuver.is_none());
+    }
+
+    #[test]
+    fn zone_flank_finishes_on_deadline_with_final_turn_reached() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() {
+            return;
+        }
+        let profile = include_str!("../../../plans/zone-tactics/zone_tactics.ltx");
+        for (tick, loses_support) in [(11, false), (11, true), (12, false)] {
+            let mut sim = tactical_test_world(3, false);
+            sim.combat.zone_policy = Some(Policy {
+                mode: Mode::Combat,
+                coordinate: true,
+                ..Policy::parse(profile, 60).unwrap()
+            });
+            sim.combat.tactics_metrics = Some(TacticsMetrics::default());
+            for slot in [0, 2] {
+                sim.agents[slot].squad = Some(0);
+                sim.agents[slot].combat.target = Some(1);
+            }
+            begin_combat_tick(&mut sim, 10);
+            sim.combat_apply_position_fire(2, 1, 10);
+            let mut counters = TickCounters::default();
+            sim.combat_tactics(10, &mut counters);
+
+            let mut maneuver = sim.agents[0].combat.maneuver.expect("coordinated flank");
+            let destination = maneuver.destination;
+            maneuver.deadline = 11;
+            maneuver.turns[0] = destination;
+            maneuver.turns_left = 1;
+            sim.agents[0].combat.maneuver = Some(maneuver);
+            place_agent(&mut sim, 0, destination.x, destination.y, destination.z);
+            if loses_support {
+                sim.agents[2].combat.supporting_until = 0;
+            }
+            begin_combat_tick(&mut sim, tick);
+            sim.combat_tactics(tick, &mut counters);
+
+            let metrics = sim.combat.tactics_metrics.as_ref().unwrap();
+            let reason = if loses_support {
+                Some(tactics::FlankEnd::FireExpired)
+            } else if tick > maneuver.deadline {
+                Some(tactics::FlankEnd::Deadline)
+            } else {
+                None
+            };
+            assert_eq!(metrics.flank_arrivals, u64::from(reason.is_none()));
+            assert_eq!(metrics.flank_cancellations.keys().copied().next(), reason);
+        }
     }
 
     #[test]

@@ -292,27 +292,14 @@ fn yaw(direction: Vec3) -> f32 {
     direction.x.atan2(direction.z)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    #[ignore = "requires GWE_TEST_ROOT for the simulation asset root"]
-    fn p2zt_all_cover_profiles_reached_in_combat() {
+impl WorldSim {
+    /// Collision floor shared by the combat regression and the windowed capture fixture.
+    #[doc(hidden)]
+    pub fn cover_capture_floor() -> CformMesh {
         use gwe_assets_xray::level::CformFace;
-        use gwe_configs::zone_tactics::Policy;
-        use gwe_nav::{NodeDef, INVALID_NODE};
 
-        let config = SimConfig {
-            root: std::env::var("GWE_TEST_ROOT").unwrap(),
-            level: "labx8".into(),
-            agents: 2,
-            combat: true,
-            no_nav: true,
-            hz: 60,
-            ..Default::default()
-        };
-        let mesh = CformMesh {
+        CformMesh {
             version: 4,
             declared_verts: 4,
             declared_faces: 2,
@@ -323,49 +310,100 @@ mod tests {
                 CformFace { v: [0, 3, 2], ..Default::default() },
             ],
             ..Default::default()
+        }
+    }
+
+    /// The cover fixture's single obstacle, also used to build its visible mesh.
+    #[doc(hidden)]
+    pub fn cover_capture_obstacle(profile: CoverProfile) -> (ColliderShape, Vec3) {
+        // A slab, a shorter chest-high block, two mirrored wall ends,
+        // and a trunk. The center is aligned with the arrival point.
+        match profile {
+            CoverProfile::LowWall => (ColliderShape::cuboid(1.5, 0.85, 0.1), Vec3::new(0.28, 0.85, 1.15)),
+            CoverProfile::LowBlock => (ColliderShape::cuboid(1.5, 0.79, 0.1), Vec3::new(0.28, 0.79, 1.15)),
+            CoverProfile::CornerLeft => (ColliderShape::cuboid(0.65, 1.15, 0.1), Vec3::new(0.55, 1.15, 1.15)),
+            CoverProfile::CornerRight => (ColliderShape::cuboid(0.65, 1.15, 0.1), Vec3::new(-0.22, 1.15, 1.15)),
+            CoverProfile::TreeLeft | CoverProfile::TreeRight => (ColliderShape::capsule(1.25, 0.35), Vec3::new(0.28, 1.5, 1.15)),
+        }
+    }
+
+    /// Runs the same two-NPC encounter used by the cover regression.
+    #[doc(hidden)]
+    pub fn new_cover_capture(config: &SimConfig, profile: CoverProfile) -> Result<Self, String> {
+        let config = SimConfig {
+            root: config.root.clone(),
+            level: config.level.clone(),
+            agents: 2,
+            combat: true,
+            no_nav: true,
+            hz: 60,
+            ..Default::default()
         };
+        let mut sim = Self::new_with_cform(&config, Some((&Self::cover_capture_floor(), 0)))?;
+        sim.setup_cover_capture(profile)?;
+        Ok(sim)
+    }
+
+    fn setup_cover_capture(&mut self, profile: CoverProfile) -> Result<(), String> {
+        use gwe_configs::zone_tactics::Policy;
+        use gwe_nav::{NodeDef, INVALID_NODE};
+
         let mut policy = Policy::parse(
             include_str!("../../../../plans/zone-tactics/zone_tactics.ltx"), 60,
-        ).unwrap();
+        )?;
         policy.mode = Mode::Combat;
 
-        for expected in CoverProfile::ALL {
-            let mut sim = WorldSim::new_with_cform(&config, Some((&mesh, 0))).unwrap();
-            sim.combat.zone_policy = Some(policy);
-            sim.nav_y_offset = 0.92;
-            // The one-way approach from the east gives TreeRight its only
-            // available exit. All other profiles may step in either direction.
-            let east = if expected == CoverProfile::TreeRight { INVALID_NODE } else { 1 };
-            let node = |x, z, links| NodeDef { position: [x, 0., z], links };
-            let nodes = [
-                node(2., 0., [1, INVALID_NODE, INVALID_NODE, INVALID_NODE]),
-                node(1., 0., [0, 2, INVALID_NODE, INVALID_NODE]),
-                node(0., 0., [east, 3, 4, INVALID_NODE]),
-                node(-0.65, 0., [2, INVALID_NODE, INVALID_NODE, INVALID_NODE]),
-                node(0.28, -1.2, [2, INVALID_NODE, INVALID_NODE, INVALID_NODE]),
-            ];
-            sim.nav = sim_snapshot::WorldNav::new(Some(NavGraph::from_nodes(
-                0.5, 1., [-30., -1., -30.], [30., 3., 30.], &nodes,
-            ).unwrap()));
-            // A slab, a shorter chest-high block, two mirrored wall ends,
-            // and a trunk. The center is aligned with the arrival point.
-            let (shape, position) = match expected {
-                CoverProfile::LowWall => (ColliderShape::cuboid(1.5, 0.85, 0.1), Vec3::new(0.28, 0.85, 1.15)),
-                CoverProfile::LowBlock => (ColliderShape::cuboid(1.5, 0.79, 0.1), Vec3::new(0.28, 0.79, 1.15)),
-                CoverProfile::CornerLeft => (ColliderShape::cuboid(0.65, 1.15, 0.1), Vec3::new(0.55, 1.15, 1.15)),
-                CoverProfile::CornerRight => (ColliderShape::cuboid(0.65, 1.15, 0.1), Vec3::new(-0.22, 1.15, 1.15)),
-                CoverProfile::TreeLeft | CoverProfile::TreeRight => (ColliderShape::capsule(1.25, 0.35), Vec3::new(0.28, 1.5, 1.15)),
-            };
-            sim.physics.add_body(&BodyDesc::static_body(shape).at(position)).unwrap();
-            for (slot, x, z) in [(0, 2., 0.), (1, 0.28, 18.)] {
-                assert!(sim.remove_agent(slot));
-                assert!(sim.respawn_agent(slot, Some(Vec3::new(x, sim.nav_y_offset, z))));
+        self.combat.zone_policy = Some(policy);
+        self.nav_y_offset = 0.92;
+        // The one-way approach from the east gives TreeRight its only
+        // available exit. All other profiles may step in either direction.
+        let east = if profile == CoverProfile::TreeRight { INVALID_NODE } else { 1 };
+        let node = |x, z, links| NodeDef { position: [x, 0., z], links };
+        let nodes = [
+            node(2., 0., [1, INVALID_NODE, INVALID_NODE, INVALID_NODE]),
+            node(1., 0., [0, 2, INVALID_NODE, INVALID_NODE]),
+            node(0., 0., [east, 3, 4, INVALID_NODE]),
+            node(-0.65, 0., [2, INVALID_NODE, INVALID_NODE, INVALID_NODE]),
+            node(0.28, -1.2, [2, INVALID_NODE, INVALID_NODE, INVALID_NODE]),
+        ];
+        self.nav = sim_snapshot::WorldNav::new(Some(NavGraph::from_nodes(
+            0.5, 1., [-30., -1., -30.], [30., 3., 30.], &nodes,
+        ).map_err(|e| format!("cover fixture nav: {e:?}"))?));
+        let (shape, position) = Self::cover_capture_obstacle(profile);
+        self.physics.add_body(&BodyDesc::static_body(shape).at(position))
+            .map_err(|e| format!("cover fixture collider: {e:?}"))?;
+        for (slot, x, z) in [(0, 2., 0.), (1, 0.28, 18.)] {
+            if !self.remove_agent(slot) || !self.respawn_agent(slot, Some(Vec3::new(x, self.nav_y_offset, z))) {
+                return Err(format!("cover fixture spawn failed for slot {slot}"));
             }
-            sim.physics.step(sim.dt);
-            // Seed pressure from a hostile NPC. Leave reservation, travel,
-            // arrival and presentation to the same ticks as ordinary combat.
-            sim.agents[0].combat.pressure_source = Some(1);
-            sim.agents[0].combat.suppressed_until = 120;
+        }
+        self.physics.step(self.dt);
+        // Seed pressure from a hostile NPC. Leave reservation, travel,
+        // arrival and presentation to the same ticks as ordinary combat.
+        self.agents[0].combat.pressure_source = Some(1);
+        self.agents[0].combat.suppressed_until = 120;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires GWE_TEST_ROOT for the simulation asset root"]
+    fn p2zt_all_cover_profiles_reached_in_combat() {
+        let config = SimConfig {
+            root: std::env::var("GWE_TEST_ROOT").unwrap(),
+            level: "labx8".into(),
+            agents: 2,
+            combat: true,
+            no_nav: true,
+            hz: 60,
+            ..Default::default()
+        };
+        for expected in CoverProfile::ALL {
+            let mut sim = WorldSim::new_cover_capture(&config, expected).unwrap();
             let mut traveled = false;
             let mut observed = None;
             for _ in 0..100 {

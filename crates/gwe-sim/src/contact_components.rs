@@ -477,24 +477,15 @@ fn proposals_clear(watch: &[(u32, u32)], positions: &[Vec3]) -> bool {
     })
 }
 
-// Keep the first two waves independently stealable. For large batches
-// pair the remaining lanes to reduce task publication on the owner thread.
+// Each group is independently writable. Publish the entire bounded set
+// so a preempted worker cannot strand the next group in its local loop.
+// Preserve the global index for the fixed-pair residual scan.
 fn project_lanes(groups: &mut [Group], process: impl Fn((usize, &mut Group)) + Sync) {
-    let width = rayon::current_num_threads();
-    let singles = if width >= 8 { groups.len().min(2 * width) } else { groups.len() };
-    let (front, tail) = groups.split_at_mut(singles);
-    let Some((first, rest)) = front.split_first_mut() else { return };
+    let Some((first, rest)) = groups.split_first_mut() else { return };
     let process = &process;
     rayon::in_place_scope(|scope| {
-        for (i, g) in rest.iter_mut().enumerate() {
-            scope.spawn(move |_| process((i + 1, g)));
-        }
-        for (i, pair) in tail.chunks_mut(2).enumerate() {
-            scope.spawn(move |_| {
-                for (j, group) in pair.iter_mut().enumerate() {
-                    process((singles + 2 * i + j, group));
-                }
-            });
+        for (i, group) in rest.iter_mut().enumerate() {
+            scope.spawn(move |_| process((i + 1, group)));
         }
         process((0, first));
     });
