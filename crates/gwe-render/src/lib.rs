@@ -153,6 +153,7 @@ pub use view::{
     ViewPriority, ViewTarget,
 };
 pub use world::{
+    WinterLeaves,
     MaterialBatch, ViewFocus, WorldBlendMode, WorldBumpEncoding, WorldDrawRange, WorldMesh,
     WorldStats, WorldTexture, WorldTextureFormat, WORLD_NO_TEXTURE, WORLD_VERTEX_FLOATS,
     WORLD_VERTEX_STRIDE,

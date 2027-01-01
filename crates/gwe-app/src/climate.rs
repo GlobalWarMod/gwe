@@ -399,6 +399,12 @@ pub(crate) fn register(registry: &mut CVars) {
             "Strength of seasonal foliage colour and thinning",
         ),
         (
+            "r_winter_branches",
+            "0",
+            Float { min: 0., max: 1. },
+            "Winter leaf loss on living trees, shrubs and cutout LODs",
+        ),
+        (
             "r_autumn_leaves",
             "1",
             Float { min: 0., max: 1. },
@@ -475,6 +481,7 @@ pub(crate) struct ClimateSettings {
     leaf_litter_strength: f32,
     seasonal_leaves: bool,
     seasonal_leaves_strength: f32,
+    winter_branches: f32,
     autumn_leaves: f32,
     autumn_leaf_canopy: bool,
 }
@@ -553,6 +560,7 @@ impl ClimateSettings {
             leaf_litter_strength: f("r_leaf_litter", 1.),
             seasonal_leaves: reg.get_bool("r_season_foliage").unwrap_or(true),
             seasonal_leaves_strength: f("r_season_foliage_strength", 1.),
+            winter_branches: f("r_winter_branches", 0.),
             autumn_leaves: f("r_autumn_leaves", 1.),
             autumn_leaf_canopy: reg.get_bool("r_autumn_leaf_canopy").unwrap_or(true),
         }
@@ -956,7 +964,7 @@ impl ClimateRuntime {
         } else {
             cfg.seasonal_leaves_strength
         };
-        renderer.set_seasonal_leaves(thermal.season, leaves_strength);
+        renderer.set_winter_leaves(thermal.season, leaves_strength, cfg.winter_branches);
         renderer.set_autumn_leaf_canopy(cfg.autumn_leaf_canopy);
         renderer.set_autumn_leaves(if underground { 0. } else { thermal.season[3] * cfg.autumn_leaves });
         self.flux = if underground { 0. } else { density };
@@ -1140,6 +1148,7 @@ mod tests {
         assert!(live.enabled && live.seasonal_leaves);
         assert_eq!(live.override_c, Some(-5.));
         assert_eq!(live.seasonal_leaves_strength, 1.);
+        assert_eq!(live.winter_branches, 0.);
     }
 
     #[test]
