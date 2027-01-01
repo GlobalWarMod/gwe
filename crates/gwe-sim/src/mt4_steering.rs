@@ -209,7 +209,12 @@ fn check_sparse_motion(sim: &mut WorldSim) {
     outcomes[airborne].grounded = false;
     outcomes[airborne].position.y += 0.2;
     let mut counts = TickCounters::default();
-    sim.step_physics(&outcomes, &mut counts);
+    sim.step_physics(
+        &outcomes,
+        &mut counts,
+        #[cfg(windows)]
+        None,
+    );
     assert_eq!(sim.world.get::<Position>(air), Some(&initial));
     sim.commit(&outcomes, &mut counts);
     assert_eq!(counts.ecs_writes, outcomes.len() as u64 - 1);
