@@ -57,6 +57,12 @@ pub const KIND_NPC: u16 = 1;
 pub const FLAG_ALIVE: u32 = 1 << 0;
 /// Replicated object flags: object is moving (speed > 0.05 m/s).
 pub const FLAG_MOVING: u32 = 1 << 1;
+/// NPC has controller support at the current simulation tick.
+pub const FLAG_GROUNDED: u32 = 1 << 2;
+/// NPC is currently swimming.
+pub const FLAG_SWIMMING: u32 = 1 << 3;
+/// Living NPC is incapacitated.
+pub const FLAG_DOWNED: u32 = 1 << 4;
 /// Shift of the team/group bits inside [`ObjectState::flags`].
 pub const FLAG_TEAM_SHIFT: u32 = 8;
 /// Entity kind of a replicated world item (wave 22C; `key = ITEM_KEY_BASE + spawn_id`).
@@ -320,6 +326,15 @@ pub fn objects_from_sim(sim: &WorldSim) -> Vec<ReplicatedObject> {
         if moving {
             flags |= FLAG_MOVING;
         }
+        if sim.character_supported(index) {
+            flags |= FLAG_GROUNDED;
+        }
+        if sim.npc_swimming(index) {
+            flags |= FLAG_SWIMMING;
+        }
+        if sim.agent_downed(index) {
+            flags |= FLAG_DOWNED;
+        }
         out.push(ReplicatedObject {
             key: npc_key((id, generation)),
             kind: KIND_NPC,
@@ -344,6 +359,8 @@ pub fn objects_from_sim(sim: &WorldSim) -> Vec<ReplicatedObject> {
                     reload_window: sim.agent_reload_window(index),
                     ammo: if sim.combat_enabled() { sim.agent_ammo(index) } else { 0 },
                     aiming: sim.agent_combat_target(index).is_some(),
+                    air_since_tick: sim.agent_air_since_tick(index),
+                    death_tick: sim.agent_death_tick(index),
                 }),
             },
             sector: None,

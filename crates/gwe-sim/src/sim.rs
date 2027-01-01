@@ -1349,6 +1349,8 @@ struct MotionTrack {
     intent: bool,
     epoch: u32,
     corrections: u32,
+    /// First completed tick without support in the current airborne interval.
+    air_since_tick: Option<u64>,
     /// A discontinuity was requested before the next commit (recovery).
     cut: bool,
     /// At least one committed snapshot exists.
@@ -1372,6 +1374,7 @@ impl MotionTrack {
             intent: false,
             epoch: 0,
             corrections: 0,
+            air_since_tick: None,
             cut: false,
             primed: true,
         }
@@ -1465,6 +1468,7 @@ impl MotionTrack {
     /// Re-seeds the history after a snapshot restore (F9): two identical
     /// snapshots at the restored position, path and speed reset, epoch bumped.
     fn restore(&mut self, position: Vec3, tick: u64, live: bool) {
+        self.air_since_tick = None;
         if !live {
             self.primed = false;
             self.actual_speed = 0.0;
@@ -1883,6 +1887,7 @@ fn commit_motion(
         })
         .filter(|s| s.is_finite())
         .unwrap_or(0.0);
+    let epoch = agent.motion.epoch;
     agent.motion.commit(
         old,
         out.position,
@@ -1891,6 +1896,11 @@ fn commit_motion(
         requested_speed,
         agent.motion.intent,
     );
+    if out.grounded || !agent.combat.alive {
+        agent.motion.air_since_tick = None;
+    } else if agent.motion.epoch != epoch || agent.motion.air_since_tick.is_none() {
+        agent.motion.air_since_tick = Some(completed_tick);
+    }
 }
 
 /// Capsule-centre snapshots of the spawn diagnostics checkpoints (plan 55, N1).
@@ -3110,6 +3120,16 @@ impl WorldSim {
         self.agents.get(index).and_then(|a| self.physics.character_grounded(a.character)) == Some(true)
     }
 
+    /// The start tick of the current airborne interval, for animation sampling.
+    pub fn agent_air_since_tick(&self, index: usize) -> Option<u64> {
+        let agent = self.agents.get(index)?;
+        let tick = agent.motion.air_since_tick?;
+        if agent.removed || !agent.combat.alive || self.character_supported(index) {
+            return None;
+        }
+        Some(tick)
+    }
+
     /// Centre of a grounded foot contact at the controller's last support height.
     pub fn character_step_position(&self, index: usize) -> Option<Vec3> {
         let character = self.agents.get(index)?.character;
@@ -4111,6 +4131,7 @@ impl WorldSim {
         {
             let _z = gwe_profiler::zone!("sim/commit");
             self.commit(&outcomes, &mut counters);
+            self.clear_swimmer_air_history();
             // Keep initialized rows so dense movement workers can overwrite
             // disjoint slices on the next step, even if the crowd shrinks.
             // Match the Rapier dense path, including medium-sized crowds.

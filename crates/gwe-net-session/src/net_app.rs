@@ -96,7 +96,7 @@ use gwe_net_udp::{TransportConfig, TransportStats, UdpTransport};
 use crate::water_field::WaterField;
 use gwe_items::WorldItem;
 
-/// Authoritative presentation of a living NPC in the client's interest set.
+/// Authoritative presentation of an NPC in the client's interest set.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RemoteNpc {
     pub slot: u32,
@@ -106,6 +106,12 @@ pub struct RemoteNpc {
     pub yaw: f32,
     pub hp: f32,
     pub tick: u64,
+    pub alive: bool,
+    pub grounded: bool,
+    pub swimming: bool,
+    pub downed: bool,
+    pub air_since_tick: Option<u64>,
+    pub death_tick: Option<u64>,
     pub motion_epoch: u32,
     pub weapon: u64,
     pub cover: Option<gwe_configs::cover_profiles::CoverPose>,
@@ -3296,7 +3302,7 @@ impl NetSession {
             .collect()
     }
 
-    /// Living NPCs from the latest installed snapshot of the current level.
+    /// NPCs, including corpses, from the latest installed snapshot of the current level.
     pub fn remote_npcs(&self) -> impl Iterator<Item = RemoteNpc> + '_ {
         use gwe_configs::cover_profiles::{CoverPose, CoverProfile};
 
@@ -3304,9 +3310,7 @@ impl NetSession {
         let ready = self.role == NetRole::Client && self.is_connected()
             && self.travel_target().is_none();
         self.client_rep.objects().filter_map(move |(_, kind, state)| {
-            if !ready || kind != replication::KIND_NPC
-                || state.flags & replication::FLAG_ALIVE == 0
-            {
+            if !ready || kind != replication::KIND_NPC {
                 return None;
             }
             let npc = state.npc?;
@@ -3325,6 +3329,12 @@ impl NetSession {
                 yaw: state.yaw,
                 hp: state.hp,
                 tick,
+                alive: state.flags & replication::FLAG_ALIVE != 0,
+                grounded: state.flags & replication::FLAG_GROUNDED != 0,
+                swimming: state.flags & replication::FLAG_SWIMMING != 0,
+                downed: state.flags & replication::FLAG_DOWNED != 0,
+                air_since_tick: npc.air_since_tick,
+                death_tick: npc.death_tick,
                 motion_epoch: npc.motion_epoch,
                 weapon: npc.weapon,
                 cover,
