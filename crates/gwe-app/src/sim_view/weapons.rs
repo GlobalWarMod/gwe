@@ -131,6 +131,7 @@ pub(super) struct Weapons {
     angle: f32,
     event: Option<String>,
     tracking: Option<(u64, u64)>,
+    air_state: Option<(bool, bool)>,
     pub(super) capture: Option<String>,
     focus: Option<(u64, (u32, u32))>,
 }
@@ -201,6 +202,7 @@ impl Weapons {
                 .ok()
                 .filter(|s| matches!(s.as_str(), "reload" | "cover" | "wound" | "air")),
             tracking: None,
+            air_state: None,
             capture: None,
             focus: None,
         })
@@ -416,7 +418,9 @@ impl Weapons {
                 self.tracking = Some((start, tick));
             }
             if let Some((start, next)) = &mut self.tracking {
-                if tick >= *next && tick.saturating_sub(*start) <= (if air { 410 } else { 144 }) {
+                let state = (agent.grounded, agent.alive);
+                let changed = air && self.air_state.replace(state) != Some(state);
+                if (changed || tick >= *next) && tick.saturating_sub(*start) <= (if air { 410 } else { 144 }) {
                     let elapsed = tick.saturating_sub(*start);
                     self.capture = Some(format!("{kind}-{}-{elapsed:03}", agent.index));
                     log::info!("grip sequence {kind} tick={tick} elapsed={elapsed} slot={} weapon={section} yaw={yaw} center={center:?} generation={} shot={:?} reload={:?} cover={:?}", agent.index, agent.identity.1, agent.last_shot_tick, agent.reload_window, agent.cover_pose);

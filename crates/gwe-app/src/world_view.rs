@@ -606,7 +606,9 @@ impl RemoteNpcWorld {
         self.view.agents.clear();
         self.view.weapon_ids.clear();
         for npc in session.remote_npcs() {
-            let weapon = if npc.weapon == 0 {
+            let weapon = if !npc.alive {
+                0
+            } else if npc.weapon == 0 {
                 self.fixture_weapon
             } else {
                 self.weapon_sections.get(&npc.weapon).copied().unwrap_or(0)
