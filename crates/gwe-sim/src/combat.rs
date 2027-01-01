@@ -5666,6 +5666,29 @@ mod tests {
     }
 
     #[test]
+    fn zone_cover_checks_a_shared_nav_node_once_per_attempt() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(2, false);
+        sim.combat.zone_policy = Some(Policy {
+            mode: Mode::Combat,
+            cover_radius: 5.0,
+            ..Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap()
+        });
+        sim.agents[0].combat.pressure_source = Some(1);
+        sim.agents[0].combat.suppressed_until = 10;
+        begin_combat_tick(&mut sim, 0);
+        let mut counters = TickCounters::default();
+        sim.combat_tactics(0, &mut counters);
+        // The samples at z=2 and z=2.5 both resolve to the final node at z=2.
+        // Its first protection ray sees open space, so neither sample can win.
+        assert!(sim.agents[0].combat.maneuver.is_none());
+        assert_eq!(counters.combat_los, 1);
+    }
+
+    #[test]
     fn tactical_long_route_restores_and_stops_at_new_obstacle() {
         if !combat_assets_available() {
             return;

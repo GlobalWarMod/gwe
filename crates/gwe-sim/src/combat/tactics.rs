@@ -508,6 +508,10 @@ impl WorldSim {
         } else {
             [1., -1.]
         };
+        // Different sample points can snap to the same node. Position, route
+        // and ray checks use only that node and this immutable attempt.
+        let mut visited = [None; 8];
+        let mut visited_count = 0;
         for distance in distances {
             if policy.is_some_and(|p| support.is_none() && distance > p.cover_radius) { continue; }
             for side in sides {
@@ -517,6 +521,11 @@ impl WorldSim {
                 else {
                     continue;
                 };
+                if visited[..visited_count].contains(&Some(node)) {
+                    continue;
+                }
+                visited[visited_count] = Some(node);
+                visited_count += 1;
                 // Reject impossible firing angles before grid scans and A*.
                 let [x, y, z] = graph.node_position(node);
                 let destination = Vec3::new(x, y + self.nav_y_offset, z);
