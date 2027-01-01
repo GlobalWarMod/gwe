@@ -18544,9 +18544,13 @@ pub(crate) mod tests {
     #[test]
     fn local_mist_changes_low_rays_only_in_both_paths() {
         let _gpu = gpu_test_lock();
-        let Some((device, mut r)) = test_renderer() else {
-            return;
-        };
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
         let (mesh, textures, batches) = test_world();
         let mist = crate::celestial::SkyControls { fog_volume: 1.0, ..Default::default() };
         for deferred in [false, true] {
@@ -18569,7 +18573,7 @@ pub(crate) mod tests {
                 if height == 0.0 {
                     assert!(changed_pixels(&clear, &fogged) > 100, "low rays, deferred={deferred}");
                 } else {
-                    assert_eq!(clear, fogged, "rays entirely above the layer, deferred={deferred}");
+                    assert_eq!(changed_pixels(&clear, &fogged), 0, "rays entirely above the layer, deferred={deferred}");
                 }
             }
         }
@@ -19145,18 +19149,17 @@ pub(crate) mod tests {
     #[test]
     fn wet_patches_keep_damp_ground_between_puddles_in_both_paths() {
         let _gpu = gpu_test_lock();
-        let Some((device, mut r)) = test_renderer() else {
-            return;
-        };
-        let (mut mesh, textures, batches) = test_world();
-        for vertex in mesh.vertices.chunks_exact_mut(10) {
-            vertex[2] = 1.0 - vertex[1];
-            vertex[1] = 0.0;
-            vertex[6] = 1.0;
-            vertex[7] = 0.0;
-        }
-        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0.0, 5.0, 0.0), Vec3::Z, 60.0);
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        let (mesh, textures, batches) = flat_world_quad(0.0, 0, WorldBlendMode::Opaque);
         r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.views_mut()[0].camera =
+            crate::Camera::look_at(Vec3::new(0.0, 5.0, 5.0), Vec3::ZERO, 48.0);
         for deferred in [false, true] {
             r.set_deferred(deferred).unwrap();
             r.set_sky_controls(Default::default());
