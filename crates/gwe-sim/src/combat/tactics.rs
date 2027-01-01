@@ -620,20 +620,24 @@ impl WorldSim {
         };
         // Different sample points can snap to the same node. Position, route
         // and ray checks use only that node and this immutable attempt.
-        // A purely lateral search can miss the end of a wall or leave
-        // a shooter just outside weapon range. Try two short diagonal
-        // approaches only if all lateral destinations fail.
-        let mut visited = [None; 12];
+        // A purely lateral search can miss the end of a wall or a crest.
+        // Try diagonals toward the target first, then away from it to
+        // find a route around the near side of the obstruction.
+        let mut visited = [None; 16];
         let mut visited_count = 0;
-        let diagonals = policy.filter(|_| support.is_some()).into_iter()
-            .flat_map(|p| [(p.flank_step.min(2.5), true), (p.flank_step, true)]);
-        let straight = distances.into_iter().map(|d| (d, false));
-        for (distance, diagonal) in straight.chain(diagonals) {
+        let diagonals = policy.filter(|_| support.is_some()).into_iter().flat_map(|p| {
+            let short = p.flank_step.min(2.5);
+            [(short, 1.), (p.flank_step, 1.), (short, -1.), (p.flank_step, -1.)]
+        });
+        let straight = distances.into_iter().map(|d| (d, 0.));
+        let toward = horizontal.normalize_or_zero();
+        let max_depth = horizontal.length() * 0.25;
+        for (distance, depth_sign) in straight.chain(diagonals) {
             if policy.is_some_and(|p| support.is_none() && distance > p.cover_radius) { continue; }
             for side in sides {
                 let mut point = own + lateral * (side * distance);
-                if diagonal {
-                    point += horizontal.normalize_or_zero() * distance.min(horizontal.length() * 0.25);
+                if depth_sign != 0. {
+                    point += toward * (depth_sign * distance.min(max_depth));
                 }
                 let Some(node) =
                     graph.nearest_node_filtered([point.x, floor, point.z], 0.75, &filter)
