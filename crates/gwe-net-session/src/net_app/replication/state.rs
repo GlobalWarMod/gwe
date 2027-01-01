@@ -416,6 +416,7 @@ pub struct HostReplication {
     pub(super) snapshot_build_seq: u64,
     /// `object_id -> publish_seq` of the last publish where its state changed at wire precision.
     pub(super) last_change: BTreeMap<u32, u64>,
+    pub(super) last_cover: BTreeMap<u32, u64>,
 }
 
 impl HostReplication {
@@ -466,6 +467,7 @@ impl HostReplication {
             publish_seq: 0,
             snapshot_build_seq: 0,
             last_change: BTreeMap::new(),
+            last_cover: BTreeMap::new(),
         }
     }
 

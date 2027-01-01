@@ -411,7 +411,7 @@ impl Weapons {
                 if tick >= *next && tick.saturating_sub(*start) <= 144 {
                     let elapsed = tick.saturating_sub(*start);
                     self.capture = Some(format!("{kind}-{}-{elapsed:03}", agent.index));
-                    log::info!("grip sequence {kind} tick={tick} elapsed={elapsed} slot={} weapon={section} reload={:?} cover={:?}", agent.index, agent.reload_window, agent.cover_pose);
+                    log::info!("grip sequence {kind} tick={tick} elapsed={elapsed} slot={} weapon={section} yaw={yaw} center={center:?} generation={} reload={:?} cover={:?}", agent.index, agent.identity.1, agent.reload_window, agent.cover_pose);
                     *next = tick + if elapsed < 12 { 3 } else { 9 };
                 }
             }

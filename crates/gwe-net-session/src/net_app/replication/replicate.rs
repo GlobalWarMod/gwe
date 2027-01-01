@@ -290,9 +290,16 @@ impl HostReplication {
         // Wave 23B: remember when each object last changed at wire precision.
         {
             let previous = &self.current;
+            // A stationary NPC can finish turning several snapshots after leaving
+            // cover. Keep the final facing and small foot adjustments out of idle LOD.
+            let grace = u64::from(self.config.snapshot_hz.max(1)).div_ceil(2);
+            self.last_cover.retain(|id, last| seq.saturating_sub(*last) <= grace && current.contains_key(id));
             let last_change = &mut self.last_change;
             last_change.retain(|id, _| current.contains_key(id));
             for (&id, state) in &current {
+                if state.npc.is_some_and(|npc| npc.cover.is_some()) {
+                    self.last_cover.insert(id, seq);
+                }
                 let changed = match previous.get(&id) {
                     Some(prev) => !diff_mask(prev, state).is_empty(),
                     None => true,
@@ -339,7 +346,7 @@ impl HostReplication {
                 let kind = kinds.get(&id).copied().unwrap_or(0);
                 let recent = seq.saturating_sub(last_change.get(&id).copied().unwrap_or(0))
                     <= recent_window;
-                (id, (state, kind, is_moving(state), recent))
+                (id, (state, kind, is_moving(state), recent, self.last_cover.contains_key(&id)))
             })
             .collect();
         let snapshot_build_seq = &mut self.snapshot_build_seq;
@@ -732,7 +739,7 @@ impl HostReplication {
                 }
             };
             for &id in &visible {
-                let Some((state, kind, moving, recent)) = take_ordered(&mut objects, id) else {
+                let Some((state, kind, moving, recent, cover_motion)) = take_ordered(&mut objects, id) else {
                     continue;
                 };
                 active_cover |= state.npc.is_some_and(|npc| npc.cover.is_some());
@@ -787,13 +794,14 @@ impl HostReplication {
                 }
                 let pose_changed = base_state.npc.and_then(|npc| npc.cover)
                     != state.npc.and_then(|npc| npc.cover);
-                let full_rate = pose_changed || mask.intersects(NetFieldMask::HP.union(NetFieldMask::FLAGS));
+                let settling = cover_motion && mask.intersects(NetFieldMask::POSITION.union(NetFieldMask::ROTATION));
+                let full_rate = pose_changed || settling || mask.intersects(NetFieldMask::HP.union(NetFieldMask::FLAGS));
                 // Crossing the NPC speed threshold is a pose update. Keep its full
                 // cadence and High class, but rotate with older poses instead of
                 // taking the absolute priority of health, life and team changes.
                 let motion_only_flag = kind == KIND_NPC
                     && (base_state.flags ^ state.flags) == FLAG_MOVING;
-                let critical = pose_changed
+                let critical = pose_changed || settling
                     || (full_rate && (!motion_only_flag || mask.intersects(NetFieldMask::HP)));
                 let priority = if full_rate || player_like || near || recent {
                     SendPriority::High
