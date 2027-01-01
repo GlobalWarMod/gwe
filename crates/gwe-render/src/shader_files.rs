@@ -454,6 +454,7 @@ impl Preprocessor<'_> {
             let line = line.trim_start().strip_prefix("// @gwe-v4 ").unwrap_or(line);
             // Canopy wind needs a vertex uniform added after the seasonal bindings.
             let line = line.trim_start().strip_prefix("// @gwe-tree-wind ").unwrap_or(line);
+            let line = line.trim_start().strip_prefix("// @gwe-v55-leaves ").unwrap_or(line);
             let active = conds.last().map(|f| f.active).unwrap_or(true);
             let trimmed = line.trim_start();
             // Optional layout extensions are plain comments to older engines
