@@ -123,7 +123,7 @@ impl WorldSim {
                 }
                 let position = positions[slot];
                 let distance = (position - origin).length_squared();
-                let range = weapons[slot].range.min(policy.engage);
+                let range = policy.effective_fire_range(weapons[slot].range);
                 if distance > policy.monster_help_dist.powi(2)
                     || (position - threat).length_squared() > range.powi(2)
                     || (position.y - threat.y).abs() > policy.floor

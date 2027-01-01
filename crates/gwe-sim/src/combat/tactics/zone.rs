@@ -1,24 +1,61 @@
 use super::*;
 use gwe_configs::zone_tactics::{Mode, Policy};
 
+#[derive(Clone, Copy, Debug)]
+pub(in crate::sim::combat) struct Pair {
+    pub(super) squad: u32,
+    pub(super) support_generation: u32,
+    pub(super) threat_generation: u32,
+    pub(in crate::sim::combat) progress_tick: u64,
+    pub(super) distance: f32,
+}
+
 impl WorldSim {
     /// Scheduled squads, confirmed pairs, rejected routes and committed flanks.
     pub fn zone_tactics_counts(&self) -> [u64; 4] {
         self.combat.zone_stats
     }
 
-    pub(super) fn zone_combat(&self) -> Option<Policy> {
+    pub(in crate::sim::combat) fn zone_combat(&self) -> Option<Policy> {
         self.combat.zone_policy.filter(|p| p.coordinate && p.mode == Mode::Combat)
     }
 
-    // No persistent slot references. A proposal is consumed on this thread
-    // within the same tick, before any entity may change its generation.
+    pub(super) fn zone_member_available(&self, slot: usize) -> bool {
+        let a = &self.agents[slot];
+        !a.combat.retreating
+            && !(a.order.active && a.order.source == OrderSource::Lua)
+            && a.pending_order.is_none_or(|order| order.source != OrderSource::Lua)
+    }
+
+    pub(super) fn zone_pair_valid(
+        &self, slot: usize, order: Maneuver, pair: Pair, p: Policy,
+    ) -> bool {
+        let supporter = order.support.unwrap() as usize;
+        let target = order.threat as usize;
+        let mover = &self.agents[slot];
+        let gunner = &self.agents[supporter];
+        mover.squad == Some(pair.squad)
+            && mover.combat.ammo > 0
+            && gunner.generation == pair.support_generation
+            && self.agents[target].generation == pair.threat_generation
+            && self.zone_member_available(slot)
+            && self.zone_member_available(supporter)
+            && !self.combat_hostile(slot, supporter)
+            && self.combat_hostile(supporter, target)
+            && (self.combat_ecs_pos(supporter) - self.combat_ecs_pos(target)).length_squared()
+                <= p.effective_fire_range(self.combat.weapons[supporter].range).powi(2)
+            && (self.combat_ecs_pos(slot) - self.combat_ecs_pos(supporter)).length_squared()
+                <= p.radius.powi(2)
+    }
+
     pub(super) fn zone_coordinate(
         &mut self,
         tick: u64,
         support: &BTreeMap<(u32, u32), u32>,
         reserved: &mut BTreeSet<NodeId>,
         flanks: &mut BTreeSet<(u32, u32)>,
+        paired: &BTreeSet<usize>,
+        replan: &BTreeSet<u32>,
         counters: &mut TickCounters,
     ) -> usize {
         let Some(p) = self.combat.zone_policy.filter(|p| p.coordinate && p.mode != Mode::Off) else {
@@ -33,7 +70,7 @@ impl WorldSim {
         for (&(squad, _), &gunner) in support {
             let fresh = self.agents[gunner as usize].combat.supporting_until
                 == tick.saturating_add(self.combat.timing.cover_ticks.min(p.contact_ticks));
-            if (fresh || u64::from(squad) % p.interval == tick % p.interval)
+            if (fresh || replan.contains(&squad) || u64::from(squad) % p.interval == tick % p.interval)
                 && due.last() != Some(&squad)
             {
                 due.push(squad);
@@ -44,6 +81,7 @@ impl WorldSim {
         }
         let start = ((tick / p.interval).wrapping_add(tick)) as usize % due.len();
         due.rotate_left(start);
+        due.sort_by_key(|squad| !replan.contains(squad));
         due.truncate(p.squads.min(MAX_MANEUVER_ATTEMPTS));
         let mut attempts = 0;
         let mut proposals = 0;
@@ -114,7 +152,8 @@ impl WorldSim {
                 if a.removed
                     || !a.combat.alive
                     || a.combat.maneuver.is_some()
-                    || a.combat.retreating
+                    || !self.zone_member_available(i)
+                    || paired.contains(&i)
                     || a.combat.ammo == 0
                     || self.combat_is_panicking(i)
                     || self.combat_is_healing(i)
@@ -128,7 +167,12 @@ impl WorldSim {
                 let Some(&leader) = support.get(&(squad, target)) else {
                     continue;
                 };
-                if i == leader as usize || flanks.contains(&(squad, target)) {
+                if i == leader as usize
+                    || !self.zone_member_available(leader as usize)
+                    || self.combat_hostile(i, leader as usize)
+                    || !self.combat_hostile(leader as usize, target as usize)
+                    || flanks.contains(&(squad, target))
+                {
                     continue;
                 }
                 let Some(enemy) = self.agents.get(target as usize) else {
@@ -139,9 +183,17 @@ impl WorldSim {
                     continue;
                 }
                 let own = self.combat_ecs_pos(i);
-                let dist = (own - self.combat_ecs_pos(target as usize)).length_squared();
+                // A previous shot does not guarantee that the gunner can
+                // still cover this target after either actor has moved.
+                let threat = self.combat_ecs_pos(target as usize);
+                let gunner = self.combat_ecs_pos(leader as usize);
+                let range = p.effective_fire_range(self.combat.weapons[leader as usize].range);
+                if (gunner - threat).length_squared() > range * range {
+                    continue;
+                }
+                let dist = (own - threat).length_squared();
                 if dist > p.engage.powi(2)
-                    || (own - self.combat_ecs_pos(leader as usize)).length_squared()
+                    || (own - gunner).length_squared()
                         > p.radius.powi(2)
                 {
                     continue;
@@ -154,7 +206,7 @@ impl WorldSim {
             if p.members < 2 {
                 continue;
             }
-            let mut committed = 0;
+            let mut committed = flanks.range((squad, 0)..=(squad, u32::MAX)).count();
             while committed < p.pairs {
                 if proposals >= MAX_MANEUVER_ATTEMPTS || reserved.len() >= MAX_MANEUVER_RESERVATIONS
                 {
@@ -178,12 +230,19 @@ impl WorldSim {
                         .saturating_mul(MANEUVER_DEADLINE_FACTOR)
                         .min(p.role_ttl),
                 );
-                let Some(order) = self.combat_pick_maneuver(
+                let retry = self.agents[i].combat.zone_retry
+                    .filter(|&(_, until)| tick < until)
+                    .map(|(node, _)| {
+                        let mut excluded = reserved.clone();
+                        excluded.insert(node);
+                        excluded
+                    });
+                let Some(mut order) = self.combat_pick_maneuver(
                     i,
                     target,
                     Some(leader),
                     deadline,
-                    reserved,
+                    retry.as_ref().unwrap_or(reserved),
                     counters,
                 ) else {
                     // A blocked route disqualifies this candidate only. Retry
@@ -192,6 +251,13 @@ impl WorldSim {
                     self.combat.zone_stats[2] += 1;
                     continue;
                 };
+                order.pair = Some(Pair {
+                    squad,
+                    support_generation: self.agents[leader as usize].generation,
+                    threat_generation: self.agents[target as usize].generation,
+                    progress_tick: tick,
+                    distance: horizontal_distance(self.combat_ecs_pos(i), order.next_position()),
+                });
                 consume_pair(&mut candidates, target, leader, i);
                 committed += 1;
                 reserved.insert(order.node);

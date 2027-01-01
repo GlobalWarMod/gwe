@@ -1756,7 +1756,7 @@ impl WorldSim {
     /// allocation-free.
     pub fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         let _z = gwe_profiler::zone!("save/world_snapshot");
-        self.encode_snapshot(true, true, None, Vec::new(), 0)
+        self.encode_snapshot(true, true, false, None, Vec::new(), 0)
     }
 
     /// Apply global quest and player progress only to a staged destination.
@@ -1794,7 +1794,7 @@ impl WorldSim {
         self.append_travel_snapshot(Some(check), Vec::new(), 0)
     }
 
-    /// Build a level archive in one allocation without copying the final world.
+    /// Build a level archive without retaining tactical position reservations.
     pub fn append_travel_snapshot(
         &self,
         check: Option<RouteFileCheck>,
@@ -1803,7 +1803,7 @@ impl WorldSim {
     ) -> Result<Vec<u8>, String> {
         let _z = gwe_profiler::zone!("save/world_snapshot");
         let bindings = check.and_then(|c| c.finish(&self.config_root, &self.config_level).ok());
-        self.encode_snapshot(true, true, bindings, prefix, trailer_capacity)
+        self.encode_snapshot(true, true, true, bindings, prefix, trailer_capacity)
     }
 
     /// Plan 72 S4 test helper: encodes a snapshot without the `Shots`
@@ -1811,7 +1811,7 @@ impl WorldSim {
     /// itself refuses (the reader must still reject them).
     #[cfg(test)]
     fn save_snapshot_without_shot_invariants(&self) -> Result<Vec<u8>, String> {
-        self.encode_snapshot(false, true, None, Vec::new(), 0)
+        self.encode_snapshot(false, true, false, None, Vec::new(), 0)
     }
 
     /// Plan 72 S1 test helper: encodes a snapshot without the `Combat`
@@ -1819,13 +1819,13 @@ impl WorldSim {
     /// (the reader must still reject every crafted combat payload).
     #[cfg(test)]
     fn save_snapshot_without_combat_invariants(&self) -> Result<Vec<u8>, String> {
-        self.encode_snapshot(true, false, None, Vec::new(), 0)
+        self.encode_snapshot(true, false, false, None, Vec::new(), 0)
     }
 
     /// Shared encoder behind [`Self::save_snapshot`]; `validate_shots` and
     /// `validate_combat` are only honoured in test builds (production always
     /// validates).
-    fn encode_snapshot(&self, validate_shots: bool, validate_combat: bool, bindings: Option<FileBindings>, prefix: Vec<u8>, trailer_capacity: usize) -> Result<Vec<u8>, String> {
+    fn encode_snapshot(&self, validate_shots: bool, validate_combat: bool, level_archive: bool, bindings: Option<FileBindings>, prefix: Vec<u8>, trailer_capacity: usize) -> Result<Vec<u8>, String> {
         // Plan 67 W1: refuse to encode (and therefore publish) a snapshot of
         // a route state the snapshot reader would reject: the shared
         // invariant runs on every agent before anything is serialised. The
@@ -1884,7 +1884,7 @@ impl WorldSim {
         let alife = self.encode_alife_section();
         let lua = self.encode_lua_section()?;
         let combat = self
-            .encode_combat_section()
+            .encode_combat_section(level_archive)
             .map_err(|e| format!("cannot encode Combat section: {e}"))?;
         let logic = self.encode_logic_section();
         let profile = self.encode_profile_section(bindings);

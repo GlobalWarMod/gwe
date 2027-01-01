@@ -26,6 +26,7 @@
 //! the remaining weight; X-Ray stores one weight less than the influence
 //! count).
 
+mod cover;
 mod outfits;
 
 use std::f32::consts::TAU;
@@ -574,6 +575,7 @@ pub struct NpcModel {
     /// feeds the layered upper-body mask and directional locomotion clips
     /// (plan 57 L3/L5). `None` when the OMF carried no parameters.
     pub sm_params: Option<SmParams>,
+    cover: cover::CoverAnimations,
 }
 
 impl NpcModel {
@@ -692,6 +694,17 @@ impl NpcModel {
                 texture_names.join(", ")
             ));
         }
+        // Decode during model preparation, never on the first rendered hold.
+        let cover = match gwe_configs::zone_tactics::Policy::load(&root, 60) {
+            Ok(Some(p)) if p.mode == gwe_configs::zone_tactics::Mode::Combat && p.temporary_covers => {
+                cover::CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
+            }
+            Err(error) => {
+                log::warn!("npc: skipping SmartCover animations: {error}");
+                Default::default()
+            }
+            _ => Default::default(),
+        };
         report.push(format!(
             "npc load done: {:.1} ms total (CPU)",
             t_all.elapsed().as_secs_f64() * 1000.0
@@ -708,7 +721,15 @@ impl NpcModel {
             outfits: Default::default(),
             report,
             sm_params,
+            cover,
         })
+    }
+
+    pub(crate) fn cover_clips(
+        &self,
+        profile: gwe_configs::cover_profiles::CoverProfile,
+    ) -> Option<&cover::CoverClips> {
+        self.cover.get(profile)
     }
 
     /// Clip name the state machine plays for `state` (the fallback clip for a
