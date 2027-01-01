@@ -7,6 +7,7 @@ use super::*;
 const PROBES_PER_TICK: usize = 4;
 const RAYS_PER_PROBE: usize = 16;
 const REACH: f32 = 1.8;
+const LOW_EXPOSURE_HEIGHT: f32 = 0.82;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Probe {
@@ -194,7 +195,7 @@ fn classify(
         return None;
     }
 
-    let standing = point(0., 0.82);
+    let standing = point(0., LOW_EXPOSURE_HEIGHT);
     let upper = geometry.ray(standing, toward, REACH)?;
     if !upper.hit && -front.normal.dot(toward) >= 0.85 {
         let broad = [-0.32, 0.32].into_iter().all(|side| {
@@ -209,10 +210,12 @@ fn classify(
         let exit = own - toward * 1.2;
         if broad && nav_step(exit) && geometry.clear(standing, target)
             && geometry.clear(own, exit)
-            && geometry.clear(standing, exit + Vec3::Y * 0.82)
+            && geometry.clear(standing, exit + Vec3::Y * LOW_EXPOSURE_HEIGHT)
         {
-            let chest = geometry.ray(point(0., 0.30), toward, REACH)?;
-            if chest.hit {
+            // Reservation checks already require protection at combat eye height.
+            // Distinguish the two profiles in the remaining band below exposure.
+            let divider = (COMBAT_EYE_HEIGHT + LOW_EXPOSURE_HEIGHT) * 0.5;
+            if geometry.ray(point(0., divider), toward, REACH)?.hit {
                 return Some((CoverProfile::LowWall, yaw(-front.normal), exit));
             }
             return Some((CoverProfile::LowBlock, yaw(-front.normal), exit));
@@ -223,7 +226,7 @@ fn classify(
     if upper.hit {
         let curved = [-0.16, 0.16].into_iter().all(|side| {
             geometry
-                .ray(point(side, 0.82), toward, REACH)
+                .ray(point(side, LOW_EXPOSURE_HEIGHT), toward, REACH)
                 .is_some_and(|hit| {
                     hit.hit
                         && hit.body == upper.body
@@ -279,6 +282,102 @@ fn yaw(direction: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires GWE_TEST_ROOT for the simulation asset root"]
+    fn p2zt_all_cover_profiles_reached_in_combat() {
+        use gwe_assets_xray::level::CformFace;
+        use gwe_configs::zone_tactics::Policy;
+        use gwe_nav::{NodeDef, INVALID_NODE};
+
+        let config = SimConfig {
+            root: std::env::var("GWE_TEST_ROOT").unwrap(),
+            level: "labx8".into(),
+            agents: 2,
+            combat: true,
+            no_nav: true,
+            hz: 60,
+            ..Default::default()
+        };
+        let mesh = CformMesh {
+            version: 4,
+            declared_verts: 4,
+            declared_faces: 2,
+            aabb: [-30., 0., -30., 30., 0., 30.],
+            vertices: vec![[-30., 0., -30.], [30., 0., -30.], [30., 0., 30.], [-30., 0., 30.]],
+            faces: vec![
+                CformFace { v: [0, 2, 1], ..Default::default() },
+                CformFace { v: [0, 3, 2], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut policy = Policy::parse(
+            include_str!("../../../../plans/zone-tactics/zone_tactics.ltx"), 60,
+        ).unwrap();
+        policy.mode = Mode::Combat;
+
+        for expected in CoverProfile::ALL {
+            let mut sim = WorldSim::new_with_cform(&config, Some((&mesh, 0))).unwrap();
+            sim.combat.zone_policy = Some(policy);
+            sim.nav_y_offset = 0.92;
+            // The one-way approach from the east gives TreeRight its only
+            // available exit. All other profiles may step in either direction.
+            let east = if expected == CoverProfile::TreeRight { INVALID_NODE } else { 1 };
+            let node = |x, z, links| NodeDef { position: [x, 0., z], links };
+            let nodes = [
+                node(2., 0., [1, INVALID_NODE, INVALID_NODE, INVALID_NODE]),
+                node(1., 0., [0, 2, INVALID_NODE, INVALID_NODE]),
+                node(0., 0., [east, 3, 4, INVALID_NODE]),
+                node(-0.65, 0., [2, INVALID_NODE, INVALID_NODE, INVALID_NODE]),
+                node(0.28, -1.2, [2, INVALID_NODE, INVALID_NODE, INVALID_NODE]),
+            ];
+            sim.nav = sim_snapshot::WorldNav::new(Some(NavGraph::from_nodes(
+                0.5, 1., [-30., -1., -30.], [30., 3., 30.], &nodes,
+            ).unwrap()));
+            // A slab, a shorter chest-high block, two mirrored wall ends,
+            // and a trunk. The center is aligned with the arrival point.
+            let (shape, position) = match expected {
+                CoverProfile::LowWall => (ColliderShape::cuboid(1.5, 0.85, 0.1), Vec3::new(0.28, 0.85, 1.15)),
+                CoverProfile::LowBlock => (ColliderShape::cuboid(1.5, 0.79, 0.1), Vec3::new(0.28, 0.79, 1.15)),
+                CoverProfile::CornerLeft => (ColliderShape::cuboid(0.65, 1.15, 0.1), Vec3::new(0.78, 1.15, 1.15)),
+                CoverProfile::CornerRight => (ColliderShape::cuboid(0.65, 1.15, 0.1), Vec3::new(-0.22, 1.15, 1.15)),
+                CoverProfile::TreeLeft | CoverProfile::TreeRight => (ColliderShape::capsule(1.25, 0.35), Vec3::new(0.28, 1.5, 1.15)),
+            };
+            sim.physics.add_body(&BodyDesc::static_body(shape).at(position)).unwrap();
+            for (slot, x, z) in [(0, 2., 0.), (1, 0.28, 18.)] {
+                assert!(sim.remove_agent(slot));
+                assert!(sim.respawn_agent(slot, Some(Vec3::new(x, sim.nav_y_offset, z))));
+            }
+            sim.physics.step(sim.dt);
+            // Seed pressure from a hostile NPC. Leave reservation, travel,
+            // arrival and presentation to the same ticks as ordinary combat.
+            sim.agents[0].combat.pressure_source = Some(1);
+            sim.agents[0].combat.suppressed_until = 120;
+            let mut traveled = false;
+            let mut observed = None;
+            for _ in 0..100 {
+                sim.tick();
+                if sim.agents[0].combat.maneuver.is_some() && sim.agents[0].combat.cover_until_tick == 0 {
+                    traveled = true;
+                    assert!(sim.agent_cover_pose(0).is_none());
+                }
+                if let Some(pose) = sim.agent_cover_pose(0) {
+                    observed = Some(pose);
+                    break;
+                }
+            }
+            assert!(traveled, "{expected:?} never reserved cover");
+            let pose = observed.unwrap_or_else(|| panic!(
+                "{expected:?} never held a profile, position={:?}, enemy={:?}, reserved={:?}, covers={}",
+                sim.combat_ecs_pos(0), sim.combat_ecs_pos(1), sim.agents[0].combat.maneuver, sim.combat.covers,
+            ));
+            assert_eq!(pose.profile, expected);
+            assert!(pose.yaw.is_finite() && pose.since_tick < sim.tick);
+            assert!(sim.remove_agent(1));
+            sim.tick();
+            assert!(sim.agent_cover_pose(0).is_none(), "{expected:?} survived threat removal");
+        }
+    }
 
     #[test]
     #[ignore = "requires Factory assets and navigation"]
@@ -349,7 +448,7 @@ mod tests {
 
     #[test]
     fn temporary_cover_profiles_distinguish_low_surfaces_and_clearance() {
-        for (height, expected) in [(0.75, CoverProfile::LowWall), (0.6, CoverProfile::LowBlock)] {
+        for (height, expected) in [(0.88, CoverProfile::LowWall), (0.83, CoverProfile::LowBlock)] {
             let world = scene(
                 ColliderShape::cuboid(2., height, 0.1),
                 Vec3::new(0., height, 1.),
