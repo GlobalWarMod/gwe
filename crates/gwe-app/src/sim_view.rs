@@ -453,6 +453,7 @@ impl SimNpcFrameStats {
 /// mutable player so two completed ticks can be interpolated at render time.
 type SimPose = LayeredPoseView;
 pub(crate) mod stance;
+mod cover;
 mod weapons;
 
 // Preserve batch parallelism while skipping identical palettes throughout the batch.
@@ -570,6 +571,7 @@ struct SimActor {
     curr_frame: SimActorFrame,
     /// At least one snapshot pair is installed.
     primed: bool,
+    cover: Option<Box<cover::State>>,
 }
 
 impl SimActor {
@@ -626,6 +628,7 @@ impl SimActor {
             prev_frame: SimActorFrame::default(),
             curr_frame: SimActorFrame::default(),
             primed: false,
+            cover: None,
         }
     }
 
@@ -1466,6 +1469,10 @@ impl SimNpcView {
         self.update_with_remote(dt, Some(sim), None, ragdolls, &[], cull, renderer)
     }
 
+    pub(crate) fn take_grip_capture(&mut self) -> Option<String> {
+        self.weapons.as_mut()?.capture.take()
+    }
+
     /// Update the diagnostic eye before world, foliage and NPC visibility.
     pub(crate) fn follow_live_weapon(&mut self, world: &WorldView, renderer: &mut Renderer) {
         if let Some(weapons) = &mut self.weapons {
@@ -1654,6 +1661,9 @@ impl SimNpcView {
                     let view = sim.agent(agent).expect("selected from this publication");
                     let pulse = self.inputs.pulses[agent];
                     let pair = &view.pair;
+                    if actor.motion_epoch != pair.epoch {
+                        actor.cover = None;
+                    }
                     // --- combat signals of the sim (`--combat`) --------------
                     // The hp/ammo deltas and the pulse timers were refreshed
                     // for every agent above; only the state machine consumes
@@ -1887,60 +1897,79 @@ impl SimNpcView {
             &self.model.library,
             self.layer_mask.weights(),
         );
-        enum CoverOrRagdoll<C, P, R> {
-            Cover(C),
-            Ragdoll(P, R),
-        }
         let mut override_count = 0;
         if let Some(sim) = sim {
-            let mut scratch = gwe_anim::PoseScratch::new();
+            let mut scratch = gwe_anim::LocalPose::new();
+            let skeleton = &self.model.skeleton;
             for (i, &slot) in self.selected.iter().enumerate() {
                 let Some(agent) = sim.agent(slot) else { continue };
-                let skin = if agent.alive {
+                let actor = self.states[slot].as_deref_mut().expect("selected pose");
+                if agent.alive {
                     let pulse = self.inputs.pulses[slot];
-                    let Some(pose) = agent.cover_pose.filter(|_| {
+                    let target = agent.cover_pose.filter(|_| {
                         agent.grounded && !agent.swimming && pulse.hit == 0.0
-                    }) else { continue };
-                    let Some(clips) = self.model.cover_clips(pose.profile) else { continue };
-                    let tick = agent.pair.curr.tick;
-                    let elapsed = |start| {
-                        ((tick.saturating_sub(start) as f32 + alpha - 1.0).max(0.0))
-                            * sim.header().dt
+                    }).and_then(|pose| {
+                        let clips = self.model.cover_clips(pose.profile)?;
+                        let tick = agent.pair.curr.tick;
+                        let elapsed = |start| {
+                            (tick.saturating_sub(start) as f32 + alpha - 1.0).max(0.0)
+                                * sim.header().dt
+                        };
+                        let shot = pulse.shot_tick.filter(|&at| at >= pose.since_tick).map(elapsed);
+                        let reload = agent.reload_window.map(|(start, _)| elapsed(start));
+                        let (clip, time) = clips.sample(elapsed(pose.since_tick), reload, shot);
+                        Some(cover::Target {
+                            clip,
+                            time,
+                            hold: clip.name == pose.profile.motions().hold,
+                            since_tick: pose.since_tick,
+                            yaw: pose.yaw,
+                        })
+                    });
+                    if actor.cover.as_ref().is_some_and(|state| {
+                        state.last_frame.checked_add(1) != Some(self.updates)
+                    }) {
+                        actor.cover = None;
+                    }
+                    if target.is_none() && actor.cover.is_none() {
+                        continue;
+                    }
+                    let state = actor.cover.get_or_insert_with(Default::default);
+                    let base = self.stance.skin(i, &self.palettes[i]);
+                    let base_yaw = if alpha < 1.0 {
+                        lerp_angle(actor.prev_frame.yaw, actor.curr_frame.yaw, alpha)
+                    } else {
+                        actor.curr_frame.yaw
                     };
-                    let shot = pulse.shot_tick.filter(|&at| at >= pose.since_tick).map(elapsed);
-                    let reload = agent.reload_window.map(|(start, _)| elapsed(start));
-                    let (clip, time) = clips.sample(elapsed(pose.since_tick), reload, shot);
+                    if !state.sample(skeleton, target, base, base_yaw, dt, &mut scratch) {
+                        actor.cover = None;
+                        continue;
+                    }
+                    state.last_frame = self.updates;
+                    if self.override_palettes.len() == override_count {
+                        self.override_palettes.push((i, Vec::new()));
+                    }
+                    let (index, palette) = &mut self.override_palettes[override_count];
+                    *index = i;
+                    palette.resize(bone_count, Mat4::IDENTITY);
+                    gwe_anim::compute_skin_matrices(skeleton, &state.pose, palette);
                     let feet = self.models[i].w_axis.truncate();
-                    self.models[i] = Mat4::from_translation(feet) * Mat4::from_rotation_y(pose.yaw);
-                    let anim = gwe_anim::ActorAnim {
-                        skeleton: &self.model.skeleton,
-                        clip,
-                        time,
-                        fade_clip: None,
-                        fade_time: 0.0,
-                        fade: 0.0,
-                    };
-                    CoverOrRagdoll::Cover(anim)
+                    self.models[i] = Mat4::from_translation(feet) * Mat4::from_rotation_y(state.yaw);
                 } else {
+                    actor.cover = None;
                     let (Some(ragdolls), Some(rig)) = (ragdolls, &self.ragdoll_rig) else { continue };
                     let Some(pose) = ragdolls.pose(slot, agent.identity, sim.header().tick, alpha) else {
                         continue;
                     };
-                    CoverOrRagdoll::Ragdoll(pose, rig)
-                };
-                if self.override_palettes.len() == override_count {
-                    self.override_palettes.push((i, Vec::new()));
-                }
-                let (index, palette) = &mut self.override_palettes[override_count];
-                *index = i;
-                match skin {
-                    CoverOrRagdoll::Cover(anim) => gwe_anim::sample_skinning_actor(&anim, &mut scratch, palette),
-                    CoverOrRagdoll::Ragdoll(pose, rig) => {
-                        let model = self.models[i];
-                        let displayed = pose.translate_model(model);
-                        pose.skin(model, displayed, rig, &self.palettes[i], palette);
-                        self.models[i] = displayed;
+                    if self.override_palettes.len() == override_count {
+                        self.override_palettes.push((i, Vec::new()));
                     }
+                    let (index, palette) = &mut self.override_palettes[override_count];
+                    *index = i;
+                    let model = self.models[i];
+                    let displayed = pose.translate_model(model);
+                    pose.skin(model, displayed, rig, &self.palettes[i], palette);
+                    self.models[i] = displayed;
                 }
                 override_count += 1;
             }
@@ -1962,20 +1991,21 @@ impl SimNpcView {
             let mut override_skins = self.override_palettes[..override_count].iter().peekable();
             let mut skin_for = |i: usize| {
                 if override_skins.peek().is_some_and(|(slot, _)| *slot == i) {
-                    return override_skins.next().unwrap().1.as_slice();
+                    return (override_skins.next().unwrap().1.as_slice(), None);
                 }
-                self.stance.skin(i, &palettes[i])
+                (self.stance.skin(i, &palettes[i]), Some(&self.render_poses[i]))
             };
             if let Some(weapons) = &mut self.weapons {
                 let skeleton = &self.model.skeleton;
 
                 for (i, (&slot, selection)) in selected.iter().zip(&mut self.model.outfits.selection).enumerate() {
-                    weapons.skin(i, slot, selection, sim, skeleton, skin_for(i));
+                    let (skin, view) = skin_for(i);
+                    weapons.skin(i, slot, selection, sim, skeleton, skin, view);
                 }
             }
             let mut skin_for = |i| match &self.weapons {
                 Some(weapons) => weapons.palette(i),
-                None => skin_for(i),
+                None => skin_for(i).0,
             };
             let template = SkinnedInstance {
                 model: Mat4::IDENTITY,
@@ -2517,7 +2547,7 @@ mod tests {
 
     /// Minimal one-bone skeleton: the presentation tests only need the
     /// skeleton reference for `actor_anim`, never sample its bones.
-    fn t1_skeleton() -> Skeleton {
+    pub(super) fn t1_skeleton() -> Skeleton {
         use gwe_assets_xray::ogf::{chunk_id, mt_type, OgfFile, OGF_FORMAT_VERSION};
         let mut header = Vec::new();
         header.push(OGF_FORMAT_VERSION);
@@ -2562,6 +2592,10 @@ mod tests {
     /// Synthetic animation library with the ten default state clip names
     /// (idle 2 s, walk 1 s, run 0.8 s, ...).
     fn t1_library() -> AnimLibrary {
+        t1_library_with_reload(30)
+    }
+
+    fn t1_library_with_reload(reload_keys: u32) -> AnimLibrary {
         let names: [(&str, u32); 10] = [
             ("norm_idle_0", 60),
             ("norm_walk_fwd_0", 30),
@@ -2569,7 +2603,7 @@ mod tests {
             ("norm_torso_0_aim_0", 60),
             ("norm_torso_1_aim_0", 60),
             ("norm_torso_1_attack_0", 10),
-            ("norm_torso_1_reload_0", 30),
+            ("norm_torso_1_reload_0", reload_keys),
             ("norm_damage_0", 12),
             ("norm_death_0", 24),
             ("norm_jump_idle", 12),
@@ -3069,6 +3103,53 @@ mod tests {
             actor.advance_published(&lib, &completed, &sig, T1_DT, u64::MAX, None);
             assert_eq!(actor.sm.state(), AnimState::Idle);
         }
+    }
+
+    #[test]
+    fn live_weapon_reload_uses_equipped_clip_phase_and_displayed_pose_weight() {
+        let default = t1_library();
+        let equipped = t1_library_with_reload(90);
+        let skeleton = t1_skeleton();
+        let window = Some((600, 720));
+        let end = equipped.clip(AnimState::Reload).duration - 1. / gwe_anim::SAMPLE_FPS;
+        for profile in [LayerProfile::LEGACY, LayerProfile::UPPER_BODY] {
+            let mut actor = SimActor::new(0, false, &default, &skeleton, None, profile);
+            let mut sig = t1_signals(0.);
+            sig.reloading = true;
+            actor.advance_published(&default, &t1_route_pair(690, 0.), &sig, T1_DT, u64::MAX, window);
+            let mut view = actor.rendered_frame(&default, 0.5).pose;
+            weapons::retime_reload(&mut view, &default, &equipped);
+            let reload = if profile.enabled { view.upper } else { view.base };
+            assert!((reload.time - 89.5 / 120. * end).abs() < 0.001);
+            assert_eq!(weapons::reload_pose_weight(&view), 1.0);
+
+            sig.grounded = false;
+            let mut jumped = t1_route_pair(691, 0.);
+            jumped.epoch = 1;
+            actor.advance_published(&default, &jumped, &sig, T1_DT, u64::MAX, window);
+            let view = actor.rendered_frame(&default, 1.0).pose;
+            assert_eq!(view.base.clip, AnimState::Jump);
+            assert_eq!(weapons::reload_pose_weight(&view), 0.0);
+        }
+
+        let mut fade = LayeredPoseView {
+            upper: LayerPoseView {
+                clip: AnimState::WalkAim,
+                fade_clip: Some(AnimState::Reload),
+                fade_time: 0.5 * (default.clip(AnimState::Reload).duration - 1. / gwe_anim::SAMPLE_FPS),
+                fade: 0.25,
+                ..LayerPoseView::default()
+            },
+            replace_weight: 0.5,
+            ..LayeredPoseView::default()
+        };
+        weapons::retime_reload(&mut fade, &default, &equipped);
+        assert!((fade.upper.fade_time - 0.5 * end).abs() < 0.001);
+        assert_eq!(weapons::reload_pose_weight(&fade), 0.125);
+
+        fade.upper.clip = AnimState::Reload;
+        fade.upper.fade_clip = Some(AnimState::WalkAim);
+        assert_eq!(weapons::reload_pose_weight(&fade), 0.375);
     }
 
     #[test]
