@@ -53,6 +53,8 @@ pub struct AgentView {
     pub hostile_to_player: bool,
     pub grounded: bool,
     pub air_since_tick: Option<u64>,
+    /// Authoritative vertical velocity at the current snapshot (m/s).
+    pub vertical_speed: f32,
     pub swimming: bool,
     /// Ticks since lethal damage, saturated for restored corpses.
     pub death_age: u32,
@@ -657,6 +659,7 @@ impl RemoteNpcWorld {
                 alive: npc.alive,
                 grounded: npc.grounded,
                 air_since_tick: npc.air_since_tick,
+                vertical_speed: npc.velocity[1],
                 swimming: npc.swimming,
                 downed: npc.downed,
                 death_age: if npc.alive { 0 } else {
@@ -982,6 +985,7 @@ impl WorldViewStore {
                     hostile_to_player: combat && sim.is_hostile_to_player(index),
                     grounded: sim.character_supported(index),
                     air_since_tick: sim.agent_air_since_tick(index),
+                    vertical_speed: sim.agent_velocity(index).map_or(0.0, |velocity| velocity.y),
                     swimming: sim.npc_swimming(index),
                     death_age: sim.agent_death_age(index),
                     reload_window: if combat { sim.agent_reload_window(index) } else { None },

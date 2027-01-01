@@ -1,5 +1,5 @@
 //! Layered body animation (plan 57/L3): a base locomotion layer
-//! (`Idle` / `Walk` / `Run` / `Crouch` / `Jump`) keeps its own phase while an
+//! (`Idle` / `Walk` / `Run` / `Crouch` / `Jump` / `Fall`) keeps its own phase while an
 //! upper-body layer (`WalkAim` / `RunAim` / `Fire` / `Reload` / `Hit`)
 //! replaces the local transforms of the upper-body bones.
 //!
@@ -14,7 +14,7 @@
 //!   damaged record) is applied as an additive correction relative to the
 //!   reference (bind) pose with a decaying envelope, so the rest of the body
 //!   keeps moving.
-//! * `Death` (and `Jump`) are whole-body poses: the upper layer is dropped
+//! * `Death`, `Jump` and `Fall` are whole-body poses: the upper layer is dropped
 //!   and the base machine plays the full-body clip.
 //! * [`LayerProfile::LEGACY`] (the default) disables the layering and
 //!   delegates to the legacy single-clip [`AnimationStateMachine`], so the
@@ -426,7 +426,7 @@ impl LayeredAnimator {
     }
 
     /// State of the base locomotion machine (`Idle`/`Walk`/`Run`/`Crouch`/
-    /// `Jump`/`Death`; the logical state in legacy mode).
+    /// `Jump`/`Fall`/`Death`; the logical state in legacy mode).
     pub fn base_state(&self) -> AnimState {
         self.base.state()
     }
@@ -495,7 +495,7 @@ impl LayeredAnimator {
             return AnimState::Death;
         }
         if !signals.grounded {
-            return AnimState::Jump;
+            return signals.airborne_state();
         }
         if signals.crouched {
             return AnimState::Crouch;
@@ -511,7 +511,7 @@ impl LayeredAnimator {
 
     /// Upper-layer target state for a logical state (or `None`).
     fn upper_target_for(logical: AnimState, base: AnimState) -> Option<AnimState> {
-        if matches!(base, AnimState::Death | AnimState::Jump) {
+        if matches!(base, AnimState::Death | AnimState::Jump | AnimState::Fall) {
             return None;
         }
         match logical {
@@ -628,7 +628,7 @@ impl LayeredAnimator {
         }
     }
 
-    /// Align the base jump clip to the authoritative takeoff without restarting its blend.
+    /// Align the current airborne clip to the authoritative time off the ground.
     pub fn sync_air_age(&mut self, lib: &AnimLibrary, age: f32) {
         self.base.sync_air_age(lib, age.max(0.));
     }
@@ -712,7 +712,7 @@ impl LayeredAnimator {
                 .update_state_step(lib, base_target, dt, base_rate, p),
             None => self.base.update_state(lib, base_target, dt, base_rate),
         };
-        let full_body = matches!(base_target, AnimState::Death | AnimState::Jump);
+        let full_body = matches!(base_target, AnimState::Death | AnimState::Jump | AnimState::Fall);
         let new_upper = if full_body {
             None
         } else {
@@ -729,7 +729,7 @@ impl LayeredAnimator {
             None
         };
         if full_body {
-            // Full-body Death/Jump pose: drop the overlay at once.
+            // Full-body airborne or death pose: drop the overlay at once.
             self.upper = None;
             self.upper_target = None;
             self.upper_weight = 0.0;
@@ -827,7 +827,7 @@ impl LayeredAnimator {
         if !self.profile.enabled || self.upper_weight <= 0.0 {
             return;
         }
-        if matches!(self.base.state(), AnimState::Death | AnimState::Jump) {
+        if matches!(self.base.state(), AnimState::Death | AnimState::Jump | AnimState::Fall) {
             return;
         }
         let Some(upper) = self.upper.as_ref() else {
@@ -1050,7 +1050,7 @@ impl LayeredAnimator {
         }
         let base_target = Self::base_target(signals);
         self.base.reset(lib, base_target);
-        let full_body = matches!(base_target, AnimState::Death | AnimState::Jump);
+        let full_body = matches!(base_target, AnimState::Death | AnimState::Jump | AnimState::Fall);
         let upper_target = if full_body {
             None
         } else {
@@ -1073,7 +1073,7 @@ impl LayeredAnimator {
         if !self.profile.enabled || self.upper_weight <= 0.0 {
             return view;
         }
-        if matches!(self.base.state(), AnimState::Death | AnimState::Jump) {
+        if matches!(self.base.state(), AnimState::Death | AnimState::Jump | AnimState::Fall) {
             return view;
         }
         let Some(upper) = self.upper.as_ref() else {

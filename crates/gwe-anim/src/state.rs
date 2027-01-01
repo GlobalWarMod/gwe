@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! AnimSignals -> target_state() -> AnimState
-//!   priority: Death > !grounded (Jump) > Hit > Fire > Reload > Crouch
+//!   priority: Death > !grounded (Jump / Fall) > Hit > Fire > Reload > Crouch
 //!             > RunAim / WalkAim / Run / Walk / Idle
 //! ```
 //!
@@ -204,13 +204,15 @@ pub enum AnimState {
     Death,
     /// Crouched (no crouch motion in `stalker_animation.omf`: falls back to `Idle`).
     Crouch,
-    /// Airborne (`!grounded`).
+    /// Rising or hovering during a jump.
     Jump,
+    /// Descending in the air.
+    Fall,
 }
 
 impl AnimState {
     /// Number of states.
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
     /// All states in priority-free display order.
     pub const ALL: [AnimState; AnimState::COUNT] = [
         AnimState::Idle,
@@ -224,6 +226,7 @@ impl AnimState {
         AnimState::Death,
         AnimState::Crouch,
         AnimState::Jump,
+        AnimState::Fall,
     ];
 
     /// Dense index in `0..COUNT`.
@@ -250,6 +253,7 @@ impl AnimState {
             AnimState::Death => "death",
             AnimState::Crouch => "crouch",
             AnimState::Jump => "jump",
+            AnimState::Fall => "fall",
         }
     }
 
@@ -382,6 +386,8 @@ impl AnimClipSet {
                 "norm_jump_begin",
                 "cr_jump_begin",
             ],
+            // Alternate airborne pose in stalker_animation.omf.
+            &["norm_jump_idle_", "norm_jump_idle----"],
         ],
         fallback: [
             AnimState::Idle,
@@ -395,6 +401,7 @@ impl AnimClipSet {
             AnimState::Idle,
             AnimState::Idle,
             AnimState::Idle,
+            AnimState::Jump,
         ],
         profile: LocomotionProfile::LEGACY,
     };
@@ -457,8 +464,10 @@ impl Default for AnimClipSet {
 pub struct AnimSignals {
     /// Horizontal speed (m/s).
     pub speed: f32,
-    /// On the ground (a `false` value selects `Jump`).
+    /// On the ground.
     pub grounded: bool,
+    /// Descending during an airborne episode. Ignored on the ground.
+    pub falling: bool,
     /// Crouched.
     pub crouched: bool,
     /// Has a target / weapon raised.
@@ -482,6 +491,7 @@ impl Default for AnimSignals {
         Self {
             speed: 0.0,
             grounded: true,
+            falling: false,
             crouched: false,
             aiming: false,
             firing: false,
@@ -508,6 +518,15 @@ impl AnimSignals {
         }
     }
 
+    /// Pose for the current airborne phase.
+    pub(crate) fn airborne_state(&self) -> AnimState {
+        if self.falling {
+            AnimState::Fall
+        } else {
+            AnimState::Jump
+        }
+    }
+
     /// State selected by these signals (the priority table of the module).
     pub fn target_state(&self) -> AnimState {
         let speed = if self.speed.is_finite() {
@@ -519,7 +538,7 @@ impl AnimSignals {
             return AnimState::Death;
         }
         if !self.grounded {
-            return AnimState::Jump;
+            return self.airborne_state();
         }
         if self.hit_recent {
             return AnimState::Hit;
@@ -1372,7 +1391,9 @@ impl AnimationStateMachine {
     }
 
     pub(crate) fn sync_air_age(&mut self, lib: &AnimLibrary, age: f32) {
-        if self.state != AnimState::Jump || !age.is_finite() { return; }
+        if !matches!(self.state, AnimState::Jump | AnimState::Fall) || !age.is_finite() {
+            return;
+        }
         let clip = self.current_clip(lib);
         self.time = if clip.holds_last_key() {
             age.min((clip.duration - 1. / SAMPLE_FPS).max(0.))
@@ -1975,7 +1996,7 @@ mod tests {
     }
 
     /// Real motion names of `stalker_animation.omf` with distinct poses.
-    const TEST_NAMES: [(&str, u32, f32); 10] = [
+    const TEST_NAMES: [(&str, u32, f32); 11] = [
         ("norm_idle_0", 60, 0.0),
         ("norm_walk_fwd_0", 30, 0.2),
         ("norm_run_fwd_0", 24, 0.5),
@@ -1986,6 +2007,7 @@ mod tests {
         ("norm_damage_0", 12, 1.8),
         ("norm_death_0", 24, 2.2),
         ("norm_jump_idle", 12, 2.5),
+        ("norm_jump_idle_", 21, 2.8),
     ];
 
     fn test_lib() -> AnimLibrary {
@@ -2389,7 +2411,7 @@ mod tests {
         }
         assert_eq!(lib.fallback_states().len(), AnimState::COUNT - 1);
         let summary = lib.summary_line();
-        assert!(summary.contains("fallback for 10 state(s)"), "{summary}");
+        assert!(summary.contains("fallback for 11 state(s)"), "{summary}");
 
         // Driving through every signal combination never panics and always
         // reports the requested state (the clip stays the idle fallback).
@@ -2577,6 +2599,25 @@ mod tests {
     }
 
     #[test]
+    fn fall_uses_jump_when_the_descent_clip_is_missing() {
+        let clips = vec![
+            spin_clip("norm_idle_0", 12, 0.0),
+            spin_clip("norm_jump_idle", 12, 2.5),
+        ];
+        let lib = AnimLibrary::from_clips(clips, &AnimClipSet::DEFAULT).unwrap();
+        let signals = AnimSignals {
+            grounded: false,
+            falling: true,
+            ..Default::default()
+        };
+        let mut sm = AnimationStateMachine::new(&lib);
+        sm.update(&lib, &signals, 1.0 / 60.0);
+        assert_eq!(sm.state(), AnimState::Fall);
+        assert_eq!(sm.clip_state(), AnimState::Jump);
+        assert_eq!(sm.current_clip(&lib).name, "norm_jump_idle");
+    }
+
+    #[test]
     fn real_omf_library_smoke() {
         if !std::path::Path::new(REAL_ROOT).exists() {
             eprintln!("skip: {REAL_ROOT} is not present");
@@ -2609,6 +2650,8 @@ mod tests {
         assert_eq!(lib.clip_name(AnimState::Idle), "norm_idle_0");
         assert_eq!(lib.clip_name(AnimState::Walk), "norm_walk_fwd_0");
         assert_eq!(lib.clip_name(AnimState::Run), "norm_run_fwd_0");
+        assert_eq!(lib.clip_name(AnimState::Fall), "norm_jump_idle_");
+        assert_ne!(lib.clip_name(AnimState::Fall), lib.clip_name(AnimState::Jump));
         assert!(lib.is_fallback(AnimState::Crouch));
         assert_eq!(lib.clip_state(AnimState::Crouch), AnimState::Idle);
         let summary = lib.summary_line();
@@ -2691,6 +2734,7 @@ mod tests {
             AnimState::Death,
             AnimState::Crouch,
             AnimState::Jump,
+            AnimState::Fall,
         ] {
             assert_eq!(stride_rate(st, 3.0), 1.0, "state {st:?}");
             assert_eq!(stride_rate(st, 0.3), 1.0, "state {st:?}");
