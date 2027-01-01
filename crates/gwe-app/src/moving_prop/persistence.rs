@@ -283,6 +283,7 @@ impl Props {
             p.npc_opening_since = None;
             p.tick = tick;
             p.passage = None;
+            p.passage_pose = None;
             p.previous = None;
         }
         Ok(())

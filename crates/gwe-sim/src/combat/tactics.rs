@@ -17,8 +17,8 @@ pub(super) struct Maneuver {
     pub(super) threat: u32,
     pub(super) support: Option<u32>,
     pub(super) node: NodeId,
-    turns: [Vec3; MAX_TURNS],
-    turns_left: u8,
+    pub(super) turns: [Vec3; MAX_TURNS],
+    pub(super) turns_left: u8,
     pub(super) pair: Option<zone::Pair>,
 }
 
@@ -740,13 +740,8 @@ impl WorldSim {
     }
 
     fn combat_clear_leg(&self, from: Vec3, to: Vec3, counters: &mut TickCounters) -> bool {
-        !self.closed_doors.values().any(|door| {
-            door.intersects(
-                [from.x, from.y - self.nav_y_offset, from.z],
-                [to.x, to.y - self.nav_y_offset, to.z],
-                self.nav_y_offset,
-            )
-        }) && record_los(los_ray_blocked(&self.physics, from, to), counters)
+        self.tactical_door_passage_clear(from, to)
+            && record_los(los_ray_blocked(&self.physics, from, to), counters)
             && record_los(combat_ray(&self.physics, from, to), counters)
     }
 }

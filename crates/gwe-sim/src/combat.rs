@@ -5823,6 +5823,65 @@ mod tests {
     }
 
     #[test]
+    fn temporary_cover_rechecks_door_geometry_before_probe_interval() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(2, false);
+        sim.combat.zone_policy = Some(Policy {
+            mode: Mode::Combat,
+            ..Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap()
+        });
+        let y = sim.nav_y_offset;
+        place_agent(&mut sim, 0, 0.0, y, 2.0);
+        place_agent(&mut sim, 1, 0.0, y, 10.0);
+        sim.physics.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(2.0, 0.75, 0.1))
+                .at(Vec3::new(0.0, y - 0.25, 3.0)),
+        ).unwrap();
+        sim.physics.step(sim.dt);
+        sim.agents[0].combat.maneuver = Some(Maneuver {
+            destination: Vec3::new(0.0, y, 2.0),
+            deadline: 100,
+            threat: 1,
+            support: None,
+            node: 2,
+            turns: Default::default(),
+            turns_left: 0,
+            pair: None,
+        });
+        sim.agents[0].combat.cover_until_tick = sim.combat.timing.cover_ticks;
+        begin_combat_tick(&mut sim, 0);
+        sim.combat.tactical_slots = vec![vec![0]];
+        let mut counters = TickCounters::default();
+        sim.combat_cover_profiles(0, &mut counters);
+        assert!(sim.agent_cover_pose(0).is_some());
+
+        let min = [-0.5, y - 0.1, 1.25];
+        let max = [0.5, y + 2.0, 1.50];
+        assert!(sim.set_interactive_door_passage(1, min, max, false, true));
+        assert!(sim.agent_cover_pose(0).is_none());
+        sim.tick = 1;
+        sim.combat_cover_profiles(1, &mut counters);
+        assert!(sim.agent_cover_pose(0).is_none());
+        let blocked_rays = counters.raycasts;
+        sim.tick = 2;
+        sim.combat_cover_profiles(2, &mut counters);
+        assert_eq!(blocked_rays, counters.raycasts);
+
+        assert!(sim.set_interactive_door_passage(1, min, max, true, true));
+        sim.combat_cover_profiles(2, &mut counters);
+        assert_eq!(sim.agent_cover_pose(0).unwrap().since_tick, 2);
+        sim.tactical_door_geometry_changed();
+        assert!(sim.agent_cover_pose(0).is_none());
+        sim.tick = 3;
+        sim.combat_cover_profiles(3, &mut counters);
+        assert_eq!(sim.agent_cover_pose(0).unwrap().since_tick, 3);
+    }
+
+    #[test]
     fn tactical_long_route_restores_and_stops_at_new_obstacle() {
         if !combat_assets_available() {
             return;
