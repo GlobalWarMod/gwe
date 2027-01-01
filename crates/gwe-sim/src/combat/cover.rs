@@ -472,6 +472,87 @@ mod tests {
         assert!(held_ticks > 0, "no real held pose reached presentation");
     }
 
+    #[test]
+    #[ignore = "requires installed levels and an enabled Zone Tactics profile in GWE_ROOT"]
+    fn real_combat_cover_windows() {
+        let root = std::env::var("GWE_ROOT").expect("GWE_ROOT is required");
+        let level_override = std::env::var("GWE_COVER_LEVELS").ok();
+        let levels = level_override.as_deref().unwrap_or("factory,labx8");
+        let expected = std::env::var("GWE_COVER_EXPECT").ok()
+            .or_else(|| level_override.is_none().then(|| "CornerLeft".into()));
+        let ticks = std::env::var("GWE_COVER_TICKS")
+            .map_or(1200, |value| value.parse::<u64>().expect("invalid GWE_COVER_TICKS"));
+        let agents = std::env::var("GWE_COVER_AGENTS")
+            .map_or(1000, |value| value.parse::<usize>().expect("invalid GWE_COVER_AGENTS"));
+        assert!(ticks > 0 && agents > 0, "the scan needs agents and simulation ticks");
+        let mut completed = std::collections::BTreeSet::new();
+        for level in levels.split(',') {
+            let level = level.trim();
+            // Match the fixed-count plan and navigation budgets of the host.
+            let mut sim = WorldSim::new(&SimConfig {
+                root: root.clone(),
+                level: level.into(),
+                agents,
+                combat: true,
+                plan_budget_us: 0,
+                nav_budget_us: 0,
+                ..Default::default()
+            })
+            .unwrap_or_else(|err| panic!("level={level}: {err}"));
+            assert!(
+                sim.cover_profiles_enabled(),
+                "enable Zone Tactics combat covers in {root}"
+            );
+            assert!(sim.nav.as_ref().is_some(), "level={level} has no navigation");
+            let mut active = vec![None; sim.agents.len()];
+            println!(
+                "cover scan level={level} spawned={} requested={agents} ticks={ticks}",
+                active.len(),
+            );
+            for _ in 0..ticks {
+                sim.tick();
+                for (slot, previous) in active.iter_mut().enumerate() {
+                    let pose = sim.agent_cover_pose(slot);
+                    let key = pose.map(|pose| {
+                        (pose.profile, pose.since_tick, sim.agents[slot].generation)
+                    });
+                    if *previous == key {
+                        continue;
+                    }
+                    if let Some((profile, since, generation)) = *previous {
+                        completed.insert(profile);
+                        println!(
+                            "cover end level={level} slot={slot} generation={generation} \
+                             {profile:?} since={since} tick={} next={:?}",
+                            sim.tick, pose.map(|pose| pose.profile),
+                        );
+                    }
+                    if let Some(pose) = pose {
+                        assert!(pose.yaw.is_finite() && pose.since_tick < sim.tick);
+                        let maneuver = sim.agents[slot].combat.maneuver.unwrap();
+                        println!(
+                            "cover start level={level} slot={slot} actor={:?} {:?} since={} \
+                             tick={} threat={} position={:?} yaw={}",
+                            sim.agent_identity(slot).unwrap(), pose.profile, pose.since_tick,
+                            sim.tick, maneuver.threat,
+                            sim.combat_ecs_pos(slot), pose.yaw,
+                        );
+                    }
+                    *previous = key;
+                }
+            }
+        }
+        println!("completed natural cover windows: {completed:?}");
+        if let Some(expected) = expected {
+            for name in expected.split(',').map(str::trim) {
+                let profile = CoverProfile::ALL.into_iter()
+                    .find(|profile| format!("{profile:?}") == name)
+                    .unwrap_or_else(|| panic!("unknown GWE_COVER_EXPECT profile: {name}"));
+                assert!(completed.contains(&profile), "no completed {profile:?} window");
+            }
+        }
+    }
+
 
     fn scene(shape: ColliderShape, at: Vec3) -> RapierPhysicsWorld {
         let mut world = RapierPhysicsWorld::new();
