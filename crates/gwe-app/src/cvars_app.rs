@@ -206,6 +206,7 @@ impl VisualOptions {
                 wet_patches: reg.get_f32("r_wet_patches").unwrap_or(1.0),
                 puddle_runoff: reg.get_f32("r_puddle_runoff").unwrap_or(1.0),
                 puddle_dynamic: reg.get_f32("r_puddle_dynamic").unwrap_or(1.0) >= 0.5,
+                puddle_depth: reg.get_f32("r_puddle_depth").unwrap_or(0.0),
                 rain_splashes: reg.get_f32("r_rain_splashes").unwrap_or(0.0),
                 rain_slant: reg.get_f32("r_rain_slant").unwrap_or(0.0),
                 wet_drying: reg.get_f32("r_wet_drying").unwrap_or(0.0),
@@ -318,6 +319,7 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_wet_patches", "1", 0.0, 1.0, "World-space puddles on level surfaces and a drained wet film on slopes"),
         ("r_puddle_runoff", "1", 0.0, 1.0, "Blend puddles towards runoff and pooling in terrain depressions (requires r_wet_patches)"),
         ("r_puddle_dynamic", "1", 0.0, 1.0, "Simulate downhill puddle flow, rainfall and evaporation (requires r_puddle_runoff and r_wet_patches)"),
+        ("r_puddle_depth", "0", 0.0, 1.0, "Show dynamic puddle depth, receding edges and reflections"),
         ("r_rain_splashes", "0", 0.0, 1.0, "Close raindrop splashes on exposed ground"),
         ("r_rain_slant", "0", 0.0, 1.0, "Wind exposure of wet surfaces"),
         ("r_wet_drying", "0", 0.0, 1.0, "Sun and wind dependent evaporation"),
@@ -1399,6 +1401,9 @@ mod tests {
         let sky = VisualOptions::read(&reg).sky;
         assert_eq!((sky.wet_patches, sky.puddle_runoff), (1.0, 1.0));
         assert!(sky.puddle_dynamic);
+        assert_eq!(sky.puddle_depth, 0.0);
+        reg.set("r_puddle_depth", "0.75").unwrap();
+        assert_eq!(VisualOptions::read(&reg).sky.puddle_depth, 0.75);
         reg.set("r_puddle_dynamic", "0").unwrap();
         assert!(!VisualOptions::read(&reg).sky.puddle_dynamic);
         reg.set("r_weather_visual", "0").unwrap();
