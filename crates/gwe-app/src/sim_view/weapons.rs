@@ -57,6 +57,7 @@ impl Loader {
                                 path: weapon.path,
                                 equipped: Equipped {
                                     stock: stock::StockContact::from_weapon(
+                                        config,
                                         &section,
                                         &weapon.parts,
                                     ),
