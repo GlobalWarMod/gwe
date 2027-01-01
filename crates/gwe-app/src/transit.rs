@@ -324,7 +324,7 @@ impl Traffic {
             let mut ids = BTreeSet::new();
             for _ in 0..size {
                 let packet = r
-                    .bytes_limited(48, "NPC")
+                    .bytes_limited(49, "NPC")
                     .map_err(|e| e.to_string())?
                     .to_vec();
                 let (id, _) = WorldSim::npc_packet_identity(&packet)?;
@@ -606,8 +606,11 @@ mod tests {
         msg.packets.push(packet.to_vec());
         assert!(Traffic::decode(&t.encode()).is_err());
         t.waiting[0].packets[1][4] = 2;
+        t.waiting[0].packets[1][..4].copy_from_slice(b"NPC2");
+        t.waiting[0].packets[1].push(4);
         let t = Traffic::decode(&t.encode()).unwrap();
         assert_eq!(t.pending, 2);
+        assert_eq!(t.waiting[0].packets[1][48], 4);
         assert_eq!(t.waiting[0].next_ms, 123);
         assert_eq!(t.waiting[0].previous, "a");
     }

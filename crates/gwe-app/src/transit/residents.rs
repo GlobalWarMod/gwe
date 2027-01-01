@@ -58,7 +58,7 @@ impl Dormant {
             }
             let mut group = Vec::with_capacity(size);
             for _ in 0..size {
-                let p = r.bytes_limited(48, "resident").map_err(|e| e.to_string())?;
+                let p = r.bytes_limited(49, "resident").map_err(|e| e.to_string())?;
                 let (id, _) = WorldSim::npc_packet_identity(p)?;
                 if id as usize >= MAX_SIM_AGENTS
                     || !slots.insert(id)
@@ -338,7 +338,10 @@ mod tests {
     #[test]
     fn resident_journal_validates_slots_and_keeps_orders() {
         let mut t = Traffic::default();
-        let group = vec![packet(3), packet(2), packet(4)];
+        let mut veteran = packet(2);
+        veteran[..4].copy_from_slice(b"NPC2");
+        veteran.push(4);
+        let group = vec![packet(3), veteran, packet(4)];
         assert_eq!(side(&group), 0);
         t.dormant.insert(
             "source".into(),

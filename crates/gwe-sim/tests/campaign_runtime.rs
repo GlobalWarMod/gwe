@@ -198,21 +198,31 @@ fn campaign_quest_with_offline_squad_round_trip() {
         level: "labx8".into(),
         ..factory.clone()
     };
-    let check_quest = |sim: &WorldSim, stage| {
+    let check_quest = |sim: &WorldSim, completed: bool| {
         let lua = sim.lua().unwrap();
         lua.api
             .eval(&format!(
                 r#"
-                local id = "simulation_task_1"
+                local id = "main_5_search_labx8"
                 local tasks = task_manager.get_task_manager().task_info
-                local entry = assert(tasks[id])
-                assert(entry.stage == {stage}, tostring(entry.stage))
-                assert(entry.t == db.actor:get_task(id) and db.actor:is_active_task(entry.t))
+                local entry = tasks[id]
+                local actor_task = db.actor:get_task(id)
+                local completed = {completed}
+                assert(has_alife_info(id.."_task_done") == completed)
+                assert(db.actor:character_rank() == (completed and 50 or 0))
+                assert(db.actor:character_reputation() == (completed and 100 or 0))
+                if completed then
+                    assert(not entry and not actor_task)
+                else
+                    assert(entry and entry.t == actor_task and db.actor:is_active_task(actor_task))
+                    assert(entry.current_title == "st_main_5_search_labx8_name")
+                    assert(entry.last_check_task == nil)
+                end
                 local count = 0
                 for _, other in pairs(tasks) do
                     if other.t and other.t:get_id() == id then count = count + 1 end
                 end
-                assert(count == 1, tostring(count))
+                assert(count == (completed and 0 or 1), tostring(count))
                 assert(event_bus.callback_errors() == 0)
                 "#
             ))
@@ -233,21 +243,12 @@ fn campaign_quest_with_offline_squad_round_trip() {
         .lua()
         .unwrap()
         .api
-        .eval(
-            r#"
-            local id = "simulation_task_1"
-            local task = task_objects.CGeneralTask(id)
-            assert(task.title ~= "TITLE_DOESNT_EXIST")
-            task:give_task()
-            task.stage = 2
-            task_manager.get_task_manager().task_info[id] = task
-            "#,
-        )
+        .eval(r#"xr_effects.give_task(db.actor, db.actor, {"main_5_search_labx8"})"#)
         .unwrap();
     for _ in 0..119 {
         origin.tick();
     }
-    check_quest(&origin, 2);
+    check_quest(&origin, false);
     let alife = origin.alife().unwrap();
     assert!(
         alife.orders_issued > 0,
@@ -257,7 +258,7 @@ fn campaign_quest_with_offline_squad_round_trip() {
     let orders_issued = alife.orders_issued;
     let saved = origin.save_snapshot().unwrap();
     origin.load_snapshot(&saved).unwrap();
-    check_quest(&origin, 2);
+    check_quest(&origin, false);
     assert_eq!(
         origin.alife().unwrap().world.export_state(),
         strategic_state
@@ -268,27 +269,46 @@ fn campaign_quest_with_offline_squad_round_trip() {
     let mut away = WorldSim::new(&lab).unwrap();
     away.align_travel_clock(&origin).unwrap();
     away.stage_campaign_from(&origin, &archive).unwrap();
-    check_quest(&away, 2);
+    check_quest(&away, false);
     drop(origin);
 
-    away.lua()
-        .unwrap()
-        .api
-        .eval("task_manager.get_task_manager().task_info.simulation_task_1.stage = 3")
-        .unwrap();
     for _ in 0..300 {
         away.tick();
     }
-    check_quest(&away, 3);
+    check_quest(&away, false);
+    let documents = "main_story_5_lab_x8_documents";
+    let api = &away.lua().unwrap().api;
+    api.eval("assert(level.name() == 'labx8' and system_ini():section_exist('main_story_5_lab_x8_documents'))")
+        .unwrap();
+    assert_eq!(api.inventory().add(documents, 1), 1);
+
+    // Restore with the document already picked up but before the task update.
+    let pending = away.save_snapshot().unwrap();
+    // The regular task timer must succeed even without a reload resetting it.
+    // GW throttles check_task with time_global (host milliseconds, 500–1000 ms).
+    let start = std::time::Instant::now();
+    while !away.lua().unwrap().api.dialogs().has_info("main_5_search_labx8_task_done") {
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "story objective timed out");
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        away.tick();
+        assert_eq!(away.lua().unwrap().events_failed, 0);
+    }
+    println!("LabX8 live callback after {:?}", start.elapsed());
+    check_quest(&away, true);
+    away.load_snapshot(&pending).unwrap();
+    assert_eq!(away.lua().unwrap().api.inventory().count(documents), 1);
+    check_quest(&away, false);
+    away.tick();
+    check_quest(&away, true);
     let away_archive = away.append_travel_snapshot(None, Vec::new(), 0).unwrap();
 
     let mut returned = WorldSim::from_snapshot(&factory, &archive).unwrap();
-    check_quest(&returned, 2);
+    check_quest(&returned, false);
     let before = returned.alife().unwrap().world.squads().to_vec();
     let debt = returned
         .offline_ticks_until(away.campaign_time().unwrap())
         .unwrap();
-    assert_eq!(debt, 300);
+    assert_eq!(debt, 301);
     returned.advance_offline(debt).unwrap();
     let alife = returned.alife().unwrap();
     assert!(
@@ -318,14 +338,17 @@ fn campaign_quest_with_offline_squad_round_trip() {
         0
     );
     let caught_up = alife.world.export_state();
-    check_quest(&returned, 2);
+    check_quest(&returned, false);
 
     returned.align_travel_clock(&away).unwrap();
     returned.stage_campaign_from(&away, &away_archive).unwrap();
     assert_eq!(returned.alife().unwrap().world.export_state(), caught_up);
-    check_quest(&returned, 3);
+    check_quest(&returned, true);
+    assert_eq!(returned.lua().unwrap().api.inventory().count(documents), 1);
+    let finished = returned.save_snapshot().unwrap();
+    returned.load_snapshot(&finished).unwrap();
     returned.tick();
-    check_quest(&returned, 3);
+    check_quest(&returned, true);
 }
 
 #[test]
@@ -405,6 +428,7 @@ fn campaign_dialog_delivery() {
 fn campaign_defense_real_manager() {
     let mut sim = WorldSim::new(&SimConfig {
         root: std::env::var("GWE_ORDER_TRAVEL_ROOT").unwrap(),
+        lua_root: std::env::var("GWE_ORDER_LUA_ROOT").ok(),
         level: "l08_yantar".into(),
         agents: 16,
         lua_module: Some("gwe_campaign".into()),
@@ -440,6 +464,7 @@ fn campaign_defense_real_manager() {
     let snapshot = sim.save_snapshot().unwrap();
     let mut away = WorldSim::new(&SimConfig {
         root: std::env::var("GWE_ORDER_TRAVEL_ROOT").unwrap(),
+        lua_root: std::env::var("GWE_ORDER_LUA_ROOT").ok(),
         level: "l01_escape".into(),
         agents: 16,
         lua_module: Some("gwe_campaign".into()),

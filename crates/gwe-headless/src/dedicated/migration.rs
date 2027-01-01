@@ -62,39 +62,64 @@ fn publish(dir: &Path, seq: u64, data: &[u8]) -> Result<(), String> {
 fn io(e: std::io::Error) -> String {
     e.to_string()
 }
+// SQD1 has fixed-width NPC1 records. SQD2 prefixes each member's
+// payload with its length so legacy and ranked NPCs can travel together.
+const MAX_RECORD: usize = 12 + 16 * (1 + 49);
+
 fn encode(edge: u32, party: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     if !(2..=16).contains(&party.len()) {
         return Err("invalid migration count".into());
     }
-    let mut b = b"SQD1".to_vec();
+    let ranked = party.iter().any(|packet| packet.len() != 48);
+    let mut b = if ranked { b"SQD2" } else { b"SQD1" }.to_vec();
     b.extend(edge.to_le_bytes());
     for p in party {
         WorldSim::validate_npc_packet(p)?;
+        if ranked {
+            b.push(p.len() as u8);
+        }
         b.extend(p);
     }
     b.extend(gwe_save::crc32(&b).to_le_bytes());
     Ok(b)
 }
 fn decode(edge: u32, b: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    if b.len() < 108
-        || b.len() > 780
-        || (b.len() - 12) % 48 != 0
-        || &b[..4] != b"SQD1"
+    if !(108..=MAX_RECORD).contains(&b.len())
         || b[4..8] != edge.to_le_bytes()
         || b[b.len() - 4..] != gwe_save::crc32(&b[..b.len() - 4]).to_le_bytes()
     {
         return Err("invalid migration packet".into());
     }
+    let framed = match &b[..4] {
+        b"SQD1" => false,
+        b"SQD2" => true,
+        _ => return Err("unknown squad journal version".into()),
+    };
     let mut ids = std::collections::BTreeSet::new();
-    b[8..b.len() - 4]
-        .chunks_exact(48)
-        .map(|p| {
-            if !ids.insert(WorldSim::npc_packet_identity(p)?.0) {
-                return Err("duplicate member".into());
-            }
-            Ok(p.to_vec())
-        })
-        .collect()
+    let mut payload = &b[8..b.len() - 4];
+    let mut party = Vec::new();
+    while !payload.is_empty() {
+        let size = if framed {
+            let size = payload[0] as usize;
+            payload = &payload[1..];
+            size
+        } else {
+            48
+        };
+        if !matches!(size, 48 | 49) || payload.len() < size || party.len() == 16 {
+            return Err("invalid migration member boundary".into());
+        }
+        let (packet, rest) = payload.split_at(size);
+        if !ids.insert(WorldSim::npc_packet_identity(packet)?.0) {
+            return Err("duplicate member".into());
+        }
+        party.push(packet.to_vec());
+        payload = rest;
+    }
+    if party.len() < 2 {
+        return Err("invalid migration count".into());
+    }
+    Ok(party)
 }
 impl Link {
     pub(super) fn open(root: &str, level: &str, conflict: bool) -> Result<Option<Self>, String> {
@@ -233,7 +258,7 @@ impl Link {
                 Err(e) => return Err(io(e)),
             };
             let mut data = Vec::new();
-            (&mut f).take(781).read_to_end(&mut data).map_err(io)?;
+            (&mut f).take(MAX_RECORD as u64 + 1).read_to_end(&mut data).map_err(io)?;
             let edge = u32::from_le_bytes(
                 data.get(4..8)
                     .ok_or("truncated squad journal")?
@@ -378,7 +403,28 @@ fn travel_squad_packet_checks_members_route_and_damage() {
     p[12..16].copy_from_slice(&65f32.to_le_bytes());
     let mut q = p.clone();
     q[4] = 1;
+    let mut veteran = q.clone();
+    veteran[..4].copy_from_slice(b"NPC2");
+    veteran.push(4);
+    let mixed = [p.clone(), veteran.clone()];
+    let mut encoded = encode(9, &mixed).unwrap();
+    assert_eq!(&encoded[..4], b"SQD2");
+    assert_eq!(decode(9, &encoded).unwrap(), mixed);
+    encoded[8] = 50;
+    let end = encoded.len() - 4;
+    let crc = gwe_save::crc32(&encoded[..end]);
+    encoded[end..].copy_from_slice(&crc.to_le_bytes());
+    assert!(decode(9, &encoded).is_err());
+    let full: Vec<_> = (0..16).map(|id| {
+        let mut member = veteran.clone();
+        member[4] = id;
+        member
+    }).collect();
+    let bytes = encode(9, &full).unwrap();
+    assert_eq!(bytes.len(), MAX_RECORD);
+    assert_eq!(decode(9, &bytes).unwrap(), full);
     let mut b = encode(9, &[p.clone(), q]).unwrap();
+    assert_eq!(&b[..4], b"SQD1");
     assert_eq!(decode(9, &b).unwrap().len(), 2);
     assert!(decode(8, &b).is_err());
     b[12] ^= 1;

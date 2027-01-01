@@ -30,7 +30,19 @@ function methods:add_complete_func(name) self.complete_func = name end
 function methods:add_fail_func(name) self.fail_func = name end
 local task_meta = { __index = methods }
 local actor_rank, actor_reputation = 0, 0
+local script_tasks = {"faction_base_defense", "main_5_search_labx8"}
 local function install_tasks()
+    local story_object = get_story_object
+    function _G.get_story_object(id)
+        if id == "actor" then return db.actor end
+        return story_object(id)
+    end
+    local actor_object = db.actor.object
+    function db.actor:object(section)
+        if type(section) ~= "string" then return actor_object(self, section) end
+        if gwe.inventory.count(section) == 0 then return nil end
+        return { section = function() return section end }
+    end
     function db.actor:character_rank() return actor_rank end
     function db.actor:set_character_rank(value)
         assert(type(value) == "number" and value == value and math.abs(value) < math.huge)
@@ -218,16 +230,18 @@ function campaign.on_load()
         end
         local tm = task_manager.get_task_manager()
         tm:update()
-        -- Legacy callbacks own the payout only for script-managed quests.
-        local defense = tm.task_info.faction_base_defense
-        if defense and defense.t and not defense.t.gwe_order then
-            local result = defense.last_check_task
-            if result == "complete" or result == "fail" then
-                local entry = defense.t
-                task_manager.task_callback(entry, result == "complete" and task.completed or task.fail)
-                if tasks[entry.id] == entry then
-                    tasks[entry.id] = nil
-                    if active_id == entry.id then active_id = nil end
+        -- Complete the supported legacy quests through their task-manager callbacks.
+        for _, id in ipairs(script_tasks) do
+            local item = tm.task_info[id]
+            local entry = item and item.t
+            if entry and not entry.gwe_order then
+                local result = item.last_check_task
+                if (result == "complete" or result == "fail") and tasks[id] == entry then
+                    task_manager.task_callback(entry, result == "complete" and task.completed or task.fail)
+                    if tasks[id] == entry then
+                        tasks[id] = nil
+                        if active_id == id then active_id = nil end
+                    end
                 end
             end
         end

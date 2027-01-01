@@ -147,6 +147,7 @@ const PREVIEW_ACTIONS: usize = 7;
 #[derive(Default)]
 pub(super) struct Preview {
     step: usize,
+    frozen: bool,
     elapsed: f32,
     sampled_time: f32,
     logged: Option<usize>,
@@ -162,7 +163,26 @@ impl Preview {
                 ));
             }
         }
-        Ok(Self::default())
+        let mut preview = Self::default();
+        if let Ok(value) = std::env::var("GWE_SMARTCOVER_STEP") {
+            preview.freeze(&value, animations)?;
+        }
+        Ok(preview)
+    }
+
+    // Freeze halfway through the requested clip, independent of frame rate.
+    fn freeze(&mut self, value: &str, animations: &CoverAnimations) -> Result<(), String> {
+        let count = PREVIEW_ACTIONS * CoverProfile::ALL.len();
+        self.step = value.parse::<usize>().ok().filter(|&step| step < count)
+            .ok_or_else(|| format!("GWE_SMARTCOVER_STEP expected 0..{count}"))?;
+        let (_, _, clip) = self.action(animations);
+        self.elapsed = 0.5 * clip.duration / clip.speed.max(0.01);
+        self.frozen = true;
+        Ok(())
+    }
+
+    pub(super) fn reloading(&self, animations: &CoverAnimations) -> bool {
+        self.action(animations).1 == "reload"
     }
 
     fn action<'a>(
@@ -214,7 +234,9 @@ impl Preview {
             &mut self.scratch,
             palette,
         );
-        self.elapsed += dt.max(0.0);
+        if !self.frozen {
+            self.elapsed += dt.max(0.0);
+        }
     }
 
     pub(super) fn log_uploaded(&mut self, animations: &CoverAnimations, palette: &[Mat4]) {
@@ -239,6 +261,30 @@ mod tests {
     use gwe_assets_xray::ogf::OgfFile;
 
     #[test]
+    #[ignore = "requires installed SmartCover and M16A2 assets"]
+    fn grip_is_rigid_across_cover_animations() {
+        let root = AssetRoot::open(std::env::var("GWE_TEST_ROOT").unwrap()).unwrap();
+        let data = root.read(super::super::HERO_OGF).unwrap();
+        let ogf = OgfFile::parse(&data).unwrap();
+        let skeleton = Skeleton::from_ogf(&ogf).unwrap();
+        let bank = CoverAnimations::load(&root, &ogf.motion_refs, &skeleton);
+        let rifle = super::super::preview_weapon::PreviewWeapon::load(&root, &skeleton).unwrap();
+        let mut palette = Vec::new();
+        let mut preview = Preview::default();
+        for step in 0..CoverProfile::ALL.len() * PREVIEW_ACTIONS {
+            preview.freeze(&step.to_string(), &bank).unwrap();
+            let middle = preview.elapsed;
+            for fraction in [0.0, 0.5, 1.0, 1.5, 1.95] {
+                preview.elapsed = middle * fraction;
+                preview.sample(0.0, &bank, &skeleton, &mut palette);
+                let grip = rifle.transform(&skeleton, &palette, preview.reloading(&bank));
+                assert!(grip.is_finite() && (grip.determinant() - 1.).abs() < 0.001,
+                    "invalid rifle basis at step {step}, sample {fraction}");
+            }
+        }
+    }
+
+    #[test]
     fn real_cover_animation_samples_entry_hold_and_fallback() {
         let local = std::path::Path::new(r"C:\Games\stalker\GW\GlobalWar");
         let archive = std::path::Path::new(r"D:\Games\GlobalWarRust");
@@ -254,7 +300,7 @@ mod tests {
         let mut a = Vec::new();
         let mut b = Vec::new();
         let mut scratch = PoseScratch::new();
-        let mut preview = Preview::new(&bank).unwrap();
+        let mut preview = Preview::default();
         for profile in CoverProfile::ALL {
             let clips = bank
                 .get(profile)
@@ -312,6 +358,13 @@ mod tests {
         }
         preview.sample(60.0, &bank, &skeleton, &mut a);
         assert_eq!(preview.action(&bank).0, CoverProfile::LowWall);
+        assert!(preview.freeze("42", &bank).is_err());
+        preview.freeze("3", &bank).unwrap();
+        preview.sample(60.0, &bank, &skeleton, &mut a);
+        let frozen = a.clone();
+        preview.sample(1.0, &bank, &skeleton, &mut a);
+        assert_eq!(a, frozen);
+        assert_eq!(preview.action(&bank).1, "aim");
         ogf.motion_refs.clear();
         assert!(CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
             .get(CoverProfile::LowWall)
