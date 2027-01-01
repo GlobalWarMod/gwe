@@ -124,6 +124,7 @@ pub(crate) struct RunoffField {
     peak: f32,
     lower: Option<Box<RunoffField>>,
     spill_edges: Option<Vec<SpillEdge>>,
+    spans: Vec<Vec<std::ops::Range<usize>>>,
 }
 
 impl RunoffField {
@@ -188,6 +189,7 @@ impl RunoffField {
             depth[i] = peak * if *flag & ROOFED_GROUND != 0 { 0.0 } else { 1.0 };
         }
         Self {
+            spans: links.chunks_exact(width).map(live_spans).collect(),
             links, depth, exposure, sheltered: Vec::new(), east, south, elapsed: 0.0, peak,
             lower: None, spill_edges: None,
         }
@@ -356,40 +358,52 @@ impl RunoffField {
         let cutoff = Vec4::splat(if rain.x == 0.0 { 0.00005 } else { 0.0 });
         let mut rows = self.depth.chunks_exact_mut(width).zip(self.exposure.chunks_exact(width));
         let Some((mut row, exposure)) = rows.next() else { return; };
-        replenish_row(row, exposure, rain, supply, evaporation);
-        for (east, south) in self.east.chunks_exact(width).zip(self.south.chunks_exact(width))
+        for span in &self.spans[0] {
+            replenish_row(&mut row[span.clone()], &exposure[span.clone()], rain, supply, evaporation);
+        }
+        for (y, (east, south)) in self.east.chunks_exact(width).zip(self.south.chunks_exact(width)).enumerate()
         {
             let mut below = rows.next();
+            south_flow.fill(0.0);
             if let Some((below, exposure)) = &mut below {
-                replenish_row(below, exposure, rain, supply, evaporation);
-                runoff_flows(south_flow, row, below, south);
-            } else {
-                south_flow.fill(0.0);
+                for span in &self.spans[y + 1] {
+                    replenish_row(&mut below[span.clone()], &exposure[span.clone()], rain, supply, evaporation);
+                }
             }
-            // Store east flows one cell to the right for the west input.
-            let east_edges = width - 1;
-            runoff_flows(&mut east_flow[1..width], &row[..east_edges], &row[1..],
-                         &east[..east_edges]);
-            let (dst, tail) = row.as_chunks_mut::<4>();
-            let north = north_flow.as_chunks::<4>().0;
-            let west = east_flow[..width].as_chunks::<4>().0;
-            let east = east_flow[1..=width].as_chunks::<4>().0;
-            let south = south_flow.as_chunks::<4>().0;
-            let vector_end = dst.len() * 4;
-            for ((((dst, &north), &west), &east), &south) in
-                dst.iter_mut().zip(north).zip(west).zip(east).zip(south)
-            {
-                // Match the original accumulation order for each cell.
-                let depth = Vec4::from_array(*dst) + Vec4::from_array(north) + Vec4::from_array(west)
-                    - Vec4::from_array(east) - Vec4::from_array(south);
-                let depth = Vec4::select(depth.cmplt(cutoff), Vec4::ZERO, depth);
-                *dst = depth.to_array();
-                peak = peak.max(depth);
-            }
-            for (x, dst) in (vector_end..width).zip(tail) {
-                let depth = *dst + north_flow[x] + east_flow[x] - east_flow[x + 1] - south_flow[x];
-                *dst = if depth < cutoff.x { 0.0 } else { depth };
-                peak = peak.max(Vec4::splat(*dst));
+            for span in &self.spans[y] {
+                let row = &mut row[span.clone()];
+                let width = row.len();
+                let north_flow = &north_flow[span.clone()];
+                let south_flow = &mut south_flow[span.clone()];
+                if let Some((below, _)) = &below {
+                    runoff_flows(south_flow, row, &below[span.clone()], &south[span.clone()]);
+                }
+                // Span ends are disconnected. Clear the reused east sentinel.
+                east_flow[width] = 0.0;
+                let east_edges = width - 1;
+                runoff_flows(&mut east_flow[1..width], &row[..east_edges], &row[1..],
+                             &east[span.start..span.end - 1]);
+                let (dst, tail) = row.as_chunks_mut::<4>();
+                let north = north_flow.as_chunks::<4>().0;
+                let west = east_flow[..width].as_chunks::<4>().0;
+                let east = east_flow[1..=width].as_chunks::<4>().0;
+                let south = south_flow.as_chunks::<4>().0;
+                let vector_end = dst.len() * 4;
+                for ((((dst, &north), &west), &east), &south) in
+                    dst.iter_mut().zip(north).zip(west).zip(east).zip(south)
+                {
+                    // Match the original accumulation order for each cell.
+                    let depth = Vec4::from_array(*dst) + Vec4::from_array(north) + Vec4::from_array(west)
+                        - Vec4::from_array(east) - Vec4::from_array(south);
+                    let depth = Vec4::select(depth.cmplt(cutoff), Vec4::ZERO, depth);
+                    *dst = depth.to_array();
+                    peak = peak.max(depth);
+                }
+                for (x, dst) in (vector_end..width).zip(tail) {
+                    let depth = *dst + north_flow[x] + east_flow[x] - east_flow[x + 1] - south_flow[x];
+                    *dst = if depth < cutoff.x { 0.0 } else { depth };
+                    peak = peak.max(Vec4::splat(*dst));
+                }
             }
             std::mem::swap(&mut north_flow, &mut south_flow);
             let Some((below, _)) = below else { break; };
@@ -401,6 +415,23 @@ impl RunoffField {
         let peak = self.lower.as_ref().map_or(self.peak, |lower| self.peak.max(lower.peak));
         0.08 * (peak / RAIN_DEPTH).clamp(0.0, 1.0)
     }
+}
+
+// Keep short gaps inside SIMD runs. No flow can cross an inactive cell.
+fn live_spans(links: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
+    for (x, flags) in links.iter().enumerate() {
+        if flags & LIVE == 0 { continue; }
+        if end == 0 || x - end >= 32 {
+            if end != 0 { spans.push(start..end); }
+            start = x;
+        }
+        end = x + 1;
+    }
+    if end != 0 { spans.push(start..end); }
+    spans
 }
 
 fn static_exposure(flags: u8) -> f32 {
@@ -883,6 +914,30 @@ impl RainCover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_runoff_matches_full_grid_through_rain_and_drying() {
+        let cover = RainCover::from_triangles(
+            [0., 0., 0., 60., 3., 12.],
+            [0., 25., 49.].into_iter().flat_map(|x| {
+                [[[x, 0., 1.], [x + 9., 0.2, 1.], [x, 0., 10.]],
+                 [[x, 0., 1.], [x, 0., 10.], [x + 9., 0.2, 1.]]]
+            }),
+        ).unwrap();
+        let mut sparse = RunoffField::new(&cover, 0.1);
+        let mut full = RunoffField::new(&cover, 0.1);
+        assert!(sparse.spans.iter().any(|row| row.len() > 1));
+        assert!(sparse.spans.iter().any(Vec::is_empty));
+        let width = cover.size[0] as usize;
+        for row in &mut full.spans { row.clear(); row.push(0..width); }
+        for rain in [1., 0.7, 0.4, 0., 0., 0.] {
+            for field in [&mut sparse, &mut full] {
+                field.advance(&cover, rain, RUNOFF_STEP, 0.2, 0.4, false, None);
+            }
+            assert_eq!(sparse.depth, full.depth);
+            assert_eq!(sparse.peak, full.peak);
+        }
+    }
 
     fn deck_cover() -> RainCover {
         let strip = |left, right, y| {
