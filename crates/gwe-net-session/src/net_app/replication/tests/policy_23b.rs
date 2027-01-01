@@ -761,3 +761,30 @@ fn distant_npc_finishes_turn_and_small_step_after_cover_then_returns_to_idle_rat
     far.state.position[0] += 0.02;
     assert!(host.replicate(Tick::new(25), &[far]).is_empty());
 }
+
+#[test]
+fn distant_idle_npc_shot_publishes_immediately_and_keeps_the_clock_through_recoil() {
+    let config = ReplicationConfig::default()
+        .with_send_budget_kbps(0.0)
+        .with_interest(1000.0, 0.0)
+        .with_near_fraction(0.5)
+        .with_rate_divisors(4, 12);
+    let mut host = HostReplication::new(config);
+    let mut client = ClientReplication::new();
+    host.client_joined(peer1());
+    let mut npc = object(2, 800.0, 100.0);
+    npc.state = idle(npc.state, 800.0);
+    npc.state.npc = Some(gwe_net::NpcPresentation { generation: 1, ..Default::default() });
+    for tick in (1..=22).step_by(3) {
+        if tick == 4 {
+            npc.state.npc.as_mut().unwrap().last_shot_tick = Some(3);
+        }
+        let snapshot_tick = Tick::new(tick);
+        let out = host.replicate(snapshot_tick, &[npc]);
+        assert!(!out.is_empty(), "missing snapshot {tick}");
+        apply_all(&mut client, &out);
+        assert_eq!(client.tick(), snapshot_tick);
+        assert!(host.ack_client(peer1(), snapshot_tick));
+    }
+    assert!(host.replicate(Tick::new(25), &[npc]).is_empty());
+}

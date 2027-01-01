@@ -1088,6 +1088,13 @@ impl WorldSim {
         self.agents.get(index).is_some_and(|a| !a.removed && a.combat.alive)
     }
 
+    /// Completed simulation tick of the most recent combat shot by this living NPC.
+    pub fn agent_last_shot_tick(&self, index: usize) -> Option<u64> {
+        let agent = self.agents.get(index)?;
+        let tick = agent.combat.last_shot_tick;
+        (!agent.removed && agent.combat.alive && tick != 0 && tick <= self.tick).then_some(tick)
+    }
+
     /// Completed ticks since lethal damage. A restored corpse with unknown
     /// history uses the terminal pose, even immediately after loading.
     #[inline]
@@ -7468,6 +7475,7 @@ mod tests {
         sim.clear_shot_events();
 
         begin_combat_tick(&mut sim, 7);
+        assert_eq!(sim.agent_last_shot_tick(0), None);
         let mut c = TickCounters::default();
         sim.combat_fire(7, &mut c);
         assert_eq!(c.shots, 1);
@@ -7488,6 +7496,7 @@ mod tests {
         };
         assert_eq!(tick, 7);
         assert_eq!(shooter, 0);
+        assert_eq!(sim.agent_last_shot_tick(shooter as usize), Some(tick));
         // The combat path reports the remaining magazine, not a placeholder.
         assert_eq!(ammo, 2, "ammo after the third-to-last round");
         // Shooter 0 stands at (0, TEST_Y, 0); the shot starts at eye height.
@@ -7541,6 +7550,12 @@ mod tests {
         assert!(sim.shot_events().is_empty());
         sim.drain_shot_events_into(&mut drained);
         assert_eq!(drained.len(), 2, "second drain must not duplicate facts");
+        assert_eq!(sim.agent_last_shot_tick(0), Some(7));
+        sim.apply_net_damage(0, 1000.0).unwrap();
+        assert_eq!(sim.agent_last_shot_tick(0), None);
+        assert!(sim.remove_agent(0));
+        assert!(sim.respawn_agent(0, None));
+        assert_eq!(sim.agent_last_shot_tick(0), None);
     }
 
     /// Plan 98 E1: a confirmed hit produces the hit kind and target, and the

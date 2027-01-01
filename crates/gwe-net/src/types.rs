@@ -31,7 +31,8 @@ use std::fmt;
 /// * `10` - interactive prop snapshots include grenades and blast events.
 /// * `11` — timestamped grenade events and private health confirmations.
 /// * `12` - NPC spawn identity and SmartCover presentation in snapshots.
-pub const PROTOCOL_VERSION: u32 = 12;
+/// * `13` - NPC presentation includes the authoritative last shot tick.
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// Highest addressable client peer id.
 pub const MAX_CLIENTS: u16 = 0xFFFE;

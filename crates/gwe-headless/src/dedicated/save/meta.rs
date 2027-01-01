@@ -201,7 +201,8 @@ pub fn validate_meta(meta: &DedicatedMeta, expect: &SaveExpect<'_>) -> Result<()
     // section still has the v7 layout and starts a fresh phase after load.
     // Protocol 10 changes interactive prop replication. Dedicated sections
     // written with protocol 9 retain the same on-disk layout.
-    if !matches!(meta.protocol_version, 7 | 9 | 10 | gwe_net::PROTOCOL_VERSION) {
+    // Protocol 13 adds an NPC presentation field to live snapshots.
+    if !matches!(meta.protocol_version, 7 | 9 | 10 | 12 | gwe_net::PROTOCOL_VERSION) {
         return Err(format!(
             "save protocol version {} (this build speaks v{})",
             meta.protocol_version,

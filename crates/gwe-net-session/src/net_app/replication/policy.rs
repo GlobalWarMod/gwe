@@ -226,6 +226,7 @@ pub struct ClientTrafficStats {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum DeliveryRank {
     Critical,
+    NpcShot,
     Waiting,
     MotionChange,
     Regular(SendPriority),
