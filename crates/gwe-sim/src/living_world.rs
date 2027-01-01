@@ -178,7 +178,195 @@ pub struct SquadReport {
     pub watch: u32,
 }
 
+/// Opt-in Factory scene for a fresh host and its first UDP client.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fixture {
+    Off,
+    Pending,
+    Active(u32),
+}
+
+impl Fixture {
+    pub(super) fn for_level(level: &str) -> Self {
+        if level == "factory"
+            && std::env::var("GWE_FACTORY_LIVING_WORLD_FIXTURE").as_deref() == Ok("1")
+        {
+            Self::Pending
+        } else {
+            Self::Off
+        }
+    }
+
+    pub(super) fn active(self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+}
+
 impl WorldSim {
+    pub(super) fn prepare_living_world_fixture(&mut self, tick: u64) {
+        if self.living_world_fixture != Fixture::Pending {
+            return;
+        }
+        let Some(policy) = self
+            .combat
+            .zone_policy
+            .filter(|p| p.extra_active() && p.campfires && p.reports)
+        else {
+            eprintln!("Factory living world fixture requires Extra campfires and reports");
+            self.living_world_fixture = Fixture::Off;
+            return;
+        };
+        let mut actors = Vec::new();
+        for (slot, agent) in self.agents.iter().enumerate() {
+            let Some(squad) = agent.squad else { continue };
+            if self.alife_slot_live(slot)
+                && self.agent_hp(slot) > 30.0
+                && !actors.iter().any(|&(_, id)| id == squad)
+            {
+                actors.push((slot, squad));
+                if actors.len() == 3 {
+                    break;
+                }
+            }
+        }
+        let [(camper, squad_id), (host, _), (client, _)] = actors.as_slice() else {
+            if tick >= 5 * u64::from(self.hz) {
+                eprintln!("Factory living world fixture requires three live ALife squads");
+                self.living_world_fixture = Fixture::Off;
+            }
+            return;
+        };
+        self.living_world_fixture = Fixture::Off;
+        if let Err(error) = self.activate_living_world_fixture(*camper, *squad_id, *host, *client) {
+            eprintln!("Factory living world fixture: {error}");
+            return;
+        }
+        let mut reports = Vec::new();
+        for owner in [0, 1] {
+            self.squad_reports(owner, &mut reports);
+            eprintln!("Factory living world fixture: owner={owner} reports={reports:?}");
+        }
+        eprintln!(
+            "Factory living world fixture: hz={} quiet_delay_ticks={}",
+            self.hz, policy.campfire_ticks
+        );
+    }
+
+    fn activate_living_world_fixture(
+        &mut self,
+        camper: usize,
+        squad_id: u32,
+        host: usize,
+        client: usize,
+    ) -> Result<(), String> {
+        const CAMP_ID: u32 = 35;
+        let camp_position = self
+            .camps
+            .0
+            .iter()
+            .find(|camp| camp.id == CAMP_ID)
+            .map(|camp| camp.position)
+            .ok_or("authored campfire 35 is missing")?;
+        let center = Vec3::from_array(camp_position);
+        let point = self
+            .recovery_point(center + Vec3::new(2.0, self.nav_y_offset, 0.0))
+            .filter(|point| {
+                let delta = *point - center;
+                delta.y.abs() <= HEIGHT && delta.length_squared() <= RADIUS * RADIUS
+            })
+            .ok_or("no walkable position beside campfire 35")?;
+
+        let alife = self.alife.as_mut().ok_or("ALife is disabled")?;
+        let mut state = alife.world.export_state();
+        let squad = &mut state.squads[squad_id as usize];
+        if let Some(old) = squad.terrain {
+            let terrain = &mut state.terrains[old as usize];
+            terrain.occupants -= squad.member_count;
+            terrain.squads.retain(|&id| id != squad_id);
+        }
+        if let Some(old) = squad.target {
+            state.terrains[old as usize].reserved -= squad.member_count;
+        }
+        let terrain_id = state.terrains.len() as u32;
+        state.terrains.push(gwe_alife::SmartTerrain {
+            id: terrain_id,
+            name: "factory_living_world_fixture".into(),
+            position: camp_position,
+            vertex: squad.vertex,
+            capacity: squad.member_count,
+            occupants: squad.member_count,
+            reserved: 0,
+            squads: vec![squad_id],
+            synthetic: true,
+        });
+        squad.state = SquadState::Occupying;
+        squad.terrain = Some(terrain_id);
+        squad.target = None;
+        squad.path.clear();
+        squad.path_index = 0;
+        squad.edge_progress = 0.0;
+        squad.online = true;
+        squad.position = camp_position;
+        alife
+            .world
+            .import_state_owned(state)
+            .map_err(|error| error.to_string())?;
+
+        // Keep only the three scene actors and make the camper stationary.
+        // The campfire and report systems still read the normal world state.
+        self.physics
+            .set_character_state(
+                self.agents[camper].character,
+                &CharacterState {
+                    position: point,
+                    vertical_velocity: 0.0,
+                    grounded: true,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let agent = &mut self.agents[camper];
+        let entity = agent.entity;
+        agent.point = point;
+        agent.order = OrderIntent::inactive();
+        agent.pending_order = None;
+        agent.pending_goal = None;
+        agent.motion.restore(point, self.tick, true);
+        self.world
+            .get_mut::<Position>(entity)
+            .ok_or("camper position is missing")?
+            .0 = cv(point);
+        self.pull_positions();
+        self.reset_route_facts(camper);
+        let _ = self.brains.set_tier(camper, Tier::Offline);
+        for slot in 0..self.agents.len() {
+            if [camper, host, client].contains(&slot) {
+                self.agents[slot].combat.target = None;
+                self.agents[slot].combat.last_shot_tick = 0;
+            } else {
+                self.remove_agent(slot);
+            }
+        }
+
+        // Local host owner 0 and the first UDP client, PeerId::FIRST_CLIENT (1).
+        if !self.set_escort_order(host, Some(EscortOrder::Watch(0)))
+            || !self.set_escort_order(client, Some(EscortOrder::Watch(1)))
+        {
+            return Err("escort assignment failed".into());
+        }
+        let camp = self
+            .camps
+            .0
+            .iter_mut()
+            .find(|camp| camp.id == CAMP_ID)
+            .unwrap();
+        camp.state = CampState::Cold;
+        self.living_world_fixture = Fixture::Active(CAMP_ID);
+        eprintln!(
+            "Factory living world fixture: camp={CAMP_ID} position={camp_position:?} camper={camper} camper_position={point:?}"
+        );
+        Ok(())
+    }
+
     pub(super) fn step_campfires(&mut self, tick: u64) {
         let Some(policy) = self
             .combat
@@ -265,11 +453,18 @@ impl WorldSim {
             }
         }
         for (i, camp) in self.camps.0.iter_mut().enumerate() {
+            let before = camp.state;
             camp.state.observe(
                 tick,
                 policy.campfire_ticks,
                 eligible & quiet & (1 << i) != 0,
             );
+            if self.living_world_fixture == Fixture::Active(camp.id) && camp.state != before {
+                eprintln!(
+                    "Factory living world fixture: camp={} tick={tick} {before:?} -> {:?}",
+                    camp.id, camp.state
+                );
+            }
         }
     }
 

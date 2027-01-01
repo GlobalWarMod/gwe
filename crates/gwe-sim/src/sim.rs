@@ -1906,6 +1906,7 @@ struct SpawnCheckpoints {
 pub struct WorldSim {
     escort: escort::Escort,
     camps: living_world::Camps,
+    living_world_fixture: living_world::Fixture,
     /// ECS world holding `Position`, `Velocity`, `Goal`, `Agent` and [`PhysCharacter`].
     pub world: World,
     /// Physics world owning the static level trimesh and the character controllers.
@@ -2769,6 +2770,7 @@ impl WorldSim {
             } else {
                 Default::default()
             },
+            living_world_fixture: living_world::Fixture::for_level(&config.level),
             alife_squad_last_pos: vec![[f32::NAN; 3]; alife_squads],
             alife_squad_last_state: vec![0xFFu8; alife_squads],
             alife_squad_last_leader: vec![(u32::MAX, u32::MAX); alife_squads],
@@ -3951,7 +3953,7 @@ impl WorldSim {
         // a2) real combat phases (`--combat` only; near-zero cost when disabled) ------------
         let mut combat_sensors_ns = 0u64;
         let mut combat_fire_ns = 0u64;
-        if self.combat.enabled {
+        if self.combat.enabled && !self.living_world_fixture.active() {
             let t = Instant::now();
             {
                 let _z = gwe_profiler::zone!("sim/combat_sensors");
@@ -4098,7 +4100,7 @@ impl WorldSim {
 
         // g) offline ALife step (every `alife_rate` ticks) ------------------------------
         let t = Instant::now();
-        if self.alife.is_some() {
+        if self.alife.is_some() && !self.living_world_fixture.active() {
             if let Some(seconds) = crate::campaign_clock::offline_step_seconds(tick, self.alife_rate, self.hz) {
                 self.step_alife(seconds * self.campaign_scale as f32);
             }
@@ -4110,6 +4112,7 @@ impl WorldSim {
         let t = Instant::now();
         let lua_zone = gwe_profiler::zone!("sim/lua");
         self.run_lua_step(tick);
+        self.prepare_living_world_fixture(tick);
         self.step_campfires(tick);
         drop(lua_zone);
         let lua_ns = t.elapsed().as_nanos() as u64;
