@@ -444,12 +444,6 @@ impl WeatherRuntime {
             if self.surface_wetness.is_none() {
                 renderer.advance_rain_puddles(None, 0.0);
             }
-            if let Some((film, level)) = self.puddle_snapshot.take() {
-                if self.surface_wetness.is_none() {
-                    renderer.restore_puddle_level(level);
-                    self.surface_wetness = Some(film);
-                }
-            }
             let puddles = renderer.advance_rain_puddles(Some(visual.wetness), dt);
             let previous = self.surface_wetness.unwrap_or(visual.wetness);
             let elapsed = if visual.wetness < previous {
@@ -670,9 +664,13 @@ impl WeatherRuntime {
         }
         if self.puddle_load {
             let reg = crate::cvars_app::lock(cvars);
-            self.puddle_snapshot = if reg.get_bool("r_puddle_save").unwrap_or(false) {
+            let saved = if reg.get_bool("r_puddle_save").unwrap_or(false) {
                 reg.get("r_puddle_state").and_then(parse_puddles)
             } else { None };
+            if let Some((film, level)) = saved {
+                renderer.restore_puddle_level(level);
+                self.surface_wetness = Some(film);
+            }
             self.puddle_load = false;
         }
         self.set_visuals(renderer, &opts.visual, dt);
