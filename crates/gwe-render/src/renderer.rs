@@ -11718,6 +11718,8 @@ impl Renderer {
         active.clear();
         active.extend((0..self.views.len()).filter(|&i| self.view_active_at(i, frame_index)));
         self.prepare_cloud_history(active.contains(&PRIMARY_VIEW_INDEX))?;
+        let celestial = (self.ray_history.is_some() && self.ray_options.history_guard > 0.0)
+            .then(|| self.celestial_light(self.environment));
         if let Some(history) = &mut self.ray_history {
             let t = &self.view_targets[PRIMARY_VIEW_INDEX];
             let budget = if active.contains(&PRIMARY_VIEW_INDEX) && self.ray_lighting.is_some() {
@@ -11732,10 +11734,21 @@ impl Renderer {
                 budget,
                 ray_history::Lighting {
                     env: self.environment,
+                    celestial,
                     torch: self.flashlight,
                     underground: self.underground,
                     flash: self.fx_flash_intensity,
+                    wetness: self.weather_visual.wetness,
+                    snow_depth: self.snow_cover[0],
+                    cloud_shadow: if self.clouds.enabled {
+                        self.cloud_profile.shadow_strength
+                            * self.clouds.shadow_strength_scale
+                            * self.clouds.density_scale
+                    } else {
+                        0.0
+                    },
                 },
+                self.ray_options.history_guard,
                 if self.ray_options.motion_vectors && self.skinned.as_ref().is_some_and(|s| s.batch_instances_count > 0) {
                     &self.crowd_actors
                 } else {
