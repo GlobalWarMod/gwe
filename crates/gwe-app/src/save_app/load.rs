@@ -1363,6 +1363,7 @@ fn apply_slot(
     {
         let mut reg = cvars_app::lock(targets.cvars);
         let mut loaded_state: Option<String> = None;
+        let _ = reg.set("r_puddle_state", "");
         // A pre-climate slot cannot inherit tracks from the previous world.
         if !weather_pairs.iter().any(|(k,_)| k == crate::climate::SNOW_STATE) {
             let _ = reg.set(crate::climate::SNOW_STATE, "");

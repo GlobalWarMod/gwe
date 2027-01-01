@@ -104,6 +104,7 @@ pub(super) struct VisualOptions {
     pub sky: gwe_render::celestial::SkyControls,
     pub cloud_brightness: f32,
     pub tree_wind: f32,
+    pub branch_wind: f32,
     pub convection: gwe_render::clouds_profile::CloudConvection,
 }
 
@@ -198,6 +199,7 @@ impl VisualOptions {
                 terrain_stochastic: reg.get_f32("r_terrain_stochastic").unwrap_or(0.0),
                 terrain_relief: reg.get_f32("r_terrain_relief").unwrap_or(0.0),
                 wet_patches: reg.get_f32("r_wet_patches").unwrap_or(0.0),
+                puddle_runoff: reg.get_f32("r_puddle_runoff").unwrap_or(0.0),
                 rain_splashes: reg.get_f32("r_rain_splashes").unwrap_or(0.0),
                 rain_slant: reg.get_f32("r_rain_slant").unwrap_or(0.0),
                 wet_drying: reg.get_f32("r_wet_drying").unwrap_or(0.0),
@@ -211,6 +213,7 @@ impl VisualOptions {
             },
             cloud_brightness: reg.get_f32("r_cloud_brightness").unwrap_or(1.0),
             tree_wind: reg.get_f32("r_tree_wind").unwrap_or(1.0),
+            branch_wind: reg.get_f32("r_branch_wind").unwrap_or(1.0),
             history_bits: reg.get_f32("r_rt_history_weight").unwrap_or(0.65).to_bits(),
             target_fps: reg.get_i32("r_rt_target_fps").unwrap_or(60) as u32,
         }
@@ -220,6 +223,7 @@ impl VisualOptions {
         renderer.set_visual_options(self.flags, self.target_fps);
         renderer.set_cloud_brightness(self.cloud_brightness);
         renderer.set_tree_wind(self.tree_wind);
+        renderer.set_branch_wind(self.branch_wind);
         renderer.set_cloud_convection(self.convection);
         renderer.set_sky_controls(self.sky);
         renderer.set_ray_options(self.advanced);
@@ -240,6 +244,8 @@ fn register_visual_cvars(reg: &mut CVars) {
         "Metres per walking contact, synchronized with gait, footsteps and snow").flags(archive));
     reg.register(CVarDef::new("r_tree_wind", "1", CVarKind::Float { min: 0.0, max: 3.0 },
         "Tree canopy wind strength, zero disables sway").flags(archive));
+    reg.register(CVarDef::new("r_branch_wind", "1", CVarKind::Float { min: 0.0, max: 3.0 },
+        "Local branch and bush wind strength within canopy sway").flags(archive));
     for &(name, default, kind, help) in RAY_CONTROLS {
         reg.register(CVarDef::new(name, default, kind, help).flags(archive));
     }
@@ -300,6 +306,7 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_terrain_stochastic", "0", 0.0, 1.0, "Blend offset patches of the terrain detail texture"),
         ("r_terrain_relief", "0", 0.0, 1.0, "Filtered local terrain relief"),
         ("r_wet_patches", "0", 0.0, 1.0, "World-space puddles on level surfaces and a drained wet film on slopes"),
+        ("r_puddle_runoff", "0", 0.0, 1.0, "Blend puddles towards runoff and pooling in terrain depressions (requires r_wet_patches)"),
         ("r_rain_splashes", "0", 0.0, 1.0, "Close raindrop splashes on exposed ground"),
         ("r_rain_slant", "0", 0.0, 1.0, "Wind exposure of wet surfaces"),
         ("r_wet_drying", "0", 0.0, 1.0, "Sun and wind dependent evaporation"),
@@ -533,6 +540,9 @@ pub fn register_weather_cvars(registry: &mut CVars) {
         CVarKind::Float { min: 0.5, max: 120.0 },
         "Dynamic weather transition blend duration in seconds (default 10)",
     );
+    def("r_puddle_save", "1", CVarKind::Bool, "Keep surface wetness and puddle volume in local saves");
+    registry.register(CVarDef::new("r_puddle_state", "", CVarKind::StrBytes { max_len: 32 },
+        "Weather/Time snapshot of surface film and standing water"));
     registry.register(CVarDef::new(
         "r_weather_dynamic_state",
         "",
