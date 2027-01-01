@@ -385,12 +385,18 @@ impl WorldSim {
                 && paired.is_none_or(|slots| !slots.contains(&i) && self.zone_member_available(i))
             {
                 if let (Some(squad), Some(threat)) = (agent.squad, state.target) {
-                    if paired.is_some()
-                        && (!self.combat_hostile(i, threat as usize)
-                            || (self.combat_ecs_pos(i) - self.combat_ecs_pos(threat as usize)).length_squared()
-                                > self.zone_combat().map_or(self.combat.weapons[i].range, |p| p.effective_fire_range(self.combat.weapons[i].range)).powi(2))
-                    {
-                        continue;
+                    if paired.is_some() {
+                        let threat_slot = threat as usize;
+                        let range = self.zone_combat().map_or(
+                            self.combat.weapons[i].range,
+                            |p| self.zone_fire_range(i, p),
+                        );
+                        if !self.combat_hostile(i, threat_slot)
+                            || (self.combat_ecs_pos(i) - self.combat_ecs_pos(threat_slot)).length_squared()
+                                > range.powi(2)
+                        {
+                            continue;
+                        }
                     }
                     let gunner = support.entry((squad, threat)).or_insert(i as u32);
                     // A shot from another squad member must wake the
@@ -482,6 +488,11 @@ impl WorldSim {
         }
         let lateral = Vec3::new(-line.z, 0.0, line.x).normalize_or_zero();
         let policy = self.zone_combat();
+        let weapon_range = self.combat.weapons[i].range;
+        let flank_range = match (policy, self.zone_equipped_weapon(i)) {
+            (Some(p), Some(weapon)) => p.equipped_fire_range(weapon, weapon_range),
+            _ => weapon_range,
+        };
         let distances = policy.map_or([2.0, 4.0, 8.0, 12.0], |p| {
             let step = if support.is_some() { p.flank_step } else { p.cover_radius * 0.5 };
             [step.min(2.), step, step * 1.5, step * 2.]
@@ -521,7 +532,7 @@ impl WorldSim {
                     if !(movement.length() <= MANEUVER_REACH
                         && cross_start * cross_end >= 0.0
                         && lateral_change >= horizontal_distance(gunner, enemy) * 1.5
-                        && horizontal_distance(destination, enemy) <= self.combat.weapons[i].range) {
+                        && horizontal_distance(destination, enemy) <= flank_range) {
                         continue;
                     }
                 }

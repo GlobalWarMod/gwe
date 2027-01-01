@@ -1,6 +1,8 @@
 //! Optional server-side squad policy. All intervals are simulation time.
 use gwe_assets::{AssetRoot, LtxDocument};
 
+use crate::{ConfigDb, raw};
+
 /// Deployment path relative to gamedata.
 pub const PATH: &str = "configs/gwe/zone_tactics.ltx";
 
@@ -14,6 +16,50 @@ pub enum Mode {
     Observe,
     /// Commit coordinated moves.
     Combat,
+}
+
+/// Tactical class of the item currently held by a combatant.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub enum WeaponClass {
+    /// Sidearm.
+    Pistol,
+    /// Shotgun.
+    Shotgun,
+    /// Rifle or generic fallback.
+    #[default]
+    Primary,
+    /// Sniper rifle.
+    Sniper,
+    /// Knife or other melee weapon.
+    Melee,
+}
+
+/// Tactical data resolved from an equipped weapon's resource section.
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+pub struct WeaponProfile {
+    /// Tactical class determined from the resolved configuration.
+    pub class: WeaponClass,
+    /// Physical limit specified by `fire_distance`, if present and valid.
+    pub fire_distance: Option<f32>,
+}
+
+impl WeaponProfile {
+    /// Resolve inherited weapon metadata through the same ConfigDb as items.
+    pub fn from_section(configs: &ConfigDb, section: &str) -> Self {
+        let value = |key| configs.value(section, key).map(raw::clean_value);
+        let class = match (value("weapon_class"), value("kind")) {
+            (Some("knife" | "melee"), _) => WeaponClass::Melee,
+            (Some("sniper_rifle"), _) | (_, Some("w_sniper")) => WeaponClass::Sniper,
+            (Some("shotgun"), _) | (_, Some("w_shotgun")) => WeaponClass::Shotgun,
+            (Some("pistol"), _) | (_, Some("w_pistol")) => WeaponClass::Pistol,
+            (Some("auto_pistol"), _) if value("slot").and_then(raw::parse_f32) != Some(2.) => {
+                WeaponClass::Pistol
+            }
+            _ => WeaponClass::Primary,
+        };
+        let fire_distance = value("fire_distance").and_then(raw::parse_f32).filter(|&v| v > 0.);
+        Self { class, fire_distance }
+    }
 }
 
 /// Validated stage-one settings. Missing file means disabled.
@@ -53,6 +99,14 @@ pub struct Policy {
     pub engage: f32,
     /// Tactical ceiling for generic NPC firearms, in metres.
     pub primary_range: f32,
+    /// Sidearm tactical ceiling, in metres.
+    pub pistol_range: f32,
+    /// Shotgun tactical ceiling, in metres.
+    pub shotgun_range: f32,
+    /// Sniper rifle tactical ceiling, in metres.
+    pub sniper_range: f32,
+    /// Melee tactical ceiling, in metres.
+    pub melee_range: f32,
     /// Horizontal separation of simultaneous reservations.
     pub spacing: f32,
     /// Maximum height difference of cover candidates.
@@ -72,7 +126,22 @@ pub struct Policy {
 impl Policy {
     /// Bound coordinated fire by both the policy and the physical weapon range.
     pub fn effective_fire_range(&self, weapon_range: f32) -> f32 {
-        self.engage.min(self.primary_range).min(weapon_range)
+        self.equipped_fire_range(WeaponProfile::default(), weapon_range)
+    }
+
+    /// Bound the tactical range by the policy, resolved resource and live weapon.
+    pub fn equipped_fire_range(&self, weapon: WeaponProfile, weapon_range: f32) -> f32 {
+        let class_range = match weapon.class {
+            WeaponClass::Pistol => self.pistol_range,
+            WeaponClass::Shotgun => self.shotgun_range,
+            WeaponClass::Primary => self.primary_range,
+            WeaponClass::Sniper => self.sniper_range,
+            WeaponClass::Melee => self.melee_range,
+        };
+        self.engage
+            .min(class_range)
+            .min(weapon.fire_distance.unwrap_or(weapon_range))
+            .min(weapon_range)
     }
 
     /// Read the optional profile.
@@ -179,6 +248,13 @@ impl Policy {
             let ms = if doc.get(SQUAD, key).is_some() { count(key, 60000)? } else { fallback };
             Ok((ms as u64 * u64::from(hz)).div_ceil(1000))
         };
+        let engage = number("engage_dist", 500.)?;
+        let weapon_range = |key, fallback| match doc.get("gwe_zt_weapon_range", key) {
+            None => Ok(fallback),
+            Some(value) => value.parse::<f32>().ok()
+                .filter(|&m| m > 0. && m <= 1_000_000.)
+                .ok_or_else(|| format!("invalid {key} range")),
+        };
         Ok(Self {
             mode,
             guard_allies: setting("guard_allies") != Some("false"),
@@ -199,13 +275,12 @@ impl Policy {
             retry_ticks: duration("retry_ms", 4000)?,
             interval: (count("update_interval_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
             radius: number("squad_radius", 500.)?,
-            engage: number("engage_dist", 500.)?,
-            primary_range: match doc.get("gwe_zt_weapon_range", "primary") {
-                None => number("engage_dist", 500.)?,
-                Some(value) => value.parse::<f32>().ok()
-                    .filter(|&m| m > 0. && m <= 1_000_000.)
-                    .ok_or("invalid primary range")?,
-            },
+            engage,
+            primary_range: weapon_range("primary", engage)?,
+            pistol_range: weapon_range("pistol", 35.)?,
+            shotgun_range: weapon_range("shotgun", 40.)?,
+            sniper_range: weapon_range("sniper", 90.)?,
+            melee_range: weapon_range("melee", 10.)?,
             spacing: number("min_spacing", 30.)?,
             floor: number("max_floor_delta", 10.)?,
             flank_step: number("flank_step", 18.)?,
@@ -232,6 +307,46 @@ mod tests {
         assert_eq!(p.effective_fire_range(120.), 65.);
         assert_eq!(Policy { engage: 50., ..p }.effective_fire_range(120.), 50.);
         assert!(Policy::parse(&PROFILE.replace("primary = 65", "primary = 0"), 60).is_err());
+    }
+
+    #[test]
+    fn zone_equipped_weapon_resolves_inheritance_and_applies_every_ceiling() {
+        let doc = LtxDocument::parse_raw(
+            "[base]\nfire_distance = 120\n\
+             [sidearm]:base\nweapon_class = pistol\n\
+             [shotgun]:base\nkind = w_shotgun\n\
+             [rifle]:base\nweapon_class = assault_rifle\n\
+             [sniper]:base\nweapon_class = sniper_rifle\n\
+             [knife]\nweapon_class = knife\n\
+             [short_shotgun]:shotgun\nfire_distance = 18\n\
+             [long_auto]:base\nweapon_class = auto_pistol\nslot = 2\n",
+        );
+        let mut configs = ConfigDb::default();
+        for section in doc.sections() {
+            crate::merge_section(&mut configs.sections, section);
+        }
+        let p = Policy::parse(PROFILE, 60).unwrap();
+        for (section, class, expected) in [
+            ("sidearm", WeaponClass::Pistol, 35.),
+            ("shotgun", WeaponClass::Shotgun, 40.),
+            ("rifle", WeaponClass::Primary, 65.),
+            ("sniper", WeaponClass::Sniper, 90.),
+            ("knife", WeaponClass::Melee, 10.),
+            ("short_shotgun", WeaponClass::Shotgun, 18.),
+            ("long_auto", WeaponClass::Primary, 65.),
+            ("unknown", WeaponClass::Primary, 65.),
+        ] {
+            let weapon = WeaponProfile::from_section(&configs, section);
+            assert_eq!(weapon.class, class, "{section}");
+            assert_eq!(p.equipped_fire_range(weapon, 200.), expected, "{section}");
+        }
+        let sidearm = WeaponProfile::from_section(&configs, "sidearm");
+        assert_eq!(sidearm.fire_distance, Some(120.));
+        assert_eq!(p.equipped_fire_range(sidearm, 12.), 12.);
+        let custom = PROFILE.replace("melee = 10", "melee = 11");
+        let p = Policy::parse(&custom, 60).unwrap();
+        assert_eq!(p.melee_range, 11.);
+        assert!(Policy::parse(&custom.replace("melee = 11", "melee = 0"), 60).is_err());
     }
 
     #[test]

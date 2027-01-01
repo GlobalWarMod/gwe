@@ -11,6 +11,25 @@ pub(in crate::sim::combat) struct Pair {
 }
 
 impl WorldSim {
+    /// Synchronize metadata from the authoritative NPC equipment owner.
+    /// The owner reapplies its current equipment when restoring a world.
+    pub fn set_npc_tactical_weapon(
+        &mut self,
+        slot: usize,
+        generation: u32,
+        weapon: Option<WeaponProfile>,
+    ) -> bool {
+        if self.agents.get(slot).is_none_or(|agent| agent.removed || agent.generation != generation) {
+            return false;
+        }
+        if let Some(weapon) = weapon {
+            self.combat.zone_weapons.insert(slot, (generation, weapon));
+        } else {
+            self.combat.zone_weapons.remove(&slot);
+        }
+        true
+    }
+
     /// Scheduled squads, confirmed pairs, rejected routes and committed flanks.
     pub fn zone_tactics_counts(&self) -> [u64; 4] {
         self.combat.zone_stats
@@ -34,6 +53,7 @@ impl WorldSim {
         let target = order.threat as usize;
         let mover = &self.agents[slot];
         let gunner = &self.agents[supporter];
+        let target_pos = self.combat_ecs_pos(target);
         mover.squad == Some(pair.squad)
             && mover.combat.ammo > 0
             && gunner.generation == pair.support_generation
@@ -42,8 +62,12 @@ impl WorldSim {
             && self.zone_member_available(supporter)
             && !self.combat_hostile(slot, supporter)
             && self.combat_hostile(supporter, target)
-            && (self.combat_ecs_pos(supporter) - self.combat_ecs_pos(target)).length_squared()
-                <= p.effective_fire_range(self.combat.weapons[supporter].range).powi(2)
+            && (self.combat_ecs_pos(supporter) - target_pos).length_squared()
+                <= self.zone_fire_range(supporter, p).powi(2)
+            && self.zone_equipped_weapon(slot).is_none_or(|weapon| {
+                horizontal_distance(order.destination, target_pos)
+                    <= p.equipped_fire_range(weapon, self.combat.weapons[slot].range)
+            })
             && (self.combat_ecs_pos(slot) - self.combat_ecs_pos(supporter)).length_squared()
                 <= p.radius.powi(2)
     }
@@ -187,7 +211,7 @@ impl WorldSim {
                 // still cover this target after either actor has moved.
                 let threat = self.combat_ecs_pos(target as usize);
                 let gunner = self.combat_ecs_pos(leader as usize);
-                let range = p.effective_fire_range(self.combat.weapons[leader as usize].range);
+                let range = self.zone_fire_range(leader as usize, p);
                 if (gunner - threat).length_squared() > range * range {
                     continue;
                 }
