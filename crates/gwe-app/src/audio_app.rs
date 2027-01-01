@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gwe_assets_xray::footsteps::{actor_steps, ActorSteps};
-use gwe_audio::{AudioEngine, ListenerPose, SoundId};
+use gwe_audio::{AudioEngine, ListenerPose, SoundId, VoiceId};
 use gwe_audio_cpal::{AudioConfig, CpalAudio};
 use gwe_sound::{
     synth, BankConfig, DirectorConfig, PlayerState, PositionalShot, SimSnapshot, SoundBank,
@@ -360,6 +360,7 @@ pub struct AudioApp {
     footstep_cursor: FootstepCursor,
     swim_cursor: SwimCursor,
     npc_step_tick: Option<(u64, u64)>,
+    campfire_voice: Option<((u64, u32), VoiceId)>,
     npc_steps_frame_skipped: u64,
     callback_frames_at_start: u64,
     detach_pending: bool,
@@ -494,6 +495,10 @@ impl AudioApp {
                 bank.register(path, relative);
             }
         }
+        let campfire_sample = "gamedata/sounds/ambient/fire2.ogg";
+        if root_path.join(campfire_sample).is_file() {
+            bank.register("campfire", campfire_sample);
+        }
         let bank_stats = bank.load(root_path);
         let local_shot_roles = shot_roles.map(|roles| {
             roles.into_iter().filter_map(|(role, path)| {
@@ -567,6 +572,7 @@ impl AudioApp {
             footstep_cursor: FootstepCursor::default(),
             swim_cursor: SwimCursor::default(),
             npc_step_tick: None,
+            campfire_voice: None,
             npc_steps_frame_skipped: 0,
             callback_frames_at_start,
             detach_pending: false,
@@ -700,6 +706,7 @@ impl AudioApp {
         self.footstep_cursor = FootstepCursor::default();
         self.swim_cursor = SwimCursor::default();
         self.npc_step_tick = None;
+        self.campfire_voice = None;
         self.previous_step = None;
         self.previous_snow = [None; 2];
         self.previous_npc_step = None;
@@ -750,7 +757,30 @@ impl AudioApp {
         } else {
             None
         };
+        let has_listener = player.is_some();
         self.present(player, footstep, sim_shots);
+        let nearest = world.filter(|_| !paused && has_listener && !self.detach_pending)
+            .and_then(|view| {
+                let listener = glam::Vec3::from_array(self.listener.position);
+                view.lit_campfires().iter()
+                    .map(|fire| (fire, listener.distance_squared(glam::Vec3::from_array(fire.position))))
+                    .filter(|(_, distance)| *distance < 16.0 * 16.0)
+                    .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(fire, _)| ((view.header().epoch, fire.id), fire.position))
+            });
+        let previous = self.campfire_voice;
+        let key = nearest.map(|(key, _)| key);
+        let changed = previous.map(|(key, _)| key) != key;
+        let voice = self.director.reconcile_campfire(
+            previous.map(|(_, voice)| voice), nearest.map(|(_, position)| position), changed,
+        );
+        self.campfire_voice = voice.and_then(|id| {
+            if let Some(previous) = previous.filter(|(_, old)| *old == id) {
+                Some(previous)
+            } else {
+                key.map(|key| (key, id))
+            }
+        });
         let after_tick = new_npc_step_tick(&mut self.npc_step_tick, world);
         if let Some((world, after_tick)) = world.zip(after_tick).filter(|_| !paused && !self.detach_pending) {
             let (steps, frame_skipped) = nearby_npc_steps(world, after_tick, self.listener.position);

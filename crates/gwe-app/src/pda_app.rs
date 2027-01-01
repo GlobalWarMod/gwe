@@ -5,7 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gwe_alife::{GameGraph, SpawnFile};
+use gwe_alife::{GameGraph, SpawnFile, SquadState};
+use gwe_headless::sim::SquadReport;
 use gwe_assets::{ltx::LtxDocument, AssetError, AssetRoot};
 use gwe_lua_api::{QuestJournalEntry, SharedDialogs};
 use gwe_ui::{
@@ -511,6 +512,8 @@ pub(crate) struct PdaApp {
     markers: Vec<Option<TargetPoint>>,
     destinations: Vec<Option<String>>,
     world_epoch: Option<u64>,
+    squad_reports: Vec<SquadReport>,
+    last_squad_change: Option<SquadReport>,
     layer: Layer,
     selected: usize,
     first: usize,
@@ -549,6 +552,8 @@ impl PdaApp {
             markers: Vec::new(),
             destinations: Vec::new(),
             world_epoch: None,
+            squad_reports: Vec::new(),
+            last_squad_change: None,
             layer: Layer::default(),
             selected: 0,
             first: 0,
@@ -697,6 +702,20 @@ impl PdaApp {
                 .last_poll
                 .is_none_or(|last| now.duration_since(last) >= POLL_INTERVAL)
         {
+            let reports = world.as_ref().map_or(&[][..], |world| world.view.squad_reports());
+            if self.world_epoch != epoch {
+                self.squad_reports.clear();
+                self.last_squad_change = None;
+                self.dirty = true;
+            }
+            if self.squad_reports.as_slice() != reports {
+                self.last_squad_change = reports.iter().rev().copied().find(|report| {
+                    !self.squad_reports.is_empty() && !self.squad_reports.contains(report)
+                }).or_else(|| self.last_squad_change.filter(|report| reports.contains(report)));
+                self.squad_reports.clear();
+                self.squad_reports.extend_from_slice(reports);
+                self.dirty = true;
+            }
             self.world_epoch = epoch;
             let mut entries = self.dialogs.quest_journal(None);
             for entry in &mut entries {
@@ -835,11 +854,23 @@ impl PdaApp {
             18.0,
             TEXT,
         );
+        let report_lines = self.squad_report_lines();
+        let reports_height = 34.0 * report_lines.len() as f32;
         self.build_map(
             &mut tree,
             panel,
-            [18.0, 80.0, map_width, inner_height - 18.0],
+            [18.0, 80.0, map_width, inner_height - 18.0 - reports_height],
         );
+        for (row, line) in report_lines.iter().enumerate() {
+            tree.text(
+                panel,
+                line.as_str(),
+                place([18.0, height - 20.0 - reports_height + 34.0 * row as f32, map_width, 34.0])
+                    .font_size(14.0)
+                    .text_color(MUTED)
+                    .text_wrap(TextWrap::Wrap),
+            );
+        }
         let mut hits = vec![(layer_control, Hit::Layer)];
         let rows_height = inner_height * 0.52;
         let row_height = 34.0;
@@ -919,6 +950,33 @@ impl PdaApp {
             .map(|(node, hit)| (layout.rect(node), hit))
             .collect();
         self.draw.build_into(&tree, layout, shaper);
+    }
+
+    fn squad_report_lines(&self) -> Vec<String> {
+        let template = self.localized("gwe_zt_squad_status", "");
+        if template.is_empty() {
+            return Vec::new();
+        }
+        let format = |report: &SquadReport| {
+            let state = match report.state {
+                SquadState::Idle => "gwe_zt_squad_idle",
+                SquadState::Moving => "gwe_zt_squad_moving",
+                SquadState::Occupying => "gwe_zt_squad_occupying",
+            };
+            template
+                .replace("{id}", &report.id.saturating_add(1).to_string())
+                .replace("{state}", self.localized(state, ""))
+                .replace("{members}", &report.members.to_string())
+                .replace("{wounded}", &report.wounded.to_string())
+                .replace("{follow}", &report.follow.to_string())
+                .replace("{watch}", &report.watch.to_string())
+        };
+        let mut lines: Vec<_> = self.squad_reports.iter().take(2).map(format).collect();
+        if let Some(report) = &self.last_squad_change {
+            let news = self.localized("gwe_zt_squad_update", "").replace("{status}", &format(report));
+            lines.push(news);
+        }
+        lines
     }
 
     fn localized<'a>(&'a self, id: &str, fallback: &'a str) -> &'a str {

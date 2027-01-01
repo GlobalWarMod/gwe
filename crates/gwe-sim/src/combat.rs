@@ -2623,8 +2623,7 @@ impl WorldSim {
                     }
                 } else if !entering
                     && distance > range
-                    && tick.saturating_sub(c.action_start_tick)
-                        < combat.timing.approach_timeout_ticks
+                    && tick < Self::close_approach_deadline(combat, c, &agents[t].combat, i)
                 {
                     return None;
                 }
@@ -3255,9 +3254,9 @@ impl WorldSim {
                     counters,
                 );
             }
-        } else if tick.saturating_sub(self.agents[i].combat.action_start_tick)
-            >= self.combat.timing.approach_timeout_ticks
-        {
+        } else if tick >= Self::close_approach_deadline(
+            &self.combat, &self.agents[i].combat, &self.agents[t].combat, i,
+        ) {
             // Cannot close the distance: give up this target.
             self.combat_drop_target(i, true);
             self.combat.replan_other += 1;

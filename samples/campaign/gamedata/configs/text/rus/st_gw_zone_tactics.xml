@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<string_table>
+    <string id="gwe_zt_squad_status"><text>Отряд {id}: {state} · Бойцы {members} · Ранены {wounded} · Идут {follow} / Охрана {watch}</text></string>
+    <string id="gwe_zt_squad_idle"><text>Ждёт приказа</text></string>
+    <string id="gwe_zt_squad_moving"><text>На марше</text></string>
+    <string id="gwe_zt_squad_occupying"><text>На позиции</text></string>
+    <string id="gwe_zt_squad_update"><text>Радио: {status}</text></string>
+</string_table>

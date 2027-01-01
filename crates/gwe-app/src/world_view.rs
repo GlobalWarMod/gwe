@@ -450,6 +450,8 @@ pub struct WorldView {
     npc_contacts: Vec<NpcContact>,
     weapon_ids: Vec<u32>,
     weapon_names: Arc<Vec<Arc<str>>>,
+    squad_reports: Vec<gwe_headless::sim::SquadReport>,
+    lit_campfires: Vec<gwe_headless::sim::CampfireView>,
 }
 
 impl WorldView {
@@ -457,6 +459,14 @@ impl WorldView {
     /// version.
     pub fn header(&self) -> WorldHeader {
         self.header
+    }
+
+    pub(crate) fn squad_reports(&self) -> &[gwe_headless::sim::SquadReport] {
+        &self.squad_reports
+    }
+
+    pub(crate) fn lit_campfires(&self) -> &[gwe_headless::sim::CampfireView] {
+        &self.lit_campfires
     }
 
     /// Owner-side timestamp taken before copying a completed tick.
@@ -708,6 +718,14 @@ impl WorldViewStore {
             }
         }
         slot.weapon_names = self.weapon_names.clone();
+        slot.squad_reports.clear();
+        slot.lit_campfires.clear();
+        if let Some(sim) = sim {
+            // WorldView is the local campaign owner publication. Network peers
+            // use their own authenticated replication path.
+            sim.squad_reports(0, &mut slot.squad_reports);
+            slot.lit_campfires.extend(sim.lit_campfires());
+        }
         gwe_profiler::plot(
             "world_view/buffer_growths",
             (usize::from(history_grows) + usize::from(agents_grow)) as f64,

@@ -1922,6 +1922,7 @@ pub struct Renderer {
     underground: bool,
     flashlight: bool,
     indoor_lamps: Vec<[f32; 8]>,
+    campfire_lamps: Vec<[f32; 8]>,
     local_casters: Vec<[f32; 4]>,
     /// Cutaway occlusion (plan 39, `cutaway.rs`): CPU settings (default
     /// disabled), the cut spheres and the shared 544-byte `CutawayUniform`
@@ -5233,6 +5234,7 @@ impl Renderer {
             underground: false,
             flashlight: false,
             indoor_lamps: Vec::new(),
+            campfire_lamps: Vec::new(),
             local_casters: Vec::new(),
             cutaway: CutawaySettings::default(),
             cutaway_points: Vec::new(),
@@ -6560,6 +6562,7 @@ impl Renderer {
         staged.snow_visible = false;
         std::mem::swap(&mut self.underground, &mut staged.underground);
         std::mem::swap(&mut self.indoor_lamps, &mut staged.indoor_lamps);
+        std::mem::swap(&mut self.campfire_lamps, &mut staged.campfire_lamps);
         self.env_visual_dirty = true;
         self.details.exchange_models(&mut staged.details);
         self.clear_bullet_fx();
@@ -9429,6 +9432,25 @@ impl Renderer {
         self.env_visual_dirty = true;
     }
 
+    /// Projects the authoritative lit campfires as warm local lights.
+    pub fn set_campfire_lights(&mut self, positions: impl Iterator<Item = [f32; 3]>) {
+        const LIMIT: usize = crate::weather_visual::MAX_INDOOR_LAMPS;
+        let mut lamps = [[0.0; 8]; LIMIT];
+        let mut count = 0;
+        for (lamp, [x, y, z]) in lamps.iter_mut().zip(positions) {
+            *lamp = [x, y + 0.35, z, 6.0, 1.0, 0.40, 0.12, 0.0];
+            count += 1;
+        }
+        if self.campfire_lamps.as_slice() != &lamps[..count] {
+            self.campfire_lamps.clear();
+            self.campfire_lamps.extend_from_slice(&lamps[..count]);
+            self.env_visual_dirty = true;
+            if let Some(history) = &mut self.ray_history {
+                history.reset();
+            }
+        }
+    }
+
     /// Writes weather and local lighting together so per-view updates preserve both.
     pub fn set_underground(&mut self, enabled: bool) {
         self.underground = enabled;
@@ -9547,8 +9569,10 @@ impl Renderer {
             let dir = (camera.target - camera.position).normalize_or_zero();
             packed[40..43].copy_from_slice(&dir.to_array());
         }
-        packed[44] = self.indoor_lamps.len() as f32;
-        for (dst, lamp) in packed[48..].chunks_exact_mut(8).zip(&self.indoor_lamps) {
+        let lamps = self.indoor_lamps.iter().chain(&self.campfire_lamps);
+        packed[44] = (self.indoor_lamps.len() + self.campfire_lamps.len())
+            .min(crate::weather_visual::MAX_INDOOR_LAMPS) as f32;
+        for (dst, lamp) in packed[48..].chunks_exact_mut(8).zip(lamps) {
             dst.copy_from_slice(lamp);
         }
         let mut scratch = [0u8; ENV_UNIFORM_BYTES as usize];

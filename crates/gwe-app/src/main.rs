@@ -4493,6 +4493,9 @@ fn run_headless(
                 player.as_ref().map(audio_app::listener_position),
             )
         });
+        renderer.set_campfire_lights(
+            published.into_iter().flat_map(|view| view.lit_campfires()).map(|fire| fire.position),
+        );
         let after_publish = phase();
         let audio_epoch = published.map_or(audio_epoch, |view| view.header().epoch);
         if let Some(audio) = trace_audio.as_mut() {
@@ -7868,6 +7871,10 @@ fn run_windowed(
                     } else {
                         st.world_views.reader().pin(st.world_views.epoch())
                     };
+                    st.renderer.set_campfire_lights(
+                        frame_world.as_deref().into_iter()
+                            .flat_map(|view| view.lit_campfires()).map(|fire| fire.position),
+                    );
                     if st.live_dialog_speaker.is_some_and(|speaker| {
                         frame_world.as_deref().is_some_and(|view| !speaker.is_alive(view))
                     }) {
