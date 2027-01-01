@@ -117,6 +117,7 @@ impl PreviewWeapon {
 }
 
 pub(crate) struct LiveWeapon {
+    pub attached_stock: bool,
     pub path: String,
     pub magazine: Option<Vec3>,
     pub grip: Grip,
@@ -241,19 +242,65 @@ impl LiveWeapon {
         }
         // Some modular exports omit the entire shoulder stock from the
         // receiver. Only attach it if the configured grip still lacks a tail.
+        let mut extra = Vec::new();
+        let mut attach = |offset: &str, path: &str, moving: bool| {
+            let Some((frame, addon)) = attachment(root, &ogf, offset, &path) else {
+                return;
+            };
+            for node in if addon.children.is_empty() {
+                std::slice::from_ref(&addon)
+            } else {
+                &addon.children
+            } {
+                let mut mesh = SkinnedMesh {
+                    bone_count: (count + 2) as u32,
+                    ..Default::default()
+                };
+                let (mut textures, mut notes) = (Vec::new(), Vec::new());
+                if collect_visual(
+                    node,
+                    addon.bones.len().max(1),
+                    &mut mesh.vertices,
+                    &mut mesh.indices,
+                    &mut textures,
+                    &mut notes,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                for v in &mut mesh.vertices {
+                    v.position = frame
+                        .transform_point3(Vec3::from_array(v.position))
+                        .to_array();
+                    v.normal = frame
+                        .transform_vector3(Vec3::from_array(v.normal))
+                        .to_array();
+                    v.bones = [(count + usize::from(moving)) as u16, 0, 0, 0];
+                    v.weights = [1., 0., 0., 0.];
+                }
+                if mesh.validate().is_ok() {
+                    if let Some((_, texture)) = load_ogf_texture(root, &textures, &mut notes) {
+                        extra.push((mesh, texture));
+                    }
+                }
+            }
+        };
         if !parts
             .iter()
             .flat_map(|(m, _)| &m.vertices)
             .any(|v| grip.offset.transform_point3(Vec3::from_array(v.position)).z < -0.16)
         {
             for slot in 1..=8 {
-                let Some(addon) = config.value(section, &format!("slot_{slot}"))
+                let Some(addon) = config
+                    .value(section, &format!("slot_{slot}"))
                     .map(str::trim)
                     .filter(|s| s.contains("_stock_"))
                 else {
                     continue;
                 };
-                let Some(offset) = config.value(section, &format!("addon_slot_{slot}_offset")) else {
+                let Some(offset) = config.value(section, &format!("addon_slot_{slot}_offset"))
+                else {
                     continue;
                 };
                 let Some(path) = config
@@ -262,50 +309,35 @@ impl LiveWeapon {
                 else {
                     continue;
                 };
-                let Some((frame, stock)) = stock_attachment(root, &ogf, offset, &path) else {
-                    continue;
-                };
-                for node in if stock.children.is_empty() {
-                    std::slice::from_ref(&stock)
-                } else {
-                    &stock.children
-                } {
-                    let mut mesh = SkinnedMesh {
-                        bone_count: (count + 2) as u32,
-                        ..Default::default()
-                    };
-                    let (mut textures, mut notes) = (Vec::new(), Vec::new());
-                    if collect_visual(
-                        node,
-                        stock.bones.len().max(1),
-                        &mut mesh.vertices,
-                        &mut mesh.indices,
-                        &mut textures,
-                        &mut notes,
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                    for v in &mut mesh.vertices {
-                        v.position = frame
-                            .transform_point3(Vec3::from_array(v.position))
-                            .to_array();
-                        v.normal = frame
-                            .transform_vector3(Vec3::from_array(v.normal))
-                            .to_array();
-                        v.bones = [count as u16, 0, 0, 0];
-                        v.weights = [1., 0., 0., 0.];
-                    }
-                    if mesh.validate().is_ok() {
-                        if let Some((_, texture)) = load_ogf_texture(root, &textures, &mut notes) {
-                            parts.push((mesh, texture));
-                        }
-                    }
-                }
+                attach(offset, &path, false);
                 break;
             }
         }
+        // A modular magazine may have a socket but no receiver vertices.
+        // Never draw a second copy over a magazine skinned into the weapon.
+        if !lo.is_finite() {
+            if let (Some(offset), Some(path)) = (
+                read("addon_slot_mag_offset"),
+                read("slot_mag")
+                    .and_then(|id| config.value(id.trim(), "visual"))
+                    .and_then(crate::statics::visual_virtual_path),
+            ) {
+                attach(offset, &path, true);
+            }
+        }
+        let mut attached_stock = false;
+        for (mesh, _) in &extra {
+            for vertex in &mesh.vertices {
+                if vertex.bones[0] == (count + 1) as u16 {
+                    let pos = Vec3::from_array(vertex.position);
+                    lo = lo.min(pos);
+                    hi = hi.max(pos);
+                } else {
+                    attached_stock = true;
+                }
+            }
+        }
+        parts.extend(extra);
         let magazine = (lo.is_finite() && hi.is_finite() && (hi - lo).max_element() < 0.42)
             .then(|| lo.lerp(hi, 0.5));
         // A few world exports carry an extra root translation. Only trust
@@ -342,12 +374,13 @@ impl LiveWeapon {
             path,
             grip,
             magazine,
+            attached_stock,
             parts,
         })
     }
 }
 
-fn stock_attachment(
+fn attachment(
     root: &AssetRoot,
     weapon: &OgfFile,
     offset: &str,

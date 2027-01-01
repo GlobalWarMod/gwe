@@ -62,6 +62,7 @@ impl Loader {
                                 &section,
                                 &weapon.parts,
                                 weapon.grip.offset,
+                                weapon.attached_stock,
                             );
                             Upload {
                                 section: section.clone(),
@@ -70,13 +71,14 @@ impl Loader {
                                     stock,
                                     grip: weapon.grip,
                                     magazine: weapon.magazine,
-                                    single_handed: matches!(
+                                    single_handed: stock.is_none() && matches!(
                                         value("single_handed"),
                                         Some("1" | "true" | "on")
                                     ),
                                     mask: 0,
                                     slot: match value("animation_slot") {
                                         _ if stock.is_some() => 2,
+                                        _ if value("kind") == Some("w_smg") => 1,
                                         Some("1") => 1,
                                         Some("2") => 2,
                                         _ => 0,
@@ -297,7 +299,14 @@ impl Weapons {
             .agents()
             .iter()
             .filter_map(|agent| {
-                let section = world.npc_weapon_section(agent.index as usize)?;
+                // Detached combat fixtures have no ALife weapon assignment.
+                // Keep following the same actor through the exit blend.
+                let section = match world.npc_weapon_section(agent.index as usize) {
+                    Some(section) => section,
+                    None if self.event.as_deref() == Some("cover")
+                        && (active(agent) || self.focus == Some((epoch, agent.identity))) => "",
+                    None => return None,
+                };
                 if self
                     .filter
                     .as_deref()
@@ -305,7 +314,7 @@ impl Weapons {
                     || !agent.grounded
                     || agent.swimming
                     || !capsule(agent.pair.curr.position).is_finite()
-                    || match self.equipment.get(section) {
+                    || !section.is_empty() && match self.equipment.get(section) {
                         Some(item) => item.is_none(),
                         None => self.next_bit >= END_BIT || self.loader.is_none(),
                     }
@@ -339,9 +348,11 @@ impl Weapons {
         else {
             return false;
         };
-        self.request(section);
-        if !self.equipment.get(section).is_some_and(Option::is_some) {
-            return false;
+        if !section.is_empty() {
+            self.request(section);
+            if !self.equipment.get(section).is_some_and(Option::is_some) {
+                return false;
+            }
         }
         let Some(primary) = renderer
             .views_mut()
