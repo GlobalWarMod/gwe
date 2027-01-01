@@ -102,6 +102,7 @@ pub(super) struct VisualOptions {
     pub history_bits: u32,
     pub sky: gwe_render::celestial::SkyControls,
     pub cloud_brightness: f32,
+    pub tree_wind: f32,
     pub convection: gwe_render::clouds_profile::CloudConvection,
 }
 
@@ -205,6 +206,7 @@ impl VisualOptions {
                 updraft: reg.get_f32("r_cloud_updraft").unwrap_or(1.0),
             },
             cloud_brightness: reg.get_f32("r_cloud_brightness").unwrap_or(1.0),
+            tree_wind: reg.get_f32("r_tree_wind").unwrap_or(1.0),
             history_bits: reg.get_f32("r_rt_history_weight").unwrap_or(0.65).to_bits(),
             target_fps: reg.get_i32("r_rt_target_fps").unwrap_or(60) as u32,
         }
@@ -213,6 +215,7 @@ impl VisualOptions {
     pub fn apply(self, renderer: &mut gwe_render::Renderer) {
         renderer.set_visual_options(self.flags, self.target_fps);
         renderer.set_cloud_brightness(self.cloud_brightness);
+        renderer.set_tree_wind(self.tree_wind);
         renderer.set_cloud_convection(self.convection);
         renderer.set_sky_controls(self.sky);
         renderer.set_ray_options(self.advanced);
@@ -231,6 +234,8 @@ fn register_visual_cvars(reg: &mut CVars) {
     reg.register(CVarDef::new("g_swim_sound_volume", "1", CVarKind::Float { min: 0.0, max: 1.0 }, "Swimming sound volume").flags(archive));
     reg.register(CVarDef::new("g_step_length", "1.1", CVarKind::Float { min: 1., max: 2.2 },
         "Metres per walking contact, synchronized with gait, footsteps and snow").flags(archive));
+    reg.register(CVarDef::new("r_tree_wind", "1", CVarKind::Float { min: 0.0, max: 3.0 },
+        "Tree canopy wind strength, zero disables sway").flags(archive));
     for &(name, default, kind, help) in RAY_CONTROLS {
         reg.register(CVarDef::new(name, default, kind, help).flags(archive));
     }

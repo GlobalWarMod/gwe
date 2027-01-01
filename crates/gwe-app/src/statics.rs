@@ -1235,6 +1235,7 @@ fn append_spawn_statics(
             gloss: mat.gloss,
             water: false,
             seasonal_leaves: false,
+            tree_wind: false,
         });
         final_of.insert(key.clone(), (batch_index, index_start));
         stats.batches += 1;

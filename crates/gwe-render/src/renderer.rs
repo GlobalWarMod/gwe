@@ -326,6 +326,17 @@ impl Snowfall {
     }
 }
 
+fn pack_tree_wind(weather: RainSettings, time: f32, strength: f32) -> [f32; 4] {
+    if strength <= 0.0 || weather.wind_velocity <= 0.0
+        || !weather.wind_velocity.is_finite() || !weather.wind_direction.is_finite()
+    {
+        return [0.; 4];
+    }
+    let (z, x) = weather.wind_direction.to_radians().sin_cos();
+    let amplitude = 0.48 * strength * (weather.wind_velocity / 20.0).min(1.0);
+    [x, z, amplitude, time]
+}
+
 fn append_snow_vertices(out: &mut Vec<f32>, quads: u32, eye: Vec3, time: f32, weather: &RainSettings) {
     // Tile a world-space volume around each eye. Fading the tile edges keeps
     // flakes stationary in world space when walking and hides the recycled copies.
@@ -971,6 +982,7 @@ struct WorldGpu {
     materials: Vec<WorldMaterialGpu>,
     /// Unculled fallback for the water SSR visibility check.
     has_water: bool,
+    has_tree_wind: bool,
     water_mesh: water_mesh::Surface,
     /// Material batches in draw order (grouped by base texture).
     batches: Vec<WorldBatchGpu>,
@@ -1645,6 +1657,10 @@ pub struct Renderer {
     seasonal_leaves_uniform: Buffer,
     unseasonal_leaves_uniform: Buffer,
     seasonal_leaves: [f32; 4],
+    tree_wind_uniform: Buffer,
+    still_canopy_uniform: Buffer,
+    tree_wind_strength: f32,
+    uploaded_tree_wind: [f32; 4],
     /// World geometry pipeline (opaque + alpha-test): same lighting as
     /// `scene_pipeline`, double sided (X-Ray level geometry is D3D9-compiled
     /// and its winding is not re-validated), per-material bind group in
@@ -2667,6 +2683,11 @@ impl Renderer {
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::UniformBuffer,
                 },
+                BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::UniformBuffer,
+                },
             ],
         })?;
         // Skinned instances: binding 0 = instance uniform (model + tint),
@@ -3006,6 +3027,8 @@ impl Renderer {
         };
         let seasonal_leaves_uniform = leaf_uniform("seasonal-leaves")?;
         let unseasonal_leaves_uniform = leaf_uniform("unseasonal-leaves")?;
+        let tree_wind_uniform = leaf_uniform("tree-wind")?;
+        let still_canopy_uniform = leaf_uniform("still-canopy")?;
         // UI viewport uniform: physical pixel size of the Primary target.
         let ui_uniform = device.create_buffer(&BufferDesc::new(
             "ui-viewport",
@@ -4924,6 +4947,10 @@ impl Renderer {
             seasonal_leaves_uniform,
             unseasonal_leaves_uniform,
             seasonal_leaves: [0.; 4],
+            tree_wind_uniform,
+            still_canopy_uniform,
+            tree_wind_strength: 1.0,
+            uploaded_tree_wind: [0.; 4],
             world_pipeline,
             world_blend_pipeline,
             world_additive_pipeline,
@@ -5501,7 +5528,7 @@ impl Renderer {
             "world-white",
             &WorldTexture::rgba8(1, 1, vec![255, 255, 255, 255]),
         )?;
-        let mut material_map: HashMap<[u32; 15], u32> = HashMap::new();
+        let mut material_map: HashMap<[u32; 16], u32> = HashMap::new();
         let mut bump_materials = 0u32;
         let mut bump_encodings = [0u32; 3];
         let mut spec_materials = 0u32;
@@ -5527,7 +5554,9 @@ impl Renderer {
             // Every render-relevant material field, `water` (wave 20B) included.
             let foliage = rain_cover.is_some_and(|c| c.is_foliage(b.index_start));
             let seasonal = b.seasonal_leaves && b.blend == WorldBlendMode::AlphaTest;
-            let key: [u32; 15] = [
+            let tree_wind = b.tree_wind && b.blend == WorldBlendMode::AlphaTest;
+            let key: [u32; 16] = [
+                tree_wind as u32,
                 seasonal as u32,
                 foliage as u32,
                 b.texture,
@@ -5673,6 +5702,18 @@ impl Renderer {
                                         self.seasonal_leaves_uniform.clone()
                                     } else {
                                         self.unseasonal_leaves_uniform.clone()
+                                    },
+                                    offset: 0,
+                                    size: 16,
+                                },
+                            },
+                            BindGroupEntry {
+                                binding: 13,
+                                resource: BindingResource::UniformBuffer {
+                                    buffer: if tree_wind {
+                                        self.tree_wind_uniform.clone()
+                                    } else {
+                                        self.still_canopy_uniform.clone()
                                     },
                                     offset: 0,
                                     size: 16,
@@ -5885,6 +5926,7 @@ impl Renderer {
             compressed_textures: stats.compressed_textures,
             textures: tex_gpus,
             water_mesh: water_mesh::Surface::capture(mesh, batches),
+            has_tree_wind: batches.iter().any(|b| b.tree_wind && b.blend == WorldBlendMode::AlphaTest),
             has_water: materials
                 .iter()
                 .any(|m| m.water && matches!(m.blend, WorldBlendMode::AlphaBlend)),
@@ -6219,6 +6261,9 @@ impl Renderer {
         std::mem::swap(&mut self.seasonal_leaves_uniform, &mut staged.seasonal_leaves_uniform);
         std::mem::swap(&mut self.unseasonal_leaves_uniform, &mut staged.unseasonal_leaves_uniform);
         std::mem::swap(&mut self.seasonal_leaves, &mut staged.seasonal_leaves);
+        std::mem::swap(&mut self.tree_wind_uniform, &mut staged.tree_wind_uniform);
+        std::mem::swap(&mut self.still_canopy_uniform, &mut staged.still_canopy_uniform);
+        std::mem::swap(&mut self.uploaded_tree_wind, &mut staged.uploaded_tree_wind);
         self.snow_tracks.exchange_cover(&staged.snow_tracks);
         self.snow_visible = false;
         staged.snow_visible = false;
@@ -7773,6 +7818,15 @@ impl Renderer {
                 log::warn!("set_clouds: sky bind group rebuild failed: {e}");
             }
         }
+    }
+
+    /// Scale weather-driven sway on authored tree canopies.
+    pub fn set_tree_wind(&mut self, strength: f32) {
+        self.tree_wind_strength = if strength.is_finite() {
+            strength.clamp(0.0, 3.0)
+        } else {
+            0.0
+        };
     }
 
     /// Change procedural cloud radiance without affecting opacity or shadows.
@@ -9362,6 +9416,17 @@ impl Renderer {
         // water / rain / FX state so every pass sees the same hour.
         if self.weather_cycle.is_some() && self.sky_clock.effect.is_none() {
             self.apply_weather_cycle();
+        }
+        if self.world.as_ref().is_some_and(|world| world.has_tree_wind) {
+            let next = if self.underground {
+                [0.; 4]
+            } else {
+                pack_tree_wind(self.rain, self.anim_time, self.tree_wind_strength)
+            };
+            if self.uploaded_tree_wind != next {
+                write_uniform_f32(&*self.device, &self.tree_wind_uniform, &next, &mut [0; 16]);
+                self.uploaded_tree_wind = next;
+            }
         }
         // Weather visual v2 (plan 38 §2): the extended environment uniform
         // (wetness + height fog) is rewritten while active (wet surface
@@ -13997,6 +14062,54 @@ pub(crate) mod tests {
         )
         .ok()?;
         Some((device, renderer))
+    }
+
+    #[test]
+    fn tree_wind_moves_only_authored_canopies_in_both_world_passes() {
+        if !crate::shader_files::canonical_shader_dir().join("tree_wind.wgsl").is_file() {
+            return;
+        }
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new(
+            device.clone(),
+            RendererConfig { width: 128, height: 72, surface_format: None, hdr: true },
+        ).unwrap();
+        r.set_shadows(ShadowSettings::default());
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 1., 4.), Vec3::Y, 60.);
+        let (mesh, _, mut batches) = test_world();
+        let textures = [solid_texture([72, 152, 40, 255])];
+        for batch in &mut batches {
+            batch.texture = 0;
+            batch.blend = WorldBlendMode::AlphaTest;
+        }
+        batches[0].tree_wind = true;
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_rain(RainSettings { wind_velocity: 20., wind_direction: 0., ..Default::default() });
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_tree_wind(0.);
+            r.set_time(3.);
+            let rest = render_bytes(&mut r, &device, 2);
+            r.set_tree_wind(1.);
+            r.set_time(0.);
+            let first = render_bytes(&mut r, &device, 2);
+            r.set_time(3.);
+            let second = render_bytes(&mut r, &device, 2);
+            let mut changed = 0;
+            for (i, (a, b)) in first.chunks_exact(4).zip(second.chunks_exact(4)).enumerate() {
+                if a != b {
+                    assert!(i % 128 < 64, "another cutout moved, deferred={deferred}");
+                    changed += 1;
+                }
+            }
+            assert!(changed > 32, "tree wind absent, deferred={deferred}");
+            r.set_tree_wind(0.);
+            let disabled = render_bytes(&mut r, &device, 2);
+            assert_eq!(disabled, rest, "zero strength must restore the original silhouette");
+        }
     }
 
     #[test]
