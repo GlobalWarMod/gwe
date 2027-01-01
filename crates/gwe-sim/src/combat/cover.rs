@@ -294,6 +294,31 @@ fn yaw(direction: Vec3) -> f32 {
 
 
 impl WorldSim {
+    /// Places a hostile pair for QA on the real Cordon navigation mesh.
+    #[doc(hidden)]
+    pub fn setup_escape_duel(&mut self) -> Result<(), String> {
+        if !self.config_level.eq_ignore_ascii_case("l01_escape")
+            || self.tick != 0
+            || self.agents.len() != 2
+            || self.nav.as_ref().is_none()
+            || !self.cover_profiles_enabled()
+        {
+            return Err("Cordon duel requires a fresh l01_escape combat world with two NPCs, navigation and temporary covers".into());
+        }
+
+        let positions = [
+            Vec3::new(-189.70001, -18.983978, -163.1),
+            Vec3::new(-177.1, -19.08193, -172.20001),
+        ];
+        for (slot, position) in positions.into_iter().enumerate() {
+            if !self.remove_agent(slot) || !self.respawn_agent(slot, Some(position)) {
+                return Err(format!("Cordon duel spawn failed for slot {slot}"));
+            }
+        }
+        self.physics.step(self.dt);
+        Ok(())
+    }
+
     /// Collision floor shared by the combat regression and the windowed capture fixture.
     #[doc(hidden)]
     pub fn cover_capture_floor() -> CformMesh {
@@ -553,6 +578,49 @@ mod tests {
         }
     }
 
+
+    #[test]
+    #[ignore = "requires installed l01_escape and an enabled Zone Tactics profile in GWE_ROOT"]
+    fn real_escape_low_wall_duel() {
+        let mut sim = WorldSim::new(&SimConfig {
+            root: std::env::var("GWE_ROOT").expect("GWE_ROOT is required"),
+            level: "l01_escape".into(),
+            agents: 2,
+            combat: true,
+            plan_budget_us: 0,
+            nav_budget_us: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        sim.setup_escape_duel().unwrap();
+        let mut start = None;
+        let mut held_ticks = 0;
+        let mut shots = 0;
+        for _ in 0..400 {
+            shots += sim.tick().shots;
+            match sim.agent_cover_pose(0) {
+                Some(pose) if pose.profile == CoverProfile::LowWall => {
+                    if start.is_none() {
+                        assert!(shots > 0, "LowWall appeared before the first shot");
+                        assert!(pose.yaw.is_finite() && pose.since_tick < sim.tick);
+                        start = Some(pose.since_tick);
+                    }
+                    held_ticks += 1;
+                }
+                None if start.is_some() => {
+                    assert!(held_ticks > 1, "LowWall never held across ticks");
+                    assert!(sim.agents[0].combat.alive, "duel ended the pose by killing the NPC");
+                    println!(
+                        "cover duel level=l01_escape slot=0 LowWall since={} exit={} shots={shots}",
+                        start.unwrap(), sim.tick,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("duel did not complete a LowWall window, shots={shots}, held={held_ticks}");
+    }
 
     fn scene(shape: ColliderShape, at: Vec3) -> RapierPhysicsWorld {
         let mut world = RapierPhysicsWorld::new();
