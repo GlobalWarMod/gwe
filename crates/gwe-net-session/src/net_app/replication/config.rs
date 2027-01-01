@@ -246,7 +246,8 @@ pub struct ReplicatedObject {
 // the wire, so replacing a life becomes a normal despawn + spawn delta.
 const NEW_LIFE: u64 = 1 << 63;
 const SLOT_BITS: u32 = 20;
-const _: () = assert!(gwe_sim::sim::MAX_SIM_AGENTS <= 1 << SLOT_BITS);
+const _: () = assert!(gwe_sim::sim::MAX_SIM_AGENTS <= gwe_net::MAX_NPC_SLOTS as usize);
+const _: () = assert!(gwe_net::MAX_NPC_SLOTS <= 1 << SLOT_BITS);
 
 pub(crate) fn npc_key((id, generation): (u32, u32)) -> u64 {
     if generation == 1 {
@@ -297,7 +298,11 @@ pub fn objects_from_sim(sim: &WorldSim) -> Vec<ReplicatedObject> {
                 CoverProfile::TreeLeft => 4,
                 CoverProfile::TreeRight => 5,
             };
-            gwe_net::NpcCover { profile, yaw: pose.yaw, since_tick: pose.since_tick }
+            gwe_net::NpcCover {
+                profile,
+                yaw: pose.yaw,
+                since_tick: pose.since_tick,
+            }
         });
         let anim_clip = if !moving {
             0
@@ -331,7 +336,8 @@ pub fn objects_from_sim(sim: &WorldSim) -> Vec<ReplicatedObject> {
                     slot: id,
                     generation,
                     motion_epoch: sim.agent_motion_epoch(index).unwrap_or_default(),
-                    weapon: sim.npc_weapon_section(index)
+                    weapon: sim
+                        .npc_weapon_section(index)
                         .map_or(0, |section| super::super::fnv1a64(section.as_bytes())),
                     cover,
                     reload_window: sim.agent_reload_window(index),
