@@ -1379,6 +1379,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires installed GW labx8 and quest items"]
+    fn labx8_document_requires_use_in_reach_and_cannot_be_taken_twice() {
+        let root = std::env::var("GWE_TEST_ROOT").unwrap();
+        let section = "main_story_5_lab_x8_documents";
+        let bytes = std::fs::read(Path::new(&root).join("gamedata/levels/labx8/level.spawn")).unwrap();
+        let spawn = SpawnFile::parse_level_spawn(&bytes).unwrap();
+        let id = spawn.objects.iter().find(|o| o.section == section).unwrap().spawn_id;
+        let mut app = ItemsApp::install(&root, Some("labx8"), &[(id, 100), (id, 101)], None, Some(spawn));
+        let index = app.world().iter().position(|item| item.section == section).unwrap();
+        let [x, y, z] = app.world()[index].position;
+        let eye = [x - 1.2, y + 0.7, z];
+        let yaw = -std::f32::consts::FRAC_PI_2;
+        assert_ne!(app.pickup_candidate(eye, -yaw, None, None), Some(index));
+        assert_ne!(app.pickup_candidate([x, y, z + 10.], 0., None, None), Some(index));
+        assert_eq!(app.pickup_candidate(eye, yaw, None, None), Some(index));
+        assert!(app.take_offline_pickup(index, true).is_none());
+        assert_eq!(app.inventory.count(section), 0);
+        let picked = app.take_offline_pickup(index, false).unwrap();
+        assert_eq!(picked.visual_ids, vec![100, 101]);
+        assert!(app.hidden_spawns().contains(&id));
+        assert!(app.take_offline_pickup(index, false).is_none());
+        assert_eq!(app.inventory.count(section), 1);
+    }
+
+    #[test]
     fn load_reads_real_labx8_spawn_without_gpu() {
         if !has_configs() || !Path::new(ROOT).join("gamedata/levels/labx8/level.spawn").is_file() {
             eprintln!("skip: no test root/level");
