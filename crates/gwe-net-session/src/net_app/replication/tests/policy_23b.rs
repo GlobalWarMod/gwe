@@ -790,6 +790,61 @@ fn distant_idle_npc_shot_publishes_immediately_and_keeps_the_clock_through_recoi
 }
 
 #[test]
+fn distant_npc_motion_recovers_and_dead_clock_runs_until_acknowledged() {
+    let config = ReplicationConfig::default()
+        .with_send_budget_kbps(0.0)
+        .with_interest(1000.0, 0.0)
+        .with_near_fraction(0.5)
+        .with_rate_divisors(4, 12)
+        .with_coalesce_resend(1)
+        .with_far_epsilon(0.05);
+    let mut host = HostReplication::new(config);
+    let mut client = ClientReplication::new();
+    host.client_joined(peer1());
+    let mut npc = object(2, 800.0, 100.0);
+    npc.state = idle(npc.state, 800.0);
+    npc.state.flags |= FLAG_GROUNDED;
+    npc.state.npc = Some(gwe_net::NpcPresentation { generation: 1, ..Default::default() });
+
+    fn apply(host: &mut HostReplication, client: &mut ClientReplication, npc: ReplicatedObject, t: u64) {
+        let tick = Tick::new(t);
+        apply_all(client, &host.replicate(tick, &[npc]));
+        assert_eq!(client.tick(), tick);
+        assert!(host.ack_client(peer1(), tick));
+    }
+
+    apply(&mut host, &mut client, npc, 1);
+    npc.state.flags &= !FLAG_GROUNDED;
+    npc.state.npc.as_mut().unwrap().air_since_tick = Some(2);
+    npc.state.velocity[1] = 3.0;
+    assert!(!host.replicate(Tick::new(2), &[npc]).is_empty()); // Lost takeoff.
+    npc.state.velocity[1] = -3.0;
+    apply(&mut host, &mut client, npc, 3);
+    let airborne = client.objects().next().unwrap().2;
+    assert_eq!(airborne.npc.unwrap().air_since_tick, Some(2));
+    assert_eq!(airborne.velocity[1], -3.0);
+
+    npc.state.position[1] += 0.015625;
+    apply(&mut host, &mut client, npc, 4);
+    npc.state.flags |= FLAG_GROUNDED;
+    npc.state.npc.as_mut().unwrap().air_since_tick = None;
+    apply(&mut host, &mut client, npc, 5);
+
+    npc.state.flags &= !FLAG_ALIVE;
+    npc.state.hp = 0.0;
+    npc.state.velocity = [0.0; 3];
+    npc.state.npc.as_mut().unwrap().death_tick = Some(6);
+    assert!(!host.replicate(Tick::new(6), &[npc]).is_empty()); // Lost death.
+    apply(&mut host, &mut client, npc, 7);
+    assert_eq!(client.objects().next().unwrap().2.npc.unwrap().death_tick, Some(6));
+
+    let terminal = 6 + u64::from(host.world_hz) * 5;
+    assert!(!host.replicate(Tick::new(terminal), &[npc]).is_empty()); // Lost terminal tick.
+    apply(&mut host, &mut client, npc, terminal + 1);
+    assert!(host.replicate(Tick::new(terminal + 2), &[npc]).is_empty());
+}
+
+#[test]
 fn npc_shot_delivery_follows_cover_before_regular_motion_under_budget() {
     let config = ReplicationConfig::default()
         .with_interest(1000.0, 0.0)

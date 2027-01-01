@@ -1095,6 +1095,13 @@ impl WorldSim {
         (!agent.removed && agent.combat.alive && tick != 0 && tick <= self.tick).then_some(tick)
     }
 
+    /// Simulation tick when this NPC died, if known in the current world.
+    pub fn agent_death_tick(&self, index: usize) -> Option<u64> {
+        let agent = self.agents.get(index)?;
+        let tick = agent.combat.death_tick;
+        (!agent.removed && !agent.combat.alive && tick != u64::MAX).then_some(tick)
+    }
+
     /// Completed ticks since lethal damage. A restored corpse with unknown
     /// history uses the terminal pose, even immediately after loading.
     #[inline]

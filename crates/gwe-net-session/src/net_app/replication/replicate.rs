@@ -24,6 +24,10 @@ use super::state::{
     SnapshotSend,
 };
 
+// Dedicated servers do not load clips. Allow the death clock to run for the
+// supported humanoid fall, then stop once the client acknowledges that tick.
+const NPC_DEATH_CLOCK_SECONDS: u64 = 5;
+
 // ---------------------------------------------------------------------------------------------
 // Split full snapshot (plan 53 N2)
 // ---------------------------------------------------------------------------------------------
@@ -333,6 +337,7 @@ impl HostReplication {
         let recent_window = u64::from(config.recent_snapshots.max(1));
         let resend_window = u64::from(config.coalesce_resend_snapshots.max(1));
         let shot_window_ticks = (u64::from(self.world_hz) * 3).div_ceil(10);
+        let death_window_ticks = u64::from(self.world_hz) * NPC_DEATH_CLOCK_SECONDS;
         let far_epsilon = config.far_position_epsilon_m.max(0.0);
         let budget_bytes = config.snapshot_budget_bytes().min(max_payload);
 
@@ -696,6 +701,8 @@ impl HostReplication {
             let mut idle_rate_entities = 0usize;
             let mut active_cover = false;
             let mut active_shot = false;
+            let mut active_air = false;
+            let mut active_death = false;
             let mut objects = published.iter().copied().peekable();
             let mut baseline = client.states.iter().map(|(&id, state)| (id, state)).peekable();
             let mut sent = client.last_sent.iter().map(|(&id, &seq)| (id, seq)).peekable();
@@ -747,6 +754,12 @@ impl HostReplication {
                 };
                 active_cover |= state.npc.is_some_and(|npc| npc.cover.is_some());
                 let shot_tick = state.npc.and_then(|npc| npc.last_shot_tick);
+                let air_since_tick = state.npc.and_then(|npc| npc.air_since_tick);
+                let death_tick = state.npc.and_then(|npc| npc.death_tick);
+                active_air |= air_since_tick.is_some();
+                active_death |= death_tick.is_some_and(|onset| {
+                    client.acked_tick.raw() < onset.saturating_add(death_window_ticks)
+                });
                 active_shot |= state.flags & FLAG_ALIVE != 0 && shot_tick.is_some_and(|shot| {
                     // Send the first publication at or past the end of recoil,
                     // and recover if that publication was lost.
@@ -776,7 +789,10 @@ impl HostReplication {
                     // Spawn record (new object, entered the interest set, or missing baseline).
                     let record = SpawnRecord::new(id, kind, *state);
                     let cost = spawn_record_cost_with(&mut scratch, &record);
-                    let priority = if player_like || near {
+                    let active_motion = air_since_tick.is_some() || death_tick.is_some_and(|onset| {
+                        tick.raw() < onset.saturating_add(death_window_ticks)
+                    });
+                    let priority = if player_like || near || active_motion {
                         SendPriority::High
                     } else if recent || moving {
                         SendPriority::Normal
@@ -785,7 +801,7 @@ impl HostReplication {
                     };
                     let last_sent = take_ordered(&mut sent, id).unwrap_or(0);
                     let (rank, rotation) =
-                        note_change(id, tier, priority, player_like, false, last_sent, 1);
+                        note_change(id, tier, priority, player_like || active_motion, false, last_sent, 1);
                     pending.push(PendingRecord {
                         kind: PendingKind::Spawn(record),
                         priority,
@@ -805,15 +821,18 @@ impl HostReplication {
                     != state.npc.and_then(|npc| npc.cover);
                 let settling = cover_motion && mask.intersects(NetFieldMask::POSITION.union(NetFieldMask::ROTATION));
                 let shot_changed = base_state.npc.and_then(|npc| npc.last_shot_tick) != shot_tick;
+                let onset_changed = base_state.npc.and_then(|npc| npc.air_since_tick) != air_since_tick
+                    || base_state.npc.and_then(|npc| npc.death_tick) != death_tick;
                 let hp_or_flags_changed = mask.intersects(NetFieldMask::HP.union(NetFieldMask::FLAGS));
-                let full_rate = pose_changed || settling || hp_or_flags_changed || shot_changed;
+                let full_rate = pose_changed || settling || hp_or_flags_changed || shot_changed
+                    || onset_changed || air_since_tick.is_some();
                 // Crossing the NPC speed threshold is a pose update. Keep its full
                 // cadence and High class, but rotate with older poses instead of
                 // taking the absolute priority of health, life and team changes.
                 let motion_only_flag = kind == KIND_NPC
                     && (base_state.flags ^ state.flags) == FLAG_MOVING;
                 // Preserve the first muzzle action during the transition out of cover.
-                let critical = pose_changed || settling || (cover_motion && shot_changed)
+                let critical = pose_changed || settling || onset_changed || (cover_motion && shot_changed)
                     || (hp_or_flags_changed && (!motion_only_flag || mask.intersects(NetFieldMask::HP)));
                 let priority = if full_rate || player_like || near || recent {
                     SendPriority::High
@@ -826,6 +845,7 @@ impl HostReplication {
                 // Distance-based skip below epsilon for far position-only changes: the change
                 // accumulates against the acknowledged baseline until it exceeds the epsilon.
                 if !critical
+                    && air_since_tick.is_none()
                     && !player_like
                     && !near
                     && is_position_only(mask)
@@ -897,13 +917,11 @@ impl HostReplication {
             // If all changes reverted while an ACK was missing, probe the base
             // with an empty delta. A client that saw the update re-ACKs it and
             // one that missed it confirms the original state. Never probe idle peers.
-            let probe = pending.is_empty()
-                && fixed <= budget_bytes
-                && ((!client.sent.is_empty()
-                    && seq.saturating_sub(client.last_delta_seq) >= resend_window)
-                    // Advance the animation clock while a visible pose is held
-                    // even if its owner and the rest of the world stand still.
-                    || active_cover || active_shot);
+            // Advance the animation clock even when no object update fits.
+            let clock = active_cover || active_shot || active_air || active_death;
+            let probe = fixed <= budget_bytes
+                && (clock || (pending.is_empty() && !client.sent.is_empty()
+                    && seq.saturating_sub(client.last_delta_seq) >= resend_window));
             if pending.is_empty() && !probe {
                 stats.empty_skipped += 1;
                 continue;
