@@ -438,7 +438,12 @@ fn half_gi_omits_only_zero_weight_taps() {
                     .map(|i| (i, 1.25 - (i as f32 - px).abs()))
                     .filter(|&(_, w)| w > 0.0).collect::<Vec<_>>()
             };
-            assert_eq!(weights((px + 0.5).floor() as i32 - 1, 3), weights(px.floor() as i32, 2));
+            let fast = (0..2).filter_map(|offset| {
+                let i = (pixel + 1) / 2 - 1 + offset;
+                let weight = if offset == 1 - (pixel & 1) { 1.0 } else { 0.5 };
+                (i >= 0 && i < size).then_some((i, weight))
+            }).collect::<Vec<_>>();
+            assert_eq!(weights((px + 0.5).floor() as i32 - 1, 3), fast);
         }
     }
 }
