@@ -1851,7 +1851,7 @@ impl SimNpcView {
             let skeleton = &self.model.skeleton;
             weapons.prepare(sim, &self.selected, skeleton, renderer);
             weapons.sample(sim, &self.selected, skeleton, self.layer_mask.weights(),
-                &self.render_poses, &mut self.palettes, lib);
+                &mut self.render_poses, &mut self.palettes, lib);
         } else if !self.dirty_slots.is_empty() {
             let _zs = gwe_profiler::zone!("sim/npc_sample_batch");
             let lib = &self.model.library;
@@ -1860,6 +1860,7 @@ impl SimNpcView {
                 |views, out| sample_layered_skinning_batch(lib, skeleton, self.layer_mask.weights(), views, out));
         }
         self.stance.apply(
+            self.weapons.as_ref(),
             sim,
             ground,
             self.updates,

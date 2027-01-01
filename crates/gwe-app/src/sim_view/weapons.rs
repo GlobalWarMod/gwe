@@ -13,6 +13,7 @@ use crate::world_view::WorldView;
 #[derive(Clone, Copy)]
 struct Equipped {
     grip: Grip,
+    single_handed: bool,
     mask: u64,
     slot: usize,
 }
@@ -20,7 +21,7 @@ struct Equipped {
 pub(super) struct Weapons {
     root: AssetRoot,
     config: Option<ConfigDb>,
-    libraries: [AnimLibrary; 2],
+    libraries: [AnimLibrary; 4],
     scratch: LayeredScratch,
     equipment: HashMap<String, Option<Equipped>>,
     // Bit 63 is reserved for the optional face part.
@@ -37,12 +38,16 @@ impl Weapons {
             .read("meshes/actors/stalker_animation.omf")
             .map_err(|e| e.to_string())?;
         let omf = gwe_assets_xray::OmfFile::parse(&bytes).map_err(|e| e.to_string())?;
-        let library = |pistol: bool| -> Result<AnimLibrary, String> {
+        let library = |pistol: bool, ready: bool| -> Result<AnimLibrary, String> {
             let mut set = AnimClipSet::DEFAULT;
             for state in [AnimState::WalkAim, AnimState::RunAim] {
                 set.set_candidates(
                     state,
-                    if pistol {
+                    if ready && pistol {
+                        &["norm_torso_1_idle_0"]
+                    } else if ready {
+                        &["norm_torso_2_idle_0"]
+                    } else if pistol {
                         &["norm_torso_1_aim_0"]
                     } else {
                         &["norm_torso_2_aim_0"]
@@ -59,7 +64,12 @@ impl Weapons {
             Ok(library)
         };
         Ok(Self {
-            libraries: [library(true)?, library(false)?],
+            libraries: [
+                library(true, false)?,
+                library(false, false)?,
+                library(true, true)?,
+                library(false, true)?,
+            ],
             scratch: LayeredScratch::default(),
             root,
             config: None,
@@ -120,6 +130,10 @@ impl Weapons {
                             _ => 0,
                         },
                         grip: weapon.grip,
+                        single_handed: matches!(
+                            config.value(section, "single_handed").map(str::trim),
+                            Some("1" | "true" | "on")
+                        ),
                         mask,
                     }
                 })
@@ -230,6 +244,42 @@ impl Weapons {
         }
     }
 
+    pub(super) fn for_agent<'a>(
+        &'a self,
+        world: &WorldView,
+        slot: usize,
+        fallback: &'a AnimLibrary,
+    ) -> &'a AnimLibrary {
+        Self::library(
+            &self.libraries,
+            &self.equipment,
+            Some(world),
+            slot,
+            fallback,
+        )
+    }
+
+    fn library<'a>(
+        libraries: &'a [AnimLibrary; 4],
+        equipment: &HashMap<String, Option<Equipped>>,
+        world: Option<&WorldView>,
+        slot: usize,
+        fallback: &'a AnimLibrary,
+    ) -> &'a AnimLibrary {
+        world
+            .and_then(|w| w.npc_weapon_section(slot))
+            .and_then(|section| equipment.get(section).copied().flatten())
+            .and_then(|item| item.slot.checked_sub(1))
+            .map_or(fallback, |index| {
+                &libraries[index
+                    + if world.and_then(|w| w.agent(slot)).is_some_and(|a| !a.aiming) {
+                        2
+                    } else {
+                        0
+                    }]
+            })
+    }
+
     // Pose caches are keyed by animation, not equipment. Recompose only in
     // diagnostic mode, before stance, cover and ragdoll corrections.
     pub(super) fn sample(
@@ -238,16 +288,27 @@ impl Weapons {
         selected: &[usize],
         skeleton: &Skeleton,
         mask: &[f32],
-        views: &[LayeredPoseView],
+        views: &mut [LayeredPoseView],
         out: &mut [Vec<Mat4>],
         fallback: &AnimLibrary,
     ) {
         for (i, &slot) in selected.iter().enumerate() {
-            let library = world
-                .and_then(|w| w.npc_weapon_section(slot))
-                .and_then(|section| self.equipment.get(section).copied().flatten())
-                .and_then(|item| item.slot.checked_sub(1))
-                .map_or(fallback, |index| &self.libraries[index]);
+            let library = Self::library(&self.libraries, &self.equipment, world, slot, fallback);
+            let view = &mut views[i];
+            if !std::ptr::eq(library, fallback)
+                && view.replace_weight == 0.0
+                && view.additive == 0.0
+                && matches!(
+                    view.base.clip,
+                    AnimState::Idle | AnimState::Walk | AnimState::Run
+                )
+            {
+                view.upper = view.base;
+                view.upper.clip = AnimState::WalkAim;
+                view.upper.direction = None;
+                view.upper.fade_clip = None;
+                view.replace_weight = 1.0;
+            }
             self.scratch
                 .sample_view_skinning(library, skeleton, &views[i], mask, &mut out[i]);
         }
@@ -268,7 +329,10 @@ impl Weapons {
             Some((world, self.equipment.get(section).copied().flatten()?))
         }) {
             let reload = world.agent(slot).and_then(|a| a.reload_window).is_some();
-            let transform = equipped.grip.transform(skeleton, pose, reload);
+            let transform =
+                equipped
+                    .grip
+                    .transform(skeleton, pose, reload || equipped.single_handed);
             if transform.is_finite() {
                 matrix = transform;
                 selection.1 |= equipped.mask;

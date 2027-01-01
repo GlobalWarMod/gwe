@@ -192,6 +192,7 @@ impl Batch {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply(
         &mut self,
+        weapons: Option<&super::weapons::Weapons>,
         world: Option<&WorldView>,
         ground: Option<&dyn gwe_physics::PhysicsWorld>,
         frame: u64,
@@ -450,6 +451,7 @@ impl Batch {
                 (0.35 * pelvis_y / total.max(1.)).clamp(-PELVIS_LIMIT, PELVIS_LIMIT);
             let inv = model.inverse();
             self.globals.resize(skeleton.bone_count(), Mat4::IDENTITY);
+            let lib = weapons.map_or(lib, |w| w.for_agent(world, candidate.id, lib));
             sample_view_pose_into(lib, skeleton, view, mask, &mut self.scratch, &mut self.pose);
             compute_global_matrices(skeleton, &self.pose, &mut self.globals);
             // Lower the pelvis when a planted boot downhill would otherwise
@@ -625,7 +627,7 @@ fn real_swim_stroke_moves_hands_without_mutating_the_walk_cache() {
             swimming: frame < 41,
             ..Default::default()
         }));
-        batch.apply(
+        batch.apply(None,
             Some(w), None, frame, 1. / 60., Vec3::ZERO, |_| true, &[0], &[Mat4::IDENTITY],
             &[pose], &skins, sk, lib, mask,
         );
@@ -761,7 +763,7 @@ fn real_stance_reduces_horizontal_slip() {
         let shift = if i == 4 { Vec3::X * 0.04 } else { Vec3::ZERO };
         batch.contacts = batch.pending.resolve(&floor);
         for sample in [&mut batch, &mut ledge] {
-            sample.apply(
+            sample.apply(None,
                 Some(w),
                 None,
                 i,
@@ -806,7 +808,7 @@ fn real_stance_reduces_horizontal_slip() {
     });
     let before = std::time::Instant::now();
     for frame in 5..1005 {
-        batch.apply(
+        batch.apply(None,
             Some(w),
             Some(&scene),
             frame,
@@ -839,7 +841,7 @@ fn real_stance_reduces_horizontal_slip() {
             ..probe
         })
         .is_none());
-    batch.apply(
+    batch.apply(None,
         Some(w),
         None,
         1005,
@@ -861,7 +863,7 @@ fn real_stance_reduces_horizontal_slip() {
     LayeredScratch::default().sample_view_skinning(lib, sk, &view, mask, &mut skins[0]);
     let before = std::time::Instant::now();
     for frame in 1006..2006 {
-        batch.apply(
+        batch.apply(None,
             Some(w),
             Some(&scene),
             frame,
@@ -905,7 +907,7 @@ fn real_stance_reduces_horizontal_slip() {
     scene.step(1. / 60.);
     for frame in 2006..2036 {
         batch.contacts = batch.pending.resolve(&scene);
-        batch.apply(
+        batch.apply(None,
             Some(w),
             None,
             frame,
@@ -946,7 +948,7 @@ fn real_stance_reduces_horizontal_slip() {
     let mut group = Batch::default();
     let before = std::time::Instant::now();
     for frame in 1..=1000 {
-        group.apply(
+        group.apply(None,
             Some(crowd),
             None,
             frame,
@@ -985,7 +987,7 @@ fn real_stance_reduces_horizontal_slip() {
         ankle(group.skin(reverse[retiring], &idle[retiring])).y - ankle(&idle[retiring]).y;
     assert!(last_lift > 0.1);
     for frame in 1001..=1014 {
-        group.apply(
+        group.apply(None,
             Some(crowd),
             Some(&scene),
             frame,
@@ -1076,7 +1078,7 @@ fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
             let model = Mat4::from_translation(Vec3::new(0., slope(z), z))
                 * Mat4::from_rotation_y(0.015 * progress);
             batch.contacts = batch.pending.resolve(&scene);
-            batch.apply(
+            batch.apply(None,
                 Some(world),
                 None,
                 frame,
@@ -1124,7 +1126,7 @@ fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
             let model = Mat4::from_translation(Vec3::new(0., slope(z), z))
                 * Mat4::from_rotation_y(elapsed * 1.6);
             scratch.sample_view_skinning(lib, sk, &view, mask, &mut skins[0]);
-            batch.apply(
+            batch.apply(None,
                 Some(world),
                 Some(&scene),
                 frame,
