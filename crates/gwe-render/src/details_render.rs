@@ -42,8 +42,7 @@ pub const DETAIL_INSTANCE_FLOATS: usize = 10;
 /// Maximum number of detail models in one uploaded [`DetailMesh`] (X-Ray
 /// stores 6-bit model ids, 0x3F = empty).
 pub const DETAIL_MAX_MODELS: usize = 63;
-/// Size of one per-view detail uniform (`WorldUniform`: two `mat4x4` +
-/// `vec4`, i.e. the world layout group 0).
+/// Per-view detail uniform: view projection, gust with reserved space, and camera with clock.
 const DETAIL_VIEW_UNIFORM_BYTES: u64 = 144;
 /// Shared environment uniform (`EnvironmentUniform`, 9 `vec4` = 144 bytes:
 /// the historical 64 bytes + weather visual v2 tail).
@@ -387,7 +386,7 @@ impl DetailsRender {
                 depth_compare: CompareFunction::Less,
             }),
         })?;
-        // Per-view group 0: `WorldUniform` (144 B) + the shared environment.
+        // Per-view group 0: detail view uniform + the shared environment.
         let mut views = Vec::with_capacity(view_count);
         for vi in 0..view_count {
             let uniform = device.create_buffer(&BufferDesc::new(
@@ -595,8 +594,7 @@ impl DetailsRender {
         }
     }
 
-    /// Writes the per-view `WorldUniform`: `view_proj`, identity `model`,
-    /// camera position and the animation time (`cam_pos.w`, wind phase).
+    /// Writes the detail view projection, travelling gust, camera position and animation time.
     pub(crate) fn write_view_uniform(
         &self,
         device: &dyn Device,
@@ -604,6 +602,7 @@ impl DetailsRender {
         view_proj: &Mat4,
         cam_pos: Vec3,
         time: f32,
+        gust: [f32; 4],
     ) {
         if self.gpu.is_none() {
             return;
@@ -616,14 +615,15 @@ impl DetailsRender {
         for i in 0..16 {
             data[i * 4..i * 4 + 4].copy_from_slice(&vp[i].to_le_bytes());
         }
-        let id = Mat4::IDENTITY.to_cols_array();
-        for i in 0..16 {
-            data[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&id[i].to_le_bytes());
+        // The detail shader never transforms instances by the legacy model matrix.
+        // Its last column was [0, 0, 0, 1], where zero strength disables gusts.
+        for (i, value) in gust.into_iter().enumerate() {
+            data[112 + i * 4..116 + i * 4].copy_from_slice(&value.to_le_bytes());
         }
         let t = if time.is_finite() { time } else { 0.0 };
         let cam = [cam_pos.x, cam_pos.y, cam_pos.z, t];
         for k in 0..4 {
-            data[128 + k * 4..128 + k * 4 + 4].copy_from_slice(&cam[k].to_le_bytes());
+            data[128 + k * 4..132 + k * 4].copy_from_slice(&cam[k].to_le_bytes());
         }
         device.write_buffer(&view.uniform, 0, &data);
     }
