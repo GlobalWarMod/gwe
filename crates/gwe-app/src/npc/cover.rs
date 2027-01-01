@@ -180,10 +180,11 @@ pub(super) struct Preview {
     sampled_time: f32,
     logged: Option<usize>,
     scratch: PoseScratch,
+    arms: Option<super::weapon_arms::WeaponArms>,
 }
 
 impl Preview {
-    pub(super) fn new(animations: &CoverAnimations) -> Result<Self, String> {
+    pub(super) fn new(animations: &CoverAnimations, skeleton: &Skeleton) -> Result<Self, String> {
         for profile in CoverProfile::ALL {
             if animations.get(profile).is_none() {
                 return Err(format!(
@@ -191,7 +192,10 @@ impl Preview {
                 ));
             }
         }
-        let mut preview = Self::default();
+        let mut preview = Self {
+            arms: super::weapon_arms::WeaponArms::new(skeleton),
+            ..Self::default()
+        };
         if let Ok(value) = std::env::var("GWE_SMARTCOVER_STEP") {
             preview.freeze(&value, animations)?;
         }
@@ -262,6 +266,9 @@ impl Preview {
             &mut self.scratch,
             palette,
         );
+        if let Some(arms) = &self.arms {
+            arms.clear_head(skeleton, palette);
+        }
         if !self.frozen {
             self.elapsed += dt.max(0.0);
         }

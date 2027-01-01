@@ -27,6 +27,7 @@
 //! count).
 
 mod cover;
+pub(crate) mod weapon_arms;
 mod outfits;
 pub(crate) mod preview_weapon;
 
@@ -878,7 +879,7 @@ impl NpcSystem {
             NpcModel::load(root_path)?
         };
         let cover_preview = preview
-            .then(|| cover::Preview::new(&model.cover))
+            .then(|| cover::Preview::new(&model.cover, &model.skeleton))
             .transpose()?;
         let preview_weapon = if preview {
             let root = AssetRoot::open(root_path).map_err(|e| format!("asset root: {e}"))?;
