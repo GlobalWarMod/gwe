@@ -1526,7 +1526,7 @@ impl WorldSim {
         }) {
             let delta = maneuver.next_position() - position(i);
             let planar = Vec3::new(delta.x, 0.0, delta.z);
-            return if planar.length() <= tactics::ARRIVAL_RADIUS {
+            return if planar.length() <= maneuver.arrival_radius() {
                 Vec3::ZERO
             } else {
                 planar.normalize_or_zero() * WALK_SPEED
@@ -4999,6 +4999,10 @@ mod tests {
             1.0, 2.0, [-2.0, -1.0, -2.0], [8.0, 3.0, 4.0], &nodes,
         ).unwrap()));
         sim.physics = RapierPhysicsWorld::new();
+        sim.physics.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(16.0, 0.1, 16.0))
+                .at(Vec3::new(0.0, y - CAPSULE_CENTER - 0.1, 0.0)),
+        ).unwrap();
         if wall {
             sim.physics.add_body(
                 &BodyDesc::static_body(ColliderShape::cuboid(0.25, 2.0, 0.35))
@@ -5973,6 +5977,8 @@ mod tests {
             maneuver.turns[0] = destination;
             maneuver.turns_left = 1;
             sim.agents[0].combat.maneuver = Some(maneuver);
+            place_agent(&mut sim, 0, destination.x + 0.2, destination.y, destination.z);
+            assert!(sim.combat_velocity(0, Vec3::ZERO).x < 0.0);
             place_agent(&mut sim, 0, destination.x, destination.y, destination.z);
             if loses_support {
                 sim.agents[2].combat.supporting_until = 0;
