@@ -1175,6 +1175,13 @@ impl NpcSystem {
             actor.pos = pos;
             // Face the camera (model forward is +Z).
             actor.yaw = (cam.position.x - pos.x).atan2(cam.position.z - pos.z);
+            if self.cover_preview.is_some() && i == 0 {
+                if let Some(angle) = std::env::var("GWE_SMARTCOVER_YAW").ok()
+                    .and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite())
+                {
+                    actor.yaw += angle.to_radians();
+                }
+            }
         }
         log::info!(
             "npc front placement: {n} actors at up to {dist:.2} m in front of the player, feet y {:.2}..{:.2} (spread {:.2} m), ground ray hits {ray_hits}/{n}, relocated {relocated}, fallback misses {}",

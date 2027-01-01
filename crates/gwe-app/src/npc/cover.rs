@@ -147,6 +147,7 @@ const PREVIEW_ACTIONS: usize = 7;
 #[derive(Default)]
 pub(super) struct Preview {
     step: usize,
+    frozen: bool,
     elapsed: f32,
     sampled_time: f32,
     logged: Option<usize>,
@@ -162,7 +163,22 @@ impl Preview {
                 ));
             }
         }
-        Ok(Self::default())
+        let mut preview = Self::default();
+        if let Ok(value) = std::env::var("GWE_SMARTCOVER_STEP") {
+            preview.freeze(&value, animations)?;
+        }
+        Ok(preview)
+    }
+
+    // Freeze halfway through the requested clip, independent of frame rate.
+    fn freeze(&mut self, value: &str, animations: &CoverAnimations) -> Result<(), String> {
+        let count = PREVIEW_ACTIONS * CoverProfile::ALL.len();
+        self.step = value.parse::<usize>().ok().filter(|&step| step < count)
+            .ok_or_else(|| format!("GWE_SMARTCOVER_STEP expected 0..{count}"))?;
+        let (_, _, clip) = self.action(animations);
+        self.elapsed = 0.5 * clip.duration / clip.speed.max(0.01);
+        self.frozen = true;
+        Ok(())
     }
 
     fn action<'a>(
@@ -214,7 +230,9 @@ impl Preview {
             &mut self.scratch,
             palette,
         );
-        self.elapsed += dt.max(0.0);
+        if !self.frozen {
+            self.elapsed += dt.max(0.0);
+        }
     }
 
     pub(super) fn log_uploaded(&mut self, animations: &CoverAnimations, palette: &[Mat4]) {
@@ -254,7 +272,7 @@ mod tests {
         let mut a = Vec::new();
         let mut b = Vec::new();
         let mut scratch = PoseScratch::new();
-        let mut preview = Preview::new(&bank).unwrap();
+        let mut preview = Preview::default();
         for profile in CoverProfile::ALL {
             let clips = bank
                 .get(profile)
@@ -312,6 +330,13 @@ mod tests {
         }
         preview.sample(60.0, &bank, &skeleton, &mut a);
         assert_eq!(preview.action(&bank).0, CoverProfile::LowWall);
+        assert!(preview.freeze("42", &bank).is_err());
+        preview.freeze("3", &bank).unwrap();
+        preview.sample(60.0, &bank, &skeleton, &mut a);
+        let frozen = a.clone();
+        preview.sample(1.0, &bank, &skeleton, &mut a);
+        assert_eq!(a, frozen);
+        assert_eq!(preview.action(&bank).1, "aim");
         ogf.motion_refs.clear();
         assert!(CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
             .get(CoverProfile::LowWall)
