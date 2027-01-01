@@ -55,15 +55,12 @@ impl Loader {
                     let result =
                         LiveWeapon::load(&root, &skeleton, config, &section).map(|weapon| {
                             let value = |key| config.value(&section, key).map(str::trim);
+                            let stock = stock::StockContact::from_weapon(config, &section, &weapon.parts);
                             Upload {
                                 section: section.clone(),
                                 path: weapon.path,
                                 equipped: Equipped {
-                                    stock: stock::StockContact::from_weapon(
-                                        config,
-                                        &section,
-                                        &weapon.parts,
-                                    ),
+                                    stock,
                                     grip: weapon.grip,
                                     single_handed: matches!(
                                         value("single_handed"),
@@ -71,6 +68,7 @@ impl Loader {
                                     ),
                                     mask: 0,
                                     slot: match value("animation_slot") {
+                                        _ if stock.is_some() => 2,
                                         Some("1") => 1,
                                         Some("2") => 2,
                                         _ => 0,
