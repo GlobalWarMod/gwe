@@ -680,6 +680,39 @@ mod tests {
     }
 
     #[test]
+    fn runoff_simd_matches_scalar_exchange_across_row_boundaries() {
+        for width in 1usize..=17 {
+            let mut cover = RainCover::from_triangles(
+                [0., 0., 0., 2., 1., 2.],
+                [[[0., 0., 0.], [2., 0., 0.], [2., 0., 2.]]],
+            ).unwrap();
+            cover.size = [width as u32, 7];
+            let floors: Vec<_> = (0..width * 7).map(|i| {
+                if i % 13 == 4 { NO_ROOF } else { (i * 17 % 23) as f32 * 0.003 }
+            }).collect();
+            cover.heights = floors.clone().into();
+            let mut field = RunoffField::new(&cover, 0.75);
+            for _ in 0..8 {
+                let mut expected = field.depth.clone();
+                for (i, &links) in field.links.iter().enumerate() {
+                    let mut transfer = |j: usize| {
+                        let head = floors[i] - floors[j] + field.depth[i] - field.depth[j];
+                        let flow = (0.25 * head).clamp(-0.25 * field.depth[j], 0.25 * field.depth[i]);
+                        expected[i] -= flow;
+                        expected[j] += flow;
+                    };
+                    if links & EAST != 0 { transfer(i + 1); }
+                    if links & SOUTH != 0 { transfer(i + width); }
+                }
+                field.route(width, 0.0);
+                for depth in &mut expected { *depth = depth.max(0.0); }
+                assert_eq!(field.depth, expected, "width {width}");
+                assert_eq!(field.peak, expected.into_iter().fold(0., f32::max));
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_runoff_transfers_water_over_successive_fixed_steps() {
         let floors = [0.09, 0.01, 0.019, 0.0, 0.04];
         let mut cover = RainCover::from_triangles(
@@ -695,7 +728,7 @@ mod tests {
         assert!(first[0] < RAIN_DEPTH && first[3] > RAIN_DEPTH);
         assert!((first.iter().sum::<f32>() - 5.0 * RAIN_DEPTH).abs() < 1e-6);
         for _ in 0..16 {
-            runoff.route(&floors, floors.len());
+            runoff.route(floors.len(), 0.0);
         }
         assert!(runoff.depth[3] > first[3]);
         assert!(runoff.depth.iter().all(|&d| d >= 0.0));
