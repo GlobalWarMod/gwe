@@ -1719,6 +1719,7 @@ impl WorldSim {
     }
 
     fn clear_combat_target(&mut self, i: usize) {
+        self.extra_release_finish(i);
         let state = &mut self.agents[i].combat;
         if state.maneuver.is_some_and(|m| m.support.is_some() || state.target == Some(m.threat)) {
             state.clear_maneuver();
@@ -1926,6 +1927,13 @@ impl WorldSim {
     }
 
     fn combat_acquire_contact(&mut self, i: usize, t: usize, tick: u64, counters: &mut TickCounters) {
+        if !self.extra_claim_finish(i, t, tick) {
+            self.agents[i].combat.los_candidate = None;
+            return;
+        }
+        if self.agents[i].combat.target != Some(t as u32) {
+            self.extra_release_finish(i);
+        }
         #[cfg(test)]
         if let Some(record) = self.combat.tactics_metrics.as_mut().and_then(|m| m.first_contact.get_mut(i)) {
             record.0.get_or_insert(tick);
@@ -1947,7 +1955,7 @@ impl WorldSim {
         self.agents[i].combat.aim_since = tick;
         let wpn = self.combat.weapons[i];
         let dist = self.combat_pos_dist(i, t);
-        let out = dist > wpn.range;
+        let out = dist > Self::extra_finish_range(&self.combat, &self.agents[t].combat, wpn.range);
         let t_hp = self.combat_hp(t);
         let ammo = self.agents[i].combat.ammo as f32;
         let hp = self.combat_hp(i);
@@ -2353,7 +2361,13 @@ impl WorldSim {
             return;
         };
         let t = t32 as usize;
-        let lose_sq = (COMBAT_SENSE_RANGE * 1.2) * (COMBAT_SENSE_RANGE * 1.2);
+        let mut lose_range = COMBAT_SENSE_RANGE * 1.2;
+        if self.agents.get(t).is_some_and(|target| target.combat.extra.downed) {
+            if let Some(policy) = self.combat.zone_policy.filter(ZonePolicy::extra_active) {
+                lose_range = policy.finish_distances.into_iter().fold(lose_range, f32::max);
+            }
+        }
+        let lose_sq = lose_range * lose_range;
         let valid = t < n
             && self.combat.scan_alive[t] != 0
             && Self::agents_target_hostile(&self.agents, i, t, self.tick);
@@ -2372,9 +2386,13 @@ impl WorldSim {
             self.combat.replan_other += 1;
             return;
         }
+        if !self.extra_claim_finish(i, t, self.tick) {
+            self.combat_drop_target(i, true);
+            return;
+        }
         let dist = d2.sqrt();
         let wpn = self.combat.weapons[i];
-        let out = dist > wpn.range;
+        let out = dist > Self::extra_finish_range(&self.combat, &self.agents[t].combat, wpn.range);
         let t_hp = self.combat_hp(t);
         let ammo = self.agents[i].combat.ammo as f32;
         let hp = self.combat_hp(i);
@@ -2432,6 +2450,11 @@ impl WorldSim {
         // (friendly fire) lands in `last_attacker` as well, but never becomes
         // a target — see the hostility check below and `combat_hostile`.
         self.agents[t].combat.last_attacker = Some(i as u32);
+        if self.agents[t].combat.target.is_some_and(|target| {
+            target as usize != i && self.agents[target as usize].combat.extra.downed
+        }) && self.combat_hostile(t, i) {
+            self.combat_drop_target(t, true);
+        }
         // Wave 18C: panic on low hp / heavy hit, then the squad alarm.
         self.combat_maybe_panic(t, hp_before, hp_after, tick);
         if !dog_support {
@@ -2467,6 +2490,7 @@ impl WorldSim {
         if self.agent_is_dog(victim) {
             self.combat_revoke_mutant_contacts(victim);
         }
+        self.extra_release_finish(victim);
         let entity = self.agents[victim].entity;
         {
             let a = &mut self.agents[victim].combat;
@@ -2578,6 +2602,7 @@ impl WorldSim {
                 };
                 let distance = Self::scan_distance(&combat.pos, i, t);
                 let weapon = combat.weapons[i];
+                let range = Self::extra_finish_range(combat, &agents[t].combat, weapon.range);
                 step.target = Some((t, distance));
                 // No state change for an ongoing action that is still waiting.
                 // New actions must always run their entry code, even on cooldown.
@@ -2590,14 +2615,14 @@ impl WorldSim {
                     );
                     step.ready_tick = cooldown.max(aim);
                     if !entering
-                        && distance <= weapon.range
+                        && distance <= range
                         && c.ammo != 0
                         && tick < step.ready_tick
                     {
                         return None;
                     }
                 } else if !entering
-                    && distance > weapon.range
+                    && distance > range
                     && tick.saturating_sub(c.action_start_tick)
                         < combat.timing.approach_timeout_ticks
                 {
@@ -2643,7 +2668,7 @@ impl WorldSim {
             return;
         };
         let wpn = self.combat.weapons[i];
-        if dist > wpn.range {
+        if dist > Self::extra_finish_range(&self.combat, &self.agents[t].combat, wpn.range) {
             // The enemy slipped out of range: replan (close_distance).
             let t_hp = self.combat_hp(t);
             let ammo = self.agents[i].combat.ammo as f32;
@@ -2892,7 +2917,7 @@ impl WorldSim {
         };
         let wpn = self.combat.weapons[i];
         let dist = self.combat_pos_dist(i, t);
-        if dist > wpn.range {
+        if dist > Self::extra_finish_range(&self.combat, &self.agents[t].combat, wpn.range) {
             let t_hp = self.combat_hp(t);
             let ammo = self.agents[i].combat.ammo as f32;
             if let Some(brain) = self.brains.brain_mut(i) {
@@ -2959,6 +2984,7 @@ impl WorldSim {
             return false;
         }
         if !self.extra_claim_finish(i, t, tick) {
+            self.combat_drop_target(i, true);
             return true;
         }
         self.agents[i].combat.last_shot_tick = tick;
@@ -3187,8 +3213,12 @@ impl WorldSim {
             self.combat.replan_other += 1;
             return;
         };
+        if !self.extra_claim_finish(i, t, tick) {
+            self.combat_drop_target(i, true);
+            return;
+        }
         let wpn = self.combat.weapons[i];
-        if dist <= wpn.range {
+        if dist <= Self::extra_finish_range(&self.combat, &self.agents[t].combat, wpn.range) {
             let t_hp = self.combat_hp(t);
             let ammo = self.agents[i].combat.ammo as f32;
             let hp = self.combat_hp(i);
@@ -5453,6 +5483,27 @@ mod tests {
         let archive = sim.decode_combat_section(Some(&bytes), 4, |_| false).unwrap().unwrap();
         sim.agents[1].combat.extra = archive.states[1].extra;
         assert!(sim.extra_claim_finish(0, 1, 4));
+    }
+
+    #[test]
+    fn extra_finish_admission_uses_walk_march_and_combat_distances() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(4);
+        sim.combat.zone_policy = Some(extra_test_policy());
+        place_agent(&mut sim, 0, 0., TEST_Y, 0.);
+        place_agent(&mut sim, 1, 50., TEST_Y, 0.);
+        place_agent(&mut sim, 2, 20., TEST_Y, 0.);
+        begin_combat_tick(&mut sim, 4);
+        assert!(sim.apply_net_damage(1, 80.0).is_some());
+        sim.agents[2].order.source = OrderSource::Alife;
+        sim.agents[2].order.active = true;
+        assert!(!sim.extra_claim_finish(2, 1, 4), "march is limited to 25 m");
+        sim.agents[2].combat.target = Some(1);
+        assert!(!sim.extra_claim_finish(2, 1, 4), "combat is limited to 15 m");
+        assert!(sim.extra_claim_finish(0, 1, 4), "walking can begin the approach from 50 m");
+        assert_eq!(WorldSim::extra_finish_range(&sim.combat, &sim.agents[1].combat, 65.), 15.);
     }
 
     #[test]
