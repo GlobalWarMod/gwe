@@ -269,13 +269,31 @@ mod tests {
         let mut detected = 0;
         let mut correction = 0;
         for section in config.sections_with_value("visual").filter(|section| {
-            section.starts_with("wpn_") && config.value(section, "kind").is_some()
+            section.starts_with("wpn_")
+                && config
+                    .value(section, "kind")
+                    .is_some_and(|kind| kind != "w_misc")
         }) {
-            let Ok(weapon) = LiveWeapon::load(&root, &skeleton, &config, section) else {
-                failed += 1;
-                continue;
+            let weapon = match LiveWeapon::load(&root, &skeleton, &config, section) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!(
+                        "Stock skipped {section} {:?}: {e}",
+                        config.value(section, "kind")
+                    );
+                    failed += 1;
+                    continue;
+                }
             };
             let stock = StockContact::from_weapon(&config, section, &weapon.parts).is_some();
+            if !stock
+                && matches!(
+                    config.value(section, "kind"),
+                    Some("w_rifle" | "w_shotgun" | "w_smg" | "w_sniper")
+                )
+            {
+                eprintln!("No stock match: {section}");
+            }
             loaded.insert(section, stock);
             if stock {
                 detected += 1;
@@ -286,7 +304,7 @@ mod tests {
         }
         eprintln!(
             "Stock coverage: {detected}/{} loaded weapon sections have a contact, \
-             {correction} use NPC aim slots 1/2, {failed} failed to load",
+             {correction} have native slots 1/2, {failed} failed to load",
             loaded.len()
         );
         for section in [

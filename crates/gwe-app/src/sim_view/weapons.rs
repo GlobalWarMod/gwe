@@ -55,7 +55,8 @@ impl Loader {
                     let result =
                         LiveWeapon::load(&root, &skeleton, config, &section).map(|weapon| {
                             let value = |key| config.value(&section, key).map(str::trim);
-                            let stock = stock::StockContact::from_weapon(config, &section, &weapon.parts);
+                            let stock =
+                                stock::StockContact::from_weapon(config, &section, &weapon.parts);
                             Upload {
                                 section: section.clone(),
                                 path: weapon.path,
@@ -173,8 +174,15 @@ impl Weapons {
             filter: std::env::var("GWE_LIVE_NPC_SECTION")
                 .ok()
                 .filter(|s| !s.is_empty()),
-            angle: std::env::var("GWE_LIVE_NPC_ANGLE").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).to_radians(),
-            event: std::env::var("GWE_LIVE_NPC_EVENT").ok().filter(|s| matches!(s.as_str(), "reload" | "cover")),
+            angle: std::env::var("GWE_LIVE_NPC_ANGLE")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+                .to_radians(),
+            event: std::env::var("GWE_LIVE_NPC_EVENT")
+                .ok()
+                .filter(|s| matches!(s.as_str(), "reload" | "cover")),
             tracking: None,
             capture: None,
             focus: None,
@@ -266,10 +274,12 @@ impl Weapons {
         let epoch = world.header().epoch;
         let tick = world.header().tick;
         let reload = self.event.as_deref() == Some("reload");
-        let active = |a: &crate::world_view::AgentView| if reload {
-            a.reload_window.is_some()
-        } else {
-            a.cover_pose.is_some()
+        let active = |a: &crate::world_view::AgentView| {
+            if reload {
+                a.reload_window.is_some()
+            } else {
+                a.cover_pose.is_some()
+            }
         };
         let Some((_, _, _, agent, section)) = world
             .agents()
@@ -294,7 +304,10 @@ impl Weapons {
                     if self.tracking.is_some() && self.focus != Some((epoch, agent.identity)) {
                         return None;
                     }
-                    match (active(agent), self.equipment.get(section).is_some_and(Option::is_some)) {
+                    match (
+                        active(agent),
+                        self.equipment.get(section).is_some_and(Option::is_some),
+                    ) {
                         (true, true) => 0,
                         (true, false) => 1,
                         _ => 2,
@@ -336,7 +349,8 @@ impl Weapons {
         let yaw = agent
             .cover_pose
             .map_or(agent.pair.curr.yaw, |pose| pose.yaw);
-        let offset = Mat4::from_rotation_y(yaw + self.angle).transform_vector3(Vec3::new(1.7, 0.30, 1.45));
+        let offset =
+            Mat4::from_rotation_y(yaw + self.angle).transform_vector3(Vec3::new(1.7, 0.30, 1.45));
         primary.camera = Camera::look_at(target + offset, target, 40.0);
         let identity = Some((epoch, agent.identity));
         if let Some(kind) = &self.event {
@@ -498,8 +512,8 @@ impl Weapons {
             if transform.is_finite() {
                 matrix = transform;
                 selection.1 |= equipped.mask;
-                if let Some(agent) = agent
-                    .filter(|a| a.alive && !a.swimming && reload == 0.0 && equipped.slot != 0)
+                if let Some(agent) =
+                    agent.filter(|a| a.alive && !a.swimming && reload == 0.0 && equipped.slot != 0)
                 {
                     // The grip references finger joints, so adjust digits only after attachment.
                     fingers::apply(skeleton, palette, pose, equipped.slot == 1);
@@ -567,7 +581,10 @@ fn blend_grip(ready: Mat4, reload: Mat4, weight: f32) -> Mat4 {
     let reload_rotation = Quat::from_mat4(&reload).normalize();
     Mat4::from_rotation_translation(
         ready_rotation.slerp(reload_rotation, weight),
-        ready.w_axis.truncate().lerp(reload.w_axis.truncate(), weight),
+        ready
+            .w_axis
+            .truncate()
+            .lerp(reload.w_axis.truncate(), weight),
     )
 }
 
