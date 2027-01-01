@@ -190,6 +190,8 @@ pub struct BodyApp {
     gait: Gait,
     feet: feet::Feet,
     probes: ProbeCache,
+    sole_probes: bool,
+    foot_snow: Option<gwe_render::snow_tracks::SnowTracks>,
     mask_preset: MaskPreset,
     /// Where the model path came from (`--body-visual`, `actor.ltx`, ...).
     source: String,
@@ -265,6 +267,8 @@ impl BodyApp {
         Self {
             feet: feet::Feet::new(&body),
             probes: ProbeCache::default(),
+            sole_probes: false,
+            foot_snow: None,
             model: body,
             rig,
             bind,
@@ -416,7 +420,16 @@ impl BodyApp {
     }
 
     pub(crate) fn foot_probes(&self) -> Option<FootProbes> {
-        self.visible.then(|| self.feet.probes(&self.gait)).flatten()
+        let mut probes = self.visible.then(|| self.feet.probes(&self.gait)).flatten()?;
+        probes.sole_probes = self.sole_probes;
+        Some(probes)
+    }
+
+    pub(crate) fn set_sole_probes(&mut self, enabled: bool) {
+        if enabled != self.sole_probes {
+            self.sole_probes = enabled;
+            self.feet.reset();
+        }
     }
 
     pub(crate) fn report_feet(&self) {
@@ -458,6 +471,9 @@ impl BodyApp {
         }
         if let (Some(world), Some(probes)) = (physics, self.foot_probes()) {
             self.probes.sample(world, probes, &mut input, dt);
+        }
+        if let Some(snow) = &self.foot_snow {
+            feet::raise_for_snow(&mut input.support, snow);
         }
         let support_changed = self.feet.update(&input, dt);
         if !changed && !support_changed {
@@ -511,6 +527,7 @@ impl BodyApp {
             }
             return;
         };
+        self.foot_snow = self.sole_probes.then(|| renderer.snow_tracks());
         self.step_gait(*input, dt, physics);
         let model = gait::body_model_matrix(input.feet, input.yaw);
         let same_model = self
