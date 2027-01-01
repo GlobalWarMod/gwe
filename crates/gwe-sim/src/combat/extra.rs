@@ -192,7 +192,9 @@ impl WorldSim {
             && !self.agent_is_dog(shooter)
             && !self.combat_is_healing(shooter)
             && !self.combat_is_panicking(shooter)
-            && (!agent.order.mandatory || agent.order.source == OrderSource::Alife)
+            && (!agent.order.active
+                || !agent.order.mandatory
+                || agent.order.source == OrderSource::Alife)
             && self.combat_hostile(shooter, target)
             && self.combat_pos_dist(shooter, target) <= limit
     }
@@ -272,13 +274,33 @@ impl WorldSim {
             return;
         }
         *budget -= 1;
-        let count = self.agents.len();
-        let start = (target + tick as usize) % count;
-        let best = (0..count.min(32))
-            .map(|offset| (start + offset) % count)
+        let center = self.combat.pos[target];
+        let extent = Vec3::new(
+            policy.finish_distances[0].max(policy.finish_distances[1]),
+            policy.floor,
+            policy.finish_distances[0].max(policy.finish_distances[1]),
+        );
+        let mut candidates = [0; 32];
+        let mut count = 0;
+        self.combat.search.visit_box_until(
+            &self.combat.pos,
+            &self.combat.scan_alive,
+            center - extent,
+            center + extent,
+            |slot| {
+                candidates[count] = slot;
+                count += 1;
+                count == candidates.len()
+            },
+        );
+        let best = candidates[..count]
+            .iter()
+            .copied()
             .filter(|&slot| {
-                self.agents[slot].combat.target.is_none()
+                (self.combat.pos[slot].y - center.y).abs() <= policy.floor
+                    && self.agents[slot].combat.target.is_none()
                     && self.extra_finish_admission(slot, target, policy)
+                    && self.extra_finish_route_possible(slot, target)
             })
             .min_by(|&a, &b| {
                 self.combat_pos_dist(a, target)
@@ -295,6 +317,43 @@ impl WorldSim {
                 self.combat_acquire(slot, target, tick, counters);
             }
         }
+    }
+
+    fn extra_finish_route_possible(&self, shooter: usize, target: usize) -> bool {
+        let Some(graph) = self.nav.as_ref() else {
+            return true;
+        };
+        let node = |slot| {
+            let at = self.combat_ecs_pos(slot);
+            let floor = at.y - self.nav_y_offset;
+            graph.nearest_node_filtered(
+                [at.x, floor, at.z],
+                1.0,
+                &NodeFilter::floor(floor, NAV_ARRIVAL_HEIGHT),
+            )
+        };
+        match (node(shooter), node(target)) {
+            (Some(start), Some(goal)) => {
+                graph.can_reach_with_options(start, goal, &self.nav_options) != Some(false)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn close_approach_deadline(
+        combat: &CombatCtx,
+        agent: &AgentCombat,
+        target: &AgentCombat,
+        slot: usize,
+    ) -> u64 {
+        if let Some((owner, _, until)) = target.extra.finisher {
+            if owner as usize == slot {
+                return until;
+            }
+        }
+        agent
+            .action_start_tick
+            .saturating_add(combat.timing.approach_timeout_ticks)
     }
 
     pub(super) fn extra_allow_heal(&mut self, slot: usize) -> bool {
