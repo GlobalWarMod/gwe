@@ -28,6 +28,7 @@
 #![allow(dead_code)] // the reader side is wired incrementally (plan 62 §4 T2)
 
 use gwe_headless::sim::{AgentSnapshotPair, WorldSim};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -65,6 +66,10 @@ pub struct AgentView {
 }
 
 type History = Option<((u32, u32), u32)>;
+
+pub(crate) fn live_npc_grip_enabled() -> bool {
+    std::env::var("GWE_LIVE_NPC_GRIP").as_deref() == Ok("1")
+}
 
 // Keep only the newest contact per NPC for short publication hiccups.
 const NPC_CONTACT_MAX_AGE: u64 = 6;
@@ -435,6 +440,8 @@ pub struct WorldView {
     captured_at: Option<Instant>,
     agents: Vec<AgentView>,
     npc_contacts: Vec<NpcContact>,
+    weapon_ids: Vec<u32>,
+    weapon_names: Arc<Vec<Arc<str>>>,
 }
 
 impl WorldView {
@@ -475,6 +482,11 @@ impl WorldView {
         &self.agents
     }
 
+    pub(crate) fn npc_weapon_section(&self, index: usize) -> Option<&str> {
+        let id = self.weapon_ids.get(index)?.checked_sub(1)? as usize;
+        self.weapon_names.get(id).map(AsRef::as_ref)
+    }
+
     pub(crate) fn npc_contacts(&self) -> &[NpcContact] {
         &self.npc_contacts
     }
@@ -513,6 +525,9 @@ pub struct WorldViewStore {
     // Kept by source slot. None means the slot was absent last publication.
     history: Vec<History>,
     contact_ranges: Vec<Vec<NpcContact>>,
+    weapon_ids: HashMap<Arc<str>, u32>,
+    weapon_names: Arc<Vec<Arc<str>>>,
+    publish_weapons: bool,
     skipped: u64,
     /// The next accepted publication starts a new history (a publication was
     /// skipped or the epoch changed).
@@ -539,6 +554,9 @@ impl WorldViewStore {
             last_tick: None,
             history: Vec::new(),
             contact_ranges: Vec::new(),
+            weapon_ids: HashMap::new(),
+            weapon_names: Arc::default(),
+            publish_weapons: live_npc_grip_enabled(),
             skipped: 0,
             history_break: true,
         }
@@ -581,6 +599,8 @@ impl WorldViewStore {
         self.epoch = epoch;
         self.last_tick = None;
         self.history.clear();
+        self.weapon_ids.clear();
+        self.weapon_names = Arc::default();
         self.history_break = true;
         self.empty.header = WorldHeader {
             epoch,
@@ -653,6 +673,33 @@ impl WorldViewStore {
         self.history.resize(count, None);
         let agents_grow = slot.agents.capacity() < count;
         fill(&mut slot.agents, &mut self.history, discontinuity);
+        slot.weapon_ids.clear();
+        if let Some(sim) = sim.filter(|_| self.publish_weapons) {
+            for agent in &slot.agents {
+                if !agent.alive {
+                    continue;
+                }
+                let index = agent.index as usize;
+                let Some(name) = sim.npc_weapon_section(index) else {
+                    continue;
+                };
+                if slot.weapon_ids.is_empty() {
+                    slot.weapon_ids.resize(count, 0);
+                }
+                let id = if let Some(&id) = self.weapon_ids.get(name) {
+                    id
+                } else {
+                    let name: Arc<str> = Arc::from(name);
+                    let names = Arc::make_mut(&mut self.weapon_names);
+                    names.push(name.clone());
+                    let id = names.len() as u32;
+                    self.weapon_ids.insert(name, id);
+                    id
+                };
+                slot.weapon_ids[index] = id;
+            }
+        }
+        slot.weapon_names = self.weapon_names.clone();
         gwe_profiler::plot(
             "world_view/buffer_growths",
             (usize::from(history_grows) + usize::from(agents_grow)) as f64,
@@ -683,6 +730,7 @@ impl WorldViewStore {
             "world_view/payload_bytes",
             (std::mem::size_of::<WorldHeader>()
                 + std::mem::size_of_val(slot.agents.as_slice())
+                + std::mem::size_of_val(slot.weapon_ids.as_slice())
                 + std::mem::size_of_val(slot.npc_contacts.as_slice())) as f64,
         );
         self.previous = self.published.replace(next);

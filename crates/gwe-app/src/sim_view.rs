@@ -453,6 +453,7 @@ impl SimNpcFrameStats {
 /// mutable player so two completed ticks can be interpolated at render time.
 type SimPose = LayeredPoseView;
 pub(crate) mod stance;
+mod weapons;
 
 // Preserve batch parallelism while skipping identical palettes throughout the batch.
 // Local skin matrices depend on pose and layer mask, not the actor's root.
@@ -1154,6 +1155,7 @@ pub struct SimNpcView {
     stance: stance::Batch,
     ragdoll_rig: Option<crate::moving_prop::ragdolls::Rig>,
     override_palettes: Vec<(usize, Vec<Mat4>)>,
+    weapons: Option<weapons::Weapons>,
     /// Reusable model matrices of the selected agents.
     models: Vec<Mat4>,
     /// Last selection / cull result.
@@ -1219,6 +1221,13 @@ impl SimNpcView {
         let mut mask_cache = LayerMaskCache::new();
         let layer_mask = layer_mask_for(&mut mask_cache, &model, layer_profile);
         let ragdoll_rig = crate::moving_prop::ragdolls::Rig::new(&model.skeleton);
+        let weapons = if crate::world_view::live_npc_grip_enabled() {
+            check_skinned_batch_need(max_instances, model.skeleton.bone_count() + 1)?;
+            let root = gwe_assets::AssetRoot::open(root_path).map_err(|e| e.to_string())?;
+            Some(weapons::Weapons::new(root))
+        } else {
+            None
+        };
         Ok(Self {
             model,
             own_texture,
@@ -1233,6 +1242,7 @@ impl SimNpcView {
             stance: Default::default(),
             ragdoll_rig,
             override_palettes: Vec::new(),
+            weapons,
             models: Vec::new(),
             last_select: SelectStats::default(),
             last_distance: DEFAULT_CULL_DISTANCE,
@@ -1393,6 +1403,11 @@ impl SimNpcView {
     ) -> Result<(), String> {
         let _z = gwe_profiler::zone!("sim/npc_attach");
         cancel.check()?;
+        if let Some(weapons) = &mut self.weapons {
+            self.model.mesh.bone_count = (self.model.skeleton.bone_count() + 1) as u32;
+            let first_bit = self.model.outfits.set_palette_size(self.model.mesh.bone_count);
+            weapons.attach(first_bit);
+        }
         let (note, texture) = self.model.resolve_texture(level_texture);
         report.push(format!("sim npc texture: {note}"));
         let mut mask = 1;
@@ -1478,6 +1493,15 @@ impl SimNpcView {
         if !self.placed {
             return Ok(SimNpcFrameStats::default());
         }
+        let cull = if let (Some(world), Some(weapons)) = (sim, &mut self.weapons) {
+            if weapons.camera(world, cull.eye, &self.model.skeleton, renderer) {
+                SimCull::from_primary(renderer, cull.max_distance)
+            } else {
+                cull
+            }
+        } else {
+            cull
+        };
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let alpha = sim.map_or(1.0, |view| view.header().alpha);
         self.elapsed += dt;
@@ -1928,6 +1952,17 @@ impl SimNpcView {
                     return override_skins.next().unwrap().1.as_slice();
                 }
                 self.stance.skin(i, &palettes[i])
+            };
+            if let Some(weapons) = &mut self.weapons {
+                let skeleton = &self.model.skeleton;
+                weapons.prepare(sim, selected, skeleton, renderer);
+                for (i, (&slot, selection)) in selected.iter().zip(&mut self.model.outfits.selection).enumerate() {
+                    weapons.skin(i, slot, selection, sim, skeleton, skin_for(i));
+                }
+            }
+            let mut skin_for = |i| match &self.weapons {
+                Some(weapons) => weapons.palette(i),
+                None => skin_for(i),
             };
             let template = SkinnedInstance {
                 model: Mat4::IDENTITY,

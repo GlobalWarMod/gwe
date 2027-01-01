@@ -14,12 +14,22 @@ pub(super) struct PreviewWeapon {
     pub mesh: SkinnedMesh,
     pub texture: WorldTexture,
     pub path: String,
+    pub(crate) grip: Grip,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Grip {
     joints: [usize; 3],
     offset: Mat4,
 }
 
-impl PreviewWeapon {
-    pub fn load(root: &AssetRoot, skeleton: &Skeleton) -> Result<Self, String> {
+impl Grip {
+    fn new(
+        root: &AssetRoot,
+        skeleton: &Skeleton,
+        position: [f32; 3],
+        orientation: [f32; 3],
+    ) -> Result<Self, String> {
         let stalker = LtxDocument::load(root, "configs/creatures/m_stalker.ltx")
             .map_err(|e| e.to_string())?;
         let bone = |key| -> Result<usize, String> {
@@ -33,14 +43,33 @@ impl PreviewWeapon {
             bone("weapon_bone1")?,
             bone("weapon_bone2")?,
         ];
+        let [h, p, b] = orientation.map(f32::to_radians);
+        let offset = crate::statics::hpb_matrix(position, [p, h, b]);
+        Ok(Self { joints, offset })
+    }
+
+    pub(crate) fn transform(self, skeleton: &Skeleton, palette: &[Mat4], reload: bool) -> Mat4 {
+        let joint = |index| palette[index] * skeleton.bind_global(index);
+        let [right, left, reload_left] = self.joints;
+        let support = if reload { reload_left } else { left };
+        grip_transform(joint(right), joint(support)) * self.offset
+    }
+}
+
+impl PreviewWeapon {
+    pub fn load(root: &AssetRoot, skeleton: &Skeleton) -> Result<Self, String> {
         let config = LtxDocument::load(root, CONFIG).map_err(|e| e.to_string())?;
         let path = config
             .get(SECTION, "visual")
             .and_then(crate::statics::visual_virtual_path)
             .ok_or("missing M16A2 world visual")?;
-        let position = vector(&config, "position")?;
-        let [h, p, b] = vector(&config, "orientation")?.map(f32::to_radians);
-        let offset = crate::statics::hpb_matrix(position, [p, h, b]);
+        let read = |key| config.get(SECTION, key);
+        let grip = Grip::new(
+            root,
+            skeleton,
+            vector(SECTION, "position", read("position"))?,
+            vector(SECTION, "orientation", read("orientation"))?,
+        )?;
 
         let bytes = root.read(&path).map_err(|e| e.to_string())?;
         let ogf = OgfFile::parse(&bytes).map_err(|e| e.to_string())?;
@@ -78,21 +107,87 @@ impl PreviewWeapon {
             mesh,
             texture,
             path,
-            joints,
-            offset,
+            grip,
         })
     }
 
     pub fn transform(&self, skeleton: &Skeleton, palette: &[Mat4], reload: bool) -> Mat4 {
-        let joint = |index| palette[index] * skeleton.bind_global(index);
-        let [right, left, reload_left] = self.joints;
-        let support = if reload { reload_left } else { left };
-        grip_transform(joint(right), joint(support)) * self.offset
+        self.grip.transform(skeleton, palette, reload)
     }
 }
 
-fn vector(config: &LtxDocument, key: &str) -> Result<[f32; 3], String> {
-    let value = config.get(SECTION, key).unwrap_or_default();
+pub(crate) struct LiveWeapon {
+    pub path: String,
+    pub grip: Grip,
+    pub parts: Vec<(SkinnedMesh, WorldTexture)>,
+}
+
+impl LiveWeapon {
+    pub(crate) fn load(
+        root: &AssetRoot,
+        skeleton: &Skeleton,
+        config: &gwe_configs::ConfigDb,
+        section: &str,
+    ) -> Result<Self, String> {
+        let read = |key| config.value(section, key);
+        let path = read("visual")
+            .and_then(crate::statics::visual_virtual_path)
+            .ok_or("missing world visual")?;
+        let grip = Grip::new(
+            root,
+            skeleton,
+            vector(section, "position", read("position"))?,
+            vector(section, "orientation", read("orientation"))?,
+        )?;
+        let bytes = root.read(&path).map_err(|e| e.to_string())?;
+        let ogf = OgfFile::parse(&bytes).map_err(|e| e.to_string())?;
+        let children = if ogf.children.is_empty() {
+            std::slice::from_ref(&ogf)
+        } else {
+            &ogf.children
+        };
+        let count = skeleton.bone_count();
+        let mut parts = Vec::new();
+        for node in children {
+            // World models may include detachable addon surfaces as OGF siblings.
+            if node.texture.as_ref().is_some_and(|texture| {
+                texture.textures.iter().any(|name| {
+                    name.to_ascii_lowercase()
+                        .replace('\\', "/")
+                        .starts_with("wpn/wpn_addons/")
+                })
+            }) {
+                continue;
+            }
+            let mut mesh = SkinnedMesh {
+                bone_count: (count + 1) as u32,
+                ..Default::default()
+            };
+            let mut paths = Vec::new();
+            let mut notes = Vec::new();
+            collect_visual(
+                node,
+                ogf.bones.len().max(1),
+                &mut mesh.vertices,
+                &mut mesh.indices,
+                &mut paths,
+                &mut notes,
+            )?;
+            super::outfits::bind_gear(&mut mesh, count, Mat4::IDENTITY);
+            mesh.validate()?;
+            if let Some((_, texture)) = load_ogf_texture(root, &paths, &mut notes) {
+                parts.push((mesh, texture));
+            }
+        }
+        if parts.is_empty() {
+            return Err("no textured world weapon surfaces".into());
+        }
+        Ok(Self { path, grip, parts })
+    }
+}
+
+fn vector(section: &str, key: &str, value: Option<&str>) -> Result<[f32; 3], String> {
+    let value = value.unwrap_or_default();
     let values = value
         .split(',')
         .map(|v| v.trim().parse::<f32>())
@@ -104,7 +199,7 @@ fn vector(config: &LtxDocument, key: &str) -> Result<[f32; 3], String> {
             }
         }
     }
-    Err(format!("invalid {key} for {SECTION}: {value:?}"))
+    Err(format!("invalid {key} for {section}: {value:?}"))
 }
 
 fn grip_transform(right: Mat4, support: Mat4) -> Mat4 {

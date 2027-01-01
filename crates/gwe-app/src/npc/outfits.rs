@@ -24,6 +24,17 @@ pub(crate) struct Outfits {
 }
 
 impl Outfits {
+    pub(crate) fn set_palette_size(&mut self, bones: u32) -> usize {
+        for part in &mut self.parts {
+            part.mesh.bone_count = bones;
+        }
+        if let Some((body, face)) = &mut self.face {
+            body.bone_count = bones;
+            face.mesh.bone_count = bones;
+        }
+        self.parts.len() + 1
+    }
+
     pub(crate) fn attach(
         &mut self,
         r: &mut Renderer,
