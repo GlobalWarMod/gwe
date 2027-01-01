@@ -652,8 +652,8 @@ impl WorldSim {
         })
     }
 
-    // A held shot may translate the shooter sideways by one fixed step.
-    // Probe a short supported segment first. Re-evaluate the lane next tick.
+    // A held shot may translate the shooter sideways along a verified leg.
+    // Re-evaluate the firing lane on every attempt.
     pub(super) fn try_lane_step(&mut self, slot: usize, target: usize, tick: u64, preferred: i8, counters: &mut TickCounters) {
         let Some(graph) = self.nav.as_ref() else { return };
         let agent = &self.agents[slot];
@@ -664,21 +664,42 @@ impl WorldSim {
         }
         let from = self.combat_ecs_pos(slot);
         let line = self.combat_ecs_pos(target) - from;
-        let lateral = Vec3::new(-line.z, 0., line.x).normalize_or_zero();
+        let Some(toward) = Vec3::new(line.x, 0., line.z).try_normalize() else { return };
+        let lateral = Vec3::new(-toward.z, 0., toward.x);
+        let previous = agent.combat.lane_step.filter(|step| {
+            step.target == target && step.from.distance_squared(from) < 0.02 * 0.02
+                && step.toward.dot(toward) > 0.999
+        });
+        if previous.is_some_and(|step| {
+            step.side == 0 && tick.saturating_sub(step.tick) < u64::from((self.hz / 10).max(1))
+        }) {
+            return;
+        }
+        let mut step = LaneStep { tick, target, from, toward, side: 0, speed: 0. };
         let floor = from.y - self.nav_y_offset;
         let filter = NodeFilter::floor(floor, NAV_ARRIVAL_HEIGHT.min(0.35));
-        let Some(start) = graph.nearest_node_filtered([from.x, floor, from.z], 1., &filter) else { return };
-        let sign: i8 = if preferred != 0 { preferred } else if slot & 1 == 0 { 1 } else { -1 };
-        for side in [sign, -sign] {
-            let to = from + lateral * (side as f32 * 0.8);
-            let Some(node) = graph.nearest_node_filtered([to.x, floor, to.z], 0.65, &filter) else { continue };
-            if graph.can_reach_with_options(start, node, &self.nav_options) != Some(true)
-                || !self.combat_clear_leg(from, to, counters) {
-                continue;
+        if let Some(start) = graph.nearest_node_filtered([from.x, floor, from.z], 1., &filter) {
+            let mut sign = if preferred != 0 { preferred } else if slot & 1 == 0 { 1 } else { -1 };
+            if let Some(last) = previous.filter(|last| last.side != 0 && last.tick + 1 == tick) {
+                // Our last steering request made no progress, for instance
+                // because a neighboring capsule occupied the leg.
+                sign = -last.side;
             }
-            self.agents[slot].combat.lane_step = Some((tick, side));
-            break;
+            'probe: for side in [sign, -sign] {
+                for distance in [0.8, 0.4] {
+                    let to = from + lateral * (side as f32 * distance);
+                    let Some(node) = graph.nearest_node_filtered([to.x, floor, to.z], 0.65, &filter) else { continue };
+                    if graph.can_reach_with_options(start, node, &self.nav_options) == Some(true)
+                        && self.combat_clear_leg(from, to, counters)
+                    {
+                        step.side = side;
+                        step.speed = WALK_SPEED.min(distance / self.dt);
+                        break 'probe;
+                    }
+                }
+            }
         }
+        self.agents[slot].combat.lane_step = Some(step);
     }
 
     fn combat_clear_leg(&self, from: Vec3, to: Vec3, counters: &mut TickCounters) -> bool {
