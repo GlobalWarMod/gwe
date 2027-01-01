@@ -105,6 +105,7 @@ const LIVE: u8 = 1;
 const EAST: u8 = 2;
 const SOUTH: u8 = 4;
 const CANOPY: u8 = 8;
+const ROOFED_GROUND: u8 = 16;
 
 pub(crate) struct RunoffField {
     links: Vec<u8>,
@@ -115,14 +116,45 @@ pub(crate) struct RunoffField {
     south: Vec<f32>,
     elapsed: f32,
     peak: f32,
+    lower: Option<Box<RunoffField>>,
 }
 
 impl RunoffField {
     pub fn new(cover: &RainCover, level: f32) -> Self {
-        let floors = cover.runoff_floors();
+        Self::for_layer(cover, level, false, false)
+    }
+
+    pub(crate) fn layered(cover: &RainCover, level: f32, enabled: bool) -> Self {
+        let Some(_) = cover.ground.as_ref().filter(|_| enabled) else {
+            return Self::new(cover, level);
+        };
+        let mut upper = Self::for_layer(cover, level, false, true);
+        upper.lower = Some(Box::new(Self::for_layer(cover, level, true, true)));
+        upper
+    }
+
+    pub(crate) fn has_lower(&self) -> bool {
+        self.lower.is_some()
+    }
+
+    fn for_layer(cover: &RainCover, level: f32, lower: bool, layered: bool) -> Self {
+        let tops = cover.runoff_floors();
+        let floors = if lower { cover.ground.as_deref().unwrap().as_slice() } else { tops };
         let width = cover.size[0] as usize;
-        let active = |i: usize| floors[i] > NO_ROOF
-            && cover.shore.as_ref().is_none_or(|water| water[i] == 0);
+        let active = |i: usize| {
+            if floors[i] <= NO_ROOF { return false; }
+            if layered {
+                let ground = cover.ground.as_ref().unwrap();
+                if !lower && ground[i] == tops[i] { return false; }
+                let over_water = cover.shore.as_ref().is_some_and(|water| water[i] != 0);
+                if over_water {
+                    let run = cover.water_runs.partition_point(|&(start, _)| start <= i as u32);
+                    return run.checked_sub(1).is_some_and(|r| floors[i] > cover.water_runs[r].1 + 0.025);
+                }
+                return true;
+            }
+            cover.shore.as_ref().is_none_or(|water| water[i] == 0)
+        };
         let max_step = 0.75 / cover.grid[2];
         let connected = |i: usize, j: usize| active(j) && (floors[i] - floors[j]).abs() <= max_step;
         let mut links = vec![0; floors.len()];
@@ -144,17 +176,41 @@ impl RunoffField {
                 south[i] = floors[i] - floors[i + width];
             }
             if cover.heights[i] - floors[i] > cover.grid[3] { *flag |= CANOPY; }
-            exposure[i] = if *flag & CANOPY != 0 { 0.68 } else { 1.0 };
-            depth[i] = peak;
+            if lower && tops[i] - floors[i] > cover.grid[3] { *flag |= ROOFED_GROUND; }
+            exposure[i] = static_exposure(*flag);
+            depth[i] = peak * if *flag & ROOFED_GROUND != 0 { 0.0 } else { 1.0 };
         }
         Self {
-            links, depth, exposure, sheltered: Vec::new(), east, south, elapsed: 0.0, peak,
+            links, depth, exposure, sheltered: Vec::new(), east, south, elapsed: 0.0, peak, lower: None,
         }
     }
 
     pub fn advance(
         &mut self,
         cover: &RainCover,
+        rain: f32,
+        dt: f32,
+        fill: f32,
+        dry: f32,
+        shelter: Option<(&DynamicCover, Vec3, f32)>,
+    ) -> bool {
+        let previous_phase = self.elapsed;
+        let upper_changed = self.advance_layer(cover, false, rain, dt, fill, dry, shelter);
+        let mut lower_changed = false;
+        if let Some(lower) = &mut self.lower {
+            lower.elapsed = previous_phase;
+            lower_changed = lower.advance_layer(cover, true, rain, dt, fill, dry, shelter);
+            if rain <= 0.0 && !upper_changed && self.elapsed == previous_phase {
+                self.elapsed = lower.elapsed;
+            }
+        }
+        upper_changed || lower_changed
+    }
+
+    fn advance_layer(
+        &mut self,
+        cover: &RainCover,
+        lower: bool,
         rain: f32,
         dt: f32,
         fill: f32,
@@ -169,10 +225,10 @@ impl RunoffField {
         if self.elapsed < RUNOFF_STEP { return false; }
         self.elapsed -= RUNOFF_STEP;
         for i in self.sheltered.drain(..) {
-            self.exposure[i] = if self.links[i] & CANOPY != 0 { 0.68 } else { 1.0 };
+            self.exposure[i] = static_exposure(self.links[i]);
         }
         if let Some((moving, eye, gain)) = shelter {
-            self.shade_moving(cover, moving, eye, gain);
+            self.shade_moving(cover, lower, moving, eye, gain);
         }
 
         let supply = Vec4::splat(1.0 - (-RUNOFF_STEP / fill.max(0.05)).exp());
@@ -182,8 +238,8 @@ impl RunoffField {
         true
     }
 
-    fn shade_moving(&mut self, cover: &RainCover, moving: &DynamicCover, eye: Vec3, gain: f32) {
-        let floors = cover.runoff_floors();
+    fn shade_moving(&mut self, cover: &RainCover, lower: bool, moving: &DynamicCover, eye: Vec3, gain: f32) {
+        let floors = if lower { cover.ground.as_deref().unwrap().as_slice() } else { cover.runoff_floors() };
         let [ox, oz, inv_cell, bias] = cover.grid;
         let width = cover.size[0] as usize;
         let to_cell = |p: Vec3| [(p.x - ox) * inv_cell, (p.z - oz) * inv_cell];
@@ -206,7 +262,7 @@ impl RunoffField {
                 let pz = oz + (z as f32 + 0.5) / inv_cell;
                 for x in start[0]..stop[0] {
                     let i = z * width + x;
-                    let open = if self.links[i] & CANOPY != 0 { 0.68 } else { 1.0 };
+                    let open = static_exposure(self.links[i]);
                     if self.links[i] & LIVE == 0 || self.exposure[i] < open
                         || floors[i] + bias >= center.y + extent.y
                     {
@@ -283,8 +339,15 @@ impl RunoffField {
         self.peak = peak.max_element();
     }
     pub fn film(&self) -> f32 {
-        0.08 * (self.peak / RAIN_DEPTH).clamp(0.0, 1.0)
+        let peak = self.lower.as_ref().map_or(self.peak, |lower| self.peak.max(lower.peak));
+        0.08 * (peak / RAIN_DEPTH).clamp(0.0, 1.0)
     }
+}
+
+fn static_exposure(flags: u8) -> f32 {
+    if flags & ROOFED_GROUND != 0 { f32::EPSILON }
+    else if flags & CANOPY != 0 { 0.68 }
+    else { 1.0 }
 }
 
 #[inline]
@@ -339,6 +402,7 @@ pub struct RainCover {
     // Optional second plane excludes leaves, never solid roofs below them.
     solid: Option<std::sync::Arc<Vec<f32>>>,
     runoff: std::sync::Arc<Vec<f32>>,
+    ground: Option<std::sync::Arc<Vec<f32>>>,
     foliage_batches: Vec<u32>,
     // Chamfer distance from the edge of authored water, one byte per cell.
     shore: Option<std::sync::Arc<Vec<u8>>>,
@@ -384,6 +448,7 @@ impl RainCover {
             grid: [origin[0], origin[1], inv_cell, cell * 0.65],
             solid: None,
             runoff: Default::default(),
+            ground: None,
             shore: None,
             water_runs: Default::default(),
             foliage_batches: Vec::new(),
@@ -391,6 +456,7 @@ impl RainCover {
         };
         let mut tests = 0;
         let mut water: Option<Vec<f32>> = None;
+        let mut ground = vec![f32::INFINITY; heights.len()];
         for (tri, foliage, liquid) in triangles {
             let [a, b, c] = tri.map(Vec3::from_array);
             let normal = (b - a).cross(c - a);
@@ -432,6 +498,9 @@ impl RainCover {
                     if u >= -1e-5 && v >= -1e-5 && (u + v) <= 1.0 + 1e-5 {
                         let y = a.y + u * (b.y - a.y) + v * (c.y - a.y);
                         let slot = (z * size[0] + x) as usize;
+                        if !foliage && !liquid {
+                            ground[slot] = ground[slot].min(y);
+                        }
                         if liquid {
                             let mask = water.get_or_insert_with(|| vec![NO_ROOF; heights.len()]);
                             mask[slot] = mask[slot].max(y);
@@ -472,8 +541,18 @@ impl RainCover {
         if !heights.iter().any(|&h| h > NO_ROOF) {
             return None;
         }
+        let tops = solid_plane.as_deref().unwrap_or(&heights);
+        let mut overlapping = false;
+        for (ground, &top) in ground.iter_mut().zip(tops) {
+            if ground.is_finite() && top - *ground > cover.grid[3] {
+                overlapping = true;
+            } else {
+                *ground = top;
+            }
+        }
+        cover.ground = overlapping.then(|| ground.into());
         cover.runoff = runoff_depths(
-            solid_plane.as_deref().unwrap_or(&heights),
+            tops,
             cover.shore.as_deref().map(Vec::as_slice),
             size[0] as usize,
             cell,
@@ -522,9 +601,21 @@ impl RainCover {
         field: Option<&RunoffField>,
     ) -> Result<(), gwe_rhi::RhiError> {
         let height = self.size[1];
-        let first = if self.solid.is_some() { 2 * height } else { height };
         let depth = field.map_or(self.runoff.as_slice(), |field| field.depth.as_slice());
-        device.write_texture_rows(texture, first, height, bytemuck::cast_slice(depth))
+        device.write_texture_rows(texture, 2 * height, height, bytemuck::cast_slice(depth))?;
+        if self.ground.is_some() {
+            if let Some(lower) = field.and_then(|field| field.lower.as_deref()) {
+                device.write_texture_rows(texture, 4 * height, height, bytemuck::cast_slice(&lower.depth))?;
+            } else {
+                let disabled = vec![-1.0_f32; depth.len()];
+                device.write_texture_rows(texture, 4 * height, height, bytemuck::cast_slice(&disabled))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_runoff_layers(&self) -> bool {
+        self.ground.is_some()
     }
 
     pub fn dimensions(&self) -> [u32; 2] {
@@ -590,13 +681,17 @@ impl RainCover {
         let heights = cover.map_or(&[NO_ROOF][..], |c| c.heights.as_slice());
         let solid = cover.and_then(|c| c.solid.as_deref().map(Vec::as_slice)).unwrap_or_default();
         let runoff = cover.map_or(&[0.0][..], |c| c.runoff.as_slice());
-        let pixels: Vec<_> = heights.iter().chain(solid).chain(runoff)
-            .flat_map(|h| h.to_le_bytes()).collect();
+        let ground = cover.and_then(|c| c.ground.as_deref().map(Vec::as_slice));
+        let lower_heights = ground.unwrap_or(heights);
+        let lower_disabled = std::iter::repeat_n(&-1.0_f32, heights.len());
+        let solid_plane = if solid.is_empty() { heights } else { solid };
+        let pixels: Vec<_> = heights.iter().chain(solid_plane).chain(runoff).chain(lower_heights)
+            .chain(lower_disabled).flat_map(|h| h.to_le_bytes()).collect();
         let texture = device.create_texture_with_data(
             &TextureDesc::new(
                 "rain-cover",
                 size[0],
-                size[1] * if solid.is_empty() { 2 } else { 3 },
+                size[1] * 5,
                 Format::R32Float,
                 TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
             ),
@@ -651,44 +746,70 @@ pub struct RunoffSnapshot {
 
 impl RunoffField {
     pub(crate) fn snapshot(&self, cover: &RainCover) -> RunoffSnapshot {
+        let mut depth = self.depth.clone();
+        if let Some(lower) = &self.lower {
+            depth.extend_from_slice(&lower.depth);
+        }
         RunoffSnapshot {
             size: cover.size,
             grid: cover.grid,
-            geometry: cover.runoff_geometry(),
+            geometry: cover.runoff_geometry(self.has_lower()),
             elapsed: self.elapsed,
-            depth: self.depth.clone(),
+            depth,
         }
     }
 
-    pub(crate) fn from_snapshot(cover: &RainCover, snapshot: RunoffSnapshot) -> Result<Self, &'static str> {
+    #[cfg(test)]
+    fn from_snapshot(cover: &RainCover, snapshot: RunoffSnapshot) -> Result<Self, &'static str> {
+        Self::restore(cover, snapshot, false)
+    }
+
+    pub(crate) fn restore(
+        cover: &RainCover,
+        mut snapshot: RunoffSnapshot,
+        enabled: bool,
+    ) -> Result<Self, &'static str> {
+        let count = cover.runoff_floors().len();
+        let layered = snapshot.depth.len() == 2 * count;
         if snapshot.size != cover.size
             || snapshot.grid.map(f32::to_bits) != cover.grid.map(f32::to_bits)
-            || snapshot.geometry != cover.runoff_geometry()
-            || snapshot.depth.len() != cover.runoff_floors().len()
+            || (layered && !(enabled && cover.has_runoff_layers()))
+            || (!layered && snapshot.depth.len() != count)
+            || snapshot.geometry != cover.runoff_geometry(layered)
         {
             return Err("saved runoff grid does not match the level");
         }
-        let mut field = Self::new(cover, 0.0);
-        if !(0.0..=RUNOFF_STEP).contains(&snapshot.elapsed)
-            || snapshot.depth.iter().zip(&field.links).any(|(&depth, &flags)| {
+        let mut field = Self::layered(cover, 0.0, layered);
+        if let Some(lower) = &mut field.lower {
+            lower.restore_layer(snapshot.depth.split_off(count), snapshot.elapsed)?;
+        }
+        field.restore_layer(snapshot.depth, snapshot.elapsed)?;
+        Ok(field)
+    }
+
+    fn restore_layer(&mut self, depth: Vec<f32>, elapsed: f32) -> Result<(), &'static str> {
+        if !(0.0..=RUNOFF_STEP).contains(&elapsed)
+            || depth.iter().zip(&self.links).any(|(&depth, &flags)| {
                 !depth.is_finite() || depth < 0.0 || (depth > 0.0 && flags & LIVE == 0)
             })
         {
             return Err("saved runoff cells or step phase are invalid");
         }
-        field.elapsed = snapshot.elapsed;
-        field.peak = snapshot.depth.iter().copied().fold(0.0_f32, f32::max);
-        field.depth = snapshot.depth;
-        Ok(field)
+        self.elapsed = elapsed;
+        self.peak = depth.iter().copied().fold(0.0_f32, f32::max);
+        self.depth = depth;
+        Ok(())
     }
 }
 
 impl RainCover {
-    fn runoff_geometry(&self) -> u64 {
+    fn runoff_geometry(&self, layered: bool) -> u64 {
         // FNV-1a over the two height planes and whether each cell contains
         // authored water. Hash the stable input geometry, not solver flags.
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for plane in [self.runoff_floors(), self.heights.as_slice()] {
+        let legacy = [self.runoff_floors(), self.heights.as_slice()];
+        let extra = layered.then(|| self.ground.as_ref().unwrap().as_slice());
+        for plane in legacy.into_iter().chain(extra) {
             for value in plane {
                 for byte in value.to_le_bytes() {
                     hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
@@ -706,6 +827,36 @@ impl RainCover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layered_runoff_keeps_deck_water_separate_from_sheltered_ground() {
+        let strip = |left, right, y| {
+            let a = [left, y, 0.0];
+            let b = [right, y, 0.0];
+            let c = [right, y, 0.5];
+            let d = [left, y, 0.5];
+            [[a, b, c], [a, c, d]]
+        };
+        let cover = RainCover::from_triangles(
+            [0., 0., 0., 2., 2., 0.5],
+            strip(0., 2., 0.).into_iter().chain(strip(0.5, 1.5, 2.)),
+        ).unwrap();
+        assert_eq!(cover.runoff_floors(), [0., 2., 2., 0.]);
+        assert_eq!(cover.ground.as_deref().unwrap().as_slice(), [0.; 4]);
+        let mut field = RunoffField::layered(&cover, 0.0, true);
+        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 0.05, 2.0, None));
+        let ground = field.lower.as_ref().unwrap();
+        assert_eq!(field.depth[0], 0.0);
+        assert_eq!(field.depth[3], 0.0);
+        assert!(field.depth[1] > ground.depth[1]);
+        assert!(ground.depth[0] > ground.depth[1] && ground.depth[1] > 0.0);
+
+        let snapshot = field.snapshot(&cover);
+        let restored = RunoffField::restore(&cover, snapshot, true).unwrap();
+        assert_eq!(restored.depth, field.depth);
+        assert_eq!(restored.lower.unwrap().depth, ground.depth);
+        assert!(!RunoffField::layered(&cover, 0.0, false).has_lower());
+    }
 
     #[test]
     fn runoff_snapshot_restores_cell_depths_and_phase_for_matching_geometry() {
