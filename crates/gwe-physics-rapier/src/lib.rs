@@ -3537,16 +3537,24 @@ impl RapierPhysicsWorld {
     pub fn door_pose_blocked(
         &self, id: BodyId, pose: Transform, half: Vec3, panel: Vec3,
     ) -> bool {
-        if !panel.is_finite() || panel.x <= 0. || panel.y <= 0. || panel.z <= 0.
-            || panel.x > half.x || panel.y > half.y || panel.z > half.z
+        self.door_panel_pose_blocked(id, pose, half, Vec3::ZERO, panel)
+    }
+
+    /// Like [`Self::door_pose_blocked`] with a local offset for the panel.
+    pub fn door_panel_pose_blocked(
+        &self, id: BodyId, pose: Transform, half: Vec3, offset: Vec3, panel: Vec3,
+    ) -> bool {
+        let extent = Vec3::new(offset.x.abs(), offset.y.abs(), offset.z.abs()) + panel;
+        if !extent.is_finite() || panel.x <= 0. || panel.y <= 0. || panel.z <= 0.
+            || extent.x > half.x || extent.y > half.y || extent.z > half.z
         {
             return true;
         }
-        self.prop_box_query(id, pose, half, Vec3::ZERO, Some(panel))
+        self.prop_box_query(id, pose, half, Vec3::ZERO, Some((offset, panel)))
     }
 
     fn prop_box_query(
-        &self, id: BodyId, pose: Transform, half: Vec3, motion: Vec3, panel: Option<Vec3>,
+        &self, id: BodyId, pose: Transform, half: Vec3, motion: Vec3, panel: Option<(Vec3, Vec3)>,
     ) -> bool {
         let Some(entry) = self.bodies_by_id.get(&id) else {
             return true;
@@ -3583,7 +3591,7 @@ impl RapierPhysicsWorld {
                 .predicate(&solid),
         );
         if motion.length_squared() <= 1.0e-12 {
-            if let Some(panel) = panel {
+            if let Some((offset, panel)) = panel {
                 let mut frame_contact = false;
                 for (_, collider) in queries.intersect_shape(pose, &shape) {
                     if collider.shape().as_trimesh().is_none()
@@ -3598,7 +3606,8 @@ impl RapierPhysicsWorld {
                     return false;
                 }
                 let core = rapier3d::parry::shape::Cuboid::new(to_vec(panel));
-                return queries.intersect_shape(pose, &core).next().is_some();
+                let panel_pose = pose * Pose::from_translation(to_vec(offset));
+                return queries.intersect_shape(panel_pose, &core).next().is_some();
             }
             return queries.intersect_shape(pose, &shape).next().is_some();
         }

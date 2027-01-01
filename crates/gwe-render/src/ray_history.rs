@@ -155,6 +155,7 @@ impl Motion {
 pub(super) struct History {
     motion: Motion,
     pub layout: BindGroupLayout,
+    pub(super) reflections: bool,
     params: Buffer,
     staging: Box<[f32; PARAM_FLOATS]>,
     groups: [BindGroup; 2],
@@ -170,14 +171,21 @@ impl History {
     pub fn new(r: &Renderer) -> Result<Self, RhiError> {
         let d = &r.device;
         let t = &r.view_targets[PRIMARY_VIEW_INDEX];
-        let size = u64::from(t.width) * u64::from(t.height) * 8;
+        let base_size = u64::from(t.width) * u64::from(t.height) * 8;
         let caps = d.capabilities();
         if !caps.fragment_history
             || caps.max_bind_groups < 4
-            || size > caps.max_storage_binding.min(caps.max_buffer_size)
+            || base_size > caps.max_storage_binding.min(caps.max_buffer_size)
         {
             return Err(RhiError::Backend("unsupported RT history storage".into()));
         }
+        let reflections_requested = r.ray_options.variant(r.visual_flags).reflection_temporal;
+        let size_limit = caps.max_storage_binding.min(caps.max_buffer_size);
+        let reflections = reflections_requested && base_size <= size_limit / 2;
+        if reflections_requested && !reflections {
+            log::warn!("RT reflection temporal disabled: history storage limit");
+        }
+        let size = if reflections { base_size * 2 } else { base_size };
         let entry = |binding, ty| BindGroupLayoutEntry {
             binding,
             visibility: ShaderStages::FRAGMENT,
@@ -236,6 +244,7 @@ impl History {
             layout,
             params,
             staging: Box::new([0.; PARAM_FLOATS]),
+            reflections,
             groups,
             motion: Motion::default(),
             previous: None,

@@ -78,6 +78,7 @@ pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
     ("r_shadow_radius", "1", CVarKind::Float { min: 0.0, max: 4.0 }, "Local emitter radius multiplier"),
     ("r_rt_shadow_filter", "0", CVarKind::Bool, "Refine partial visibility across the flashlight lens"),
     ("r_shadow_isolation", "0", CVarKind::Bool, "Limit occlusion to the shadowed lamp contribution"),
+    ("r_rt_reflection_temporal", "0", CVarKind::Bool, "Accumulate reflection radiance with receiver and hit depth validation"),
     ("r_rt_reflection_hybrid", "0", CVarKind::Bool, "Try screen-space reflections before tracing opaque surfaces"),
     ("r_rt_reflection_roughness", "0", CVarKind::Float { min: 0.0, max: 2.0 }, "Gloss-dependent reflection filtering"),
     ("r_rt_motion_vectors", "0", CVarKind::Bool, "Reproject nearby skinned receivers using bone motion"),
@@ -85,6 +86,7 @@ pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
     ("r_rt_checkerboard", "0", CVarKind::Bool, "Interleave diffuse ray samples across alternate rows"),
     ("r_rt_denoiser", "0", CVarKind::Bool, "Depth-guided reconstruction of diffuse rays"),
     ("r_rt_budget_guard", "0", CVarKind::Bool, "React to sustained RT overload and back off failed quality increases"),
+    ("r_rt_budget_profile", "0", CVarKind::Int { min: 0, max: 3 }, "Adaptive RT quality: range only, balanced, preserve reflections, preserve diffuse GI"),
     ("r_rt_budget_ms", "0", CVarKind::Float { min: 0.0, max: 16.0 }, "Primary Lighting GPU budget in ms, zero disables this limit"),
     ("r_volumetric_lights", "0", CVarKind::Int { min: 0, max: 3 }, "Volumetric lights: off, low, high or high with shadowed sunlight"),
     ("r_volumetric_density", "1", CVarKind::Float { min: 0.0, max: 2.0 }, "Volumetric scattering density multiplier"),
@@ -130,6 +132,7 @@ impl VisualOptions {
                 shadow_radius: reg.get_f32("r_shadow_radius").unwrap_or(1.0),
                 shadow_filter: reg.get_bool("r_rt_shadow_filter").unwrap_or(false),
                 shadow_isolation: reg.get_bool("r_shadow_isolation").unwrap_or(false),
+                reflection_temporal: reg.get_bool("r_rt_reflection_temporal").unwrap_or(false),
                 reflection_hybrid: reg.get_bool("r_rt_reflection_hybrid").unwrap_or(false),
                 roughness: reg.get_f32("r_rt_reflection_roughness").unwrap_or(0.0),
                 motion_vectors: reg.get_bool("r_rt_motion_vectors").unwrap_or(false),
@@ -137,6 +140,7 @@ impl VisualOptions {
                 checkerboard: reg.get_bool("r_rt_checkerboard").unwrap_or(false),
                 denoiser: reg.get_bool("r_rt_denoiser").unwrap_or(false),
                 budget_guard: reg.get_bool("r_rt_budget_guard").unwrap_or(false),
+                budget_profile: reg.get_i32("r_rt_budget_profile").unwrap_or(0) as u32,
                 budget_ms: reg.get_f32("r_rt_budget_ms").unwrap_or(0.0),
                 volume: reg.get_i32("r_volumetric_lights").unwrap_or(0) as u32,
                 density: reg.get_f32("r_volumetric_density").unwrap_or(1.0),
@@ -283,10 +287,10 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_sky_lut", "0", 0.0, 1.0, "Atmospheric transmittance lookup"),
         ("r_sky_multiscatter", "0", 0.0, 1.0, "Multiple scattering of daylight"),
         ("r_aerial_perspective", "0", 0.0, 1.0, "Atmospheric colour on distant geometry"),
-        ("r_fog_volume", "0", 0.0, 1.0, "Local height fog variations"),
+        ("r_fog_volume", "0", 0.0, 1.0, "Patchy low mist around the height fog base (0 m when height fog is off)"),
         ("r_terrain_stochastic", "0", 0.0, 1.0, "Blend offset patches of the terrain detail texture"),
         ("r_terrain_relief", "0", 0.0, 1.0, "Filtered local terrain relief"),
-        ("r_wet_patches", "0", 0.0, 1.0, "Surface drainage and irregular puddles"),
+        ("r_wet_patches", "0", 0.0, 1.0, "World-space puddles on level surfaces and a drained wet film on slopes"),
         ("r_rain_splashes", "0", 0.0, 1.0, "Close raindrop splashes on exposed ground"),
         ("r_rain_slant", "0", 0.0, 1.0, "Wind exposure of wet surfaces"),
         ("r_wet_drying", "0", 0.0, 1.0, "Sun and wind dependent evaporation"),
@@ -862,6 +866,7 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
     cfg.flares = b("r_flares");
     // ---- details -----------------------------------------------------------
     cfg.details = b("r_details");
+    cfg.detail_trample = b("r_detail_trample");
     cfg.detail_radius = f("r_detail_radius");
     cfg.detail_density = f("r_detail_density");
     cfg.detail_scale = f("r_detail_scale");

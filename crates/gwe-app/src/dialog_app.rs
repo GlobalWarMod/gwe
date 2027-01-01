@@ -23,7 +23,7 @@
 //! info flags, built-in actions and the session event log are the same the
 //! Lua `gwe.dialogs.*` API sees.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gwe_lua_api::{DialogSnapshot, SharedDialogs};
@@ -64,6 +64,10 @@ pub struct DialogApp {
     pub remote: bool,
     pub orders_synced: bool,
     pub remote_reply: Option<u8>,
+    companion_offer: u8,
+    companion_reply: Option<u8>,
+    companion_pending: Option<u8>,
+    companion_status: Option<&'static str>,
     task_labels: Option<[String; 4]>,
     dialogs: SharedDialogs,
     strings: Arc<gwe_ui_xray::StringTable>,
@@ -104,6 +108,10 @@ impl DialogApp {
             remote: false,
             orders_synced: false,
             remote_reply: None,
+            companion_offer: 0,
+            companion_reply: None,
+            companion_pending: None,
+            companion_status: None,
             task_labels: None,
             dialogs,
             strings,
@@ -297,6 +305,24 @@ impl DialogApp {
         }
         match self.strings.resolve(text) {
             Some(value) => collapse_ws(value),
+            None if text.starts_with("gwe_companion_") => {
+                static RUS: OnceLock<gwe_ui_xray::UiDocument> = OnceLock::new();
+                static ENG: OnceLock<gwe_ui_xray::UiDocument> = OnceLock::new();
+                let doc = if self.strings.language == "rus" {
+                    RUS.get_or_init(|| gwe_ui_xray::UiDocument::parse_str(include_str!(
+                        "../../../samples/campaign/gamedata/configs/text/rus/st_gwe_dynamic.xml"
+                    )))
+                } else {
+                    ENG.get_or_init(|| gwe_ui_xray::UiDocument::parse_str(include_str!(
+                        "../../../samples/campaign/gamedata/configs/text/eng/st_gwe_dynamic.xml"
+                    )))
+                };
+                let value = doc.roots.iter().flat_map(|root| root.children_named("string"))
+                    .find(|node| node.attr("id") == Some(text))
+                    .and_then(|node| node.child("text"))
+                    .map_or(text, |node| node.text.as_str());
+                collapse_ws(value)
+            }
             None => collapse_ws(text),
         }
     }
@@ -337,6 +363,10 @@ impl DialogApp {
     pub fn close_dialog(&mut self) {
         self.remote = false;
         self.remote_reply = None;
+        self.companion_offer = 0;
+        self.companion_reply = None;
+        self.companion_pending = None;
+        self.companion_status = None;
         if self.snapshot.take().is_some() {
             self.dialogs.close();
             self.stats.closed += 1;
@@ -356,8 +386,51 @@ impl DialogApp {
         self.mark_dirty();
     }
 
+    pub(crate) fn set_companion_offer(&mut self, offer: u8) {
+        self.companion_offer = offer;
+        self.selected = self.selected.min(self.reply_count().saturating_sub(1));
+        self.mark_dirty();
+    }
+
+    pub(crate) fn take_companion_reply(&mut self) -> Option<u8> {
+        self.companion_reply.take()
+    }
+
+    pub(crate) fn finish_companion_reply(&mut self, offer: u8, success: bool) {
+        if let Some(action) = self.companion_pending.take() {
+            self.companion_status = Some(match (action, success) {
+                (14, true) => "gwe_companion_hired",
+                (_, true) => "gwe_companion_dismissed",
+                (_, false) => "gwe_companion_unavailable",
+            });
+        }
+        self.set_companion_offer(offer);
+    }
+
+    fn companion_key(&self, snapshot: &DialogSnapshot) -> Option<&'static str> {
+        if snapshot.id != crate::live_dialog::ID || snapshot.finished
+            || !matches!(snapshot.phrase.as_str(), "0" | "6")
+        {
+            return None;
+        }
+        match self.companion_offer {
+            14 => Some("gwe_companion_hire"),
+            15 => Some("gwe_companion_dismiss"),
+            _ => None,
+        }
+    }
+
+    fn reply_count(&self) -> usize {
+        self.snapshot.as_ref().map_or(0, |snapshot| {
+            snapshot.replies.len() + usize::from(self.companion_key(snapshot).is_some())
+        })
+    }
+
     /// Says the selected reply (or reports why it is locked).
     pub fn choose_selected(&mut self) {
+        if self.companion_pending.is_some() || self.remote_reply.is_some() {
+            return;
+        }
         let Some(snapshot) = self.snapshot.clone() else {
             return;
         };
@@ -369,6 +442,15 @@ impl DialogApp {
             self.mark_dirty();
             return;
         }
+        if self.selected == snapshot.replies.len() && self.companion_key(&snapshot).is_some() {
+            self.companion_reply = Some(self.companion_offer);
+            self.companion_pending = Some(self.companion_offer);
+            self.companion_status = None;
+            self.stats.selections += 1;
+            self.mark_dirty();
+            return;
+        }
+        self.companion_status = None;
         if snapshot.replies.is_empty() {
             self.status = "No replies".to_owned();
             self.mark_dirty();
@@ -453,7 +535,7 @@ impl DialogApp {
         let Some(snapshot) = &self.snapshot else {
             return Vec::new();
         };
-        snapshot
+        let mut rows: Vec<_> = snapshot
             .replies
             .iter()
             .map(|reply| {
@@ -464,7 +546,15 @@ impl DialogApp {
                     .dummy(reply.is_dummy);
                 row
             })
-            .collect()
+            .collect();
+        if let Some(key) = self.companion_key(snapshot) {
+            rows.push(
+                DialogReplyRow::new(rows.len(), key, self.localize(key))
+                    .key(key)
+                    .available(self.companion_pending.is_none(), String::new()),
+            );
+        }
+        rows
     }
 
     /// Panel model of the current state.
@@ -493,7 +583,11 @@ impl DialogApp {
             },
             replies,
             offset: self.scroll,
-            status: if snapshot.id == "gwe_dynamic" { String::new() } else { self.status.clone() },
+            status: if snapshot.id == crate::live_dialog::ID {
+                self.companion_status.map_or_else(String::new, |key| self.localize(key))
+            } else {
+                self.status.clone()
+            },
             finished: snapshot.finished,
             finish_reason: snapshot.finish_reason.clone().unwrap_or_default(),
             hints: DialogModel::default_hints(),
@@ -645,7 +739,7 @@ impl DialogApp {
         }
         match key {
             UiKey::Up | UiKey::Down => {
-                let len = self.snapshot.as_ref().map_or(0, |s| s.replies.len());
+                let len = self.reply_count();
                 let delta = if matches!(key, UiKey::Up) { -1 } else { 1 };
                 if let Some(next) = DialogNav::step(Some(self.selected), len, delta) {
                     if next != self.selected {
@@ -694,7 +788,7 @@ impl DialogApp {
         for action in actions {
             match action {
                 UiAction::RowClicked(id, row) if Some(id) == nodes.as_ref().map(|n| n.list) => {
-                    let len = self.snapshot.as_ref().map_or(0, |s| s.replies.len());
+                    let len = self.reply_count();
                     let row = (row as usize).min(len.saturating_sub(1));
                     if self.selected != row {
                         self.selected = row;
@@ -1005,6 +1099,37 @@ mod tests {
         assert_eq!(inv.money(), 500);
         assert_eq!(inv.count("bandage"), 0);
         assert_eq!(dialogs.quest_journal(None)[0].stage, "completed");
+    }
+
+    #[test]
+    #[ignore = "requires campaign catalog and live dialogue"]
+    fn companion_reply_waits_for_the_authoritative_offer() {
+        let root = std::env::var("GWE_ROOT").unwrap();
+        let strings = Arc::new(gwe_ui_xray::StringTable::empty("rus"));
+        let dialogs = SharedDialogs::from_root(&root, SharedInventory::empty());
+        dialogs.set_live_speaker(Some(("factory", 1, 1)));
+        let mut app = DialogApp::from_theme(test_theme(), dialogs, strings);
+        app.open_dialog(crate::live_dialog::ID).unwrap();
+        let regular_replies = app.reply_count();
+
+        app.set_companion_offer(14);
+        app.selected = regular_replies;
+        assert_eq!(app.reply_rows()[regular_replies].text, "Пойдём со мной.");
+        assert!(app.handle_key(UiKey::Enter, true, false));
+        assert_eq!(app.take_companion_reply(), Some(14));
+        assert!(!app.reply_rows()[regular_replies].available);
+        app.choose_selected();
+        assert_eq!(app.take_companion_reply(), None);
+        assert_eq!(app.phrase_id(), Some("0"));
+
+        app.finish_companion_reply(15, true);
+        assert_eq!(app.reply_rows()[regular_replies].text, "Дальше пойдём порознь.");
+        assert_eq!(app.model().status, "Спутник пойдёт за вами.");
+        app.choose_selected();
+        assert_eq!(app.take_companion_reply(), Some(15));
+        app.finish_companion_reply(0, false);
+        assert_eq!(app.reply_count(), regular_replies);
+        assert_eq!(app.model().status, "Не удалось договориться со спутником.");
     }
 
     #[test]

@@ -13,4 +13,9 @@
     <string id="gwe_dynamic_bounty"><text>Target {item} · {reward} rubles</text></string>
     <string id="gwe_dynamic_goods"><text>Item reward</text></string>
     <string id="gwe_dynamic_stash_title"><text>Stash</text></string>
+    <string id="gwe_companion_hire"><text>Come with me.</text></string>
+    <string id="gwe_companion_dismiss"><text>Let's go our separate ways.</text></string>
+    <string id="gwe_companion_hired"><text>Your companion will follow you.</text></string>
+    <string id="gwe_companion_dismissed"><text>Your companion has left the group.</text></string>
+    <string id="gwe_companion_unavailable"><text>The companion request could not be completed.</text></string>
 </string_table>

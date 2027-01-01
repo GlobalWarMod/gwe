@@ -1087,6 +1087,7 @@ struct PendingClient {
 pub struct NetSession {
     order_root: String,
     order_template: gwe_lua_api::SharedDialogs,
+    escort_changes: Vec<(PeerId, Option<PeerId>)>,
     order_requests: std::collections::VecDeque<(PeerId, u32, u8, Option<u32>)>,
     order_pickups: std::collections::VecDeque<u32>,
     order_books: HashMap<PeerId, gwe_lua_api::SharedDialogs>,
@@ -1259,6 +1260,7 @@ impl NetSession {
                     shot_audio: shot_audio::ShotAudio::default(),
                     order_root: Default::default(),
                     order_template: Default::default(),
+                    escort_changes: Vec::new(),
                     order_requests: Default::default(),
                     order_pickups: Default::default(),
                     order_books: Default::default(),
@@ -1342,6 +1344,7 @@ impl NetSession {
                     shot_audio: shot_audio::ShotAudio::default(),
                     order_root: Default::default(),
                     order_template: Default::default(),
+                    escort_changes: Vec::new(),
                     order_requests: Default::default(),
                     order_pickups: Default::default(),
                     order_books: Default::default(),
@@ -3554,7 +3557,7 @@ impl NetSession {
     }
 
     /// Expose confirmations and replication only after completing the world step.
-    pub fn commit_world_tick(&mut self, sim: &gwe_sim::sim::WorldSim) {
+    pub fn commit_world_tick(&mut self, sim: &mut gwe_sim::sim::WorldSim) {
         if self.closed || self.role != NetRole::Host {
             return;
         }

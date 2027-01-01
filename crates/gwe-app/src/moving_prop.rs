@@ -34,6 +34,7 @@ pub(crate) struct Prop {
     spawn: u64,
     opened: bool,
     npc_openable: bool,
+    door_box: Option<[f32; 6]>,
     npc_opening_since: Option<u64>,
     passage: Option<(bool, bool)>,
     center: Vec3,
@@ -591,6 +592,7 @@ impl Prop {
             spawn: obj.spawn_id as u64,
             opened: false,
             npc_openable: level.npc_openable_doors.contains(&obj.spawn_id),
+            door_box: level.door_boxes.get(&obj.spawn_id).copied(),
             npc_opening_since: None,
             passage: None,
             center: (lo + hi) * 0.5,
@@ -657,19 +659,32 @@ impl Prop {
         let padding = radius * std::f32::consts::PI.powi(2) / (480. * SAMPLES as f32);
         let half = (self.half - Vec3::splat(0.015)).max(Vec3::splat(0.005))
             + Vec3::new(padding, 0., padding);
-        // A door mesh may include the lintel, sill and both jambs. Keep
-        // full dimensions for dynamic obstacles and the physical collider.
+        // A visual can include trim outside the authored leaf collider.
+        // Keep the visual bounds for props, characters and the physical body.
         let panel = (self.npc_openable && self.half.y >= 0.9
             && self.half.x.max(self.half.z) >= 0.35).then(|| {
-            (self.half - Vec3::splat(0.09)).max(Vec3::splat(0.005)).min(half)
+            let inset = Vec3::splat(0.09);
+            let fallback = (self.half - inset).max(Vec3::splat(0.005)).min(half);
+            self.door_box.and_then(|bounds| {
+                let min = (Vec3::from_slice(&bounds[..3]) - self.center).max(-half);
+                let max = (Vec3::from_slice(&bounds[3..]) - self.center).min(half);
+                let extent = (max - min) * 0.5;
+                (extent.is_finite() && extent.min_element() >= 0.01).then(|| {
+                    // Allow one extra centimetre for the visual pivot offset
+                    // from the authored hinge (Cordon trader frame).
+                    ((min + max) * 0.5, (extent - Vec3::splat(0.10)).max(Vec3::splat(0.005)))
+                })
+            }).unwrap_or((Vec3::ZERO, fallback))
         });
         (1..=SAMPLES).any(|sample| {
             let time = self.tick as f32
                 + (target as f32 - self.tick as f32) * sample as f32 / SAMPLES as f32;
             let pose = self.hinge_pose(time);
             let outer = V::from_array(half.to_array());
-            if let Some(inner) = panel {
-                world.door_pose_blocked(id, pose, outer, V::from_array(inner.to_array()))
+            if let Some((offset, inner)) = panel {
+                world.door_panel_pose_blocked(
+                    id, pose, outer, V::from_array(offset.to_array()), V::from_array(inner.to_array()),
+                )
             } else {
                 world.prop_box_blocked(id, pose, outer, V::ZERO)
             }
@@ -804,6 +819,7 @@ mod tests {
             spawn: 42,
             opened: false,
             npc_openable: false,
+            door_box: None,
             npc_opening_since: None,
             passage: None,
             body: None,

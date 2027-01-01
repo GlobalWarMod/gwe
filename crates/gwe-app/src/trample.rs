@@ -17,7 +17,7 @@
 //!   new one is pushed (evicting the weakest — ties: oldest — over the cap);
 //!   a moving entity therefore leaves a decaying trail behind;
 //! * [`TrampleField::bend_at`] sums `dir * strength * (1 - d / radius)^2` of
-//!   every footprint covering `(x, z)` (`dir` = normalized instance - footprint
+//!   every footprint reaching the blade root (`dir` = normalized instance - footprint
 //!   in XZ) and clamps the result length to `1.0` (full press).
 
 /// Maximum number of live footprints kept in one [`TrampleField`].
@@ -31,7 +31,7 @@ pub const TRAMPLE_CULL_DIST: f32 = 45.0;
 /// refreshes it instead of pushing a new one.
 pub const STEP_MERGE: f32 = 0.18;
 /// Footprint radius of the player (metres).
-pub const TRAMPLE_RADIUS_PLAYER: f32 = 0.55;
+pub const TRAMPLE_RADIUS_PLAYER: f32 = 0.90;
 /// Footprint radius of a decorative NPC / simulated agent (metres).
 pub const TRAMPLE_RADIUS_ACTOR: f32 = 0.45;
 /// Maximum time step (seconds) used to decay footprints per [`TrampleField::begin`]
@@ -43,6 +43,7 @@ pub const MAX_STEP_SECS: f32 = 0.1;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Footprint {
     pub x: f32,
+    pub y: f32,
     pub z: f32,
     pub radius: f32,
     pub strength: f32,
@@ -94,7 +95,7 @@ impl TrampleField {
         self.dt
     }
 
-    /// Records a foot point (`feet` = world position, XZ is used) seen from
+    /// Records a foot point (`feet` = world position) seen from
     /// the camera `cam` (XZ distance cull at [`TRAMPLE_CULL_DIST`]).
     ///
     /// Non-finite inputs and non-positive radii are ignored. An existing
@@ -109,7 +110,7 @@ impl TrampleField {
         {
             return;
         }
-        let (x, z) = (feet[0], feet[2]);
+        let [x, y, z] = feet;
         let dxc = x - cam[0];
         let dzc = z - cam[2];
         if dxc * dxc + dzc * dzc > TRAMPLE_CULL_DIST * TRAMPLE_CULL_DIST {
@@ -118,9 +119,11 @@ impl TrampleField {
         let merge2 = STEP_MERGE * STEP_MERGE;
         for f in &mut self.footprints {
             let dx = f.x - x;
+            let dy = f.y - y;
             let dz = f.z - z;
-            if dx * dx + dz * dz <= merge2 {
+            if dx * dx + dy * dy + dz * dz <= merge2 {
                 f.x = x;
+                f.y = y;
                 f.z = z;
                 f.radius = radius;
                 f.strength = 1.0;
@@ -142,6 +145,7 @@ impl TrampleField {
         }
         self.footprints.push(Footprint {
             x,
+            y,
             z,
             radius,
             strength: 1.0,
@@ -160,12 +164,10 @@ impl TrampleField {
         }));
     }
 
-    /// Trample bend at world `(x, z)`: the XZ sum of `dir * infl` over every
-    /// footprint covering the point, where `dir = normalize(point - footprint)`
-    /// (fallback `(1, 0)` within 1 mm), `infl = strength * (1 - d/radius)^2`,
-    /// and the result length is clamped to `1.0`.
-    pub fn bend_at(&self, x: f32, z: f32) -> [f32; 2] {
-        if self.footprints.is_empty() || !(x.is_finite() && z.is_finite()) {
+    /// Horizontal bend at a blade root. Footprints fade independently with
+    /// horizontal distance and vertical separation, then sum to a unit limit.
+    pub fn bend_at(&self, [x, y, z]: [f32; 3]) -> [f32; 2] {
+        if self.footprints.is_empty() || !(x.is_finite() && y.is_finite() && z.is_finite()) {
             return [0.0, 0.0];
         }
         let mut bx = 0.0f32;
@@ -183,7 +185,11 @@ impl TrampleField {
             }
             let d = d2.sqrt();
             let t = 1.0 - d / r;
-            let infl = f.strength * t * t;
+            // Allow slopes and actor centres slightly above the root, while
+            // rejecting grass on a separate floor beneath or above the source.
+            let dy = (y - f.y).abs();
+            let height = ((1.35 - dy) / 0.55).clamp(0.0, 1.0);
+            let infl = f.strength * t * t * height;
             if !(infl > 0.0) {
                 continue;
             }
@@ -243,17 +249,17 @@ mod tests {
         f.add([0.0, 0.0, 0.0], CAM, 0.6);
         assert_eq!(f.len(), 1);
         // d = 0.3, radius 0.6: infl = (1 - 0.5)^2 = 0.25 along +X.
-        let b = f.bend_at(0.3, 0.0);
+        let b = f.bend_at([0.3, 0.0, 0.0]);
         assert!((b[0] - 0.25).abs() < 1e-6, "bend {b:?}");
         assert!(b[1].abs() < 1e-6, "no Z bend: {b:?}");
         // Direction follows the instance: on the -X side the bend is -X.
-        let b = f.bend_at(-0.3, 0.0);
+        let b = f.bend_at([-0.3, 0.0, 0.0]);
         assert!((b[0] + 0.25).abs() < 1e-6, "bend -X {b:?}");
         // Exactly on the footprint the fallback direction is (1, 0), full.
-        let b = f.bend_at(0.0, 0.0);
+        let b = f.bend_at([0.0, 0.0, 0.0]);
         assert!((b[0] - 1.0).abs() < 1e-6 && b[1].abs() < 1e-6, "{b:?}");
         // Diagonal point: normalized direction, same distance falloff.
-        let b = f.bend_at(0.15, 0.15);
+        let b = f.bend_at([0.15, 0.0, 0.15]);
         let d = (0.15f32 * 0.15 + 0.15 * 0.15).sqrt();
         let infl = (1.0 - d / 0.6) * (1.0 - d / 0.6);
         assert!((b[0] - infl * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5, "{b:?}");
@@ -263,20 +269,30 @@ mod tests {
     #[test]
     fn bend_is_zero_outside_the_radius_and_clamps_to_unit_length() {
         let mut f = fresh();
-        assert_eq!(f.bend_at(0.0, 0.0), [0.0, 0.0], "empty field");
+        assert_eq!(f.bend_at([0.0, 0.0, 0.0]), [0.0, 0.0], "empty field");
         f.add([0.0, 0.0, 0.0], CAM, 0.5);
-        assert_eq!(f.bend_at(0.5, 0.0), [0.0, 0.0], "at the radius");
-        assert_eq!(f.bend_at(1.0, 0.5), [0.0, 0.0], "outside the radius");
-        assert_eq!(f.bend_at(f32::NAN, 0.0), [0.0, 0.0], "non-finite query");
+        assert_eq!(f.bend_at([0.5, 0.0, 0.0]), [0.0, 0.0], "at the radius");
+        assert_eq!(f.bend_at([1.0, 0.0, 0.5]), [0.0, 0.0], "outside the radius");
+        assert_eq!(f.bend_at([f32::NAN, 0.0, 0.0]), [0.0, 0.0], "non-finite query");
         // Many overlapping footprints on the same spot saturate at length 1.
         for i in 0..8 {
             // Distinct spots > STEP_MERGE apart all pointing +X at (0.4, 0).
             f.add([(i as f32 - 4.0) * 0.4, 0.0, 0.0], CAM, 2.0);
         }
-        let b = f.bend_at(0.4, 0.0);
+        let b = f.bend_at([0.4, 0.0, 0.0]);
         let len = (b[0] * b[0] + b[1] * b[1]).sqrt();
         assert!((len - 1.0).abs() < 1e-5, "clamped length {len} of {b:?}");
         assert!(b[0] > 0.0, "direction kept: {b:?}");
+    }
+
+    #[test]
+    fn player_bends_grass_alongside_the_step_on_the_same_floor() {
+        let mut f = fresh();
+        f.add([0.0, 3.0, 0.0], CAM, TRAMPLE_RADIUS_PLAYER);
+        assert!(f.bend_at([0.6, 3.0, 0.0])[0] > 0.1);
+        assert_eq!(f.bend_at([0.6, 0.0, 0.0]), [0.0, 0.0]);
+        f.add([0.0, 0.0, 0.0], CAM, TRAMPLE_RADIUS_PLAYER);
+        assert_eq!(f.len(), 2, "stacked steps must not merge");
     }
 
     #[test]
@@ -299,7 +315,7 @@ mod tests {
             assert!((fp.strength - expect).abs() < 1e-5, "fp {i}: {}", fp.strength);
         }
         // The oldest footprint still bends the grass behind the entity.
-        let b = f.bend_at(0.2, 0.0);
+        let b = f.bend_at([0.2, 0.0, 0.0]);
         assert!(b[0] > 0.0, "trail still bends: {b:?}");
         // Trail fades to zero ~RECOVERY_SECS after the last step.
         for _ in 0..40 {
@@ -307,7 +323,7 @@ mod tests {
             t += 0.1;
         }
         assert!(f.is_empty(), "trail recovered: {} left", f.len());
-        assert_eq!(f.bend_at(0.2, 0.0), [0.0, 0.0]);
+        assert_eq!(f.bend_at([0.2, 0.0, 0.0]), [0.0, 0.0]);
     }
 
     #[test]
@@ -432,6 +448,6 @@ mod tests {
         assert!(!f.is_empty() && f.len() == 1);
         f.clear();
         assert!(f.is_empty());
-        assert_eq!(f.bend_at(0.0, 0.0), [0.0, 0.0]);
+        assert_eq!(f.bend_at([0.0, 0.0, 0.0]), [0.0, 0.0]);
     }
 }

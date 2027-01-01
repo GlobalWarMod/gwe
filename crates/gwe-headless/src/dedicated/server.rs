@@ -665,7 +665,7 @@ impl DedicatedServer {
                 Some((sim.agent_identity(idx)?.1, sim.agent_alive(idx)))
             });
         }
-        self.session.commit_world_tick(&self.sim);
+        self.session.commit_world_tick(&mut self.sim);
         self.tick_lan_beacon();
         self.ticks += 1;
         // The owner pays for snapshot capture and queue submission. Include

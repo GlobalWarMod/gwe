@@ -1,5 +1,5 @@
-use crate::attitude;
 use super::*;
+use crate::attitude;
 use std::collections::BTreeMap;
 
 /// Campaign companion command for an authoritative player ID.
@@ -46,6 +46,55 @@ pub(super) struct Escort {
 }
 
 impl WorldSim {
+    /// Follow the authenticated session on resume or release on final expiry.
+    pub fn rebind_companions(&mut self, old: u32, new: Option<u32>) {
+        let mut released = Vec::new();
+        self.escort.assignments.retain(|&slot, assignment| {
+            if assignment.order.player() != old {
+                return true;
+            }
+            let Some(owner) = new else {
+                released.push(slot);
+                return false;
+            };
+            assignment.order = match assignment.order {
+                EscortOrder::Follow(_) => EscortOrder::Follow(owner),
+                EscortOrder::Watch(_) => EscortOrder::Watch(owner),
+            };
+            true
+        });
+        for slot in released {
+            self.cancel_escort_route(slot);
+        }
+    }
+
+    /// Dialogue action available to this owner. Zero means no action.
+    pub fn companion_offer(&self, player: u32, slot: usize, generation: u32) -> u8 {
+        if self.agent_identity(slot) != Some((slot as u32, generation))
+            || !self.agent_alive(slot)
+            || self.agent_is_dog(slot)
+            || self.is_hostile_to_player(slot)
+        {
+            return 0;
+        }
+        match self
+            .escort
+            .assignments
+            .get(&slot)
+            .filter(|a| a.generation == generation)
+        {
+            None => 14,
+            Some(a) if a.order.player() == player => 15,
+            Some(_) => 0,
+        }
+    }
+
+    /// The caller validates physical interaction range and visibility.
+    pub fn set_companion(&mut self, player: u32, slot: usize, generation: u32, hire: bool) -> bool {
+        self.companion_offer(player, slot, generation) == (if hire { 14 } else { 15 })
+            && self.set_escort_order(slot, hire.then_some(EscortOrder::Follow(player)))
+    }
+
     /// Publish or remove the current pose of a player in this world.
     pub fn set_escort_player(&mut self, player: u32, position: Option<[f32; 3]>) {
         if let Some(position) = position.filter(|p| p.iter().all(|v| v.is_finite())) {
@@ -188,7 +237,9 @@ impl WorldSim {
                 EscortOrder::Watch(_) => (assignment.anchor, 0.75),
             };
             let at_goal = match assignment.order {
-                EscortOrder::Follow(_) => (current - player).length_squared() <= distance * distance,
+                EscortOrder::Follow(_) => {
+                    (current - player).length_squared() <= distance * distance
+                }
                 EscortOrder::Watch(_) => (current - goal).length_squared() <= distance * distance,
             };
             if at_goal {
@@ -470,6 +521,23 @@ mod tests {
     }
 
     #[test]
+    fn escort_hire_is_exclusive_until_release_or_expiry() {
+        let mut sim = room("hire", false);
+        let (_, g) = sim.agent_identity(0).unwrap();
+        assert!(!sim.set_companion(8, 0, g.wrapping_add(1), true));
+        assert!(sim.set_companion(8, 0, g, true));
+        assert!(!sim.set_companion(9, 0, g, true));
+        assert!(!sim.set_companion(9, 0, g, false));
+        sim.rebind_companions(8, Some(10));
+        assert_eq!(sim.companion_offer(8, 0, g), 0);
+        assert_eq!(sim.companion_offer(10, 0, g), 15);
+        sim.rebind_companions(10, None);
+        assert!(sim.set_companion(9, 0, g, true));
+        assert!(sim.set_companion(9, 0, g, false));
+        assert!(!sim.has_escorts());
+    }
+
+    #[test]
     fn escort_follow_watch_and_snapshot() {
         let mut sim = room("movement", false);
         let before = sim.character_position(0).unwrap();
@@ -481,7 +549,10 @@ mod tests {
             sim.tick();
         }
         let current = sim.character_position(0).unwrap();
-        assert!(current.distance(player) < before.distance(player) - 1.0, "{before:?} -> {current:?}");
+        assert!(
+            current.distance(player) < before.distance(player) - 1.0,
+            "{before:?} -> {current:?}"
+        );
         assert!(sim.escort_counts()[0] > 0);
         assert!(sim.set_escort_order(0, Some(EscortOrder::Watch(8))));
         for _ in 0..30 {

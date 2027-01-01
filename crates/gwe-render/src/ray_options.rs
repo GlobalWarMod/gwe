@@ -29,6 +29,8 @@ pub struct RayOptions {
     pub shadow_isolation: bool,
     /// Prefer nearby screen hits, with a ray query for unreliable or missing samples.
     pub reflection_hybrid: bool,
+    /// Stabilize reflection radiance using its own depth-validated history.
+    pub reflection_temporal: bool,
     /// Gloss-dependent reflection filtering.
     pub roughness: f32,
     /// Reproject nearby skinned receivers using bone motion.
@@ -41,6 +43,8 @@ pub struct RayOptions {
     pub denoiser: bool,
     /// Respond to sustained overload and delay failed quality retries.
     pub budget_guard: bool,
+    /// Effect priorities while the GPU budget is below full quality.
+    pub budget_profile: u32,
     /// Primary Lighting GPU budget in ms, zero disables this limit.
     pub budget_ms: f32,
     /// Volumetric lights: off, low, high, or high with shadowed sunlight.
@@ -65,12 +69,14 @@ impl Default for RayOptions {
             shadow_filter: false,
             shadow_isolation: false,
             reflection_hybrid: false,
+            reflection_temporal: false,
             roughness: 0.0,
             motion_vectors: false,
             resolution_scale: 1.0,
             checkerboard: false,
             denoiser: false,
             budget_guard: false,
+            budget_profile: 0,
             budget_ms: 0.0,
             volume: 0,
             density: 1.0,
@@ -93,7 +99,7 @@ impl Renderer {
             }
         }
         self.ray_controller
-            .options_changed(next.budget_ms, next.budget_guard, self.frame_index);
+            .options_changed(next.budget_ms, next.budget_guard || next.budget_profile != 0, self.frame_index);
         let flags = self.visual_flags;
         if old.material_pbr != self.ray_options.material_pbr
             || old.variant(flags) != next.variant(flags)
@@ -118,6 +124,7 @@ pub(super) struct Variant {
     rough: bool,
     motion: bool,
     reactive: bool,
+    pub(super) reflection_temporal: bool,
     disk: bool,
     shadow_filter: bool,
     volume: bool,
@@ -167,6 +174,7 @@ impl RayOptions {
             rough: reflections && (self.roughness > 0.0 || self.reflection_hybrid),
             motion: temporal && self.motion_vectors,
             reactive: temporal && flags & VISUAL_RT_TEMPORAL_REACTIVE != 0,
+            reflection_temporal: temporal && reflections && self.reflection_temporal,
             disk: self.shadow_radius != 1.0 || self.shadow_isolation,
             shadow_filter: flags & VISUAL_RT_SOFT != 0
                 && self.shadow_filter
