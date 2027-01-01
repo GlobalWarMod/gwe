@@ -207,6 +207,7 @@ impl VisualOptions {
                 puddle_runoff: reg.get_f32("r_puddle_runoff").unwrap_or(1.0),
                 puddle_dynamic: reg.get_f32("r_puddle_dynamic").unwrap_or(1.0) >= 0.5,
                 puddle_layers: reg.get_f32("r_puddle_layers").unwrap_or(0.0) >= 0.5,
+                puddle_async_update: reg.get_f32("r_puddle_async_update").unwrap_or(1.0) >= 0.5,
                 puddle_spill: reg.get_f32("r_puddle_spill").unwrap_or(0.0) >= 0.5,
                 puddle_depth: reg.get_f32("r_puddle_depth").unwrap_or(0.0),
                 puddle_shelter: reg.get_f32("r_puddle_shelter").unwrap_or(0.0),
@@ -324,6 +325,7 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_puddle_dynamic", "1", 0.0, 1.0, "Simulate downhill puddle flow, rainfall and evaporation (requires r_puddle_runoff and r_wet_patches)"),
         ("r_puddle_depth", "0", 0.0, 1.0, "Show dynamic puddle depth, receding edges and reflections"),
         ("r_puddle_layers", "0", 0.0, 1.0, "Simulate separate ground and elevated runoff (requires r_puddle_dynamic)"),
+        ("r_puddle_async_update", "1", 0.0, 1.0, "Parallel runoff and bounded uploads (0: serial, full maps)"),
         ("r_puddle_spill", "0", 0.0, 1.0, "Drain elevated runoff over edges onto exposed ground (requires r_puddle_layers)"),
         ("r_puddle_shelter", "0", 0.0, 1.0, "Retain runoff at shelter edges and limit puddle filling beneath moving cover"),
         ("r_rain_splashes", "0", 0.0, 1.0, "Close raindrop splashes on exposed ground"),
@@ -1407,6 +1409,9 @@ mod tests {
         let sky = VisualOptions::read(&reg).sky;
         assert_eq!((sky.wet_patches, sky.puddle_runoff), (1.0, 1.0));
         assert!(sky.puddle_dynamic);
+        assert!(sky.puddle_async_update);
+        reg.set("r_puddle_async_update", "0").unwrap();
+        assert!(!VisualOptions::read(&reg).sky.puddle_async_update);
         assert!(!sky.puddle_spill);
         reg.set("r_puddle_spill", "1").unwrap();
         assert!(VisualOptions::read(&reg).sky.puddle_spill);

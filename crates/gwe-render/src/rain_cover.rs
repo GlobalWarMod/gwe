@@ -127,6 +127,7 @@ pub(crate) struct RunoffField {
     spans: Vec<Vec<std::ops::Range<usize>>>,
     live_rows: std::ops::Range<usize>,
     pending: std::ops::Range<usize>,
+    pub(crate) optimized: bool,
 }
 
 impl RunoffField {
@@ -196,6 +197,7 @@ impl RunoffField {
         Self {
             live_rows: start..end,
             pending: 0..spans.len(),
+            optimized: true,
             spans,
             links, depth, exposure, sheltered: Vec::new(), east, south, elapsed: 0.0, peak,
             lower: None, spill_edges: None,
@@ -219,7 +221,7 @@ impl RunoffField {
         lower.elapsed = previous_phase;
         // Only dispatch on fixed ticks. The layers do not exchange any
         // volume until both workers have finished routing their own grid.
-        let parallel = self.depth.len() >= 65536 && dt > 0.0 && dt.is_finite()
+        let parallel = self.optimized && self.depth.len() >= 65536 && dt > 0.0 && dt.is_finite()
             && previous_phase + dt.min(RUNOFF_STEP) >= RUNOFF_STEP
             && (rain > 0.0 || (self.peak > 0.0 && lower.peak > 0.0))
             && rayon::current_num_threads() > 1;
@@ -721,8 +723,9 @@ impl RainCover {
         };
         // Full upload on creation/restore clears any stale cells from a
         // previous field. Inactive border rows stay zero until replacement.
+        let optimized = field.optimized;
         let upload = |plane: u32, layer: &mut RunoffField| -> Result<(), gwe_rhi::RhiError> {
-            let rows = layer.pending.clone();
+            let rows = if optimized { layer.pending.clone() } else { 0..height as usize };
             if rows.is_empty() { return Ok(()); }
             let data = &layer.depth[rows.start * width as usize..rows.end * width as usize];
             device.write_texture_rows(texture, plane * height + rows.start as u32,
@@ -988,9 +991,10 @@ mod tests {
             [0., 0., 0., 128., 3., 128.],
             slab(4., 124., 0.).into_iter().chain(slab(40., 80., 2.)),
         ).unwrap();
-        let simulate = |threads| {
+        let simulate = |threads, optimized| {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let mut field = RunoffField::layered(&cover, 0.0, true);
+            field.optimized = optimized;
             assert_eq!(field.pending, 0..256);
             assert_eq!(field.lower.as_ref().unwrap().pending, 0..256);
             field.pending = 0..0;
@@ -1010,7 +1014,8 @@ mod tests {
             assert_eq!(restored.lower.as_ref().unwrap().pending, 0..256);
             field.snapshot(&cover).depth
         };
-        assert_eq!(simulate(1), simulate(2));
+        assert_eq!(simulate(1, true), simulate(2, true));
+        assert_eq!(simulate(2, false), simulate(2, true));
     }
 
     fn deck_cover() -> RainCover {
