@@ -724,7 +724,7 @@ impl LuaUiApp {
                 Err(e) => log::warn!(target: "ui_lua", "advance failed: {e}"),
             }
         }
-        let out = self.update(dt, renderer, marker_world);
+        let out = self.update(dt, renderer, marker_world, remote_reports);
         self.drain_lua_commands();
         out
     }
