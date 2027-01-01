@@ -598,6 +598,7 @@ mod tests {
                 store,
                 slot,
                 &SaveInputs {
+                    renderer: None,
                     props: Some(props),
                     sim: Some(rt),
                     player: None,

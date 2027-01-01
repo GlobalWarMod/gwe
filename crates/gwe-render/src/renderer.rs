@@ -9217,6 +9217,38 @@ impl Renderer {
         self.env_visual_dirty = true;
     }
 
+    /// Captures the live grid when dynamic puddles have allocated one.
+    pub fn puddle_runoff_snapshot(&self) -> Option<crate::rain_cover::RunoffSnapshot> {
+        let world = self.world.as_ref()?;
+        let (cover, _) = world.runoff_cover.as_ref()?;
+        Some(world.runoff_field.as_ref()?.snapshot(cover))
+    }
+
+    /// Replaces the previous slot's grid before stepping the incoming world.
+    pub fn restore_puddle_runoff(&mut self, snapshot: Option<crate::rain_cover::RunoffSnapshot>) {
+        self.puddle_level = None;
+        self.env_visual_dirty = true;
+        let controls = self.sky_clock.controls;
+        let Some(world) = &mut self.world else { return };
+        let Some((cover, texture)) = &world.runoff_cover else { return };
+        let previous = world.runoff_field.take().is_some();
+        if controls.puddle_dynamic && controls.puddle_runoff > 0.0 && !world.runoff_upload_failed {
+            if let Some(snapshot) = snapshot {
+                match crate::rain_cover::RunoffField::from_snapshot(cover, snapshot) {
+                    Ok(field) => world.runoff_field = Some(field),
+                    Err(error) => log::warn!("puddle runoff restore skipped: {error}"),
+                }
+            }
+        }
+        if previous || world.runoff_field.is_some() {
+            if let Err(error) = cover.update_runoff(&*self.device, texture, world.runoff_field.as_ref()) {
+                log::warn!("puddle runoff restore upload failed: {error}");
+                world.runoff_field = None;
+                world.runoff_upload_failed = true;
+            }
+        }
+    }
+
     /// Advances the outdoor puddle level independently of the surface film.
     pub fn advance_rain_puddles(&mut self, rain: Option<f32>, dt: f32) -> f32 {
         let controls = self.sky_clock.controls;

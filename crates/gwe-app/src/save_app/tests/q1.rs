@@ -10,6 +10,7 @@ use std::time::Duration;
 
 fn inputs<'a>(cvars: &'a gwe_core::SharedCVars) -> SaveInputs<'a> {
     SaveInputs {
+        renderer: None,
         props: None,
         sim: None,
         player: None,

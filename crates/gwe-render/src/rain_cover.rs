@@ -498,9 +498,97 @@ fn shore_distance(field: &mut [u8], width: usize) {
     }
 }
 
+/// Per-cell water and fixed-step phase for a local slot.
+#[derive(Debug)]
+pub struct RunoffSnapshot {
+    pub size: [u32; 2],
+    pub grid: [f32; 4],
+    pub geometry: u64,
+    pub elapsed: f32,
+    pub depth: Vec<f32>,
+}
+
+impl RunoffField {
+    pub(crate) fn snapshot(&self, cover: &RainCover) -> RunoffSnapshot {
+        RunoffSnapshot {
+            size: cover.size,
+            grid: cover.grid,
+            geometry: cover.runoff_geometry(),
+            elapsed: self.elapsed,
+            depth: self.depth.clone(),
+        }
+    }
+
+    pub(crate) fn from_snapshot(cover: &RainCover, snapshot: RunoffSnapshot) -> Result<Self, &'static str> {
+        if snapshot.size != cover.size
+            || snapshot.grid.map(f32::to_bits) != cover.grid.map(f32::to_bits)
+            || snapshot.geometry != cover.runoff_geometry()
+            || snapshot.depth.len() != cover.runoff_floors().len()
+        {
+            return Err("saved runoff grid does not match the level");
+        }
+        let mut field = Self::new(cover, 0.0);
+        if !(0.0..=RUNOFF_STEP).contains(&snapshot.elapsed)
+            || snapshot.depth.iter().zip(&field.links).any(|(&depth, &flags)| {
+                !depth.is_finite() || depth < 0.0 || (depth > 0.0 && flags & LIVE == 0)
+            })
+        {
+            return Err("saved runoff cells or step phase are invalid");
+        }
+        field.elapsed = snapshot.elapsed;
+        field.peak = snapshot.depth.iter().copied().fold(0.0_f32, f32::max);
+        field.depth = snapshot.depth;
+        Ok(field)
+    }
+}
+
+impl RainCover {
+    fn runoff_geometry(&self) -> u64 {
+        // FNV-1a over the two height planes and whether each cell contains
+        // authored water. Hash the stable input geometry, not solver flags.
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for plane in [self.runoff_floors(), self.heights.as_slice()] {
+            for value in plane {
+                for byte in value.to_le_bytes() {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        for i in 0..self.heights.len() {
+            let wet = self.shore.as_ref().is_some_and(|shore| shore[i] != 0);
+            hash = (hash ^ wet as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runoff_snapshot_restores_cell_depths_and_phase_for_matching_geometry() {
+        let mut cover = RainCover::from_triangles(
+            [0., 0., 0., 1.5, 1., 0.5],
+            [[[0., 0., 0.], [1.5, 0., 0.], [1.5, 0., 0.5]]],
+        ).unwrap();
+        cover.heights = vec![0.06, 0.0, NO_ROOF].into();
+        let mut field = RunoffField::new(&cover, 1.0);
+        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 1.0, f32::INFINITY));
+        assert!(!field.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY));
+        assert_ne!(field.depth[0], field.depth[1]);
+        let restored = RunoffField::from_snapshot(&cover, field.snapshot(&cover)).ok().unwrap();
+        assert_eq!(restored.depth, field.depth);
+        assert_eq!(restored.film(), field.film());
+        assert_eq!(restored.elapsed, RUNOFF_STEP / 2.0);
+
+        let mut bad = field.snapshot(&cover);
+        bad.depth[2] = 0.01;
+        assert!(RunoffField::from_snapshot(&cover, bad).is_err());
+        let snapshot = field.snapshot(&cover);
+        cover.heights = vec![0.05, 0.0, NO_ROOF].into();
+        assert!(RunoffField::from_snapshot(&cover, snapshot).is_err());
+    }
 
     #[test]
     fn runoff_drains_high_ground_and_conserves_water_across_a_sill() {
