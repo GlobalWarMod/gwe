@@ -7552,7 +7552,7 @@ impl Renderer {
             spring * strength,
             autumn * strength,
             winter * strength,
-            (0.25 * winter + 0.06 * autumn) * strength,
+            (0.78 * winter + 0.24 * autumn) * strength,
         ];
         if self.seasonal_leaves != next {
             self.seasonal_leaves = next;
@@ -14017,10 +14017,11 @@ pub(crate) mod tests {
             batch.blend = WorldBlendMode::AlphaTest;
         }
         batches[0].seasonal_leaves = true;
-        r.set_world_batches(&mesh, &textures, &batches).unwrap();
-
         for deferred in [false, true] {
             r.set_deferred(deferred).unwrap();
+            r.set_world_batches(&mesh, &textures, &batches[1..]).unwrap();
+            let bare = render_bytes(&mut r, &device, 2);
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
             r.set_seasonal_leaves([0., 0., 1., 0.], 1.);
             let summer = render_bytes(&mut r, &device, 2);
             r.set_seasonal_leaves([0., 0., 0., 1.], 1.);
@@ -14033,6 +14034,20 @@ pub(crate) mod tests {
                 }
             }
             assert!(changed > 32, "seasonal colour absent, deferred={deferred}");
+
+            r.set_seasonal_leaves([1., 0., 0., 0.], 1.);
+            let winter = render_bytes(&mut r, &device, 2);
+            let restored_background = |frame: &[u8]| {
+                summer.chunks_exact(4)
+                    .zip(bare.chunks_exact(4))
+                    .zip(frame.chunks_exact(4))
+                    .filter(|((summer, bare), seasonal)| summer != bare && bare == seasonal)
+                    .count()
+            };
+            let autumn_gaps = restored_background(&autumn);
+            let winter_gaps = restored_background(&winter);
+            assert!(autumn_gaps > 32, "autumn leaf gaps absent, deferred={deferred}");
+            assert!(winter_gaps > autumn_gaps, "winter should reveal more background");
 
             r.set_seasonal_leaves([0., 0., 0., 1.], 0.);
             let disabled = render_bytes(&mut r, &device, 2);
