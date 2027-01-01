@@ -91,6 +91,7 @@ pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
     ("r_rt_budget_profile", "0", CVarKind::Int { min: 0, max: 3 }, "Adaptive RT quality: range only, balanced, preserve reflections, preserve diffuse GI"),
     ("r_rt_budget_ms", "0", CVarKind::Float { min: 0.0, max: 16.0 }, "Primary Lighting GPU budget in ms, zero disables this limit"),
     ("r_volumetric_lights", "0", CVarKind::Int { min: 0, max: 3 }, "Volumetric lights: off, low, high or high with shadowed sunlight"),
+    ("r_volumetric_ground_mist", "0", CVarKind::Float { min: 0.0, max: 1.0 }, "Height-dependent scattering around lamps and the flashlight"),
     ("r_volumetric_density", "1", CVarKind::Float { min: 0.0, max: 2.0 }, "Volumetric scattering density multiplier"),
 ];
 
@@ -150,6 +151,7 @@ impl VisualOptions {
                 budget_profile: reg.get_i32("r_rt_budget_profile").unwrap_or(0) as u32,
                 budget_ms: reg.get_f32("r_rt_budget_ms").unwrap_or(0.0),
                 volume: reg.get_i32("r_volumetric_lights").unwrap_or(0) as u32,
+                ground_mist: reg.get_f32("r_volumetric_ground_mist").unwrap_or(0.0),
                 density: reg.get_f32("r_volumetric_density").unwrap_or(1.0),
             },
             sky: gwe_render::celestial::SkyControls {

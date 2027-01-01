@@ -82,18 +82,22 @@ impl Maps {
 
 // All local bounce readers use a 0.5 threshold. Keep the fractional
 // payload below 0.25 so older shaders retain exactly the same switch.
-fn local_effects(bounce: bool, guard: f32) -> f32 {
+fn local_effects(bounce: bool, guard: f32, mist: f32) -> f32 {
     let code = (guard.clamp(0.0, 1.0) * 255.0).round();
-    u8::from(bounce) as f32 + code / 262144.0
+    let mist_code = (mist.clamp(0.0, 1.0) * 255.0).round();
+    u8::from(bounce) as f32 + (code + 256.0 * mist_code) / 262144.0
 }
 
 #[test]
 fn ray_options_local_effects_preserve_bounce() {
     for bounce in [false, true] {
         for code in 0..=255 {
-            let packed = local_effects(bounce, code as f32 / 255.0);
+            let mist = 255 - code;
+            let packed = local_effects(bounce, code as f32 / 255.0, mist as f32 / 255.0);
             assert_eq!(packed > 0.5, bounce);
-            assert_eq!((packed.fract() * 262144.0) as u32, code);
+            let bits = (packed.fract() * 262144.0) as u32;
+            assert_eq!(bits & 255, code);
+            assert_eq!(bits >> 8, mist);
         }
     }
 }
@@ -113,7 +117,7 @@ impl Renderer {
             | (self.ray_strength[0] << 11) | (self.ray_strength[1] << 18)) as f32;
         data[38] = self.history_weight;
         data[39] = quality[1] as f32;
-        data[37] = local_effects(self.local_bounce, opt.history_guard);
+        data[37] = local_effects(self.local_bounce, opt.history_guard, opt.ground_mist);
         let flag = |value| if value { 1.0 } else { 0.0 };
         data[40..44].copy_from_slice(&[flag(dynamic), bounces as f32,
             opt.gi_second_strength.clamp(0.0, 2.0), opt.volume as f32]);

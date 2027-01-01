@@ -54,6 +54,8 @@ pub struct RayOptions {
     pub volume: u32,
     /// Volumetric scattering density multiplier.
     pub density: f32,
+    /// Low mist in the shadowed local-light volume.
+    pub ground_mist: f32,
 }
 
 impl Default for RayOptions {
@@ -85,6 +87,7 @@ impl Default for RayOptions {
             budget_ms: 0.0,
             volume: 0,
             density: 1.0,
+            ground_mist: 0.0,
         }
     }
 }
