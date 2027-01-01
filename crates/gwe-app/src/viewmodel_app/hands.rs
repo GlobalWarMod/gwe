@@ -351,6 +351,8 @@ pub(super) struct HandsGrip {
     uploaded: bool,
     left: Option<LeftGrip>,
     arm_framing: Option<Mat4>,
+    grip_lock: bool,
+    support_globals: Vec<Mat4>,
 }
 
 impl HandsGrip {
@@ -408,6 +410,7 @@ impl HandsGrip {
         model.apply_skin_pose(&hip)?;
         let item_to_hands = inverse_attachment(model.global_bone(bone), profile.item_attach)
             .ok_or("invalid hands attachment transform")?;
+        let support_globals = vec![Mat4::IDENTITY; model.skeleton.bone_count()];
         Ok(Self {
             model,
             item_to_hands,
@@ -432,6 +435,8 @@ impl HandsGrip {
             uploaded: false,
             left: None,
             arm_framing: None,
+            grip_lock: false,
+            support_globals,
         })
     }
 
@@ -486,6 +491,42 @@ impl HandsGrip {
         let local = posed_bone(skeleton, &self.pose, parent).inverse().transform_vector3(shift);
         if local.is_finite() {
             self.pose.bones[upper].translation += local * frame.weight;
+        }
+    }
+
+    pub(super) fn set_grip_lock(&mut self, enabled: bool) {
+        self.grip_lock = enabled;
+    }
+
+    fn support_wrist(&self) -> Option<(usize, usize, usize, Mat4)> {
+        let skeleton = &self.model.skeleton;
+        let wrist = skeleton.find_bone("l_hand")?;
+        let forearm = skeleton.find_bone("l_forearm")?;
+        let upper = skeleton.find_bone("l_upperarm")?;
+        let reference = posed_bone(skeleton, &self.pose, self.anchor).inverse()
+            * posed_bone(skeleton, &self.pose, wrist);
+        reference.is_finite().then_some((upper, forearm, wrist, reference))
+    }
+
+    fn stabilize_support(&mut self, (upper, forearm, wrist, reference): (usize, usize, usize, Mat4)) {
+        let skeleton = &self.model.skeleton;
+        let target = posed_bone(skeleton, &self.pose, self.anchor) * reference;
+        let pole = posed_bone(skeleton, &self.pose, forearm).w_axis.truncate();
+        if gwe_anim::solve_two_bone_ik_with(
+            skeleton,
+            &mut self.pose,
+            upper,
+            forearm,
+            wrist,
+            target.w_axis.truncate(),
+            pole,
+            1.0,
+            &mut self.support_globals,
+        ) {
+            let local = posed_bone(skeleton, &self.pose, forearm).inverse() * target;
+            if local.is_finite() {
+                self.pose.bones[wrist].rotation = gwe_anim::Transform::from_mat4(&local).rotation;
+            }
         }
     }
 
@@ -660,8 +701,18 @@ impl HandsGrip {
                 self.sprint_weight = f32::from(sprinting);
             }
             self.sprint_weight = approach(self.sprint_weight, f32::from(sprinting), step);
+            let support = if self.grip_lock && action.is_none()
+                && !self.left.as_ref().is_some_and(|left| left.active)
+            {
+                self.support_wrist()
+            } else {
+                None
+            };
             self.apply_gait(movement.phase);
             blend(&mut self.pose, &self.gait_pose, self.gait_weight);
+            if let Some(support) = support {
+                self.stabilize_support(support);
+            }
         }
         if let Some(frame) = action {
             if self.last_action.map(|previous| previous.action) != Some(frame.action) {
@@ -1053,6 +1104,20 @@ mod tests {
         let later = GripMovement { phase: 0.5, ..run };
         hands.apply_frame(0.0, later, 1.0 / 60.0, None).unwrap();
         assert_ne!(hands.model.palette, running);
+
+        // A moving support wrist stays closer to its authored weapon-space grip.
+        let relative = |hands: &HandsGrip| {
+            let mount = hands.model.global_bone(hands.anchor);
+            mount.inverse().transform_point3(hands.model.global_bone(left).w_axis.truncate())
+        };
+        let unlocked = relative(&hands);
+        let reference = posed_bone(&hands.model.skeleton, &hands.hip, hands.anchor)
+            .inverse()
+            .transform_point3(posed_bone(&hands.model.skeleton, &hands.hip, left).w_axis.truncate());
+        hands.set_grip_lock(true);
+        hands.apply_frame(0.0, later, 1.0 / 60.0, None).unwrap();
+        assert!(relative(&hands).distance(reference) <= unlocked.distance(reference) + 1e-4);
+        hands.set_grip_lock(false);
 
         // A sprint changes the clip without resetting the normalized phase.
         let sprint = GripMovement {

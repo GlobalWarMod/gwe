@@ -1018,7 +1018,7 @@ fn hud_profiles_fall_back_safely_on_missing_sections_and_roots() {
 
 #[test]
 fn depth_adjustment_tracks_the_camera_axis_for_both_slots() {
-    let hud = Framing { fov: 60.0, offset: -0.04 };
+    let hud = Framing { fov: 60.0, offset: -0.04, laser_zero: false, grip_lock: false };
     for rig in [hud_rig_local(), hud_rig_local_left()] {
         let shifted = hud.place(rig);
         let delta = shifted.transform_point3(Vec3::ZERO) - rig.transform_point3(Vec3::ZERO);
