@@ -58,6 +58,8 @@ pub struct SkyControls {
     pub rain_splashes: f32,
     pub rain_slant: f32,
     pub wet_drying: f32,
+    pub puddle_fill_time: f32,
+    pub puddle_evaporation_time: f32,
 }
 
 impl Default for SkyControls {
@@ -115,6 +117,8 @@ impl Default for SkyControls {
             rain_splashes: 0.0,
             rain_slant: 0.0,
             wet_drying: 0.0,
+            puddle_fill_time: 12.0,
+            puddle_evaporation_time: 45.0,
         }
     }
 }

@@ -1905,6 +1905,7 @@ pub struct Renderer {
     /// Weather visual v2 settings (`set_weather_visual`): height fog, wet
     /// surfaces, second rain layer + gusts. Default = all off.
     weather_visual: WeatherVisualSettings,
+    puddle_level: Option<f32>,
     /// `true` when the extended environment uniform must be rewritten on the
     /// next frame (`set_weather_visual` changed the settings).
     env_visual_dirty: bool,
@@ -5083,6 +5084,7 @@ impl Renderer {
         snowfall: Snowfall::default(),
         rain_gpu,
         weather_visual: WeatherVisualSettings::default(),
+        puddle_level: None,
         env_visual_dirty: false,
         fx_pipeline,
         fx_layout,
@@ -8872,6 +8874,30 @@ impl Renderer {
         1. + k.min(1.) * (2. * sun + wind)
     }
 
+    /// Advances the outdoor puddle level independently of the surface film.
+    pub fn advance_rain_puddles(&mut self, rain: Option<f32>, dt: f32) -> f32 {
+        let controls = self.sky_clock.controls;
+        let level = match rain {
+            Some(target) if !self.underground && controls.wet_patches > 0.0 => {
+                let previous = self.puddle_level.unwrap_or(0.0);
+                let next = if target >= previous {
+                    crate::weather_visual::step_puddle_level(previous, target, dt, controls.puddle_fill_time)
+                } else {
+                    crate::weather_visual::step_puddle_level(
+                        previous, target, dt * self.surface_drying_rate(), controls.puddle_evaporation_time,
+                    )
+                };
+                Some(next)
+            }
+            _ => None,
+        };
+        if self.puddle_level != level {
+            self.puddle_level = level;
+            self.env_visual_dirty = true;
+        }
+        level.unwrap_or(0.0)
+    }
+
     /// Weather visual v2 settings currently applied (sanitized).
     pub fn weather_visual(&self) -> WeatherVisualSettings {
         self.weather_visual
@@ -8921,7 +8947,12 @@ impl Renderer {
         if !self.underground {
             packed[surface] = controls.terrain_stochastic.clamp(0., 1.);
             packed[surface + 1] = controls.terrain_relief.clamp(0., 1.);
-            packed[surface + 2] = controls.wet_patches.clamp(0., 1.);
+            let gain = controls.wet_patches.clamp(0., 1.);
+            packed[surface + 2] = match self.puddle_level {
+                // Values above one carry gain and water level as unorm8, preserving the uniform layout.
+                Some(level) if gain > 0.0 => 2.0 + (gain * 255.0).round() * 256.0 + (level * 255.0).round(),
+                _ => gain,
+            };
             if self.rain.enabled && self.rain.density > 0. {
                 packed[surface + 3] = controls.rain_splashes.clamp(0., 1.) * self.rain.density.min(1.)
                     * self.snowfall.liquid_fraction();
