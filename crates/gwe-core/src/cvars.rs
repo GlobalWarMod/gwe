@@ -734,6 +734,7 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
         ("cutaway_all_npcs", "0", Bool, "Cutaway targets: also all live NPCs / sim agents nearest to the camera", arch),
         // ---- render: details --------------------------------------------
         ("r_details", "1", Bool, "Detail objects (X-Ray level.details grass / clutter)", arch),
+        ("r_detail_trample", "1", Bool, "Bend detail grass under players and actors", arch),
         ("r_detail_radius", "30.0", Float { min: 5.0, max: 60.0 }, "Detail radius / fade distance (m)", arch),
         ("r_detail_density", "0.6", Float { min: 0.1, max: 0.99 }, "Detail decompression density (r__detail_density)", arch),
         ("r_detail_scale", "1.0", Float { min: 0.2, max: 4.0 }, "Detail instance scale multiplier", arch),

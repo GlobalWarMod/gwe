@@ -284,6 +284,7 @@ struct Config {
     /// `r__detail_height` decompression height/scale (`--detail-height`,
     /// 0.01..16, default 1).
     detail_height: f32,
+    detail_trample: bool,
     /// Procedural sky pass (`--sky` default on, `--no-sky` disables it).
     sky: bool,
     /// Weather file name (`--weather <name>` → `weathers/<name>.ltx`) for the
@@ -552,6 +553,7 @@ impl Default for Config {
             detail_density: gwe_assets_xray::details::DEFAULT_DETAIL_DENSITY,
             detail_scale: details::DEFAULT_SCALE,
             detail_height: details::DEFAULT_HEIGHT,
+            detail_trample: true,
             sky: true,
             weather: None,
             weather_hour: 12,
@@ -971,6 +973,7 @@ fn details_options(cfg: &Config) -> details::DetailsOptions {
         density: cfg.detail_density,
         scale: cfg.detail_scale,
         height: cfg.detail_height,
+        trample: cfg.detail_trample,
     }
 }
 
