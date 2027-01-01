@@ -378,6 +378,7 @@ struct BatchMove {
 // the previous move. Reuse that query only for identical input bits.
 struct CachedMove {
     spawned: bool,
+    rest_dy: Option<f32>,
     start: Vector,
     desired: Vector,
     id: CharacterId,
@@ -4566,8 +4567,30 @@ impl RapierPhysicsWorld {
                 let result = ctx.compute_move(&entry.setup(), entry.state(), Vector::ZERO, dt, false);
                 if result.log.count != 0 { return; }
                 let mut row = BatchMove::new(&result, None);
+                // Validate the next grounded query on the same immutable
+                // terrain. Only promote an exact fixed point after spawn.
+                let rest_dy = if result.grounded && result.vertical_velocity.to_bits() == 0 {
+                    let state = CharMoveState {
+                        position: result.position,
+                        grounded: true,
+                        vertical_velocity: 0.0,
+                        support_y: result.support_y,
+                    };
+                    let rest = ctx.compute_move(&entry.setup(), state, Vector::ZERO, dt, false);
+                    let fixed = rest.log.count == 0 && rest.grounded && rest.vertical_velocity.to_bits() == 0
+                        && rest.support_y.map(f32::to_bits) == result.support_y.map(f32::to_bits)
+                        && rest.sliding_down_slope == result.sliding_down_slope
+                        && rest.velocity.to_array().map(f32::to_bits) == result.velocity.to_array().map(f32::to_bits)
+                        && rest.position.to_array().map(f32::to_bits) == result.position.to_array().map(f32::to_bits)
+                        && rest.translation.x.to_bits() == 0 && rest.translation.z.to_bits() == 0;
+                    // The reported displacement can be nonzero even when
+                    // adding it to the centre rounds back to the same pose.
+                    fixed.then_some(rest.translation.y)
+                } else {
+                    None
+                };
                 row.cached = Some(CachedMove {
-                    spawned: true, start: entry.position, desired: Vector::ZERO,
+                    spawned: true, rest_dy, start: entry.position, desired: Vector::ZERO,
                     id, dt, translation: result.translation,
                 });
                 *slot = Some(row);
@@ -4758,7 +4781,13 @@ impl RapierPhysicsWorld {
                                 row.reused = true;
                                 row.walk_reused = desired.to_array().map(f32::to_bits) != [0; 3];
                             } else {
-                                row.cached = None;
+                                // The outgoing spawn translation is already in out.
+                                row.cached = row.cached.take().and_then(|mut c| {
+                                    c.spawned = false;
+                                    c.start = row.position;
+                                    c.translation = Vector::new(0.0, c.rest_dy.take()?, 0.0);
+                                    Some(c)
+                                });
                             }
                             return out;
                         }
@@ -4774,6 +4803,7 @@ impl RapierPhysicsWorld {
                 {
                     row.cached = Some(CachedMove {
                         spawned: false,
+                        rest_dy: None,
                         start: entry.position,
                         desired,
                         id: req.character,

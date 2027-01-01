@@ -1133,8 +1133,12 @@ impl NavGraph {
             } else {
                 0
             };
+            // The parent already reached itself two edges earlier at
+            // no greater cost. A replacement label can only dominate it.
+            let parent_node = scratch.labels.get(label.parent as usize)
+                .map_or(INVALID_NODE, |parent| parent.node);
             for (slot, &next) in self.links_slice(label.node).iter().enumerate() {
-                if is_blocked(next) || closed(label.node, next) {
+                if is_blocked(next) || closed(label.node, next) || next == parent_node {
                     continue;
                 }
                 let next_pos = self.node_position(next);

@@ -377,8 +377,9 @@ fn spawn_cache_is_live_after_terrain_step_and_rechecks_inputs() {
                 .at(Vec3::new(0., 7.5, 0.)),
         ).unwrap();
         world.step(DT);
-        let ids = [0., 3., 6.].map(|x| {
-            let mut desc = CharacterControllerDesc::human(Vec3::new(x, 8.92, 0.));
+        let ids = [0., 3., 6., 9.].map(|x| {
+            let y = if x == 9. { 12.0 } else { 8.92 };
+            let mut desc = CharacterControllerDesc::human(Vec3::new(x, y, 0.));
             desc.mode = ControllerMode::Fast;
             world.create_character(&desc).unwrap()
         });
@@ -405,8 +406,14 @@ fn spawn_cache_is_live_after_terrain_step_and_rechecks_inputs() {
         assert_eq!(a, b);
         if tick == 0 {
             let consumed = warm.batch_computed[0].as_ref().unwrap();
-            assert!(consumed.cached.is_none());
+            assert!(warm.batch_computed[3].as_ref().unwrap().cached.is_none());
+            let cache = consumed.cached.as_ref().expect("flat spawn should settle");
+            assert!(!cache.spawned && cache.rest_dy.is_none());
+            assert_eq!(cache.start, consumed.position);
+            assert_ne!(cache.translation.y, 0.0);
             assert!(!consumed.reused && !consumed.walk_reused);
+        } else {
+            assert!(warm.batch_computed[0].as_ref().unwrap().reused);
         }
         warm.step(DT);
         cold.step(DT);

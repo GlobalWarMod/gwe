@@ -5,7 +5,7 @@ import io
 import struct
 import unittest
 
-from mt_scheduler import capsules, correlate, dispatch, joins, threads
+from mt_scheduler import capsules, correlate, dispatch, joins, overlap, threads
 
 
 def process(pid, states):
@@ -18,6 +18,21 @@ def process(pid, states):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_overlap_requires_both_workers_in_one_enclosed_snapshot(self):
+        samples = io.StringIO("""start_ns,end_ns,name,state
+1,3,gwe-rayon-1,1
+1,3,gwe-rayon-2,1
+3,4,gwe-rayon-1,1
+4,5,gwe-rayon-2,1
+5,6,gwe-rayon-1,1
+5,6,gwe-rayon-2,1
+6,7,gwe-rayon-1,2
+6,7,gwe-rayon-2,1
+""")
+        out = io.StringIO()
+        overlap(samples, ["sim overlap: tick=2 owner=1 worker=2 begin=2 end=7"], out)
+        self.assertEqual(out.getvalue().splitlines()[1], "2,gwe-rayon-1,gwe-rayon-2,2,1,2,1")
+
     def test_selects_only_gwe_pid(self):
         other = process(123, [5])
         struct.pack_into("<I", other, 0, len(other))

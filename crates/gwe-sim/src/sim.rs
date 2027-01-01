@@ -3898,7 +3898,7 @@ impl WorldSim {
 
     fn tick_inner(&mut self, tick_t0: Instant, ice: Option<npc_ice::IceTick<'_>>) -> TickCounters {
         #[cfg(windows)]
-        let profile = self.slow_ticks.profile();
+        let mut profile = self.slow_ticks.profile();
         self.contacts.reset_dispatch();
         self.steer_times = None;
         self.fire_times = None;
@@ -4049,7 +4049,11 @@ impl WorldSim {
             self.resolve_npc_ice(&mut outcomes, contact);
             self.resolve_swimmers(&mut outcomes, swim, contact);
         }
-        let (world_step_ns, overlap) = self.step_physics(&outcomes, &mut counters);
+        let (world_step_ns, overlap) = self.step_physics(
+            &outcomes, &mut counters,
+            #[cfg(windows)]
+            profile.as_mut().filter(|_| self.slow_ticks.probe_world),
+        );
 
         // f) commit -----------------------------------------------------------------------
         let t = Instant::now();
@@ -4184,9 +4188,12 @@ impl WorldSim {
         if let Some(sample) = &overlap {
             sample.publish(slow);
         }
-        if slow && gwe_profiler::enabled() {
-            self.contacts.record_slow_dispatch();
-            self.slow_ticks.record(mt_overlap::SlowTick {
+        let cold = tick < 2 && self.slow_ticks.collect_joins();
+        if (slow || cold) && gwe_profiler::enabled() {
+            if slow {
+                self.contacts.record_slow_dispatch();
+            }
+            let row = mt_overlap::SlowTick {
                 tick: self.tick,
                 total: tick_ns,
                 worker: rayon::current_thread_index(),
@@ -4213,7 +4220,13 @@ impl WorldSim {
                 nav_paths: nav_paths_ns,
                 combat_sensors: combat_sensors_ns,
                 world: overlap,
-            });
+            };
+            if cold {
+                self.slow_ticks.cold.push(row.to_string());
+            }
+            if slow {
+                self.slow_ticks.record(row);
+            }
         }
         counters
     }
@@ -4697,6 +4710,7 @@ impl WorldSim {
             });
         }
         let ids: Vec<_> = self.agents.iter().map(|a| a.character).collect();
+        self.combat.warm_scan(ids.len());
         self.warm_travel_movement(ids.len());
         self.physics.warm_spawn_moves(&ids, self.dt);
         // Touch the large inline outcome buffer on the loading worker. The
@@ -4902,6 +4916,7 @@ impl WorldSim {
         &mut self,
         outcomes: &[CharacterMoveOutcome],
         counters: &mut TickCounters,
+        #[cfg(windows)] profile: Option<&mut mt_dispatch::Scope>,
     ) -> (u64, Option<mt_overlap::Overlap>) {
         let dt = self.dt;
         let overlap = crowd_parallel(outcomes.len());
@@ -4987,7 +5002,12 @@ impl WorldSim {
         let start = Instant::now();
         let _zone = gwe_profiler::zone!("sim/world_step");
         if overlap && gwe_profiler::enabled() {
-            let sample = mt_overlap::Overlap::measure(start, || physics.step(dt), collect);
+            let sample = mt_overlap::Overlap::measure(
+                start, self.slow_ticks.collect_joins(),
+                #[cfg(windows)]
+                profile,
+                || physics.step(dt), collect,
+            );
             return (start.elapsed().as_nanos() as u64, Some(sample));
         }
         if overlap {

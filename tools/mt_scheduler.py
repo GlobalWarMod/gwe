@@ -2,6 +2,7 @@
 
 python tools/mt_scheduler.py samples.csv path/to/gwe.exe [arguments...]
 python tools/mt_scheduler.py --summary samples.csv run.log
+python tools/mt_scheduler.py --overlap samples.csv run.log
 python tools/mt_scheduler.py --dispatch run.log
 python tools/mt_scheduler.py --joins run.log
 python tools/mt_scheduler.py --capsules run.log
@@ -115,6 +116,38 @@ class Sampler:
             time.sleep(0.005)
 
 
+def overlap(samples, log, output):
+    """Count complete OS snapshots inside both branches of a world step."""
+    from bisect import bisect_left
+    snapshots = {}
+    for r in csv.DictReader(samples):
+        key = int(r["start_ns"]), int(r["end_ns"])
+        snapshots.setdefault(key, {})[r["name"]] = int(r["state"])
+    keys = sorted(snapshots)
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(("tick", "owner", "worker", "samples", "owner_ready", "worker_ready", "both_ready"))
+    for line in log:
+        if not line.startswith("sim overlap: "):
+            continue
+        r = dict(item.split("=", 1) for item in line.split() if "=" in item)
+        owner, worker = ("gwe-rayon-" + r[k] for k in ("owner", "worker"))
+        end = int(r["end"])
+        counts = [0, 0, 0, 0]
+        for i in range(bisect_left(keys, (int(r["begin"]),)), len(keys)):
+            key = keys[i]
+            if key[0] >= end:
+                break
+            states = snapshots[key]
+            if key[1] > end or owner not in states or worker not in states:
+                continue
+            a, b = states[owner] == 1, states[worker] == 1
+            counts[0] += 1
+            counts[1] += a
+            counts[2] += b
+            counts[3] += a and b
+        writer.writerow((r["tick"], owner, worker, *counts))
+
+
 def correlate(samples, log, output):
     """Report only observations fully enclosed by each slow tick."""
     observations = {}
@@ -218,10 +251,11 @@ if __name__ == "__main__":
         with open(sys.argv[2], encoding="utf-8", errors="replace") as log:
             parsers[sys.argv[1]](log, sys.stdout)
         sys.exit(0)
-    if len(sys.argv) == 4 and sys.argv[1] == "--summary":
+    if len(sys.argv) == 4 and sys.argv[1] in ("--summary", "--overlap"):
         with open(sys.argv[2], encoding="utf-8", newline="") as samples:
             with open(sys.argv[3], encoding="utf-8", errors="replace") as log:
-                correlate(samples, log, sys.stdout)
+                report = overlap if sys.argv[1] == "--overlap" else correlate
+                report(samples, log, sys.stdout)
         sys.exit(0)
     if len(sys.argv) < 3:
         sys.exit(__doc__)

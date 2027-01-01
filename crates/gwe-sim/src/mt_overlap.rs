@@ -5,6 +5,7 @@ use std::time::Instant;
 
 #[derive(Default, Debug, PartialEq)]
 pub(super) struct Overlap {
+    window: Option<Window>,
     first: u64,
     physics: u64,
     collect: u64,
@@ -12,32 +13,89 @@ pub(super) struct Overlap {
     tail: u64,
 }
 
+// Wall clock is used only for correlation with external scheduler samples.
+// Durations still come from the monotonic clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Window {
+    owner: usize,
+    worker: usize,
+    begin: u128,
+    end: u128,
+    #[cfg(windows)]
+    dispatch: [Option<(u32, u64)>; 2],
+}
+
 impl Overlap {
     pub(super) fn measure(
         start: Instant,
+        trace: bool,
+        #[cfg(windows)] profile: Option<&mut super::mt_dispatch::Scope>,
         physics: impl FnOnce() + Send,
         collect: impl FnOnce(),
     ) -> Self {
         let clock = || start.elapsed().as_nanos() as u64;
+        let stamp = || std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let mut world = None;
+        let mut owner = None;
         let mut first = 0;
         let mut end = 0;
         let mut collected = 0;
+        #[cfg(windows)]
+        let probe = profile.is_some();
+        #[cfg(windows)]
+        let (mut owner_stats, mut worker_stats) = (None, None);
         rayon::in_place_scope(|scope| {
             scope.spawn(|_| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/phys/world_step");
+                let begin = trace.then(stamp);
                 first = clock();
+                #[cfg(windows)]
+                if let Some(mut stats) = probe.then(super::mt_dispatch::Scope::begin).flatten() {
+                    worker_stats = stats.measure(physics);
+                } else {
+                    physics();
+                }
+                #[cfg(not(windows))]
                 physics();
                 end = clock();
+                if let Some(begin) = begin {
+                    world = rayon::current_thread_index().map(|id| (id, begin, stamp()));
+                }
             });
             let _z = gwe_profiler::zone!("sim/commit_grounded");
+            let begin = trace.then(stamp);
+            #[cfg(windows)]
+            if let Some(stats) = profile {
+                owner_stats = stats.measure(collect);
+            } else {
+                collect();
+            }
+            #[cfg(not(windows))]
             collect();
             collected = clock();
+            if let Some(begin) = begin {
+                owner = rayon::current_thread_index().map(|id| (id, begin, stamp()));
+            }
         });
-        Self::from_offsets(first, end, collected, clock())
+        let mut sample = Self::from_offsets(first, end, collected, clock());
+        if let (Some((owner, a, b)), Some((worker, c, d))) = (owner, world) {
+            let begin = a.max(c);
+            let end = b.min(d);
+            if owner != worker && begin < end {
+                sample.window = Some(Window {
+                    owner, worker, begin, end,
+                    #[cfg(windows)]
+                    dispatch: [owner_stats, worker_stats],
+                });
+            }
+        }
+        sample
     }
 
     fn from_offsets(first: u64, end: u64, collect: u64, joined: u64) -> Self {
         Self {
+            window: None,
             first,
             physics: end.saturating_sub(first),
             collect,
@@ -151,6 +209,7 @@ impl std::fmt::Display for SlowTick {
 // End of the last recorded job -> caller back from Rayon. Batch tails
 // include the reduction and scheduling, not just time off the CPU.
 struct Joins {
+    window: Option<Window>,
     tick: u64,
     ns: u64,
     handoff: Option<[u64; 2]>,
@@ -174,6 +233,9 @@ impl std::fmt::Display for Joins {
 
 #[derive(Default)]
 pub(super) struct History {
+    pub(super) cold: Vec<String>,
+    #[cfg(windows)]
+    pub(super) probe_world: bool,
     joins: std::collections::VecDeque<Joins>,
     rows: Vec<SlowTick>,
     #[cfg(windows)]
@@ -187,6 +249,9 @@ impl History {
             .and_then(|v| v.parse::<usize>().ok())
             .is_some_and(|v| (1..=4096).contains(&v));
         Self {
+            #[cfg(windows)]
+            probe_world: std::env::var("GWE_MT_WORKER_DISPATCH").as_deref() == Ok("1"),
+            cold: Vec::new(),
             joins: Default::default(),
             rows: Vec::with_capacity(if enabled { 24 } else { 0 }),
             #[cfg(windows)]
@@ -195,6 +260,7 @@ impl History {
     }
 
     pub(super) fn clear(&mut self) {
+        self.cold.clear();
         self.rows.clear();
         self.joins.clear();
         #[cfg(windows)]
@@ -217,6 +283,7 @@ impl History {
             self.joins.pop_front();
         }
         self.joins.push_back(Joins {
+            window: world.and_then(|w| w.window),
             tick,
             ns,
             handoff: None,
@@ -264,10 +331,24 @@ impl History {
 impl Drop for History {
     fn drop(&mut self) {
         use std::io::Write;
-        if !(self.rows.is_empty() && self.joins.is_empty()) && !std::thread::panicking() {
+        if !(self.rows.is_empty() && self.joins.is_empty() && self.cold.is_empty()) && !std::thread::panicking() {
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            for row in &self.cold {
+                let _ = writeln!(out, "sim cold: {row}");
+            }
             for row in &self.joins {
                 let _ = writeln!(out, "sim joins: {row}");
+                if let Some(w) = row.window {
+                    let _ = write!(out, "sim overlap: tick={} owner={} worker={} begin={} end={}",
+                        row.tick, w.owner, w.worker, w.begin, w.end);
+                    #[cfg(windows)]
+                    for (name, stats) in ["owner", "worker"].into_iter().zip(w.dispatch) {
+                        if let Some((count, reasons)) = stats {
+                            let _ = write!(out, " {name}_switches={count} {name}_reasons={reasons:#x}");
+                        }
+                    }
+                    let _ = writeln!(out);
+                }
             }
             for row in &self.rows {
                 let _ = writeln!(out, "sim slow: {row}");
@@ -283,6 +364,9 @@ mod tests {
     #[test]
     fn slow_ticks_are_bounded_and_keep_the_same_batch_data() {
         let mut history = History {
+            #[cfg(windows)]
+            probe_world: std::env::var("GWE_MT_WORKER_DISPATCH").as_deref() == Ok("1"),
+            cold: Vec::new(),
             joins: Default::default(),
             rows: Vec::with_capacity(2),
             #[cfg(windows)]
@@ -344,6 +428,7 @@ mod tests {
         assert_eq!(
             physics_last,
             Overlap {
+                window: None,
                 first: 3,
                 physics: 7,
                 collect: 6,

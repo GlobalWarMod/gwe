@@ -726,6 +726,27 @@ fn onoff(v: bool) -> &'static str {
 }
 
 impl CombatCtx {
+    // Preallocate only scratch that the first perception pass rebuilds.
+    // No target selection, world reads, or changes to pending requests.
+    pub(super) fn warm_scan(&mut self, n: usize) {
+        if !self.enabled || !crowd_parallel(n) { return; }
+        let count = n.div_ceil(CROWD_CHUNK);
+        if n >= 24_000 && self.listener_blocks.is_empty() {
+            self.listener_blocks.resize(count * (CROWD_CHUNK / 8), ListenerBlock::default());
+            std::hint::black_box(self.listener_blocks.as_slice());
+            self.listener_blocks.clear();
+        }
+        let queries = n.div_ceil(COMBAT_SENSE_STRIDE);
+        self.search.queries.reserve(queries.saturating_sub(self.search.queries.len()));
+        if self.los_chunks.is_empty() {
+            self.los_chunks.resize_with(n.div_ceil(LOS_CHUNK), LosChunk::default);
+        }
+        if self.timed_steps.is_empty() {
+            self.timed_steps.resize_with(count, Vec::new);
+        }
+    }
+
+
     /// Builds the context of a world with `n` agents at tick rate `hz`.
     pub(crate) fn new(config: &SimConfig, n: usize, hz: u32) -> Result<Self, String> {
         if !config.combat_range.is_finite() || config.combat_range < 0.0 {
@@ -2145,7 +2166,7 @@ impl WorldSim {
             }
         };
         if crowd_parallel(n) {
-            chunks.par_iter_mut().enumerate().for_each(|item| {
+            dispatch::for_each_lane(chunks.par_iter_mut().enumerate(), |item| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/combat/queue");
                 collect(item);
             });

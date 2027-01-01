@@ -36,9 +36,24 @@ impl Profile {
     }
 }
 
-pub(super) struct Scope(Profile, PERFORMANCE_DATA);
+pub(super) struct Scope(Profile, PERFORMANCE_DATA, u64);
 
 impl Scope {
+    // Reading the dispatch bitmap can consume reasons. Preserve them
+    // for the original per-tick report even if a branch read fails.
+    fn mark(&mut self) -> Option<PERFORMANCE_DATA> {
+        let data = self.0.read()?;
+        self.2 |= data.WaitReasonBitMap;
+        Some(data)
+    }
+
+    pub(super) fn measure(&mut self, run: impl FnOnce()) -> Option<(u32, u64)> {
+        let start = self.mark();
+        run();
+        let end = self.mark()?;
+        Some((end.ContextSwitchCount.wrapping_sub(start?.ContextSwitchCount), end.WaitReasonBitMap))
+    }
+
     pub(super) fn begin() -> Option<Self> {
         let mut active = 0;
         let mut handle = std::ptr::null_mut();
@@ -56,7 +71,7 @@ impl Scope {
         }
         let profile = Profile(handle);
         let start = profile.read()?;
-        Some(Self(profile, start))
+        Some(Self(profile, start, 0))
     }
 }
 
@@ -84,7 +99,7 @@ impl History {
             switches: end
                 .ContextSwitchCount
                 .wrapping_sub(start.ContextSwitchCount),
-            reasons: end.WaitReasonBitMap,
+            reasons: end.WaitReasonBitMap | scope.2,
             cycles: end.CycleTime.wrapping_sub(start.CycleTime),
         });
     }
