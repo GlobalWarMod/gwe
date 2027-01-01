@@ -524,25 +524,23 @@ impl WorldView {
 pub(crate) struct RemoteNpcWorld {
     view: WorldView,
     previous: Vec<AgentView>,
-    weapon_root: Option<std::path::PathBuf>,
     weapon_sections: HashMap<u64, u32>,
     fixture_weapon: u32,
-    inspection: bool,
     initialized: bool,
 }
 
 impl RemoteNpcWorld {
     pub(crate) fn new(root: &str, equipped: bool) -> Self {
-        Self {
-            weapon_root: equipped.then(|| std::path::PathBuf::from(root)),
-            inspection: live_npc_grip_enabled(),
-            ..Default::default()
+        let mut world = Self::default();
+        // Build the dictionary during startup, never on a snapshot's render frame.
+        if equipped {
+            world.load_weapon_sections(std::path::Path::new(root));
         }
+        world
     }
 
-    fn load_weapon_sections(&mut self) {
+    fn load_weapon_sections(&mut self, root: &std::path::Path) {
         use gwe_net_session::net_app::fnv1a64;
-        let Some(root) = self.weapon_root.take() else { return };
         let configs = gwe_configs::ConfigDb::load(&root);
         let mut names = Vec::new();
         for section in configs.section_names().into_iter().filter(|name| name.starts_with("wpn_")) {
@@ -562,6 +560,13 @@ impl RemoteNpcWorld {
     ) -> Option<&WorldView> {
         use gwe_net_session::net_app::NetRole;
         let session = session.filter(|session| session.role() == NetRole::Client)?;
+        if !session.is_connected() || session.travel_target().is_some() {
+            self.initialized = false;
+            self.view.agents.clear();
+            self.view.weapon_ids.clear();
+            self.view.header = WorldHeader::default();
+            return Some(&self.view);
+        }
         let epoch = session.remote_npc_epoch();
         let tick = session.replicated_tick().raw();
         if self.initialized && self.view.header.epoch == epoch && self.view.header.tick == tick {
@@ -574,9 +579,6 @@ impl RemoteNpcWorld {
         self.view.agents.clear();
         self.view.weapon_ids.clear();
         for npc in session.remote_npcs() {
-            if npc.weapon != 0 || self.inspection {
-                self.load_weapon_sections();
-            }
             let weapon = if npc.weapon == 0 {
                 self.fixture_weapon
             } else {

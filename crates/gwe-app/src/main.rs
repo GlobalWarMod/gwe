@@ -4100,7 +4100,7 @@ fn run_headless(
     let mut fire_camera = fire_feedback::Feedback::default();
     let mut actor_views = world_view::WorldViewStore::new(1);
     let mut remote_npc_world = world_view::RemoteNpcWorld::new(
-        &cfg.root, world_view::equipment_enabled(cfg.net_connect.is_some()),
+        &cfg.root, cfg.net_connect.is_some() && world_view::equipment_enabled(true),
     );
     let mut npc_snow = npc_snow::NpcSnow::default();
     let mut stress = stress::Replay::open(cfg)?;
@@ -6472,7 +6472,7 @@ fn run_windowed(
                             world_generation: epoch,
                             world_views,
                             remote_npc_world: world_view::RemoteNpcWorld::new(
-                                &cfg.root, world_view::equipment_enabled(cfg.net_connect.is_some()),
+                                &cfg.root, cfg.net_connect.is_some() && world_view::equipment_enabled(true),
                             ),
                             npc_snow: npc_snow::NpcSnow::default(),
                             sim_shots: (sim.is_some() && audio_for_handler.borrow().is_some())
