@@ -117,6 +117,7 @@ impl SampleRing {
 /// Simulation runtime: the world sim, its fixed step and tick-time samples.
 pub struct SimRuntime {
     pub sim: WorldSim,
+    pub(crate) host_corpses: crate::moving_prop::ragdolls::Ragdolls,
     pub level: String,
     pub agents: usize,
     pub hz: u32,
@@ -234,6 +235,7 @@ impl SimRuntime {
         };
         Ok(Self {
             sim,
+            host_corpses: Default::default(),
             level: level.to_owned(),
             agents,
             hz: cfg.hz,
@@ -463,6 +465,10 @@ impl SimRuntime {
             self.tick_collect(sounds.as_deref_mut(), &mut fx, listener);
             if let Some(input) = &mut input {
                 input.after(&mut self.sim);
+                if let Some(host) = input.host.as_deref_mut() {
+                    self.host_corpses.after_tick(&mut self.sim);
+                    self.host_corpses.publish(host, self.sim.tick);
+                }
             }
             committed(tick, &mut self.sim, input.as_ref().and_then(|i| i.player.as_deref()));
         }
@@ -540,6 +546,7 @@ impl SimRuntime {
     /// clamped below one fixed step; alpha follows the restored residual).
     /// The dropped-time diagnostics are not reset by a restore.
     pub fn restore_clock_state(&mut self, ticks: u64, acc: f64) {
+        self.host_corpses.clear(&mut self.sim.physics);
         self.world_epoch += 1;
         if let Some(phases) = &mut self.phase_windows {
             phases.reset(&self.sim);

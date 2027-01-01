@@ -252,9 +252,69 @@ fn matches_corpse(world: &WorldSim, slot: usize, identity: (u32, u32)) -> bool {
 pub(crate) struct Ragdolls {
     corpses: BTreeMap<usize, Corpse>,
     deaths: Option<u64>,
+    replica: Option<(u64, std::time::Instant)>,
+    epoch: Option<u64>,
+
 }
 
 impl Ragdolls {
+    pub fn publish(&self, host: &mut crate::net_app::NetSession, tick: u64) {
+        if host.joined_count() == 0 || host.travel_target().is_some() || tick % 6 != 0 {
+            return;
+        }
+        let poses = self.corpses.iter().map(|(&slot, c)| gwe_net::RagdollPose {
+            identity: (slot as u32, c.identity.1),
+            born: c.born,
+            parts: c.current.map(|m| {
+                let (_, rotation, position) = m.to_scale_rotation_translation();
+                gwe_net::RagdollPart {
+                    position: position.to_array(),
+                    rotation: rotation.normalize().to_array(),
+                }
+            }),
+        }).collect();
+        let snapshot = gwe_net::RagdollSnapshot { tick, poses };
+        if let Err(e) = host.send_ragdolls(&snapshot) {
+            log::warn!("ragdoll publish: {e}");
+        } else if !snapshot.poses.is_empty() {
+            log::debug!("ragdoll host tick={tick} count={}", snapshot.poses.len());
+        }
+    }
+
+    pub fn receive(&mut self, session: Option<&mut crate::net_app::NetSession>) {
+        let Some(net) = session.filter(|n| n.role() == crate::net_app::NetRole::Client) else { return };
+        let epoch = net.remote_npc_epoch();
+        if self.epoch != Some(epoch) || !net.is_connected() || net.travel_target().is_some() {
+            self.corpses.clear();
+            self.replica = None;
+            self.epoch = Some(epoch);
+        }
+        if net.is_connected() && net.travel_target().is_none() {
+            if let Some(snapshot) = net.take_ragdolls() {
+                self.install(snapshot);
+            }
+        }
+    }
+
+    fn install(&mut self, snapshot: gwe_net::RagdollSnapshot) {
+        if self.replica.is_some_and(|(tick, _)| tick >= snapshot.tick) { return; }
+        let mut old = std::mem::take(&mut self.corpses);
+        for pose in snapshot.poses {
+            let slot = pose.identity.0 as usize;
+            let current = pose.parts.map(|part| Mat4::from_rotation_translation(
+                Quat::from_array(part.rotation).normalize(), Vec3::from_array(part.position)));
+            let previous = old.remove(&slot)
+                .filter(|c| c.identity == pose.identity && c.born == pose.born)
+                .map_or(current, |c| c.current);
+            self.corpses.insert(slot, Corpse {
+                identity: pose.identity, born: pose.born, feet: Vec3::ZERO,
+                bodies: None, previous, current,
+            });
+        }
+        log::debug!("ragdoll client tick={} count={}", snapshot.tick, self.corpses.len());
+        self.replica = Some((snapshot.tick, std::time::Instant::now()));
+    }
+
     pub fn clear(&mut self, world: &mut dyn PhysicsWorld) {
         for corpse in self.corpses.values_mut() {
             corpse.release(world);
@@ -422,6 +482,9 @@ impl Ragdolls {
         if corpse.identity != identity {
             return None;
         }
+        let alpha = self.replica.map_or(alpha, |(_, received)| {
+            (received.elapsed().as_secs_f32() * 10.).min(1.)
+        });
         let parts = std::array::from_fn(|i| {
             let current = rigid_lerp(corpse.previous[i], corpse.current[i], alpha);
             current * Mat4::from_translation(-OFFSETS[i])
@@ -496,6 +559,32 @@ fn rigid_lerp(a: Mat4, b: Mat4, alpha: f32) -> Mat4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replica_rejects_stale_frames_and_never_blends_reused_slots() {
+        let mut replica = Ragdolls::default();
+        let packet = |tick, generation, x| gwe_net::RagdollSnapshot {
+            tick,
+            poses: vec![gwe_net::RagdollPose {
+                identity: (0, generation),
+                born: tick - 1,
+                parts: std::array::from_fn(|_| gwe_net::RagdollPart {
+                    position: [x, 1., 0.],
+                    rotation: Quat::IDENTITY.to_array(),
+                }),
+            }],
+        };
+        replica.install(packet(10, 2, 1.));
+        replica.install(packet(16, 3, 5.));
+        replica.install(packet(11, 2, 2.));
+        assert!(replica.pose(0, (0, 2), 16, 1.).is_none());
+        let corpse = &replica.corpses[&0];
+        assert_eq!(corpse.previous, corpse.current);
+        assert_eq!(corpse.current[0].w_axis.x, 5.);
+        assert!(corpse.bodies.is_none());
+        replica.install(gwe_net::RagdollSnapshot { tick: 22, poses: Vec::new() });
+        assert!(replica.pose(0, (0, 3), 22, 1.).is_none());
+    }
 
     #[test]
     fn ragdoll_contacts_terrain_and_releases_all_constraints() {

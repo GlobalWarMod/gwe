@@ -4101,6 +4101,7 @@ fn run_headless(
     let mut motion = camera_motion::Motion::default();
     let mut fire_camera = fire_feedback::Feedback::default();
     let mut actor_views = world_view::WorldViewStore::new(1);
+    let mut client_corpses = moving_prop::ragdolls::Ragdolls::default();
     let mut remote_npc_world = world_view::RemoteNpcWorld::new(
         &cfg.root, cfg.net_connect.is_some() && world_view::equipment_enabled(true),
     );
@@ -4532,6 +4533,7 @@ fn run_headless(
                 .map(|view| view.camera.position),
             &weather_rt.climate.tracks,
         );
+        client_corpses.receive(net.as_mut());
         let remote_npcs = sim_view.as_ref().and_then(|_| remote_npc_world.update(net.as_ref()));
         let npc_world = remote_npcs.or(published);
         if let (Some(sv), Some(view)) = (sim_view.as_mut(), npc_world) {
@@ -4588,7 +4590,11 @@ fn run_headless(
                 npc_world.map_or(dt, |view| view.header().dt),
                 npc_world,
                 None,
-                prop.as_ref().map(|p| &p.ragdolls),
+                match net.as_ref().map(|n| n.role()) {
+                    Some(net_app::NetRole::Host) => sim.as_ref().map(|rt| &rt.host_corpses),
+                    Some(net_app::NetRole::Client) => Some(&client_corpses),
+                    None => prop.as_ref().map(|p| &p.ragdolls),
+                },
                 &remote_actors,
                 cull,
                 &mut renderer,
@@ -5285,6 +5291,7 @@ struct WindowedState {
     /// Immutable published world versions for the render-side readers
     /// (plan 62 §4 T2): one publication per frame after the world steps.
     world_views: world_view::WorldViewStore,
+    client_corpses: moving_prop::ragdolls::Ragdolls,
     remote_npc_world: world_view::RemoteNpcWorld,
     npc_snow: npc_snow::NpcSnow,
     /// Separate one-shot delivery. Reusing an NPC pose never repeats a sound.
@@ -6473,6 +6480,7 @@ fn run_windowed(
                             world: world_id,
                             world_generation: epoch,
                             world_views,
+                            client_corpses: Default::default(),
                             remote_npc_world: world_view::RemoteNpcWorld::new(
                                 &cfg.root, cfg.net_connect.is_some() && world_view::equipment_enabled(true),
                             ),
@@ -8145,6 +8153,7 @@ fn run_windowed(
                         hud.set_crosshair_offset(crosshair_offset);
                         hud.set_detector_signal(detector_signal);
                     }
+                    st.client_corpses.receive(st.net.as_mut());
                     let remote_npcs = st.sim_view.as_ref()
                         .and_then(|_| st.remote_npc_world.update(st.net.as_ref()));
                     let npc_world = remote_npcs.or(frame_world.as_deref());
@@ -8220,7 +8229,11 @@ fn run_windowed(
                                 sdt,
                                 npc_world,
                                 st.sim.as_ref().map(|rt| &rt.sim.physics as &dyn gwe_physics::PhysicsWorld),
-                                st.prop.as_ref().map(|p| &p.ragdolls),
+                                match st.net.as_ref().map(|n| n.role()) {
+                                    Some(net_app::NetRole::Host) => st.sim.as_ref().map(|rt| &rt.host_corpses),
+                                    Some(net_app::NetRole::Client) => Some(&st.client_corpses),
+                                    None => st.prop.as_ref().map(|p| &p.ragdolls),
+                                },
                                 &remote_actors,
                                 cull,
                                 &mut st.renderer,
