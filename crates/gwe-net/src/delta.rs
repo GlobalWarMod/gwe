@@ -145,9 +145,9 @@ impl NetFieldMask {
     pub const NONE: Self = Self(0);
     /// World position (quantized: 1/128 m, ±1024 m, ≤ 9 bytes).
     pub const POSITION: Self = Self(1 << 0);
-    /// View angles: yaw + pitch (2 �- u16 quantized, 4 bytes).
+    /// View angles: yaw + pitch (2 × u16 quantized, 4 bytes).
     pub const ROTATION: Self = Self(1 << 1);
-    /// Linear velocity: 3 �- f32 LE (12 bytes).
+    /// Linear velocity: 3 × f32 LE (12 bytes).
     pub const VELOCITY: Self = Self(1 << 2);
     /// Animation: clip `u16` + normalized phase `u16` (4 bytes).
     pub const ANIMATION: Self = Self(1 << 3);
@@ -206,7 +206,7 @@ pub struct NpcPresentation {
     pub aiming: bool,
 }
 
-/// A held SmartCover pose. Profile ids 0-5 are assigned by the session.
+/// A held SmartCover pose. Profile ids 0 through 5 are assigned by the session.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NpcCover {
     pub profile: u8,
