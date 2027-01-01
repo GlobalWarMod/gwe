@@ -64,14 +64,14 @@ fn runoff_slot_load_and_resave_before_rendering() {
 }
 
 #[test]
-fn leaf_litter_local_slot_restores_and_old_slot_clears_coverage() {
+fn leaf_litter_local_slot_restores_deposition_and_old_slot_clears_it() {
     use crate::climate::{LEAF_LITTER_SAVE, LEAF_LITTER_STATE};
     use crate::weather_app::WeatherRuntime;
 
     let root = fake_level_root("leaf_litter");
     let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
     let cvars = cvars_app::new_registry();
-    let state = "v1:3fd8000000000000"; // 0.375
+    let state = "v2:3fd80000000000003fe0000000000000bfd0000000000000";
     cvars_app::lock(&cvars).set("g_seasons", "1").unwrap();
     let inputs = SaveInputs {
         renderer: None,

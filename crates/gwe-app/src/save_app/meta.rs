@@ -1993,7 +1993,7 @@ mod tests {
                 .map(|(_, value)| value)
         };
         assert_eq!(snapshot(), None);
-        let state = "v1:3fd8000000000000";
+        let state = "v2:3fd80000000000003fe0000000000000bfd0000000000000";
         cvars_app::lock(&cvars).set(LEAF_LITTER_STATE, state).unwrap();
         assert_eq!(snapshot().as_deref(), Some(state));
         cvars_app::lock(&cvars).set(LEAF_LITTER_SAVE, "0").unwrap();
@@ -2001,7 +2001,7 @@ mod tests {
         {
             let mut reg = cvars_app::lock(&cvars);
             assert!(reg.set(LEAF_LITTER_SAVE, "invalid").is_err());
-            assert!(reg.set(LEAF_LITTER_STATE, "v1:3ff00000000000001").is_err());
+            assert!(reg.set(LEAF_LITTER_STATE, &format!("{state}0")).is_err());
             let archive = reg.archive_text();
             assert!(archive.contains(LEAF_LITTER_SAVE));
             assert!(!archive.contains(LEAF_LITTER_STATE));
@@ -2009,6 +2009,8 @@ mod tests {
         cvars_app::lock(&cvars).set(LEAF_LITTER_SAVE, "1").unwrap();
         for bad in [
             "v2:3fd8000000000000",
+            "v2:3fd80000000000007ff80000000000000000000000000000",
+            "v2:3fd80000000000003ff00000000000003ff0000000000000",
             "v1:7ff8000000000000",
             "v1:7ff0000000000000",
             "v1:bfd8000000000000",
