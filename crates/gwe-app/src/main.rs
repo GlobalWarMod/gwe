@@ -8352,6 +8352,7 @@ fn run_windowed(
                         }
                     }
                     // Audio samples the uncompressed surface of this contact first.
+                    let snow_zone = gwe_profiler::zone!("frame/npc_snow");
                     st.npc_snow.frame(
                         st.frames_done + 1,
                         frame_world.as_deref(),
@@ -8359,6 +8360,7 @@ fn run_windowed(
                             .map(|view| view.camera.position),
                         &st.weather.climate.tracks,
                     );
+                    drop(snow_zone);
                     if let Some(screen) = st.ui.as_mut() {
                         if let Err(e) = screen.ensure_size(&mut st.renderer) {
                             log::warn!("ui resize rebuild failed: {e}");
@@ -8432,7 +8434,10 @@ fn run_windowed(
                                     viewport, cfg.lua_ui_scale, monitor_dpi,
                                 ));
                             }
-                            lua_ui.sync_panels(Some(console), viewport);
+                            {
+                                let _z = gwe_profiler::zone!("frame/sync_panels");
+                                lua_ui.sync_panels(Some(console), viewport);
+                            }
                             let store = save_store_for_handler.borrow();
                             let marker_world = store.level().zip(frame_world.as_deref())
                                 .map(|(level, view)| pda_app::MarkerWorld {

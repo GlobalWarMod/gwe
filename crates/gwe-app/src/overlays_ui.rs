@@ -191,16 +191,13 @@ impl OverlayPanels {
         let built = build_stats_overlay(&mut tree, root, pixels, &self.stats).is_some();
         self.stats_tree = tree;
         self.stats_engine.invalidate();
-        self.stats_draw = UiDrawList::new();
         if built {
-            let layout = self
-                .stats_engine
-                .layout(&self.stats_tree, shaper, viewport, 1.0)
-                .clone();
-            self.stats_draw
-                .build_into(&self.stats_tree, &layout, shaper);
+            // build_into resets the list and keeps glyph and vertex buffers.
+            let layout = self.stats_engine.layout(&self.stats_tree, shaper, viewport, 1.0);
+            self.stats_draw.build_into(&self.stats_tree, layout, shaper);
             self.stats_key = Some(key);
         } else {
+            self.stats_draw.reset();
             self.stats_key = None;
         }
         self.revision += 1;

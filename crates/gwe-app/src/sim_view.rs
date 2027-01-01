@@ -1119,7 +1119,6 @@ impl NpcInputs {
             return false;
         }
         let _zone = gwe_profiler::zone!("npc/positions/local");
-        self.positions.clear();
         if self.version.map(|v| v.0) != version.map(|v| v.0) {
             self.pulses.clear();
         }
@@ -1131,8 +1130,7 @@ impl NpcInputs {
             (ticks as f32 * h.dt).min(MAX_PULSE_DECAY)
         });
         let alpha = world.map_or(1., |w| w.header().alpha);
-        for agent in world.into_iter().flat_map(WorldView::agents) {
-            self.pulses[agent.index as usize].observe(agent, dt);
+        let position = |agent: &crate::world_view::AgentView| {
             if let Some(pos) = agent.capsule {
                 if pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() {
                     // Match the root interpolation of rendered_frame in the
@@ -1148,7 +1146,47 @@ impl NpcInputs {
                             feet = prev.lerp(curr, alpha);
                         }
                     }
-                    self.positions.push((agent.index as usize, feet));
+                    return Some((agent.index as usize, feet));
+                }
+            }
+            None
+        };
+        let agents = world.map_or(&[][..], WorldView::agents);
+        // Publications are ordered by slot with missing entries removed.
+        // Equal lengths therefore give a one-to-one mapping. Preserve order
+        // through parallel writes and compact missing capsules only at join.
+        if agents.len() >= 24_000 && agents.len() == self.pulses.len()
+            && rayon::current_num_threads() >= 4
+        {
+            let _z = gwe_profiler::zone!("npc/positions/dense");
+            self.positions.resize(agents.len(), (usize::MAX, Vec3::ZERO));
+            // Publish independent blocks without a recursive join tree.
+            // Keep the first block on the caller, outside the shared pool.
+            let fill = |rows: &mut [(usize, Vec3)], pulses: &mut [Pulse],
+                        agents: &[crate::world_view::AgentView]| {
+                let _z = gwe_profiler::tracy_zone!(rayon, "worker/npc/positions");
+                for ((row, pulse), agent) in rows.iter_mut().zip(pulses).zip(agents) {
+                    pulse.observe(agent, dt);
+                    *row = position(agent).unwrap_or((usize::MAX, Vec3::ZERO));
+                }
+            };
+            let mut chunks = self.positions.chunks_mut(1024)
+                .zip(self.pulses.chunks_mut(1024))
+                .zip(agents.chunks(1024));
+            let ((rows, pulses), agents) = chunks.next().expect("dense publication");
+            rayon::in_place_scope(|scope| {
+                for ((rows, pulses), agents) in chunks {
+                    scope.spawn(move |_| fill(rows, pulses, agents));
+                }
+                fill(rows, pulses, agents);
+            });
+            self.positions.retain(|row| row.0 != usize::MAX);
+        } else {
+            self.positions.clear();
+            for agent in agents {
+                self.pulses[agent.index as usize].observe(agent, dt);
+                if let Some(row) = position(agent) {
+                    self.positions.push(row);
                 }
             }
         }
@@ -2271,6 +2309,34 @@ mod tests {
             assert_eq!(inputs.positions[0].1.x, x);
             assert!(!inputs.refresh(Some(view)));
             assert_eq!(inputs.pulses[0].fire, FIRE_PULSE);
+        }
+    }
+
+    #[test]
+    fn dense_inputs_match_serial_across_chunks_missing_capsules_and_slot_holes() {
+        use crate::world_view::{AgentView, WorldViewStore};
+        let pool = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+        let (serial, parallel) = (pool(1), pool(4));
+        let (mut reference, mut actual) = (NpcInputs::default(), NpcInputs::default());
+        let mut world = WorldViewStore::new(1);
+        for tick in 1..=3 {
+            let view = world.publish(tick, 1., 24_013, |i| {
+                let x = if i == 1024 { f32::NAN } else { i as f32 };
+                (tick != 3 || i != 1023).then_some(AgentView {
+                    alive: true,
+                    identity: (i as u32, 1),
+                    ammo: 8 - tick as u32,
+                    capsule: (i % 5 != 0).then_some(gwe_physics::Vec3::new(x, CAPSULE_CENTER, 0.)),
+                    ..Default::default()
+                })
+            });
+            serial.install(|| reference.refresh(Some(view)));
+            parallel.install(|| actual.refresh(Some(view)));
+            assert_eq!(actual.positions, reference.positions);
+            assert_eq!(actual.local_len, reference.local_len);
+            for (p, q) in actual.pulses.iter().zip(&reference.pulses) {
+                assert_eq!((p.key, p.ammo, p.fire, p.shot_tick), (q.key, q.ammo, q.fire, q.shot_tick));
+            }
         }
     }
 

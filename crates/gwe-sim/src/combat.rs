@@ -3698,7 +3698,12 @@ impl WorldSim {
         // A stale target can consume a detailed check without using a
         // ray. Keep the whole detail prefix ordered even for few rays.
         if allowance != 0 {
-            prioritize(&mut fire_reqs, detail_limit);
+            let _order = gwe_profiler::zone!("combat/fire_priority");
+            // A simultaneous volley is already in slot order. Preserve
+            // oldest-first priority when earlier shots were deferred.
+            if !fire_reqs.is_sorted() {
+                prioritize(&mut fire_reqs, detail_limit);
+            }
         }
         let mut granted = 0usize;
         let mut detailed = 0usize;
@@ -3719,6 +3724,7 @@ impl WorldSim {
             }
             self.volley_los(&fire_reqs[..batch], &mut rays[..batch], &mut ranges[..prepared_noise]);
         }
+        let apply = gwe_profiler::zone!("combat/resolve_volley");
         for &(ready_tick, iu) in &fire_reqs[..prefix] {
             if granted >= allowance {
                 break;
@@ -3732,6 +3738,9 @@ impl WorldSim {
                 self.combat.los_granted_fire += 1;
             }
         }
+        drop(apply);
+        gwe_profiler::plot("combat/volley_requests", fire_reqs.len() as f64);
+        gwe_profiler::plot("combat/volley_granted", granted as f64);
         // All remaining requests were deferred for the same reason.
         // The detail limit takes precedence when both limits are reached.
         let deferred = (fire_reqs.len() - detailed) as u64;

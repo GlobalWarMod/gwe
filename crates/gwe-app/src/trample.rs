@@ -54,6 +54,9 @@ pub struct Footprint {
 #[derive(Clone, Debug, Default)]
 pub struct TrampleField {
     footprints: Vec<Footprint>,
+    /// Entries below full strength. Once all are fresh the oldest wins
+    /// every eviction tie without rescanning the entire field.
+    faded: usize,
     /// Time of the last [`Self::begin`] call (animation clock, seconds).
     last_time: f32,
     /// Frame delta of the last [`Self::begin`] call (seconds, clamped).
@@ -80,8 +83,10 @@ impl TrampleField {
             self.dt = dt;
             if dt > 0.0 {
                 let decay = dt / RECOVERY_SECS;
+                self.faded = 0;
                 self.footprints.retain_mut(|f| {
                     f.strength -= decay;
+                    self.faded += usize::from(f.strength > 0. && f.strength < 1.);
                     f.strength > 0.0
                 });
             }
@@ -126,6 +131,7 @@ impl TrampleField {
                 f.y = y;
                 f.z = z;
                 f.radius = radius;
+                self.faded -= usize::from(f.strength < 1.);
                 f.strength = 1.0;
                 return;
             }
@@ -134,12 +140,15 @@ impl TrampleField {
             // Weakest first; strict `<` keeps the earliest (oldest) index on
             // equal strength.
             let mut evict = 0usize;
-            let mut weakest = f32::INFINITY;
-            for (i, f) in self.footprints.iter().enumerate() {
-                if f.strength < weakest {
-                    weakest = f.strength;
-                    evict = i;
+            if self.faded > 0 {
+                let mut weakest = 1.0;
+                for (i, f) in self.footprints.iter().enumerate() {
+                    if f.strength < weakest {
+                        weakest = f.strength;
+                        evict = i;
+                    }
                 }
+                self.faded -= 1;
             }
             self.footprints.remove(evict);
         }
@@ -156,12 +165,14 @@ impl TrampleField {
     /// floating-point sum in bend_at matches the full field exactly.
     pub fn select_xz(&mut self, source: &Self, min: [f32; 2], max: [f32; 2]) {
         self.footprints.clear();
+        self.faded = 0;
         self.footprints.extend(source.footprints.iter().copied().filter(|f| {
             f.x + f.radius >= min[0]
                 && f.x - f.radius <= max[0]
                 && f.z + f.radius >= min[1]
                 && f.z - f.radius <= max[1]
         }));
+        self.faded = self.footprints.iter().filter(|f| f.strength < 1.).count();
     }
 
     /// Horizontal bend at a blade root. Footprints fade independently with
@@ -223,6 +234,7 @@ impl TrampleField {
     /// Drops every footprint (the clock state is kept).
     pub fn clear(&mut self) {
         self.footprints.clear();
+        self.faded = 0;
     }
 
     /// Live footprints in insertion order (oldest first).
@@ -367,6 +379,26 @@ mod tests {
         f.begin(f32::NAN);
         assert_eq!(f.footprints()[0].strength, s2);
         assert_eq!(f.dt(), 0.0);
+    }
+
+    #[test]
+    fn faded_count_survives_refresh_eviction_selection_and_clear() {
+        let mut field = fresh();
+        for frame in 0..4 {
+            field.begin(frame as f32 * 0.03);
+            for i in 0..150 {
+                let x = ((i + frame * 5) % 120) as f32 * 0.4 - 24.;
+                field.add([x, 0., 0.], CAM, 0.1);
+                assert_eq!(field.faded, field.footprints().iter().filter(|f| f.strength < 1.).count());
+            }
+        }
+        field.begin(0.13);
+        let mut part = fresh();
+        part.select_xz(&field, [-12., -1.], [12., 1.]);
+        assert!(part.faded > 0);
+        assert_eq!(part.faded, part.len());
+        part.clear();
+        assert_eq!(part.faded, 0);
     }
 
     #[test]
