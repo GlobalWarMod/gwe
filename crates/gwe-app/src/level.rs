@@ -2561,6 +2561,7 @@ fn load_inner(
                 gloss,
                 water,
                 seasonal_leaves,
+                tree_wind,
             ) = if identity.is_empty() {
                 (
                     stub_texture_index(&mut textures, &mut stub, stub_file.as_ref()),
@@ -2575,6 +2576,7 @@ fn load_inner(
                     WorldBumpEncoding::Rgb,
                     0.0,
                     8.0,
+                    false,
                     false,
                     false,
                 )
@@ -2635,6 +2637,7 @@ fn load_inner(
                     m.gloss,
                     m.water,
                     m.foliage && is_seasonal_leaf_texture(&m.base),
+                    m.foliage,
                 )
             };
             let batch_index = batches.len() as u16;
@@ -2660,6 +2663,7 @@ fn load_inner(
                 gloss,
                 water,
                 seasonal_leaves,
+                tree_wind,
             });
             if water {
                 water_batches += 1;

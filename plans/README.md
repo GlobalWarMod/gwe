@@ -10,6 +10,8 @@
 
 **[Сезоны, температура и снег](seasons-temperature-and-snow.md)** · Календарь и фаза осадков управляют снегом. В одиночной игре работают приминание, следы, сопротивление движению и сохранение слоя.
 
+**01.01.2027 · [Визуальный этап 55](visual-controls-55.md)** Движение крон, осенний листопад, накопление луж и фильтр GI. [Галерея](file:///D:/Games/gwe-targets/visual-acceptance/stage55/compare.html).
+
 **01.01.2027 · [Визуальный этап 54](visual-controls-54.md)** Растительность, влажность, туман, GI и бюджет RT. [Галерея](file:///D:/Games/gwe-targets/visual-acceptance/stage54/compare.html).
 
 **31.12.2026 · [Визуальный этап 53](visual-controls-53.md)** Выход NPC из полыньи, течение и звуки плавания. [Галерея](file:///D:/Games/gwe-targets/visual-acceptance/stage53/compare.html).

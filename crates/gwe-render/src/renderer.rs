@@ -135,7 +135,8 @@ const RAIN_VERTEX_STRIDE: u32 = (RAIN_VERTEX_FLOATS * 4) as u32;
 const RAIN_UNIFORM_BYTES: u64 = 80;
 /// Capacity (quads) of the reusable per-view rain buffers: the single-layer
 /// maximum plus room for the second (far veil) layer.
-const RAIN_BUFFER_QUADS: usize = crate::weather_visual::RAIN_TWO_LAYER_MAX_QUADS;
+const AUTUMN_LEAF_QUADS: usize = 180;
+const RAIN_BUFFER_QUADS: usize = crate::weather_visual::RAIN_TWO_LAYER_MAX_QUADS + AUTUMN_LEAF_QUADS;
 /// Sky / cloud textures set by the app (wave 20B): the weather `sky_texture`
 /// cube map packed as a 3x2 face atlas ([`gwe_assets_xray`] `dds_cube_atlas`)
 /// and the `clouds_texture` 2D layer (`sky\sky_oblaka`). `None` keeps the
@@ -326,6 +327,17 @@ impl Snowfall {
     }
 }
 
+fn pack_tree_wind(weather: RainSettings, time: f32, strength: f32) -> [f32; 4] {
+    if strength <= 0.0 || weather.wind_velocity <= 0.0
+        || !weather.wind_velocity.is_finite() || !weather.wind_direction.is_finite()
+    {
+        return [0.; 4];
+    }
+    let (z, x) = weather.wind_direction.to_radians().sin_cos();
+    let amplitude = 0.48 * strength * (weather.wind_velocity / 20.0).min(1.0);
+    [x, z, amplitude, time]
+}
+
 fn append_snow_vertices(out: &mut Vec<f32>, quads: u32, eye: Vec3, time: f32, weather: &RainSettings) {
     // Tile a world-space volume around each eye. Fading the tile edges keeps
     // flakes stationary in world space when walking and hides the recycled copies.
@@ -370,6 +382,68 @@ fn append_snow_vertices(out: &mut Vec<f32>, quads: u32, eye: Vec3, time: f32, we
         for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
             let pos = center + right * (2.0 * u - 1.0) + up * (2.0 * v - 1.0);
             out.extend_from_slice(&[pos.x, pos.y, pos.z, u - 2.0, v, 0.94, 0.97, 1.0, alpha]);
+        }
+    }
+}
+
+fn append_autumn_leaf_vertices(
+    out: &mut Vec<f32>,
+    quads: u32,
+    eye: Vec3,
+    time: f32,
+    weather: &RainSettings,
+) {
+    let volume = Vec3::new(21.0, 12.0, 21.0);
+    let half = volume * 0.5;
+    let wind = if weather.wind_direction.is_finite() && weather.wind_velocity.is_finite() {
+        let (z, x) = weather.wind_direction.to_radians().sin_cos();
+        Vec3::new(x, 0.0, z) * (0.28 + weather.wind_velocity.clamp(0.0, 20.0) * 0.12)
+    } else {
+        Vec3::ZERO
+    };
+    out.reserve(quads as usize * 4 * RAIN_VERTEX_FLOATS);
+    for i in 0..quads {
+        let sample = |salt| rain_hash(i, salt);
+        let speed = 0.45 + 0.75 * sample(30);
+        let lifetime = volume.y / speed;
+        let age = (time + lifetime * sample(31)).rem_euclid(lifetime);
+        let phase = age / lifetime;
+        let (sway, crosswind) =
+            (time * (1.3 + sample(32)) + std::f32::consts::TAU * sample(33)).sin_cos();
+        let world = Vec3::new(sample(34) * volume.x, -age * speed, sample(35) * volume.z)
+            + wind * age
+            + Vec3::new(0.42 * sway, 0.12 * crosswind, 0.32 * crosswind);
+        let offset = world - eye + half;
+        let local = Vec3::new(
+            offset.x.rem_euclid(volume.x),
+            offset.y.rem_euclid(volume.y),
+            offset.z.rem_euclid(volume.z),
+        ) - half;
+        let edge = (1.0 - (local.abs() / half).max_element()) * 4.0;
+        let lifetime_fade = phase.min(1.0 - phase) * 16.0;
+        let near = (local.length() - 0.35) * 1.7;
+        let alpha = edge.clamp(0.0, 1.0) * lifetime_fade.clamp(0.0, 1.0) * near.clamp(0.0, 1.0);
+        let center = eye + local;
+        let size = 0.045 + 0.073 * sample(36);
+        let tumble = glam::Quat::from_euler(
+            glam::EulerRot::YXZ,
+            time * (0.75 + sample(37)) + std::f32::consts::TAU * sample(38),
+            time * (1.0 + sample(39)) + std::f32::consts::TAU * sample(40),
+            sway * 0.75,
+        );
+        let side = tumble * Vec3::X * size;
+        let up = tumble * Vec3::Y * size;
+        let color = match i % 3 {
+            0 => [0.98, 0.62, 0.24],
+            1 => [0.88, 0.40, 0.17],
+            _ => [1.0, 0.77, 0.31],
+        };
+        let atlas_tile = (i % 4) as f32 * 2.0;
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let pos = center + side * (2.0 * u - 1.0) + up * (2.0 * v - 1.0);
+            out.extend_from_slice(&[
+                pos.x, pos.y, pos.z, u - 4.0, v + atlas_tile, color[0], color[1], color[2], alpha,
+            ]);
         }
     }
 }
@@ -971,6 +1045,7 @@ struct WorldGpu {
     materials: Vec<WorldMaterialGpu>,
     /// Unculled fallback for the water SSR visibility check.
     has_water: bool,
+    has_tree_wind: bool,
     water_mesh: water_mesh::Surface,
     /// Material batches in draw order (grouped by base texture).
     batches: Vec<WorldBatchGpu>,
@@ -1197,6 +1272,7 @@ struct RainGpu {
     /// Built-in procedural streak texture restored by
     /// `set_rain_texture(None)`.
     fallback: TextureResource,
+    leaf_texture: TextureResource,
     /// `true` while `texture` is an app-supplied texture (not `fallback`).
     custom_texture: bool,
     uniforms: Vec<Buffer>,
@@ -1645,6 +1721,10 @@ pub struct Renderer {
     seasonal_leaves_uniform: Buffer,
     unseasonal_leaves_uniform: Buffer,
     seasonal_leaves: [f32; 4],
+    tree_wind_uniform: Buffer,
+    still_canopy_uniform: Buffer,
+    tree_wind_strength: f32,
+    uploaded_tree_wind: [f32; 4],
     /// World geometry pipeline (opaque + alpha-test): same lighting as
     /// `scene_pipeline`, double sided (X-Ray level geometry is D3D9-compiled
     /// and its winding is not re-validated), per-material bind group in
@@ -1902,9 +1982,11 @@ pub struct Renderer {
     /// Current rain parameters (`set_rain`).
     rain: RainSettings,
     snowfall: Snowfall,
+    autumn_leaves: f32,
     /// Weather visual v2 settings (`set_weather_visual`): height fog, wet
     /// surfaces, second rain layer + gusts. Default = all off.
     weather_visual: WeatherVisualSettings,
+    puddle_level: Option<f32>,
     /// `true` when the extended environment uniform must be rewritten on the
     /// next frame (`set_weather_visual` changed the settings).
     env_visual_dirty: bool,
@@ -2667,6 +2749,11 @@ impl Renderer {
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::UniformBuffer,
                 },
+                BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::UniformBuffer,
+                },
             ],
         })?;
         // Skinned instances: binding 0 = instance uniform (model + tint),
@@ -2933,6 +3020,11 @@ impl Renderer {
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::UniformBuffer,
                 },
+                BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture2D,
+                },
             ],
         })?;
         let snow_track_buffer = device.create_buffer(&BufferDesc::new(
@@ -3006,6 +3098,8 @@ impl Renderer {
         };
         let seasonal_leaves_uniform = leaf_uniform("seasonal-leaves")?;
         let unseasonal_leaves_uniform = leaf_uniform("unseasonal-leaves")?;
+        let tree_wind_uniform = leaf_uniform("tree-wind")?;
+        let still_canopy_uniform = leaf_uniform("still-canopy")?;
         // UI viewport uniform: physical pixel size of the Primary target.
         let ui_uniform = device.create_buffer(&BufferDesc::new(
             "ui-viewport",
@@ -4153,6 +4247,16 @@ impl Renderer {
             ),
             &rain_streak_texture_rgba8(),
         )?;
+        let autumn_leaf_texture = device.create_texture_with_data(
+            &TextureDesc::new(
+                "autumn-leaf-fallback",
+                1,
+                1,
+                Format::Rgba8Unorm,
+                TextureUsage::TEXTURE_BINDING | TextureUsage::COPY_DST,
+            ),
+            &[255, 255, 255, 255],
+        )?;
 
         // --- mesh buffers ---------------------------------------------------
         let mesh = cube_mesh();
@@ -4602,6 +4706,10 @@ impl Renderer {
                             size: ENV_UNIFORM_BYTES,
                         },
                     },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Texture(autumn_leaf_texture.clone()),
+                    },
                 ],
             })?;
             rain_uniforms.push(uniform);
@@ -4741,6 +4849,7 @@ impl Renderer {
             ib: rain_ib,
             texture: rain_streak_tex.clone(),
             fallback: rain_streak_tex,
+            leaf_texture: autumn_leaf_texture,
             custom_texture: false,
             uniforms: rain_uniforms,
             bind_groups: rain_bind_groups,
@@ -4924,6 +5033,10 @@ impl Renderer {
             seasonal_leaves_uniform,
             unseasonal_leaves_uniform,
             seasonal_leaves: [0.; 4],
+            tree_wind_uniform,
+            still_canopy_uniform,
+            tree_wind_strength: 1.0,
+            uploaded_tree_wind: [0.; 4],
             world_pipeline,
             world_blend_pipeline,
             world_additive_pipeline,
@@ -5081,8 +5194,10 @@ impl Renderer {
         rain_cover_fallback,
         rain: RainSettings::default(),
         snowfall: Snowfall::default(),
+        autumn_leaves: 0.0,
         rain_gpu,
         weather_visual: WeatherVisualSettings::default(),
+        puddle_level: None,
         env_visual_dirty: false,
         fx_pipeline,
         fx_layout,
@@ -5501,7 +5616,7 @@ impl Renderer {
             "world-white",
             &WorldTexture::rgba8(1, 1, vec![255, 255, 255, 255]),
         )?;
-        let mut material_map: HashMap<[u32; 15], u32> = HashMap::new();
+        let mut material_map: HashMap<[u32; 16], u32> = HashMap::new();
         let mut bump_materials = 0u32;
         let mut bump_encodings = [0u32; 3];
         let mut spec_materials = 0u32;
@@ -5527,7 +5642,9 @@ impl Renderer {
             // Every render-relevant material field, `water` (wave 20B) included.
             let foliage = rain_cover.is_some_and(|c| c.is_foliage(b.index_start));
             let seasonal = b.seasonal_leaves && b.blend == WorldBlendMode::AlphaTest;
-            let key: [u32; 15] = [
+            let tree_wind = b.tree_wind && b.blend == WorldBlendMode::AlphaTest;
+            let key: [u32; 16] = [
+                tree_wind as u32,
                 seasonal as u32,
                 foliage as u32,
                 b.texture,
@@ -5673,6 +5790,18 @@ impl Renderer {
                                         self.seasonal_leaves_uniform.clone()
                                     } else {
                                         self.unseasonal_leaves_uniform.clone()
+                                    },
+                                    offset: 0,
+                                    size: 16,
+                                },
+                            },
+                            BindGroupEntry {
+                                binding: 13,
+                                resource: BindingResource::UniformBuffer {
+                                    buffer: if tree_wind {
+                                        self.tree_wind_uniform.clone()
+                                    } else {
+                                        self.still_canopy_uniform.clone()
                                     },
                                     offset: 0,
                                     size: 16,
@@ -5885,6 +6014,7 @@ impl Renderer {
             compressed_textures: stats.compressed_textures,
             textures: tex_gpus,
             water_mesh: water_mesh::Surface::capture(mesh, batches),
+            has_tree_wind: batches.iter().any(|b| b.tree_wind && b.blend == WorldBlendMode::AlphaTest),
             has_water: materials
                 .iter()
                 .any(|m| m.water && matches!(m.blend, WorldBlendMode::AlphaBlend)),
@@ -6219,6 +6349,9 @@ impl Renderer {
         std::mem::swap(&mut self.seasonal_leaves_uniform, &mut staged.seasonal_leaves_uniform);
         std::mem::swap(&mut self.unseasonal_leaves_uniform, &mut staged.unseasonal_leaves_uniform);
         std::mem::swap(&mut self.seasonal_leaves, &mut staged.seasonal_leaves);
+        std::mem::swap(&mut self.tree_wind_uniform, &mut staged.tree_wind_uniform);
+        std::mem::swap(&mut self.still_canopy_uniform, &mut staged.still_canopy_uniform);
+        std::mem::swap(&mut self.uploaded_tree_wind, &mut staged.uploaded_tree_wind);
         self.snow_tracks.exchange_cover(&staged.snow_tracks);
         self.snow_visible = false;
         staged.snow_visible = false;
@@ -7775,6 +7908,15 @@ impl Renderer {
         }
     }
 
+    /// Scale weather-driven sway on authored tree canopies.
+    pub fn set_tree_wind(&mut self, strength: f32) {
+        self.tree_wind_strength = if strength.is_finite() {
+            strength.clamp(0.0, 3.0)
+        } else {
+            0.0
+        };
+    }
+
     /// Change procedural cloud radiance without affecting opacity or shadows.
     pub fn set_cloud_brightness(&mut self, scale: f32) {
         self.cloud_brightness = if scale.is_finite() { scale.clamp(0.25, 2.0) } else { 1.0 };
@@ -8769,6 +8911,20 @@ impl Renderer {
         self.snowfall = Snowfall { fraction, particles };
     }
 
+    /// Sets the density of seasonal windblown leaves in outdoor views.
+    pub fn set_autumn_leaves(&mut self, density: f32) {
+        self.autumn_leaves = if density.is_finite() { density.clamp(0.0, 1.0) } else { 0.0 };
+    }
+
+    /// Loads the leaf sprite, replacing the procedural silhouette.
+    pub fn set_autumn_leaf_texture(&mut self, texture: &WorldTexture) -> Result<(), RhiError> {
+        if texture.is_valid() {
+            let texture = upload_world_texture(&*self.device, "autumn-leaf", texture)?;
+            self.rebuild_rain_bind_groups(self.rain_gpu.texture.clone(), texture)?;
+        }
+        Ok(())
+    }
+
     /// Replace all moving rain blockers with current world-space collider
     /// centers, half extents and rotations, independently of hardware RT.
     pub fn set_rain_colliders(&mut self, boxes: impl Iterator<Item = (Vec3, Vec3, glam::Quat)>) {
@@ -8796,7 +8952,7 @@ impl Renderer {
             ),
             _ => (self.rain_gpu.fallback.clone(), false),
         };
-        self.rebuild_rain_bind_groups(tex)?;
+        self.rebuild_rain_bind_groups(tex, self.rain_gpu.leaf_texture.clone())?;
         self.rain_gpu.custom_texture = custom;
         Ok(())
     }
@@ -8808,7 +8964,8 @@ impl Renderer {
     }
 
     /// Rebinds the rain streak texture on the per-view rain bind groups.
-    fn rebuild_rain_bind_groups(&mut self, tex: TextureResource) -> Result<(), RhiError> {
+    fn rebuild_rain_bind_groups(&mut self, tex: TextureResource, leaf: TextureResource) -> Result<(), RhiError> {
+        let mut bind_groups = Vec::with_capacity(self.rain_gpu.uniforms.len());
         for (vi, uniform) in self.rain_gpu.uniforms.iter().enumerate() {
             let bg = self.device.create_bind_group(&BindGroupDesc {
                 label: format!("rain-bg-{vi}"),
@@ -8838,13 +8995,17 @@ impl Renderer {
                             size: ENV_UNIFORM_BYTES,
                         },
                     },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: BindingResource::Texture(leaf.clone()),
+                    },
                 ],
             })?;
-            if let Some(slot) = self.rain_gpu.bind_groups.get_mut(vi) {
-                *slot = bg;
-            }
+            bind_groups.push(bg);
         }
+        self.rain_gpu.bind_groups = bind_groups;
         self.rain_gpu.texture = tex;
+        self.rain_gpu.leaf_texture = leaf;
         Ok(())
     }
 
@@ -8870,6 +9031,30 @@ impl Renderer {
         let sun = sky.sun_dir[1].clamp(0., 1.) * sky.sun_intensity.clamp(0., 1.);
         let wind = (self.rain.wind_velocity.max(0.) / 20.).min(1.);
         1. + k.min(1.) * (2. * sun + wind)
+    }
+
+    /// Advances the outdoor puddle level independently of the surface film.
+    pub fn advance_rain_puddles(&mut self, rain: Option<f32>, dt: f32) -> f32 {
+        let controls = self.sky_clock.controls;
+        let level = match rain {
+            Some(target) if !self.underground && controls.wet_patches > 0.0 => {
+                let previous = self.puddle_level.unwrap_or(0.0);
+                let next = if target >= previous {
+                    crate::weather_visual::step_puddle_level(previous, target, dt, controls.puddle_fill_time)
+                } else {
+                    crate::weather_visual::step_puddle_level(
+                        previous, target, dt * self.surface_drying_rate(), controls.puddle_evaporation_time,
+                    )
+                };
+                Some(next)
+            }
+            _ => None,
+        };
+        if self.puddle_level != level {
+            self.puddle_level = level;
+            self.env_visual_dirty = true;
+        }
+        level.unwrap_or(0.0)
     }
 
     /// Weather visual v2 settings currently applied (sanitized).
@@ -8921,7 +9106,12 @@ impl Renderer {
         if !self.underground {
             packed[surface] = controls.terrain_stochastic.clamp(0., 1.);
             packed[surface + 1] = controls.terrain_relief.clamp(0., 1.);
-            packed[surface + 2] = controls.wet_patches.clamp(0., 1.);
+            let gain = controls.wet_patches.clamp(0., 1.);
+            packed[surface + 2] = match self.puddle_level {
+                // Values above one carry gain and water level as unorm8, preserving the uniform layout.
+                Some(level) if gain > 0.0 => 2.0 + (gain * 255.0).round() * 256.0 + (level * 255.0).round(),
+                _ => gain,
+            };
             if self.rain.enabled && self.rain.density > 0. {
                 packed[surface + 3] = controls.rain_splashes.clamp(0., 1.) * self.rain.density.min(1.)
                     * self.snowfall.liquid_fraction();
@@ -9363,6 +9553,17 @@ impl Renderer {
         if self.weather_cycle.is_some() && self.sky_clock.effect.is_none() {
             self.apply_weather_cycle();
         }
+        if self.world.as_ref().is_some_and(|world| world.has_tree_wind) {
+            let next = if self.underground {
+                [0.; 4]
+            } else {
+                pack_tree_wind(self.rain, self.anim_time, self.tree_wind_strength)
+            };
+            if self.uploaded_tree_wind != next {
+                write_uniform_f32(&*self.device, &self.tree_wind_uniform, &next, &mut [0; 16]);
+                self.uploaded_tree_wind = next;
+            }
+        }
         // Weather visual v2 (plan 38 §2): the extended environment uniform
         // (wetness + height fog) is rewritten while active (wet surface
         // ripples follow the animation clock) or after `set_weather_visual`
@@ -9405,7 +9606,12 @@ impl Renderer {
             0
         };
         let (liquid_base, rain, snow) = self.snowfall.quad_counts(base_quads, self.weather_visual.rain_layers);
-        let quads = rain + snow;
+        let leaves = if self.underground {
+            0
+        } else {
+            (self.autumn_leaves * AUTUMN_LEAF_QUADS as f32).round() as u32
+        };
+        let quads = rain + snow + leaves;
         let max_bytes = RAIN_BUFFER_QUADS * 4 * RAIN_VERTEX_STRIDE as usize;
         let view_count = self.views.len().min(self.rain_gpu.vbs.len());
         {
@@ -9443,6 +9649,9 @@ impl Renderer {
                     );
                     if snow > 0 {
                         append_snow_vertices(&mut rg.staging, snow, eye, self.anim_time, &self.rain);
+                    }
+                    if leaves > 0 {
+                        append_autumn_leaf_vertices(&mut rg.staging, leaves, eye, self.anim_time, &self.rain);
                     }
                     let bytes = if share && cfg!(target_endian = "little") {
                         bytemuck::cast_slice::<f32, u8>(&rg.staging)
@@ -14000,6 +14209,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tree_wind_moves_only_authored_canopies_in_both_world_passes() {
+        if !crate::shader_files::canonical_shader_dir().join("tree_wind.wgsl").is_file() {
+            return;
+        }
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut r = Renderer::new(
+            device.clone(),
+            RendererConfig { width: 128, height: 72, surface_format: None, hdr: true },
+        ).unwrap();
+        r.set_shadows(ShadowSettings::default());
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0., 1., 4.), Vec3::Y, 60.);
+        let (mesh, _, mut batches) = test_world();
+        let textures = [solid_texture([72, 152, 40, 255])];
+        for batch in &mut batches {
+            batch.texture = 0;
+            batch.blend = WorldBlendMode::AlphaTest;
+        }
+        batches[0].tree_wind = true;
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.set_rain(RainSettings { wind_velocity: 20., wind_direction: 0., ..Default::default() });
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_tree_wind(0.);
+            r.set_time(3.);
+            let rest = render_bytes(&mut r, &device, 2);
+            r.set_tree_wind(1.);
+            r.set_time(0.);
+            let first = render_bytes(&mut r, &device, 2);
+            r.set_time(3.);
+            let second = render_bytes(&mut r, &device, 2);
+            let mut changed = 0;
+            for (i, (a, b)) in first.chunks_exact(4).zip(second.chunks_exact(4)).enumerate() {
+                if a != b {
+                    assert!(i % 128 < 64, "another cutout moved, deferred={deferred}");
+                    changed += 1;
+                }
+            }
+            assert!(changed > 32, "tree wind absent, deferred={deferred}");
+            r.set_tree_wind(0.);
+            let disabled = render_bytes(&mut r, &device, 2);
+            assert_eq!(disabled, rest, "zero strength must restore the original silhouette");
+        }
+    }
+
+    #[test]
     fn seasonal_leaves_change_only_profiled_cutouts_in_both_world_passes() {
         if !crate::shader_files::canonical_shader_dir().join("seasonal_leaves.wgsl").is_file() {
             return;
@@ -17329,6 +17586,29 @@ pub(crate) mod tests {
 
         renderer.set_snowfall(1.0, 1.0);
         renderer.set_underground(true);
+        renderer.prepare_frame_weather(0);
+        assert_eq!(renderer.rain_quads(), 0);
+    }
+
+    #[test]
+    fn autumn_leaf_upload_works_in_dry_weather_and_respects_underground() {
+        let _gpu = gpu_test_lock();
+        let Some((_, mut renderer)) = test_renderer() else { return };
+        renderer.set_rain(RainSettings { enabled: false, ..Default::default() });
+        renderer.set_autumn_leaves(0.5);
+        renderer.set_time(3.0);
+        renderer.prepare_frame_weather(0);
+        assert_eq!(renderer.rain_quads(), AUTUMN_LEAF_QUADS as u32 / 2);
+        let vertices = renderer.rain_gpu.staging.chunks_exact(RAIN_VERTEX_FLOATS);
+        assert_eq!(vertices.len(), AUTUMN_LEAF_QUADS * 2);
+        assert!(vertices.clone().all(|v| (-4.0..=-3.0).contains(&v[3])));
+        assert!(vertices.clone().any(|v| v[8] > 0.5));
+
+        renderer.set_underground(true);
+        renderer.prepare_frame_weather(0);
+        assert_eq!(renderer.rain_quads(), 0);
+        renderer.set_underground(false);
+        renderer.set_autumn_leaves(0.0);
         renderer.prepare_frame_weather(0);
         assert_eq!(renderer.rain_quads(), 0);
     }

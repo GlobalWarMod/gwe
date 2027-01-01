@@ -84,6 +84,7 @@ pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
     ("r_rt_motion_vectors", "0", CVarKind::Bool, "Reproject nearby skinned receivers using bone motion"),
     ("r_rt_resolution_scale", "1", CVarKind::Float { min: 0.5, max: 1.0 }, "Diffuse ray buffer linear resolution"),
     ("r_rt_checkerboard", "0", CVarKind::Bool, "Interleave diffuse ray samples across alternate rows"),
+    ("r_rt_gi_fast_half", "0", CVarKind::Bool, "Skip zero-weight GI samples at exact half resolution"),
     ("r_rt_denoiser", "0", CVarKind::Bool, "Depth-guided reconstruction of diffuse rays"),
     ("r_rt_budget_guard", "0", CVarKind::Bool, "React to sustained RT overload and back off failed quality increases"),
     ("r_rt_budget_profile", "0", CVarKind::Int { min: 0, max: 3 }, "Adaptive RT quality: range only, balanced, preserve reflections, preserve diffuse GI"),
@@ -102,6 +103,7 @@ pub(super) struct VisualOptions {
     pub history_bits: u32,
     pub sky: gwe_render::celestial::SkyControls,
     pub cloud_brightness: f32,
+    pub tree_wind: f32,
     pub convection: gwe_render::clouds_profile::CloudConvection,
 }
 
@@ -138,6 +140,7 @@ impl VisualOptions {
                 motion_vectors: reg.get_bool("r_rt_motion_vectors").unwrap_or(false),
                 resolution_scale: reg.get_f32("r_rt_resolution_scale").unwrap_or(1.0),
                 checkerboard: reg.get_bool("r_rt_checkerboard").unwrap_or(false),
+                gi_fast_half: reg.get_bool("r_rt_gi_fast_half").unwrap_or(false),
                 denoiser: reg.get_bool("r_rt_denoiser").unwrap_or(false),
                 budget_guard: reg.get_bool("r_rt_budget_guard").unwrap_or(false),
                 budget_profile: reg.get_i32("r_rt_budget_profile").unwrap_or(0) as u32,
@@ -198,6 +201,8 @@ impl VisualOptions {
                 rain_splashes: reg.get_f32("r_rain_splashes").unwrap_or(0.0),
                 rain_slant: reg.get_f32("r_rain_slant").unwrap_or(0.0),
                 wet_drying: reg.get_f32("r_wet_drying").unwrap_or(0.0),
+                puddle_fill_time: reg.get_f32("r_puddle_fill_time").unwrap_or(12.0),
+                puddle_evaporation_time: reg.get_f32("r_puddle_evaporation_time").unwrap_or(45.0),
             },
             convection: gwe_render::clouds_profile::CloudConvection {
                 enabled: reg.get_bool("r_cloud_physics").unwrap_or(true),
@@ -205,6 +210,7 @@ impl VisualOptions {
                 updraft: reg.get_f32("r_cloud_updraft").unwrap_or(1.0),
             },
             cloud_brightness: reg.get_f32("r_cloud_brightness").unwrap_or(1.0),
+            tree_wind: reg.get_f32("r_tree_wind").unwrap_or(1.0),
             history_bits: reg.get_f32("r_rt_history_weight").unwrap_or(0.65).to_bits(),
             target_fps: reg.get_i32("r_rt_target_fps").unwrap_or(60) as u32,
         }
@@ -213,6 +219,7 @@ impl VisualOptions {
     pub fn apply(self, renderer: &mut gwe_render::Renderer) {
         renderer.set_visual_options(self.flags, self.target_fps);
         renderer.set_cloud_brightness(self.cloud_brightness);
+        renderer.set_tree_wind(self.tree_wind);
         renderer.set_cloud_convection(self.convection);
         renderer.set_sky_controls(self.sky);
         renderer.set_ray_options(self.advanced);
@@ -231,6 +238,8 @@ fn register_visual_cvars(reg: &mut CVars) {
     reg.register(CVarDef::new("g_swim_sound_volume", "1", CVarKind::Float { min: 0.0, max: 1.0 }, "Swimming sound volume").flags(archive));
     reg.register(CVarDef::new("g_step_length", "1.1", CVarKind::Float { min: 1., max: 2.2 },
         "Metres per walking contact, synchronized with gait, footsteps and snow").flags(archive));
+    reg.register(CVarDef::new("r_tree_wind", "1", CVarKind::Float { min: 0.0, max: 3.0 },
+        "Tree canopy wind strength, zero disables sway").flags(archive));
     for &(name, default, kind, help) in RAY_CONTROLS {
         reg.register(CVarDef::new(name, default, kind, help).flags(archive));
     }
@@ -294,6 +303,8 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_rain_splashes", "0", 0.0, 1.0, "Close raindrop splashes on exposed ground"),
         ("r_rain_slant", "0", 0.0, 1.0, "Wind exposure of wet surfaces"),
         ("r_wet_drying", "0", 0.0, 1.0, "Sun and wind dependent evaporation"),
+        ("r_puddle_fill_time", "12", 0.0, 600.0, "Seconds to fill puddles at full rain intensity, zero applies immediately"),
+        ("r_puddle_evaporation_time", "45", 0.0, 600.0, "Seconds for full puddles to evaporate in dry weather, zero applies immediately"),
         ("r_sky_stars", "1", 0., 3., "Night star brightness, zero skips the star field"),
         ("r_sky_moon", "1", 0., 2., "Moon disk and outdoor moonlight strength"),
         ("r_moon_phase", "0.5", 0., 1., "Lunar phase from new through full (0.5) to new"),

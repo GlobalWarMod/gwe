@@ -153,6 +153,8 @@ const TRACKED_CVARS: &[&str] = &[
     "r_rain_splashes",
     "r_rain_slant",
     "r_wet_drying",
+    "r_puddle_fill_time",
+    "r_puddle_evaporation_time",
     "r_sky_stars",
     "r_sky_moon",
     "r_moon_phase",
@@ -251,6 +253,8 @@ const TRACKED_CVARS: &[&str] = &[
     "r_snow_foliage",
     "r_season_foliage",
     "r_season_foliage_strength",
+    "r_tree_wind",
+    "r_autumn_leaves",
     "r_snow_quality",
     "r_snow_mesh",
     "r_snow_mesh_height",
@@ -335,7 +339,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_temperature_override"
         | "g_ground_tau" | "g_rain_temperature"
         | "g_snow_rate" | "g_snow_melt"
-        | "r_snow_canopy" | "r_snow_foliage" | "r_season_foliage" | "r_season_foliage_strength"
+        | "r_snow_canopy" | "r_snow_foliage" | "r_season_foliage" | "r_season_foliage_strength" | "r_autumn_leaves"
         | "g_snow_history" | "g_snow_npc_radius" | "g_snow_npc_budget"
         | "g_snow_compaction" | "g_snow_slowdown" | "r_snow_tracks" | "snd_snow_steps"
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
@@ -406,9 +410,10 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_sky_multiscatter" | "r_aerial_perspective" | "r_fog_volume"
         | "r_terrain_stochastic" | "r_terrain_relief" | "r_wet_patches"
         | "r_rain_splashes" | "r_rain_slant" | "r_wet_drying"
+        | "r_puddle_fill_time" | "r_puddle_evaporation_time"
         | "r_sky_stars" | "r_sky_moon" | "r_moon_phase" | "r_sky_twilight" | "r_sky_palette"
         | "r_surge_light" | "r_cloud_physics" | "r_cloud_humidity" | "r_cloud_updraft" => ChangeKind::VisualOptions,
-        "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" | "r_cloud_brightness" => ChangeKind::VisualOptions,
+        "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" | "r_cloud_brightness" | "r_tree_wind" => ChangeKind::VisualOptions,
         _ if cvars_app::RAY_CONTROLS.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
         _ if cvars_app::VISUAL_SWITCHES.iter().any(|v| v.0 == name) => ChangeKind::VisualOptions,
         _ => ChangeKind::Ignored,
@@ -1030,6 +1035,8 @@ mod tests {
             "r_rain_splashes",
             "r_rain_slant",
             "r_wet_drying",
+            "r_puddle_fill_time",
+            "r_puddle_evaporation_time",
         ] {
             assert_eq!(classify_change(name), ChangeKind::VisualOptions);
             {

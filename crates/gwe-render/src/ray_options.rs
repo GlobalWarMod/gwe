@@ -41,6 +41,7 @@ pub struct RayOptions {
     pub checkerboard: bool,
     /// Depth-guided reconstruction of diffuse rays.
     pub denoiser: bool,
+    pub gi_fast_half: bool,
     /// Respond to sustained overload and delay failed quality retries.
     pub budget_guard: bool,
     /// Effect priorities while the GPU budget is below full quality.
@@ -75,6 +76,7 @@ impl Default for RayOptions {
             resolution_scale: 1.0,
             checkerboard: false,
             denoiser: false,
+            gi_fast_half: false,
             budget_guard: false,
             budget_profile: 0,
             budget_ms: 0.0,
@@ -425,4 +427,18 @@ fn gi_surface_requires_primary_rays_and_keeps_the_extra_segment_optional() {
     assert_eq!(opt.bounce_limit(), 1);
     opt.gi_bounces = 0;
     assert!(!opt.variant(VISUAL_RT_GI).surface);
+}
+#[test]
+fn half_gi_omits_only_zero_weight_taps() {
+    for size in [1, 2, 7, 540, 960] {
+        for pixel in 0..size * 2 {
+            let px = (pixel as f32 + 0.5) * 0.5 - 0.5;
+            let weights = |first: i32, count: i32| {
+                (first..first + count).filter(|&i| i >= 0 && i < size)
+                    .map(|i| (i, 1.25 - (i as f32 - px).abs()))
+                    .filter(|&(_, w)| w > 0.0).collect::<Vec<_>>()
+            };
+            assert_eq!(weights((px + 0.5).floor() as i32 - 1, 3), weights(px.floor() as i32, 2));
+        }
+    }
 }

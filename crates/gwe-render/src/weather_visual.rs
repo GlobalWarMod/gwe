@@ -393,6 +393,15 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 // Wet surface reference math (mirrors the WGSL helpers in `env.wgsl`)
 // ---------------------------------------------------------------------------
 
+/// Move toward the rainfall equilibrium at a rate measured in simulation seconds.
+pub(crate) fn step_puddle_level(previous: f32, target: f32, dt: f32, seconds: f32) -> f32 {
+    if seconds <= 0.0 {
+        return target;
+    }
+    let step = dt.max(0.0) / seconds;
+    previous + (target - previous).clamp(-step, step)
+}
+
 /// Albedo multiplier for a wetness factor: `1 - WET_ALBEDO_DARKEN * wetness`
 /// (`1.0` dry, `0.85` at full wetness).
 pub fn wet_albedo_factor(wetness: f32) -> f32 {
@@ -947,6 +956,21 @@ mod tests {
         );
         // Clamped anisotropy.
         assert!(henyey_greenstein_phase(1.0, 9.0).is_finite());
+    }
+
+    #[test]
+    fn puddles_fill_and_evaporate_at_independent_rates() {
+        let quarter = step_puddle_level(0.0, 1.0, 3.0, 12.0);
+        assert_eq!(quarter, 0.25);
+        let full = step_puddle_level(quarter, 1.0, 9.0, 12.0);
+        assert_eq!(full, 1.0);
+        let half = step_puddle_level(full, 0.0, 22.5, 45.0);
+        assert_eq!(half, 0.5);
+        let split = (0..5).fold(full, |level, _| step_puddle_level(level, 0.0, 4.5, 45.0));
+        assert!((split - half).abs() < 1e-6);
+        assert_eq!(step_puddle_level(half, 0.0, 30.0, 45.0), 0.0);
+        assert_eq!(step_puddle_level(half, 0.35, 30.0, 45.0), 0.35);
+        assert_eq!(step_puddle_level(half, 0.0, 0.0, 0.0), 0.0);
     }
 
     #[test]

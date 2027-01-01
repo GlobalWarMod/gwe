@@ -79,12 +79,30 @@ fn order_loopback_private_delivery_stash_and_resume() {
             .set_peer_state(peer, floor_state(peer, feet));
     }
     assert!(exchange(&mut host, &mut alice, &mut sim, &ui, 10).0);
+    // Both players see the same offer before either has hired the NPC.
+    assert!(exchange(&mut host, &mut bob, &mut sim, &other, 10).0);
+    assert_eq!(ui.live_delivery().unwrap().4, other.live_delivery().unwrap().4);
     assert!(exchange(&mut host, &mut alice, &mut sim, &ui, 14).1);
+    assert!(!exchange(&mut host, &mut bob, &mut sim, &other, 14).1);
+    assert!(sim.has_escorts());
     assert!(exchange(&mut host, &mut bob, &mut sim, &other, 10).0);
     assert!(!exchange(&mut host, &mut bob, &mut sim, &other, 15).1);
     assert!(!exchange(&mut host, &mut alice, &mut sim, &ui, 14).1);
     assert!(exchange(&mut host, &mut alice, &mut sim, &ui, 10).0);
     assert!(exchange(&mut host, &mut alice, &mut sim, &ui, 15).1);
+    assert!(!sim.has_escorts());
+    // Moving out of reach after opening the panel invalidates the action.
+    assert!(exchange(&mut host, &mut bob, &mut sim, &other, 10).0);
+    let mut far = feet;
+    far[0] += 12.;
+    host.server_players_mut().unwrap().set_peer_state(b, floor_state(b, far));
+    assert!(!exchange(&mut host, &mut bob, &mut sim, &other, 14).1);
+    assert!(!sim.has_escorts());
+    host.server_players_mut().unwrap().set_peer_state(b, floor_state(b, feet));
+    assert!(exchange(&mut host, &mut bob, &mut sim, &other, 10).0);
+    assert!(exchange(&mut host, &mut bob, &mut sim, &other, 14).1);
+    assert!(exchange(&mut host, &mut bob, &mut sim, &other, 15).1);
+    assert!(!sim.has_escorts());
     assert_eq!(exchange(&mut host, &mut alice, &mut sim, &ui, 10), (true, true));
     let (id, section, count, reward, giver) = ui.live_delivery().unwrap();
     eprintln!("order test id={id} giver={giver} item={section} x{count} reward={reward}");
