@@ -3364,6 +3364,7 @@ impl WorldSim {
         // slot becomes removed, in the same operation as the rest of the
         // removal, so the binding never lags behind the slot generation.
         self.release_alife_binding(index);
+        self.extra_release_finish(index);
         self.armament.travellers.remove(&index);
         let agent = &mut self.agents[index];
         let entity = agent.entity;

@@ -164,6 +164,69 @@ impl WorldSim {
         }
     }
 
+    pub(super) fn extra_finish_range(
+        combat: &CombatCtx,
+        target: &AgentCombat,
+        weapon_range: f32,
+    ) -> f32 {
+        if target.extra.downed {
+            if let Some(policy) = combat.zone_policy.filter(Policy::extra_active) {
+                return weapon_range.min(policy.finish_distances[2]);
+            }
+        }
+        weapon_range
+    }
+
+    fn extra_finish_admission(&self, shooter: usize, target: usize, policy: Policy) -> bool {
+        let agent = &self.agents[shooter];
+        let limit = if agent.combat.target.is_some() {
+            policy.finish_distances[2]
+        } else if agent.order.active && agent.order.source == OrderSource::Alife {
+            policy.finish_distances[1]
+        } else {
+            policy.finish_distances[0]
+        };
+        !agent.removed
+            && agent.combat.alive
+            && !agent.combat.extra.downed
+            && !self.agent_is_dog(shooter)
+            && !self.combat_is_healing(shooter)
+            && !self.combat_is_panicking(shooter)
+            && (!agent.order.mandatory || agent.order.source == OrderSource::Alife)
+            && self.combat_hostile(shooter, target)
+            && self.combat_pos_dist(shooter, target) <= limit
+    }
+
+    fn extra_finish_owner(&self, target: usize, tick: u64) -> Option<usize> {
+        let (slot, generation, until) = self.agents[target].combat.extra.finisher?;
+        let owner = self.agents.get(slot as usize)?;
+        (tick < until
+            && !owner.removed
+            && owner.combat.alive
+            && !owner.combat.extra.downed
+            && owner.generation == generation
+            && owner.combat.target == Some(target as u32))
+        .then_some(slot as usize)
+    }
+
+    pub(in crate::sim) fn extra_release_finish(&mut self, shooter: usize) {
+        let agent = &self.agents[shooter];
+        let Some(target) = agent.combat.target.map(|t| t as usize) else {
+            return;
+        };
+        let generation = agent.generation;
+        if let Some(target) = self.agents.get_mut(target) {
+            if target
+                .combat
+                .extra
+                .finisher
+                .is_some_and(|(slot, owner, _)| slot as usize == shooter && owner == generation)
+            {
+                target.combat.extra.finisher = None;
+            }
+        }
+    }
+
     pub(super) fn extra_claim_finish(&mut self, shooter: usize, target: usize, tick: u64) -> bool {
         if !self.agents[target].combat.extra.downed {
             return true;
@@ -171,29 +234,21 @@ impl WorldSim {
         let Some(policy) = self.extra_policy() else {
             return true;
         };
-        let limit = if self.agents[shooter].combat.target == Some(target as u32) {
-            policy.finish_distances[2]
-        } else if self.agents[shooter].moving {
-            policy.finish_distances[1]
-        } else {
-            policy.finish_distances[0]
-        };
-        if self.combat_pos_dist(shooter, target) > limit {
-            return false;
+        if let Some(owner) = self.extra_finish_owner(target, tick) {
+            return owner == shooter;
         }
-        if let Some((slot, generation, until)) = self.agents[target].combat.extra.finisher {
-            if tick < until
-                && self.agents.get(slot as usize).is_some_and(|owner| {
-                    !owner.removed
-                        && owner.combat.alive
-                        && !owner.combat.extra.downed
-                        && owner.generation == generation
-                        && owner.combat.target == Some(target as u32)
-                        && self.combat_pos_dist(slot as usize, target) <= policy.finish_distances[2]
-                })
-            {
-                return slot as usize == shooter;
-            }
+        if self.agents[target]
+            .combat
+            .extra
+            .finisher
+            .is_some_and(|(owner, generation, until)| {
+                owner as usize == shooter
+                    && generation == self.agents[shooter].generation
+                    && tick >= until
+            })
+            || !self.extra_finish_admission(shooter, target, policy)
+        {
+            return false;
         }
         self.agents[target].combat.extra.finisher = Some((
             shooter as u32,
@@ -201,6 +256,45 @@ impl WorldSim {
             tick.saturating_add(policy.finish_timeout),
         ));
         true
+    }
+
+    fn extra_find_finisher(
+        &mut self,
+        target: usize,
+        tick: u64,
+        budget: &mut usize,
+        counters: &mut TickCounters,
+    ) {
+        let Some(policy) = self.extra_policy() else {
+            return;
+        };
+        if *budget == 0 || self.extra_finish_owner(target, tick).is_some() {
+            return;
+        }
+        *budget -= 1;
+        let count = self.agents.len();
+        let start = (target + tick as usize) % count;
+        let best = (0..count.min(32))
+            .map(|offset| (start + offset) % count)
+            .filter(|&slot| {
+                self.agents[slot].combat.target.is_none()
+                    && self.extra_finish_admission(slot, target, policy)
+            })
+            .min_by(|&a, &b| {
+                self.combat_pos_dist(a, target)
+                    .total_cmp(&self.combat_pos_dist(b, target))
+                    .then(a.cmp(&b))
+            });
+        if let Some(slot) = best {
+            let ray = combat_ray(
+                &self.physics,
+                self.combat.pos[slot],
+                self.combat.pos[target],
+            );
+            if record_los(ray, counters) {
+                self.combat_acquire(slot, target, tick, counters);
+            }
+        }
     }
 
     pub(super) fn extra_allow_heal(&mut self, slot: usize) -> bool {
@@ -231,18 +325,22 @@ impl WorldSim {
         if !policy.wounds && !policy.zombied {
             return;
         }
-        for slot in 0..self.agents.len() {
+        let mut finish_budget = 4;
+        let count = self.agents.len();
+        for offset in 0..count {
+            let slot = (offset + tick as usize) % count;
             let agent = &self.agents[slot];
             if agent.removed || !agent.combat.extra.downed {
                 continue;
             }
             let zombie = agent.combat.extra.zombie_recovery;
+            self.extra_find_finisher(slot, tick, &mut finish_budget, counters);
             let safe_ticks = if zombie {
                 4 * u64::from(self.hz)
             } else {
                 self.combat.timing.heal_safe_ticks
             };
-            if tick.saturating_sub(agent.combat.last_damaged_tick) < safe_ticks
+            if tick.saturating_sub(self.agents[slot].combat.last_damaged_tick) < safe_ticks
                 || (!zombie && !self.extra_allow_heal(slot))
             {
                 continue;
