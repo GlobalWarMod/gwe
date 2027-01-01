@@ -5245,6 +5245,7 @@ struct WindowedState {
     /// Lua UI overlay (`--ui-lua`).
     ui_lua: Option<ui_lua_app::LuaUiApp>,
     live_dialog_speaker: Option<live_dialog::Speaker>,
+    companion_response: Option<live_dialog::CompanionResponse>,
     /// Per-view world visibility context (`None` = full batches:
     /// no level or the VB/IB pairing fallback).
     cull: Option<cull::CullContext>,
@@ -6429,6 +6430,7 @@ fn run_windowed(
                             ui,
                             ui_lua,
                             live_dialog_speaker: None,
+                            companion_response: None,
                             cull,
                             details,
                             items,
@@ -7227,6 +7229,7 @@ fn run_windowed(
                         }
                     }
                     if cfg.lua_campaign || cfg.dialog.as_deref() == Some(live_dialog::ID) {
+                        st.update_live_companion();
                         if let (Some(net), Some(ui)) = (
                             st.net.as_mut().filter(|net| net.travel_target().is_none()),
                             st.ui_lua.as_mut(),
@@ -7238,14 +7241,21 @@ fn run_windowed(
                                 } else if !panel.orders_synced {
                                     let action = if cfg.dialog.as_deref() == Some(live_dialog::ID) { 10 } else { 12 };
                                     panel.orders_synced = net.request_order(action);
+                                } else if let Some(action) = panel.take_companion_reply() {
+                                    if !net.request_order(action) {
+                                        panel.finish_companion_reply(action, false);
+                                    }
                                 } else if let Some(action) = panel.remote_reply.take() {
                                     net.request_order(action);
                                 }
                             }
-                            if let Some((open, success)) = net.receive_order(&ui.lua_dialogs()) {
+                            if let Some((open, success, offer)) = net.receive_order_with_offer(&ui.lua_dialogs()) {
                                 if open {
                                     match ui.open_dialog(live_dialog::ID) {
-                                        Ok(()) => if let Some(panel) = ui.dialog_mut() { panel.remote = true; },
+                                        Ok(()) => if let Some(panel) = ui.dialog_mut() {
+                                            panel.remote = true;
+                                            panel.finish_companion_reply(offer, success);
+                                        },
                                         Err(e) => log::warn!("dialog: network order unavailable: {e}"),
                                     }
                                 } else if let Some(panel) = ui.dialog_mut().filter(|p| p.remote) {

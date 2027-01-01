@@ -517,10 +517,15 @@ impl World {
         loop {
             let due = self.time
                 + Duration::from_secs_f64((1. / self.rt.hz as f64 - self.rt.accumulator()).max(0.));
-            let stopping = {
-                let c = commands.lock().unwrap();
-                c.stop && c.edges.is_empty()
+            let (stopping, companion) = {
+                let mut c = commands.lock().unwrap();
+                (c.stop && c.edges.is_empty(), c.companion.take())
             };
+            if let Some(request) = companion {
+                let eye = movement.as_ref().map(|port| Vec3::from_array(port.pose().aim.origin))
+                    .or_else(|| self.player.as_ref().map(|player| player.controller.eye()));
+                request.apply(&mut self.rt.sim, eye);
+            }
             if stopping {
                 break;
             }
@@ -740,6 +745,14 @@ pub(super) struct Owner {
 }
 
 impl Owner {
+    pub(super) fn request_companion(&self, request: crate::live_dialog::CompanionRequest) {
+        if let Ok(mut commands) = self.commands.lock() {
+            if !commands.stop {
+                commands.companion = Some(request);
+            }
+        }
+    }
+
     fn spawn(mut world: Box<World>, input: Input, player_tick: u64) -> Result<Self, String> {
         let frame = world.frame(None, None, None);
         let look = world.player.as_ref().map(|p| p.controller.clone());

@@ -13,4 +13,9 @@
     <string id="gwe_dynamic_bounty"><text>Цель {item} · {reward} руб.</text></string>
     <string id="gwe_dynamic_goods"><text>Награда предметами</text></string>
     <string id="gwe_dynamic_stash_title"><text>Тайник</text></string>
+    <string id="gwe_companion_hire"><text>Пойдём со мной.</text></string>
+    <string id="gwe_companion_dismiss"><text>Дальше пойдём порознь.</text></string>
+    <string id="gwe_companion_hired"><text>Спутник пойдёт за вами.</text></string>
+    <string id="gwe_companion_dismissed"><text>Спутник покинул отряд.</text></string>
+    <string id="gwe_companion_unavailable"><text>Не удалось договориться со спутником.</text></string>
 </string_table>
