@@ -11,6 +11,7 @@ use gwe_configs::ConfigDb;
 use gwe_render::{Camera, Renderer, SkinnedMaterial, SkinnedMesh, ViewId, WorldTexture};
 
 use crate::npc::preview_weapon::{Grip, LiveWeapon};
+use crate::npc::weapon_arms::WeaponArms;
 use crate::player::CAPSULE_CENTER;
 use crate::world_view::WorldView;
 
@@ -111,7 +112,7 @@ mod stock;
 
 pub(super) struct Weapons {
     support: Option<usize>,
-    arms: Option<stock::StockArms>,
+    arms: Option<WeaponArms>,
     loader: Option<Loader>,
     upload: Option<Upload>,
     libraries: [AnimLibrary; 4],
@@ -169,7 +170,7 @@ impl Weapons {
             ],
             scratch: LayeredScratch::default(),
             support: skeleton.find_bone("bip01_l_finger1"),
-            arms: stock::StockArms::new(skeleton),
+            arms: WeaponArms::new(skeleton),
             loader: Loader::start(root, skeleton.clone())
                 .map_err(|e| log::warn!("live npc weapon loader: {e}"))
                 .ok(),
@@ -510,12 +511,21 @@ impl Weapons {
                 },
                 reload_pose_weight,
             );
+            let mut clearance = 0.0;
+            if !equipped.single_handed
+                && agent.is_some_and(|a| a.alive && !a.swimming)
+                && (reload > 0.0 || view.is_none())
+            {
+                if let Some(arms) = &self.arms {
+                    clearance = arms.clear_head(skeleton, palette);
+                }
+            }
             let transform = if equipped.single_handed || reload >= 1.0 {
-                equipped.grip.transform(skeleton, pose, true)
+                equipped.grip.transform(skeleton, palette, true)
             } else {
-                let ready = equipped.grip.transform(skeleton, pose, false);
+                let ready = equipped.grip.transform(skeleton, palette, false);
                 if reload > 0.0 && ready.is_finite() {
-                    let releasing = equipped.grip.transform(skeleton, pose, true);
+                    let releasing = equipped.grip.transform(skeleton, palette, true);
                     if releasing.is_finite() {
                         blend_grip(ready, releasing, reload)
                     } else {
@@ -527,6 +537,9 @@ impl Weapons {
             };
             if transform.is_finite() {
                 matrix = transform;
+                if let Some(arms) = &self.arms {
+                    matrix = arms.level_raised_reload(skeleton, palette, matrix, clearance * reload);
+                }
                 selection.1 |= equipped.mask;
                 if reload > 0.0 {
                     if let (Some(anchor), Some(joint), Some((start, end))) = (
@@ -538,14 +551,14 @@ impl Weapons {
                             + world.header().alpha
                             - 1.0)
                             / end.saturating_sub(start).max(1) as f32;
-                        let palm = (pose[joint] * skeleton.bind_global(joint))
+                        let palm = (palette[joint] * skeleton.bind_global(joint))
                             .w_axis
                             .truncate();
                         mag_shift = magazine_shift(phase, reload, matrix, anchor, palm);
                     }
                 }
                 if let Some(agent) =
-                    agent.filter(|a| a.alive && !a.swimming && reload == 0.0 && equipped.slot != 0)
+                    agent.filter(|a| a.alive && !a.swimming && reload == 0.0 && equipped.slot != 0 && clearance == 0.0)
                 {
                     // The grip references finger joints, so adjust digits only after attachment.
                     fingers::apply(skeleton, palette, pose, equipped.slot == 1);

@@ -1,7 +1,9 @@
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Vec3};
 use gwe_anim::Skeleton;
 use gwe_configs::ConfigDb;
 use gwe_render::{SkinnedMesh, WorldTexture};
+
+use crate::npc::weapon_arms::{WeaponArms, arm_correction};
 
 const REAR_SLICE: f32 = 0.015;
 const MAX_SHIFT: f32 = 0.16;
@@ -66,67 +68,7 @@ impl StockContact {
     }
 }
 
-struct Arm {
-    joints: [usize; 3],
-    hand_bones: Vec<usize>,
-}
-
-impl Arm {
-    fn new(skeleton: &Skeleton, names: [&str; 3]) -> Option<Self> {
-        let [upper, lower, hand] = names.map(|name| skeleton.find_bone(name));
-        let [upper, lower, hand] = [upper?, lower?, hand?];
-        if skeleton.parent(lower) != Some(upper) || skeleton.parent(hand) != Some(lower) {
-            return None;
-        }
-        let hand_bones = (0..skeleton.bone_count())
-            .filter(|&bone| {
-                std::iter::successors(Some(bone), |&parent| skeleton.parent(parent))
-                    .any(|descendant| descendant == hand)
-            })
-            .collect();
-        Some(Self {
-            joints: [upper, lower, hand],
-            hand_bones,
-        })
-    }
-
-    fn positions(&self, skeleton: &Skeleton, skin: &[Mat4]) -> [Vec3; 3] {
-        self.joints.map(|index| {
-            (skin[index] * skeleton.bind_global(index))
-                .w_axis
-                .truncate()
-        })
-    }
-
-    fn apply(&self, skin: &mut [Mat4], correction: [Mat4; 2], translate: Mat4) {
-        let [upper, lower, _] = self.joints;
-        skin[upper] = correction[0] * skin[upper];
-        skin[lower] = correction[1] * skin[lower];
-        for &bone in &self.hand_bones {
-            skin[bone] = translate * skin[bone];
-        }
-    }
-}
-
-pub(super) struct StockArms {
-    right: Arm,
-    left: Arm,
-}
-
-impl StockArms {
-    pub(super) fn new(skeleton: &Skeleton) -> Option<Self> {
-        Some(Self {
-            right: Arm::new(
-                skeleton,
-                ["bip01_r_upperarm", "bip01_r_forearm", "bip01_r_hand"],
-            )?,
-            left: Arm::new(
-                skeleton,
-                ["bip01_l_upperarm", "bip01_l_forearm", "bip01_l_hand"],
-            )?,
-        })
-    }
-
+impl WeaponArms {
     /// Apply to a private per-instance palette after other pose corrections.
     pub(super) fn apply(
         &self,
@@ -170,34 +112,6 @@ impl StockArms {
         }
         weapon
     }
-}
-
-fn arm_correction([shoulder, elbow, wrist]: [Vec3; 3], shift: Vec3) -> Option<[Mat4; 2]> {
-    let a = elbow - shoulder;
-    let b = wrist - elbow;
-    let l1 = a.length();
-    let l2 = b.length();
-    let target = wrist + shift;
-    let reach = target - shoulder;
-    let distance = reach.length();
-    // Reduce the common shift if either wrist is outside its reach interval.
-    if l1.min(l2) < 0.001 || !((l1 - l2).abs() + 0.001..l1 + l2 - 0.001).contains(&distance) {
-        return None;
-    }
-    let direction = reach / distance;
-    let along = (l1 * l1 - l2 * l2 + distance * distance) / (2.0 * distance);
-    let bend = (a - direction * direction.dot(a)).try_normalize()?;
-    let new_upper = along * direction + (l1 * l1 - along * along).max(0.0).sqrt() * bend;
-    let new_elbow = shoulder + new_upper;
-    let upper = Quat::from_rotation_arc(a / l1, new_upper / l1);
-    let lower = Quat::from_rotation_arc((upper * b) / l2, (target - new_elbow) / l2) * upper;
-    let around = |rotation: Quat, old: Vec3, new: Vec3| {
-        Mat4::from_rotation_translation(rotation, new - rotation * old)
-    };
-    Some([
-        around(upper, shoulder, shoulder),
-        around(lower, elbow, new_elbow),
-    ])
 }
 
 #[cfg(test)]
