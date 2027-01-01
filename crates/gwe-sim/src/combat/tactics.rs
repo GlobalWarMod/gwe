@@ -22,7 +22,40 @@ pub(super) struct Maneuver {
     pub(super) pair: Option<zone::Pair>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum FlankEnd {
+    ActorUnavailable,
+    TargetUnavailable,
+    FloorChanged,
+    MoverUnavailable,
+    GunnerUnavailable,
+    FireExpired,
+    PairInvalid,
+    LineBlocked,
+    ReservationConflict,
+    Deadline,
+    RouteBlocked,
+    Stuck,
+    TargetLost,
+    TargetChanged,
+    Panic,
+    Death,
+    ParticipantRemoved,
+}
+
 impl Maneuver {
+    fn reached(self, own: Vec3) -> bool {
+        let position = self.next_position();
+        horizontal_distance(own, position) <= ARRIVAL_RADIUS
+            && (own.y - position.y).abs() <= NAV_ARRIVAL_HEIGHT
+    }
+
+    fn advance_turns(&mut self, own: Vec3) {
+        while self.turns_left != 0 && self.reached(own) {
+            self.turns_left -= 1;
+        }
+    }
+
     pub(super) fn next_position(self) -> Vec3 {
         if self.turns_left == 0 {
             self.destination
@@ -179,40 +212,55 @@ impl WorldSim {
             let held_until = state.cover_until_tick;
             let holding = held_until != 0;
             let group = self.agents[i].squad.map(|squad| (squad, maneuver.threat));
-            let arrived = maneuver.turns_left == 0
-                && horizontal_distance(own, maneuver.destination) <= ARRIVAL_RADIUS
-                && (own.y - maneuver.destination.y).abs() <= NAV_ARRIVAL_HEIGHT;
-            let valid = self.combat_maneuver_valid(i, maneuver, tick)
-                && maneuver.pair.is_none_or(|pair| {
-                    zone_policy.is_some_and(|policy| self.zone_pair_valid(i, maneuver, pair, policy))
-                        && !paired.contains(&i)
-                        && !paired.contains(&(maneuver.support.unwrap() as usize))
-                });
-            let support_visible = valid && maneuver.support.is_none_or(|support| {
-                    record_los(
-                        combat_ray(
-                            &self.physics,
-                            self.combat_ecs_pos(support as usize),
-                            self.combat_ecs_pos(threat),
-                        ),
-                        counters,
-                    )
-                });
-            if valid && !support_visible && maneuver.pair.is_some() {
-                blocked_support.insert(maneuver.support.unwrap() as usize);
+            let paired_flank = maneuver.pair.is_some();
+            let old_turns = maneuver.turns_left;
+            // Movement for the previous tick has already run. Credit the
+            // arrival after consuming reached turns, including at the deadline.
+            if paired_flank {
+                maneuver.advance_turns(own);
             }
-            let eligible = support_visible
-                && !reserved.contains(&maneuver.node)
-                && (maneuver.support.is_none() || !group.is_some_and(|key| flanks.contains(&key)));
-
-            if !eligible
-                || (!holding && tick >= maneuver.deadline)
-                || (holding && (!arrived || tick >= held_until))
+            let arrived = maneuver.turns_left == 0 && maneuver.reached(own);
+            let mut end = self.combat_maneuver_invalid(i, maneuver, tick);
+            if end.is_none() && maneuver.pair.is_some_and(|pair| {
+                !zone_policy.is_some_and(|policy| self.zone_pair_valid(i, maneuver, pair, policy))
+                    || paired.contains(&i)
+                    || paired.contains(&(maneuver.support.unwrap() as usize))
+            }) {
+                end = Some(FlankEnd::PairInvalid);
+            }
+            if end.is_none() && maneuver.support.is_some_and(|support| {
+                !record_los(
+                    combat_ray(
+                        &self.physics,
+                        self.combat_ecs_pos(support as usize),
+                        self.combat_ecs_pos(threat),
+                    ),
+                    counters,
+                )
+            }) {
+                end = Some(FlankEnd::LineBlocked);
+                if paired_flank {
+                    blocked_support.insert(maneuver.support.unwrap() as usize);
+                }
+            }
+            if end.is_none() && (reserved.contains(&maneuver.node)
+                || (maneuver.support.is_some() && group.is_some_and(|key| flanks.contains(&key))))
             {
-                self.combat_clear_maneuver(i);
+                end = Some(FlankEnd::ReservationConflict);
+            }
+            if end.is_none()
+                && ((!holding && tick >= maneuver.deadline
+                    && !(paired_flank && arrived && tick == maneuver.deadline))
+                    || (holding && (!arrived || tick >= held_until)))
+            {
+                end = Some(FlankEnd::Deadline);
+            }
+
+            if let Some(reason) = end {
+                self.combat_cancel_maneuver(i, reason);
                 if let Some(pair) = maneuver.pair {
                     replan.insert(pair.squad);
-                    if let Some(policy) = zone_policy.filter(|_| eligible && tick >= maneuver.deadline) {
+                    if let Some(policy) = zone_policy.filter(|_| reason == FlankEnd::Deadline) {
                         self.agents[i].combat.zone_retry =
                             Some((maneuver.node, tick.saturating_add(policy.retry_ticks)));
                     }
@@ -243,12 +291,8 @@ impl WorldSim {
                     }
                 }
             } else {
-                let old_turns = maneuver.turns_left;
-                while maneuver.turns_left != 0
-                    && horizontal_distance(own, maneuver.next_position()) <= ARRIVAL_RADIUS
-                    && (own.y - maneuver.next_position().y).abs() <= NAV_ARRIVAL_HEIGHT
-                {
-                    maneuver.turns_left -= 1;
+                if !paired_flank {
+                    maneuver.advance_turns(own);
                 }
                 let can_advance = self.combat_clear_leg(own, maneuver.next_position(), counters);
                 let distance = horizontal_distance(own, maneuver.next_position());
@@ -266,7 +310,8 @@ impl WorldSim {
                     }
                 }
                 if !can_advance || stuck {
-                    self.combat_clear_maneuver(i);
+                    let reason = if can_advance { FlankEnd::Stuck } else { FlankEnd::RouteBlocked };
+                    self.combat_cancel_maneuver(i, reason);
                     continue;
                 }
                 self.agents[i].combat.maneuver = Some(maneuver);
@@ -357,6 +402,12 @@ impl WorldSim {
             if let Some(metrics) = &mut self.combat.tactics_metrics {
                 metrics.assigned += 1;
             }
+            #[cfg(test)]
+            if covering_fire.is_some() {
+                if let Some(metrics) = &mut self.combat.tactics_metrics {
+                    metrics.flank_assignments += 1;
+                }
+            }
             reserved.insert(maneuver.node);
             if let Some(key) = group.filter(|_| covering_fire.is_some()) {
                 flanks.insert(key);
@@ -434,43 +485,60 @@ impl WorldSim {
         support
     }
 
-    fn combat_maneuver_valid(&self, i: usize, maneuver: Maneuver, tick: u64) -> bool {
+    fn combat_maneuver_invalid(&self, i: usize, maneuver: Maneuver, tick: u64) -> Option<FlankEnd> {
         let agent = &self.agents[i];
         let state = &agent.combat;
         let threat = maneuver.threat as usize;
-        if !state.alive
-            || agent.removed
-            || self.agents[threat].removed
-            || self.combat_is_panicking(i)
+        if !state.alive || agent.removed || self.combat_is_panicking(i) {
+            return Some(FlankEnd::ActorUnavailable);
+        }
+        if self.agents[threat].removed
             || !self.agents[threat].combat.alive
             || !self.combat_hostile(i, threat)
-            || (self.combat_ecs_pos(i).y - self.combat_ecs_pos(threat).y).abs() > NAV_ARRIVAL_HEIGHT
         {
-            return false;
+            return Some(FlankEnd::TargetUnavailable);
+        }
+        if (self.combat_ecs_pos(i).y - self.combat_ecs_pos(threat).y).abs() > NAV_ARRIVAL_HEIGHT {
+            return Some(FlankEnd::FloorChanged);
         }
         let Some(support) = maneuver.support else {
-            if state.retreating {
-                return state.last_attacker == Some(maneuver.threat);
-            }
-            return state.pressure_source == Some(maneuver.threat);
+            let source = if state.retreating { state.last_attacker } else { state.pressure_source };
+            return (source != Some(maneuver.threat)).then_some(FlankEnd::TargetChanged);
         };
         let supporter = &self.agents[support as usize];
         let gunner = &supporter.combat;
-        state.target == Some(maneuver.threat)
-            && !state.retreating
-            && tick >= state.suppressed_until
-            && !self.combat_is_healing(i)
-            && agent.squad.is_some()
-            && agent.squad == supporter.squad
-            && gunner.alive
-            && !supporter.removed
-            && gunner.target == state.target
-            && gunner.ammo > 0
-            && !self.combat_is_panicking(support as usize)
-            && !self.combat_is_healing(support as usize)
-            && gunner.maneuver.is_none()
-            && tick >= gunner.suppressed_until
-            && tick < gunner.supporting_until
+        if state.target != Some(maneuver.threat)
+            || state.retreating
+            || tick < state.suppressed_until
+            || self.combat_is_healing(i)
+        {
+            return Some(FlankEnd::MoverUnavailable);
+        }
+        if agent.squad.is_none()
+            || agent.squad != supporter.squad
+            || !gunner.alive
+            || supporter.removed
+            || gunner.target != state.target
+            || gunner.ammo == 0
+            || self.combat_is_panicking(support as usize)
+            || self.combat_is_healing(support as usize)
+            || gunner.maneuver.is_some()
+            || tick < gunner.suppressed_until
+        {
+            return Some(FlankEnd::GunnerUnavailable);
+        }
+        (tick >= gunner.supporting_until).then_some(FlankEnd::FireExpired)
+    }
+
+    pub(super) fn combat_cancel_maneuver(&mut self, i: usize, reason: FlankEnd) {
+        #[cfg(test)]
+        if self.agents[i].combat.maneuver.is_some_and(|m| m.support.is_some()) {
+            if let Some(metrics) = &mut self.combat.tactics_metrics {
+                *metrics.flank_cancellations.entry(reason).or_default() += 1;
+            }
+        }
+        let _ = reason;
+        self.combat_clear_maneuver(i);
     }
 
     fn combat_clear_maneuver(&mut self, i: usize) {
