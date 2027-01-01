@@ -838,6 +838,7 @@ pub fn view_far_from_cvars(registry: &CVars) -> Option<f32> {
 /// Copies the effective cvar values into `cfg`: the parsed CLI structure
 /// becomes the renderer/game configuration actually used at start-up.
 pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
+    cfg.body_cut_caps = registry.get_bool("g_body_cut_caps").unwrap_or(false);
     let b = |n: &str| registry.get_bool(n).unwrap_or(false);
     let i = |n: &str| registry.get_i32(n).unwrap_or(0);
     let f = |n: &str| registry.get_f32(n).unwrap_or(0.0);

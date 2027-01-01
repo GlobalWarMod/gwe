@@ -449,6 +449,7 @@ struct Config {
     body_visual: Option<String>,
     /// `--body-mask <lower|all>`: precomputed body visibility mask preset.
     body_mask: body_app::MaskPreset,
+    body_cut_caps: bool,
     /// `--body-shadow`: let the body cast CSM shadows (default: receiver only).
     body_shadow: bool,
     /// Weapon section (`--weapon <section>`): stats + visual from the item
@@ -621,6 +622,7 @@ impl Default for Config {
             body_rig: false,
             body_visual: None,
             body_mask: body_app::MaskPreset::Lower,
+            body_cut_caps: false,
             body_shadow: false,
             weapon: None,
             weapon_scope: None,
@@ -10636,6 +10638,7 @@ fn load_display(
         cfg.body_visual.as_deref(),
         cfg.body_mask,
         cfg.body_shadow,
+        cfg.body_cut_caps,
     ) {
         Ok(b) => b,
         Err(e) => {

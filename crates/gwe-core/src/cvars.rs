@@ -663,6 +663,7 @@ pub fn register_engine_cvars(cvars: &mut CVars) {
         ("r_gtao", "0", Bool, "Horizon AO instead of r_contact_ao (primary deferred view)", arch),
         ("r_contact_ao", "0", Bool, "Short-range ambient occlusion (primary deferred view)", arch),
         ("r_contact_shadows", "0", Bool, "Short-range sun shadows (primary deferred view)", arch),
+        ("g_body_cut_caps", "0", Bool, "Close supported first-person body cuts (requires restart)", arch.no_runtime()),
         ("g_3d_scopes", "1", Bool, "Switch supported sights between camera textures and 2D masks", arch),
         ("r_local_bounce", "0", Bool, "Local diffuse bounce on skinned models (primary deferred view)", arch),
         ("r_shadows", "0", Bool, "Cascaded shadow maps", arch),
