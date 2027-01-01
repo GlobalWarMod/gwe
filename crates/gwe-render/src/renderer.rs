@@ -9399,6 +9399,8 @@ impl Renderer {
             let slot = crate::weather_visual::DYNAMIC_COVER_START + 2;
             packed[slot..slot + 2].copy_from_slice(&self.snow_cover);
             if self.snow_visible { packed[slot + 1] += 262144.; }
+            // Snow flags occupy the integer part of this lane.
+            packed[slot + 1] += 0.5 * controls.puddle_depth.clamp(0.0, 1.0);
         }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();
