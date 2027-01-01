@@ -456,12 +456,19 @@ impl Weapons {
         for (i, &slot) in selected.iter().enumerate() {
             let library = Self::library(&self.libraries, &self.equipment, world, slot, fallback);
             let view = &mut views[i];
-            if !std::ptr::eq(library, fallback) {
+            let equipped = !std::ptr::eq(library, fallback);
+            if equipped {
                 retime_reload(view, fallback, library);
+            }
+            // The async mesh loader can finish halfway through a hit.
+            // Apply the same envelope on both sides of that boundary.
+            if view.additive > 0.0 {
                 if let Some(world) = world {
                     let window = world.agent(slot).and_then(|a| a.reload_window);
                     reconcile_flinch(view, window, world.header().tick, library);
                 }
+            }
+            if equipped {
                 if view.replace_weight == 0.0
                     && (view.additive == 0.0 || view.additive_clip == AnimState::Hit)
                     && reload_pose_weight(view) == 0.0

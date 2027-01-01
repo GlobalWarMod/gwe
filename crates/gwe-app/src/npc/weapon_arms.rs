@@ -260,7 +260,13 @@ mod tests {
                     }
                 }
             }
-            assert!(most_clearance > 0.02, "{name} should need head clearance");
+            // The unblended reload is already safe. It was the hit overlay
+            // that displaced both hands in the live test.
+            if name == "norm_torso_2_reload_0" {
+                assert!(most_clearance <= 0.02, "unnecessary reload displacement {most_clearance}");
+            } else {
+                assert!(most_clearance > 0.02, "{name} should need head clearance");
+            }
         }
     }
 }
