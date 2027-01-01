@@ -217,6 +217,7 @@ pub const WEATHER_CVARS: &[&str] = &[
     "r_weather_dynamic_hold",
     "r_weather_dynamic_blend",
     crate::weather_app::DYNAMIC_STATE_CVAR,
+    "r_puddle_state",
     "g_seasons", "g_calendar_start_day", "g_calendar_day_seconds",
     "g_temperature_offset", "g_temperature_override", "g_ground_tau", "g_rain_temperature",
     "g_snow_history", "g_snow_npc_radius", "g_snow_npc_budget",

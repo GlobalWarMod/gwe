@@ -533,6 +533,9 @@ pub fn register_weather_cvars(registry: &mut CVars) {
         CVarKind::Float { min: 0.5, max: 120.0 },
         "Dynamic weather transition blend duration in seconds (default 10)",
     );
+    def("r_puddle_save", "1", CVarKind::Bool, "Keep surface wetness and puddle volume in local saves");
+    registry.register(CVarDef::new("r_puddle_state", "", CVarKind::StrBytes { max_len: 32 },
+        "Weather/Time snapshot of surface film and standing water"));
     registry.register(CVarDef::new(
         "r_weather_dynamic_state",
         "",

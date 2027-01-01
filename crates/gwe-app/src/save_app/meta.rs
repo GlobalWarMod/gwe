@@ -711,6 +711,9 @@ const MAX_WEATHER_CLASS_BYTES: usize = 32;
 /// replaced). Empty values (e.g. the state before dynamic weather started)
 /// are always accepted.
 fn validate_weather_value(name: &str, value: &str) -> Result<(), String> {
+    if name == "r_puddle_state" && !value.is_empty() && crate::weather_app::parse_puddles(value).is_none() {
+        return Err("Weather/Time: invalid puddle snapshot".to_owned());
+    }
     if name == crate::climate::SNOW_STATE {
         if value.len() > crate::climate::STATE_MAX || !crate::climate::valid_snapshot(value) {
             return Err("Weather/Time: invalid snow snapshot".to_owned());
@@ -823,6 +826,9 @@ pub(super) fn encode_weather(cvars: &SharedCVars) -> Result<Vec<u8>, String> {
         let Some(value) = reg.get(name) else {
             continue;
         };
+        if *name == "r_puddle_state" && (value.is_empty() || !reg.get_bool("r_puddle_save").unwrap_or(false)) {
+            continue;
+        }
         validate_weather_value(name, value)?;
         w2.str(name);
         w2.str(value);
@@ -1931,6 +1937,23 @@ mod tests {
         assert_eq!(section.bytes, good, "previous slot content intact");
         assert!(decode_weather(&section.bytes).is_ok());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn puddle_state_slot_is_optional_and_validated() {
+        let reg = cvars_app::new_registry();
+        let read = || decode_weather(&encode_weather(&reg).unwrap()).unwrap()
+            .into_iter().find(|(k, _)| k == "r_puddle_state").map(|(_, v)| v);
+        assert_eq!(read(), None);
+        let state = "v1:3f800000:3f000000";
+        cvars_app::lock(&reg).set("r_puddle_state", state).unwrap();
+        assert_eq!(read().as_deref(), Some(state));
+        assert_eq!(crate::weather_app::parse_puddles(state), Some((1.0, 0.5)));
+        for bad in ["v2:3f800000:3f000000", "v1:7fc00000:00000000", "v1:00000000:40000000", "x"] {
+            assert!(validate_weather_value("r_puddle_state", bad).is_err());
+        }
+        cvars_app::lock(&reg).set("r_puddle_save", "0").unwrap();
+        assert_eq!(read(), None);
     }
 
     #[test]

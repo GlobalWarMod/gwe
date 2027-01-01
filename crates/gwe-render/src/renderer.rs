@@ -9033,6 +9033,12 @@ impl Renderer {
         1. + k.min(1.) * (2. * sun + wind)
     }
 
+    /// Restore the validated Weather/Time reservoir before the first simulation step.
+    pub fn restore_puddle_level(&mut self, level: f32) {
+        self.puddle_level = Some(level.clamp(0.0, 1.0));
+        self.env_visual_dirty = true;
+    }
+
     /// Advances the outdoor puddle level independently of the surface film.
     pub fn advance_rain_puddles(&mut self, rain: Option<f32>, dt: f32) -> f32 {
         let controls = self.sky_clock.controls;

@@ -60,6 +60,15 @@ use math::{
 };
 /// Cvar holding the serialized dynamic-weather machine state (saved in the
 /// `Weather/Time` save section, never archived to `gwe_settings.ltx`).
+pub(crate) fn parse_puddles(text: &str) -> Option<(f32, f32)> {
+    let (a, b) = text.strip_prefix("v1:")?.split_once(':')?;
+    let unit = |s: &str| {
+        let v = f32::from_bits(u32::from_str_radix(s, 16).ok()?);
+        (s.len() == 8 && (0.0..=1.0).contains(&v)).then_some(v)
+    };
+    Some((unit(a)?, unit(b)?))
+}
+
 pub const DYNAMIC_STATE_CVAR: &str = "r_weather_dynamic_state";
 /// Machine state is written back to the cvar at most once per this many
 /// simulated seconds (and immediately on every transition change).
@@ -268,6 +277,8 @@ pub struct WeatherRuntime {
     sample_valid: bool,
     calendar_sample_hour: Option<f32>,
     surface_wetness: Option<f32>,
+    puddle_snapshot: Option<(f32, f32)>,
+    puddle_load: bool,
     want_sky: String,
     want_clouds: String,
     // Renderer sync keys.
@@ -346,6 +357,8 @@ impl WeatherRuntime {
             sample_valid: false,
             calendar_sample_hour: None,
             surface_wetness: None,
+            puddle_snapshot: None,
+            puddle_load: true,
             want_sky: String::new(),
             want_clouds: String::new(),
             last_opts_rev: u64::MAX,
@@ -431,6 +444,12 @@ impl WeatherRuntime {
             if self.surface_wetness.is_none() {
                 renderer.advance_rain_puddles(None, 0.0);
             }
+            if let Some((film, level)) = self.puddle_snapshot.take() {
+                if self.surface_wetness.is_none() {
+                    renderer.restore_puddle_level(level);
+                    self.surface_wetness = Some(film);
+                }
+            }
             let puddles = renderer.advance_rain_puddles(Some(visual.wetness), dt);
             let previous = self.surface_wetness.unwrap_or(visual.wetness);
             let elapsed = if visual.wetness < previous {
@@ -440,11 +459,13 @@ impl WeatherRuntime {
             };
             let wetness = math::advance_surface_wetness(previous, visual.wetness, elapsed);
             self.surface_wetness = Some(wetness);
+            self.puddle_snapshot = Some((wetness, puddles));
             // Avoid rewriting the renderer settings for sub-visible changes.
             // Keep the material wet path active while slow puddles outlast the film.
             visual.wetness = (wetness.max(0.08 * puddles) * 255.0).round() / 255.0;
         } else {
             renderer.advance_rain_puddles(None, 0.0);
+            self.puddle_snapshot = None;
             self.surface_wetness = None;
         }
         if renderer.weather_visual() != visual {
@@ -462,6 +483,11 @@ impl WeatherRuntime {
         // A load committed after the last frame: restore it first so a save
         // in the same tick captures the loaded state.
         self.consume_pending_load(cvars);
+        if !self.puddle_load {
+            let state = self.puddle_snapshot.map(|(film, volume)|
+                format!("v1:{:08x}:{:08x}", film.to_bits(), volume.to_bits())).unwrap_or_default();
+            let _ = crate::cvars_app::lock(cvars).set("r_puddle_state", &state);
+        }
         self.climate.sync(cvars);
         let _ = self.apply_pending_load();
         let Some(m) = self.dynamic.as_ref() else {
@@ -502,6 +528,7 @@ impl WeatherRuntime {
         if let Some((entry_gen, state)) = map.remove(&registry_key(cvars)) {
             drop(map);
             if entry_gen > self.created_load_gen && entry_gen > self.last_applied_load_gen {
+                self.puddle_load = true;
                 self.climate.load(cvars, true);
                 self.pending_load = (!state.is_empty()).then_some((entry_gen, state));
                 self.surface_wetness = None;
@@ -641,12 +668,20 @@ impl WeatherRuntime {
         } else {
             self.frame_static(opts, force);
         }
+        if self.puddle_load {
+            let reg = crate::cvars_app::lock(cvars);
+            self.puddle_snapshot = if reg.get_bool("r_puddle_save").unwrap_or(false) {
+                reg.get("r_puddle_state").and_then(parse_puddles)
+            } else { None };
+            self.puddle_load = false;
+        }
         self.set_visuals(renderer, &opts.visual, dt);
         true
     }
 
     fn set_touched_idle(&mut self) {
         self.touched = false;
+        self.puddle_snapshot = None;
         self.surface_wetness = None;
         self.dynamic_active = false;
         self.prev_transitioning = false;
