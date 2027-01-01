@@ -9287,6 +9287,9 @@ impl Renderer {
                         upload = field.advance(
                             cover, rain, dt, controls.puddle_fill_time,
                             controls.puddle_evaporation_time / drying_rate,
+                            (controls.puddle_shelter > 0.0).then_some((
+                                &world.dynamic_cover, self.views[0].camera.position, controls.puddle_shelter,
+                            )),
                         ) || !was_dynamic;
                     }
                 } else if was_dynamic {
@@ -9422,6 +9425,9 @@ impl Renderer {
         if !self.underground {
             // The fourth sky LUT alpha lane is free after the three mist colour lanes.
             packed[crate::weather_visual::ATMOSPHERE_START + 15] = self.leaf_litter;
+            if self.world.as_ref().is_some_and(|world| world.runoff_field.is_some()) {
+                packed[crate::weather_visual::ATMOSPHERE_START + 35] = controls.puddle_shelter.clamp(0.0, 1.0);
+            }
         }
         // Mask every weather update, including interpolated cycles and flashes.
         if self.underground {

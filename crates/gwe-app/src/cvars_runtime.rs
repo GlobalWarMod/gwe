@@ -156,6 +156,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_puddle_runoff",
     "r_puddle_dynamic",
     "r_puddle_depth",
+    "r_puddle_shelter",
     "r_puddle_fill_time",
     "r_puddle_evaporation_time",
     "r_sky_stars",
@@ -418,7 +419,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_sky_multiscatter" | "r_aerial_perspective" | "r_fog_volume"
         | "r_terrain_stochastic" | "r_terrain_relief" | "r_wet_patches"
         | "r_rain_splashes" | "r_rain_slant" | "r_wet_drying"
-        | "r_puddle_runoff" | "r_puddle_dynamic" | "r_puddle_depth" | "r_puddle_fill_time" | "r_puddle_evaporation_time"
+        | "r_puddle_runoff" | "r_puddle_dynamic" | "r_puddle_depth" | "r_puddle_shelter" | "r_puddle_fill_time" | "r_puddle_evaporation_time"
         | "r_sky_stars" | "r_sky_moon" | "r_moon_phase" | "r_sky_twilight" | "r_sky_palette"
         | "r_surge_light" | "r_cloud_physics" | "r_cloud_humidity" | "r_cloud_updraft" => ChangeKind::VisualOptions,
         "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" | "r_cloud_brightness" | "r_tree_wind" | "r_branch_wind" | "r_branch_spring" => ChangeKind::VisualOptions,
@@ -1047,6 +1048,7 @@ mod tests {
             "r_puddle_runoff",
             "r_puddle_dynamic",
             "r_puddle_depth",
+            "r_puddle_shelter",
             "r_puddle_fill_time",
             "r_puddle_evaporation_time",
         ] {
