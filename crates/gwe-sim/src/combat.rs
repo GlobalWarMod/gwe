@@ -5062,12 +5062,21 @@ mod tests {
         use gwe_configs::zone_tactics::{Mode,Policy};
         let profile = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"),60).unwrap();
         let mut reference = None;
-        for mode in [Mode::Off, Mode::Observe, Mode::Combat] {
+        let mut cases = vec![
+            (Mode::Off, true, true),
+            (Mode::Observe, true, true),
+            (Mode::Combat, true, true),
+        ];
+        // Diagnostic controls only. Never change the installed player profile.
+        if std::env::var_os("GWE_ZONE_CONTROLS").is_some() {
+            cases.extend([(Mode::Combat, true, false), (Mode::Combat, false, true)]);
+        }
+        for (mode, coordinate, guard_allies) in cases {
             let mut sim = WorldSim::new(&SimConfig {
                 root: std::env::var("GWE_ROOT").unwrap(), level: "factory".into(), agents: 1000,
                 combat: true, hz: 60, nav_budget_us: 0, plan_budget_us: 0, ..Default::default()
             }).unwrap();
-            sim.combat.zone_policy = Some(Policy {mode, ..profile});
+            sim.combat.zone_policy = Some(Policy {mode, coordinate, guard_allies, ..profile});
             for _ in 0..30 {sim.tick();}
             // Deterministic detached squads of up to twelve allies with a shared first contact.
             let mut teams = std::collections::BTreeMap::new();
@@ -5079,7 +5088,8 @@ mod tests {
                 }
             }
             sim.combat.tactics_metrics = Some(TacticsMetrics::default());
-            let mut elapsed = Vec::new();
+            sim.reset_stats();
+            let mut elapsed = Vec::with_capacity(240);
             for _ in 0..240 {
                 let t = std::time::Instant::now();
                 sim.tick();
@@ -5093,10 +5103,15 @@ mod tests {
             let p95 = delays.get((delays.len() * 95).div_ceil(100).saturating_sub(1));
             println!("zone resume={} p95_ticks={p95:?} switched={} pending={}", delays.len(), m.switched, m.blocked_since.len());
             println!("zone mode={mode:?} p50_us={} p95_us={} groups_pairs_rejected_committed={counts:?} held_fire={} flank_arrivals={}",elapsed[119],elapsed[227],m.held_fire,m.flank_arrivals);
+            let (sensors, fire) = sim.combat_phase_avg_ms();
+            let pending = sim.agents.iter().filter(|a| a.combat.maneuver.is_some_and(|m| m.support.is_some())).count();
+            println!("zone coordinate={coordinate} guard={guard_allies} sensors_ms={sensors:.4} fire_ms={fire:.4} shots={} los={} pending_flanks={pending} p99_us={}",
+                sim.counters.shots, sim.counters.combat_los, elapsed[237]);
             let state = (sim.snapshot(),sim.agents.iter().map(|a| (a.combat.alive,a.combat.target,a.combat.ammo)).collect::<Vec<_>>());
             match mode {
                 Mode::Off => {assert_eq!(counts,[0;4]); reference=Some(state);}
                 Mode::Observe => {assert_eq!(Some(state),reference); assert_eq!(counts[3],0); assert!(counts[0]>0);}
+                Mode::Combat if !coordinate => assert_eq!(counts, [0; 4]),
                 Mode::Combat => {assert!(counts[1]>0); assert_eq!(counts[1],counts[2]+counts[3]);}
             }
         }
