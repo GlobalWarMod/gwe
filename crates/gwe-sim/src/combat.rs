@@ -5966,6 +5966,37 @@ mod tests {
     }
 
     #[test]
+    fn zone_scheme_checks_capsule_clearance_along_route_and_at_destination() {
+        if !combat_assets_available() {
+            return;
+        }
+        for (x, z) in [(0.30, 1.0), (0.0, 2.3)] {
+            let mut sim = tactical_test_world(3, false);
+            sim.combat.zone_policy = Some(ZonePolicy {
+                mode: gwe_configs::zone_tactics::Mode::Combat,
+                ..ZonePolicy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60)
+                    .unwrap()
+            });
+            sim.physics
+                .add_body(
+                    &BodyDesc::static_body(ColliderShape::cuboid(0.08, 2.0, 0.15))
+                        .at(Vec3::new(x, sim.nav_y_offset, z)),
+                )
+                .unwrap();
+            sim.physics.step(sim.dt);
+            for i in [0, 2] {
+                sim.agents[i].squad = Some(0);
+                sim.agents[i].combat.target = Some(1);
+            }
+            begin_combat_tick(&mut sim, 10);
+            sim.combat_apply_position_fire(2, 1, 10);
+            sim.combat_tactics(10, &mut TickCounters::default());
+            assert_eq!(sim.zone_tactics_counts()[1..], [1, 1, 0]);
+            assert!(sim.agents[0].combat.maneuver.is_none());
+        }
+    }
+
+    #[test]
     fn zone_scheme_stuck_route_is_released_and_retry_is_saved() {
         use gwe_configs::zone_tactics::{Mode, Policy};
         if !combat_assets_available() { return; }

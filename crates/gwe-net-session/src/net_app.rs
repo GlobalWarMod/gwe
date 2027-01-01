@@ -96,6 +96,24 @@ use gwe_net_udp::{TransportConfig, TransportStats, UdpTransport};
 use crate::water_field::WaterField;
 use gwe_items::WorldItem;
 
+/// Authoritative presentation of a living NPC in the client's interest set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemoteNpc {
+    pub slot: u32,
+    pub generation: u32,
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub yaw: f32,
+    pub hp: f32,
+    pub tick: u64,
+    pub motion_epoch: u32,
+    pub weapon: u64,
+    pub cover: Option<gwe_configs::cover_profiles::CoverPose>,
+    pub reload_window: Option<(u64, u64)>,
+    pub ammo: u32,
+    pub aiming: bool,
+}
+
 /// Source of the host's authoritative world items consumed by [`NetSession::configure_items`].
 ///
 /// `gwe-app` implements it for `items_app::ItemsApp` (items from the level spawn + static
@@ -3274,6 +3292,50 @@ impl NetSession {
             .objects()
             .map(|(id, kind, state)| (id, kind, *state))
             .collect()
+    }
+
+    /// Living NPCs from the latest installed snapshot of the current level.
+    pub fn remote_npcs(&self) -> impl Iterator<Item = RemoteNpc> + '_ {
+        use gwe_configs::cover_profiles::{CoverPose, CoverProfile};
+
+        let tick = self.replicated_tick().raw();
+        let ready = self.role == NetRole::Client && self.is_connected()
+            && self.travel_target().is_none();
+        self.client_rep.objects().filter_map(move |(_, kind, state)| {
+            if !ready || kind != replication::KIND_NPC
+                || state.flags & replication::FLAG_ALIVE == 0
+            {
+                return None;
+            }
+            let npc = state.npc?;
+            let cover = npc.cover.filter(|pose| pose.since_tick <= tick).and_then(|pose| {
+                Some(CoverPose {
+                    profile: *CoverProfile::ALL.get(usize::from(pose.profile))?,
+                    yaw: pose.yaw,
+                    since_tick: pose.since_tick,
+                })
+            });
+            Some(RemoteNpc {
+                slot: npc.slot,
+                generation: npc.generation,
+                position: state.position,
+                velocity: state.velocity,
+                yaw: state.yaw,
+                hp: state.hp,
+                tick,
+                motion_epoch: npc.motion_epoch,
+                weapon: npc.weapon,
+                cover,
+                reload_window: npc.reload_window,
+                ammo: npc.ammo,
+                aiming: npc.aiming,
+            })
+        })
+    }
+
+    /// World epoch of the connected client. Changes when a level commits.
+    pub fn remote_npc_epoch(&self) -> u64 {
+        self.travel.epochs.get(&PeerId::SERVER).copied().unwrap_or_default()
     }
 
     /// Tick of the client replica (`0` before the first full snapshot).
@@ -6455,6 +6517,7 @@ mod tests {
             anim_phase: 0.0,
             hp: 100.0,
             flags: replication::FLAG_ALIVE,
+            npc: None,
         };
         let objects = vec![
             replication::ReplicatedObject {

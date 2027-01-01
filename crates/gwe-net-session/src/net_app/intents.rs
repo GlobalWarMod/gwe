@@ -453,6 +453,7 @@ impl ServerItems {
                     anim_phase: 0.0,
                     hp: 0.0,
                     flags: 0,
+                    npc: None,
                 },
                 sector: None,
             })

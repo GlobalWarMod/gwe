@@ -1509,25 +1509,6 @@ impl SimNpcView {
         Ok(())
     }
 
-    /// Culls and selects agents, updates yaw/speed/run weights, samples the
-    /// skinning palettes and uploads all selected instances as one skinned
-    /// batch (`Renderer::set_skinned_population`).
-    /// `cull` is built from the Primary camera (see [`SimCull::from_primary`]);
-    /// no allocation happens per frame once the buffers are warm and the
-    /// selected count fits [`STACK_INSTANCES`].
-    /// Outside the window (headless: one fixed tick per frame, no residual)
-    /// the current completed tick is rendered (`alpha = 1`).
-    pub fn update(
-        &mut self,
-        dt: f32,
-        sim: &WorldView,
-        ragdolls: Option<&crate::moving_prop::ragdolls::Ragdolls>,
-        cull: SimCull,
-        renderer: &mut Renderer,
-    ) -> Result<SimNpcFrameStats, String> {
-        self.update_with_remote(dt, Some(sim), None, ragdolls, &[], cull, renderer)
-    }
-
     pub(crate) fn take_grip_capture(&mut self) -> Option<String> {
         self.weapons.as_mut()?.capture.take()
     }
@@ -1550,10 +1531,9 @@ impl SimNpcView {
         self.stance.pending
     }
 
-    /// Like [`SimNpcView::update`] but also renders `remote` network player actors (wave 22B)
-    /// and accepts `sim = None` (a client that only displays remote players): remote actors are
-    /// appended after the simulation agents and share the same cull, animation state machine and
-    /// skinned batch.
+    /// Render NPCs from the owner's publication or the network replica. Remote
+    /// players follow the NPC slots and share their animation state, visibility
+    /// selection and skinned batch.
     /// `alpha` (`0..=1`, [`crate::sim_app::SimRuntime::alpha`]) interpolates
     /// the two completed simulation snapshots of every agent (root position,
     /// yaw by the short arc, clip phase across the cycle boundary; plan 57

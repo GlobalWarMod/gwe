@@ -67,7 +67,7 @@
 //! * yaw/pitch — `u16` over a full turn: error **≤ 4.79e-5 rad** (≈ 0.0027°), 2 bytes each;
 //! * input axes — `u16` over `-1..=1`: error ≤ 3.1e-5;
 //! * HP — varint in 0.1 HP units, saturating at 6553.5 HP;
-//! * a full [`NetFieldMask::ALL`] object record is at most 38 bytes, a position-only delta 10
+//! * a full common object record is at most 38 bytes, a position-only delta 10
 //!   bytes (1 mask byte + ≤ 9 position bytes).
 
 #![forbid(unsafe_code)]
@@ -106,9 +106,9 @@ pub use codec::{
 };
 pub use delta::{
     build_ack_bits, dequantize_hp, quantize_hp, read_object_fields, write_object_fields,
-    ApplyOutcome, DeltaHeader, DeltaReader, DeltaReplica, DeltaWriter, NetFieldMask, ObjectDelta,
-    ObjectState, SnapshotDelta, HP_MAX, HP_SCALE, MAX_DELTA_OBJECTS, MAX_OBJECT_RECORD_BYTES,
-    OBJECT_ID_INVALID, OBJECT_ID_NONE, OBJECT_ID_RESERVED,
+    ApplyOutcome, DeltaHeader, DeltaReader, DeltaReplica, DeltaWriter, NetFieldMask, NpcCover,
+    NpcPresentation, ObjectDelta, ObjectState, SnapshotDelta, HP_MAX, HP_SCALE, MAX_DELTA_OBJECTS,
+    MAX_NPC_SLOTS, MAX_OBJECT_RECORD_BYTES, OBJECT_ID_INVALID, OBJECT_ID_NONE, OBJECT_ID_RESERVED,
 };
 pub use error::{NetError, TransportError};
 pub use memory::{
@@ -145,7 +145,7 @@ mod tests {
         let _ = pair.step(0);
 
         // Sanity: the crate types are re-exported and usable from the root.
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 12);
         assert_eq!(Channel::ALL.len(), 4);
 
         // Handshake messages survive the wire (the transport itself is lossy, so the session
@@ -188,6 +188,7 @@ mod tests {
             anim_phase: 0.0,
             hp: 100.0,
             flags: 1,
+            npc: None,
         };
         let mut writer = DeltaWriter::new();
         writer.write(&base, NetFieldMask::ALL);

@@ -724,3 +724,40 @@ fn loopback_eight_clients_60_npcs_stay_within_budget_and_converge() {
     }
     host.shutdown();
 }
+
+#[test]
+fn distant_npc_finishes_turn_and_small_step_after_cover_then_returns_to_idle_rate() {
+    let config = ReplicationConfig::default()
+        .with_send_budget_kbps(0.0)
+        .with_interest(1000.0, 0.0)
+        .with_near_fraction(0.5)
+        .with_rate_divisors(4, 12)
+        .with_far_epsilon(0.05);
+    let mut host = HostReplication::new(config);
+    let mut client = ClientReplication::new();
+    host.client_joined(peer1());
+    let mut far = object(2, 800.0, 100.0);
+    far.state = idle(far.state, 800.0);
+    far.state.npc = Some(gwe_net::NpcPresentation {
+        generation: 1,
+        cover: Some(gwe_net::NpcCover { profile: 4, yaw: 0.5, since_tick: 1 }),
+        ..Default::default()
+    });
+    for t in 1..=4 {
+        match t {
+            2 => far.state.npc.as_mut().unwrap().cover = None,
+            3 => far.state.yaw = 2.85,
+            4 => far.state.position[0] += 0.02,
+            _ => {}
+        }
+        let out = host.replicate(Tick::new(t), &[far]);
+        assert!(!out.is_empty(), "missing snapshot {t}");
+        apply_all(&mut client, &out);
+        assert!(host.ack_client(peer1(), Tick::new(t)));
+    }
+    for t in 5..=24 {
+        host.replicate(Tick::new(t), &[far]);
+    }
+    far.state.position[0] += 0.02;
+    assert!(host.replicate(Tick::new(25), &[far]).is_empty());
+}
