@@ -1654,10 +1654,26 @@ fn pair_distances(
     let dx = a_new.x - b_new.x;
     let dz = a_new.z - b_new.z;
     let horizontal = dx * dx + dz * dz;
-    let step = da.x.abs().max(da.z.abs()).max(db.x.abs()).max(db.z.abs());
-    if horizontal >= FAR * FAR && step <= 0.125 {
-        return PairDistances::Clear;
-    }
+    // For the common shorter walk each endpoint moves at most
+    // 0.0625 + 1/32 per axis, including rounding at the coordinate limit.
+    // 2 * sqrt(2) * 0.09375 < 0.27. Keep the vertical test below and
+    // the exact D3 test below, including its original strict threshold.
+    const OUTER: f32 = MIN_SEPARATION + MAX_CORRECTION_M + 0.27;
+    // Dense neighbours need the exact sweep regardless of step size.
+    let end_only = if horizontal >= OUTER * OUTER {
+        // A single threshold suffices for both decisions. All four
+        // comparisons are independent and inputs have passed validation.
+        let far = horizontal >= FAR * FAR;
+        let limit = if far { 0.125 } else { 0.0625 };
+        let short = (da.x.abs() <= limit) & (da.z.abs() <= limit)
+            & (db.x.abs() <= limit) & (db.z.abs() <= limit);
+        if far && short {
+            return PairDistances::Clear;
+        }
+        short
+    } else {
+        false
+    };
     let a_old = a.old;
     // Vertical bounds of the capsule volume (`old ∪ proposed`), grown by the
     // radius: a pair of different floors never interacts.
@@ -1668,12 +1684,7 @@ fn pair_distances(
     if a_hi < b_lo || b_hi < a_lo {
         return PairDistances::Clear;
     }
-    // For the common shorter walk each endpoint moves at most
-    // 0.0625 + 1/32 per axis, including rounding at the coordinate limit.
-    // 2 * sqrt(2) * 0.09375 < 0.27. Keep the vertical test above and
-    // the exact D3 test below, including its original strict threshold.
-    const OUTER: f32 = MIN_SEPARATION + MAX_CORRECTION_M + 0.27;
-    if horizontal >= OUTER * OUTER && step <= 0.0625 {
+    if end_only {
         return PairDistances::EndOnly;
     }
     let start_sq = capsule_distance_sq(a_old, b.old);

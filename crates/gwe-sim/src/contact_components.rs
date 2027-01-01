@@ -477,15 +477,24 @@ fn proposals_clear(watch: &[(u32, u32)], positions: &[Vec3]) -> bool {
     })
 }
 
-// Publish each lane independently. A worker paused in a wall query
-// cannot hold a subtree of unstarted lanes. Early lanes contain the
-// largest components. Expose them to thieves first and run lane 0 here.
+// Keep the first two waves independently stealable. For large batches
+// pair the remaining lanes to reduce task publication on the owner thread.
 fn project_lanes(groups: &mut [Group], process: impl Fn((usize, &mut Group)) + Sync) {
-    let Some((first, rest)) = groups.split_first_mut() else { return };
+    let width = rayon::current_num_threads();
+    let singles = if width >= 8 { groups.len().min(2 * width) } else { groups.len() };
+    let (front, tail) = groups.split_at_mut(singles);
+    let Some((first, rest)) = front.split_first_mut() else { return };
     let process = &process;
     rayon::in_place_scope(|scope| {
         for (i, g) in rest.iter_mut().enumerate() {
             scope.spawn(move |_| process((i + 1, g)));
+        }
+        for (i, pair) in tail.chunks_mut(2).enumerate() {
+            scope.spawn(move |_| {
+                for (j, group) in pair.iter_mut().enumerate() {
+                    process((singles + 2 * i + j, group));
+                }
+            });
         }
         process((0, first));
     });
@@ -696,13 +705,15 @@ mod tests {
     use super::*;
     #[test]
     fn scoped_groups_keep_global_indices_and_join_every_lane_once() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-        for count in [1, 15, 16, 21, 48, 49, 63, 94, MAX_GROUPS] {
-            let mut groups: Vec<_> = (0..count).map(|_| Group::default()).collect();
-            let process = |(index, group): (usize, &mut Group)| group.slots.push(index);
-            pool.install(|| project_lanes(&mut groups, process));
-            for (i, group) in groups.iter().enumerate() {
-                assert_eq!(group.slots, [i]);
+        for width in [1, 4, 8, 21] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(width).build().unwrap();
+            for count in [1, 15, 16, 21, 48, 49, 63, 94, MAX_GROUPS] {
+                let mut groups: Vec<_> = (0..count).map(|_| Group::default()).collect();
+                let process = |(index, group): (usize, &mut Group)| group.slots.push(index);
+                pool.install(|| project_lanes(&mut groups, process));
+                for (i, group) in groups.iter().enumerate() {
+                    assert_eq!(group.slots, [i]);
+                }
             }
         }
     }
