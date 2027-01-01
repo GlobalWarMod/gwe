@@ -254,7 +254,7 @@ impl Preview {
             &ActorAnim {
                 skeleton,
                 clip,
-                time: self.sampled_time,
+                time: self.sampled_time / clip.speed.max(0.01),
                 fade_clip: None,
                 fade_time: 0.0,
                 fade: 0.0,

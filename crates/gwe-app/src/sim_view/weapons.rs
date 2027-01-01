@@ -190,7 +190,7 @@ impl Weapons {
                 .to_radians(),
             event: std::env::var("GWE_LIVE_NPC_EVENT")
                 .ok()
-                .filter(|s| matches!(s.as_str(), "reload" | "cover")),
+                .filter(|s| matches!(s.as_str(), "reload" | "cover" | "wound")),
             tracking: None,
             capture: None,
             focus: None,
@@ -282,8 +282,11 @@ impl Weapons {
         let epoch = world.header().epoch;
         let tick = world.header().tick;
         let reload = self.event.as_deref() == Some("reload");
+        let wound = self.event.as_deref() == Some("wound");
         let active = |a: &crate::world_view::AgentView| {
-            if reload {
+            if wound {
+                a.downed
+            } else if reload {
                 a.reload_window.is_some()
             } else {
                 a.cover_pose.is_some()
@@ -353,7 +356,8 @@ impl Weapons {
         };
         let center =
             capsule(agent.pair.prev.position).lerp(capsule(agent.pair.curr.position), alpha);
-        let target = center + Vec3::Y * (1.15 - CAPSULE_CENTER);
+        let height = if wound && agent.downed { 0.32 } else { 1.15 };
+        let target = center + Vec3::Y * (height - CAPSULE_CENTER);
         let yaw = agent
             .cover_pose
             .map_or(agent.pair.curr.yaw, |pose| pose.yaw);
@@ -490,6 +494,9 @@ impl Weapons {
         let mut mag_shift = Vec3::ZERO;
         if let Some((world, equipped)) = world.and_then(|world| {
             let section = world.npc_weapon_section(slot)?;
+            if world.agent(slot)?.downed {
+                return None;
+            }
             Some((world, self.equipment.get(section).copied().flatten()?))
         }) {
             let agent = world.agent(slot);

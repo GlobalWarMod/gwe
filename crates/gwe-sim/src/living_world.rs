@@ -197,20 +197,42 @@ impl WorldSim {
             return;
         }
         let Some(alife) = &self.alife else { return };
-        for camp in &mut self.camps.0 {
+        // A 64-bit candidate mask per cell permits a single ECS scan after movement.
+        // Overlapping cells and hash collisions are resolved by exact distance.
+        let mut cells = [0u64; 256];
+        let cell = |x: f32, z: f32| {
+            let key = |x: f32| ((x / RADIUS).floor() as i32 & 15) as usize;
+            key(x) + 16 * key(z)
+        };
+        let mut quiet = 0u64;
+        let mut eligible = 0u64;
+        for (i, camp) in self.camps.0.iter().enumerate() {
             if camp.state == CampState::Burning {
                 continue;
             }
-            let center = CVec3::from_array(camp.position);
-            let mut quiet = true;
-            let mut eligible = false;
-            for (slot, agent) in self.agents.iter().enumerate() {
-                if agent.removed || !agent.combat.alive {
-                    continue;
+            let [x, _, z] = camp.position;
+            quiet |= 1 << i;
+            for dx in [-RADIUS, 0., RADIUS] {
+                for dz in [-RADIUS, 0., RADIUS] {
+                    cells[cell(x + dx, z + dz)] |= 1 << i;
                 }
-                let Some(pos) = self.world.get::<Position>(agent.entity) else {
-                    continue;
-                };
+            }
+        }
+        if quiet == 0 {
+            return;
+        }
+        for (slot, agent) in self.agents.iter().enumerate() {
+            if agent.removed || !agent.combat.alive {
+                continue;
+            }
+            let Some(pos) = self.world.get::<Position>(agent.entity) else {
+                continue;
+            };
+            let mut candidates = cells[cell(pos.0.x, pos.0.z)] & quiet;
+            while candidates != 0 {
+                let i = candidates.trailing_zeros() as usize;
+                candidates &= candidates - 1;
+                let center = CVec3::from_array(self.camps.0[i].position);
                 let delta = pos.0 - center;
                 if delta.y.abs() > HEIGHT || delta.x * delta.x + delta.z * delta.z > RADIUS * RADIUS
                 {
@@ -220,26 +242,34 @@ impl WorldSim {
                     || (agent.combat.last_shot_tick > 0
                         && tick.saturating_sub(agent.combat.last_shot_tick) < u64::from(self.hz))
                 {
-                    quiet = false;
-                    break;
+                    quiet &= !(1 << i);
+                    continue;
                 }
                 let Some(squad) = agent.squad.and_then(|id| alife.world.squad(id)) else {
                     continue;
                 };
-                let settled_here = squad.online
+                if squad.online
                     && squad.state == SquadState::Occupying
                     && (CVec3::from_array(squad.position) - center).length_squared()
-                        <= RADIUS * RADIUS;
-                eligible |= settled_here
+                        <= RADIUS * RADIUS
+                    && !self.agent_downed(slot)
                     && !self.escort.has_order(slot)
                     && !agent.moving
                     && self
                         .world
                         .get::<Agent>(agent.entity)
-                        .is_some_and(|member| member.hp > 30.0);
+                        .is_some_and(|member| member.hp > 30.0)
+                {
+                    eligible |= 1 << i;
+                }
             }
-            camp.state
-                .observe(tick, policy.campfire_ticks, eligible && quiet);
+        }
+        for (i, camp) in self.camps.0.iter_mut().enumerate() {
+            camp.state.observe(
+                tick,
+                policy.campfire_ticks,
+                eligible & quiet & (1 << i) != 0,
+            );
         }
     }
 
@@ -339,32 +369,26 @@ mod tests {
 
     #[test]
     fn campfire_catalog_rejects_bad_positions_and_ids() {
-        assert!(
-            Camps::parse(
-                "[campfires.factory]
+        assert!(Camps::parse(
+            "[campfires.factory]
 7 = nan,2,3",
-                "factory"
-            )
-            .is_err()
-        );
-        assert!(
-            Camps::parse(
-                "[campfires.factory]
+            "factory"
+        )
+        .is_err());
+        assert!(Camps::parse(
+            "[campfires.factory]
 7 = 1,2,3
 07 = 1,2,3",
-                "factory"
-            )
-            .is_err()
-        );
-        assert!(
-            Camps::parse(
-                "[campfires.factory]
+            "factory"
+        )
+        .is_err());
+        assert!(Camps::parse(
+            "[campfires.factory]
 7 = 1,2,3",
-                "other"
-            )
-            .unwrap()
-            .0
-            .is_empty()
-        );
+            "other"
+        )
+        .unwrap()
+        .0
+        .is_empty());
     }
 }
