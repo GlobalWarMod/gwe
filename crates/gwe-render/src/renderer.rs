@@ -19082,6 +19082,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn wet_patches_keep_damp_ground_between_puddles_in_both_paths() {
+        let _gpu = gpu_test_lock();
+        let Some((device, mut r)) = test_renderer() else {
+            return;
+        };
+        let (mut mesh, textures, batches) = test_world();
+        for vertex in mesh.vertices.chunks_exact_mut(10) {
+            vertex[2] = 1.0 - vertex[1];
+            vertex[1] = 0.0;
+            vertex[6] = 1.0;
+            vertex[7] = 0.0;
+        }
+        r.views_mut()[0].camera = crate::Camera::look_at(Vec3::new(0.0, 5.0, 0.0), Vec3::Z, 60.0);
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_sky_controls(Default::default());
+            r.set_weather_visual(WeatherVisualSettings { wetness: 1.0, ..Default::default() });
+            let wet = render_bytes(&mut r, &device, 2);
+            r.set_sky_controls(crate::celestial::SkyControls {
+                wet_patches: 1.0,
+                ..Default::default()
+            });
+            let patchy = render_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&wet, &patchy) > 100, "drained ground, deferred={deferred}");
+
+            r.set_weather_visual(Default::default());
+            let dry_with_patches = render_bytes(&mut r, &device, 2);
+            r.set_sky_controls(Default::default());
+            let dry = render_bytes(&mut r, &device, 2);
+            assert_eq!(dry_with_patches, dry, "dry ground, deferred={deferred}");
+            let pooled = patchy.chunks_exact(4).zip(wet.chunks_exact(4)).zip(dry.chunks_exact(4))
+                .filter(|((patch, wet), dry)| patch == wet && wet != dry)
+                .count();
+            assert!(pooled > 20, "pools retain full wetness, deferred={deferred}");
+        }
+    }
+
+    #[test]
     fn moving_rain_cover_follows_pose_and_clears_in_both_paths() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
