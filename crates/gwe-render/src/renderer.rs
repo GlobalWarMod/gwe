@@ -440,6 +440,15 @@ fn append_snow_vertices(out: &mut Vec<f32>, quads: u32, eye: Vec3, time: f32, we
     }
 }
 
+fn leaf_drift_wind(rain: RainSettings) -> [f32; 2] {
+    if !rain.wind_direction.is_finite() || !rain.wind_velocity.is_finite() {
+        return [0.; 2];
+    }
+    let speed = (rain.wind_velocity / 20.).clamp(0., 1.);
+    let (z, x) = rain.wind_direction.to_radians().sin_cos();
+    [x * speed, z * speed]
+}
+
 const LEAF_CELL_METRES: f32 = 4.0;
 const LEAF_VIEW_RADIUS: f32 = 19.0;
 const LEAF_ANCHORS_PER_CELL: usize = 16;
@@ -2022,6 +2031,7 @@ pub struct Renderer {
     sky_clock: crate::celestial::SkyClock,
     original_sky_day: Option<f32>,
     leaf_litter: f32,
+    leaf_drift: f32,
     snow_cover: [f32; 2],
     snow_drift_half_cm: u8,
     snow_mesh: snow_mesh::Layer,
@@ -5301,6 +5311,7 @@ impl Renderer {
         sky_clock: Default::default(),
         original_sky_day: None,
         leaf_litter: 0.,
+        leaf_drift: 0.,
         snow_cover: [0.; 2],
         snow_drift_half_cm: 0,
         snow_mesh: Default::default(),
@@ -7902,6 +7913,15 @@ impl Renderer {
         }
     }
 
+    /// Blend the calendar layer into local deposition on the static cover map.
+    pub fn set_leaf_drift(&mut self, strength: f32) {
+        let next = if strength.is_finite() { strength.clamp(0., 1.) } else { 0. };
+        if self.leaf_drift != next {
+            self.leaf_drift = next;
+            self.env_visual_dirty = true;
+        }
+    }
+
     pub fn set_snow_cover(&mut self, cm: f32, quality: u8, through: f32, leaves: f32) {
         // Surface colour saturates at 10 cm. Geometry uses the real depth.
         self.snow_mesh.set_depth(cm, quality, through);
@@ -9126,7 +9146,9 @@ impl Renderer {
     /// and the frame stays identical to a dry weather.
     pub fn set_rain(&mut self, settings: RainSettings) {
         if self.rain != settings
-            && (self.sky_clock.controls.rain_dynamic_cover > 0. || self.snowfall.fraction > 0.)
+            && (self.sky_clock.controls.rain_dynamic_cover > 0.
+                || self.snowfall.fraction > 0.
+                || (self.leaf_drift > 0. && self.leaf_litter > 0.))
         {
             self.env_visual_dirty = true;
         }
@@ -9480,8 +9502,16 @@ impl Renderer {
         }
         if !self.underground {
             // The fourth sky LUT alpha lane is free after the three mist colour lanes.
-            packed[crate::weather_visual::ATMOSPHERE_START + 15] = self.leaf_litter;
-            packed[crate::weather_visual::ATMOSPHERE_START + 31] = controls.puddle_depth.clamp(0.0, 1.0);
+            let atmosphere = crate::weather_visual::ATMOSPHERE_START;
+            packed[atmosphere + 15] = self.leaf_litter;
+            if self.leaf_drift > 0. && self.leaf_litter > 0. {
+                // Three unused alpha lanes after the ground coverage.
+                let [x, z] = leaf_drift_wind(self.rain);
+                packed[atmosphere + 19] = self.leaf_drift;
+                packed[atmosphere + 23] = x;
+                packed[atmosphere + 27] = z;
+            }
+            packed[atmosphere + 31] = controls.puddle_depth.clamp(0.0, 1.0);
         }
         // Mask every weather update, including interpolated cycles and flashes.
         if self.underground {
@@ -14551,6 +14581,16 @@ pub(crate) mod tests {
         )
         .ok()?;
         Some((device, renderer))
+    }
+
+    #[test]
+    fn litter_drift_uses_weather_wind_without_requiring_rain() {
+        let breeze = RainSettings { wind_velocity: 10., wind_direction: 90., ..Default::default() };
+        let [x, z] = leaf_drift_wind(breeze);
+        assert!(x.abs() < 1e-5);
+        assert_eq!(z, 0.5);
+        assert_eq!(leaf_drift_wind(RainSettings::default()), [0.; 2]);
+        assert_eq!(leaf_drift_wind(RainSettings { wind_direction: f32::NAN, ..breeze }), [0.; 2]);
     }
 
     #[test]

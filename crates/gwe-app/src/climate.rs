@@ -424,6 +424,12 @@ pub(crate) fn register(registry: &mut CVars) {
             "Ground coverage of fallen autumn leaves",
         ),
         (
+            "r_leaf_drift",
+            "0",
+            Float { min: 0., max: 1. },
+            "Local ground litter below crowns and downwind of them",
+        ),
+        (
             LEAF_LITTER_SAVE,
             "1",
             Bool,
@@ -481,6 +487,7 @@ pub(crate) struct ClimateSettings {
     canopy: f32,
     foliage: f32,
     leaf_litter_strength: f32,
+    leaf_drift: f32,
     seasonal_leaves: bool,
     seasonal_leaves_strength: f32,
     winter_branches: f32,
@@ -561,6 +568,7 @@ impl ClimateSettings {
             canopy: f("r_snow_canopy", 0.68),
             foliage: f("r_snow_foliage", 0.85),
             leaf_litter_strength: f("r_leaf_litter", 1.),
+            leaf_drift: f("r_leaf_drift", 0.),
             seasonal_leaves: reg.get_bool("r_season_foliage").unwrap_or(true),
             seasonal_leaves_strength: f("r_season_foliage_strength", 1.),
             winter_branches: f("r_winter_branches", 0.),
@@ -917,6 +925,7 @@ impl ClimateRuntime {
             renderer.set_seasonal_leaves([0.; 4], 0.);
             renderer.set_autumn_leaves(0.);
             renderer.set_leaf_litter(0.);
+            renderer.set_leaf_drift(0.);
             renderer.set_snowfall(0., 1.);
             renderer.set_snow_cover(0., 0, 0., 0.);
             renderer.set_snow_drift(0.);
@@ -979,6 +988,7 @@ impl ClimateRuntime {
         );
         self.leaf_litter.advance(now, thermal.season[3], underground);
         renderer.set_leaf_litter(self.leaf_litter.visible(cfg.leaf_litter_strength, underground));
+        renderer.set_leaf_drift(if underground { 0. } else { cfg.leaf_drift });
         let leaves_strength = if underground || !cfg.seasonal_leaves {
             0.
         } else {
@@ -1179,6 +1189,8 @@ mod tests {
             ("r_season_foliage_strength", "1.01"),
             ("r_leaf_litter", "-0.01"),
             ("r_leaf_litter", "1.01"),
+            ("r_leaf_drift", "-0.01"),
+            ("r_leaf_drift", "1.01"),
             ("r_snow_canopy", "1.2"),
         ] {
             assert!(reg.set(k, v).is_err(), "{k}");
@@ -1191,6 +1203,7 @@ mod tests {
         assert_eq!(live.override_c, Some(-5.));
         assert_eq!(live.seasonal_leaves_strength, 1.);
         assert_eq!(live.winter_branches, 0.);
+        assert_eq!(live.leaf_drift, 0.);
     }
 
     #[test]
