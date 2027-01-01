@@ -234,6 +234,7 @@ impl std::fmt::Display for Joins {
 #[derive(Default)]
 pub(super) struct History {
     pub(super) cold: Vec<String>,
+    pub(super) sensors: Vec<String>,
     #[cfg(windows)]
     pub(super) probe_world: bool,
     joins: std::collections::VecDeque<Joins>,
@@ -252,6 +253,7 @@ impl History {
             #[cfg(windows)]
             probe_world: std::env::var("GWE_MT_WORKER_DISPATCH").as_deref() == Ok("1"),
             cold: Vec::new(),
+            sensors: Vec::new(),
             joins: Default::default(),
             rows: Vec::with_capacity(if enabled { 24 } else { 0 }),
             #[cfg(windows)]
@@ -261,6 +263,7 @@ impl History {
 
     pub(super) fn clear(&mut self) {
         self.cold.clear();
+        self.sensors.clear();
         self.rows.clear();
         self.joins.clear();
         #[cfg(windows)]
@@ -333,6 +336,9 @@ impl Drop for History {
         use std::io::Write;
         if !(self.rows.is_empty() && self.joins.is_empty() && self.cold.is_empty()) && !std::thread::panicking() {
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            for row in &self.sensors {
+                let _ = writeln!(out, "sim sensors: {row}");
+            }
             for row in &self.cold {
                 let _ = writeln!(out, "sim cold: {row}");
             }
@@ -367,6 +373,7 @@ mod tests {
             #[cfg(windows)]
             probe_world: std::env::var("GWE_MT_WORKER_DISPATCH").as_deref() == Ok("1"),
             cold: Vec::new(),
+            sensors: Vec::new(),
             joins: Default::default(),
             rows: Vec::with_capacity(2),
             #[cfg(windows)]

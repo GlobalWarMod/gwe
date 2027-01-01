@@ -2072,7 +2072,10 @@ impl WorldSim {
         self.combat.los_budget = search + fire;
         self.combat.los_acquire_quota = search;
         self.combat.los_fire_reserve = fire;
+        let cold = (tick < 2 && self.slow_ticks.collect_joins()).then(std::time::Instant::now);
+        let stamp = || cold.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         self.gather_perception::<true>();
+        let facts = stamp();
         self.combat.alert_budget = COMBAT_ALERT_BUDGET;
         self.combat.mutant_support_rays_left = COMBAT_ALERT_BUDGET;
         self.combat.hear_budget = COMBAT_HEAR_BUDGET;
@@ -2101,6 +2104,13 @@ impl WorldSim {
                 self.combat.search.queries.push((i, None));
             }
         }
+        let selected = stamp();
+        let queries = self.combat.search.queries.len();
+        // Prebuild only for measured cold scans, using solve's exact threshold.
+        if cold.is_some() && queries >= 8 {
+            self.combat.search.ensure_grid(&self.combat.pos, &self.combat.scan_alive);
+        }
+        let grid = stamp();
         self.combat
             .search
             .solve(&self.agents, &self.combat.pos, &self.combat.scan_alive);
@@ -2118,6 +2128,7 @@ impl WorldSim {
         }
 
         drop(sense_zone);
+        let search = stamp();
         let stale_zone = gwe_profiler::zone!("combat/stale");
         // 2a) stale-contact queue: cheap target validation (alive, team,
         //     distance, facts), oldest contact first, bounded by its own quota.
@@ -2125,6 +2136,7 @@ impl WorldSim {
         self.combat.stale_reqs = stale;
 
         drop(stale_zone);
+        let stale = stamp();
         let queue_zone = gwe_profiler::zone!("combat/queue");
         // 3) target-search queue (plan 58, C2): pending candidates, oldest
         //    first, bounded by the search quota; unused rays stay for fire.
@@ -2201,6 +2213,7 @@ impl WorldSim {
         self.combat.los_granted_acquire += used as u64;
         self.combat.los_rejected_acquire += (requests - used) as u64;
         drop(queue_zone);
+        let queue = stamp();
         let acquire_zone = gwe_profiler::zone!("combat/acquire");
         // Validated sources are unique and acquisition changes only its own
         // source. Cast the granted prefix against the same physics snapshot,
@@ -2254,6 +2267,7 @@ impl WorldSim {
         // Each blocked source can spend at most three more rays in a
         // crowd. Reserve the worst case for a prefix, then give any saved
         // rays to the serial tail. No speculative queries beyond quota.
+        let rays = stamp();
         let mut alternate = std::mem::take(&mut self.combat.alternate_los);
         alternate.clear();
         let capacity = (quota - used) / 3;
@@ -2296,6 +2310,7 @@ impl WorldSim {
                 });
             }
         }
+        let alternatives = stamp();
         let mut prepared = alternate.iter();
         let mut extra = 0;
         for (&(_, i), (t, hit)) in granted.iter().zip(hits) {
@@ -2340,6 +2355,14 @@ impl WorldSim {
         self.combat.acquire_reqs = acq;
         // Wave 18C: refresh the ALife snapshot behind `gwe.alife.*` for Lua.
         self.combat_publish_alife();
+        if cold.is_some() {
+            let end = stamp();
+            self.slow_ticks.sensors.push(format!(
+                "tick={} queries={queries} primary={used} extra={extra} facts_ms={facts:.4} select_ms={:.4} grid_ms={:.4} search_commit_ms={:.4} stale_ms={:.4} queue_ms={:.4} primary_ms={:.4} alternate_ms={:.4} apply_publish_ms={:.4}",
+                tick + 1, selected - facts, grid - selected, search - grid, stale - search,
+                queue - stale, rays - queue, alternatives - rays, end - alternatives,
+            ));
+        }
     }
 
     /// Processes the stale-contact queue with its own per-tick quota (plan 58,

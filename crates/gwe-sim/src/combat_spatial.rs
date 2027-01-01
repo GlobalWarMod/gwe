@@ -217,7 +217,7 @@ impl Search {
         self.grid_valid = None;
     }
 
-    fn ensure_grid(&mut self, pos: &[Vec3], alive: &[u8]) -> bool {
+    pub(super) fn ensure_grid(&mut self, pos: &[Vec3], alive: &[u8]) -> bool {
         *self.grid_valid.get_or_insert_with(|| self.grid.build(pos, alive))
     }
 
