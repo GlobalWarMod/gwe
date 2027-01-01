@@ -38,6 +38,8 @@ pub const OBJECT_ID_RESERVED: u32 = 0xFFFF_FFFF;
 
 /// Maximum number of object records inside one [`SnapshotDelta`].
 pub const MAX_DELTA_OBJECTS: usize = 4096;
+/// Exclusive limit of the NPC slot transmitted by a snapshot.
+pub const MAX_NPC_SLOTS: u32 = 1_000_000;
 /// Maximum encoded size of one object record (mask + fields), in bytes.
 ///
 /// The cap includes headroom for optional NPC presentation fields.
@@ -335,7 +337,7 @@ pub fn read_object_fields(
 fn read_npc(r: &mut NetReader<'_>) -> Result<NpcPresentation, NetError> {
     let slot = r.read_varint_u32()?;
     let generation = r.read_varint_u32()?;
-    if generation == 0 {
+    if slot >= MAX_NPC_SLOTS || generation == 0 {
         return Err(NetError::InvalidNpcPresentation);
     }
     let motion_epoch = r.read_varint_u32()?;
@@ -349,7 +351,11 @@ fn read_npc(r: &mut NetReader<'_>) -> Result<NpcPresentation, NetError> {
         if profile >= 6 || !yaw.is_finite() {
             return Err(NetError::InvalidNpcPresentation);
         }
-        Some(NpcCover { profile, yaw, since_tick })
+        Some(NpcCover {
+            profile,
+            yaw,
+            since_tick,
+        })
     } else {
         None
     };
@@ -363,7 +369,16 @@ fn read_npc(r: &mut NetReader<'_>) -> Result<NpcPresentation, NetError> {
     } else {
         None
     };
-    Ok(NpcPresentation { slot, generation, motion_epoch, weapon, cover, reload_window, ammo, aiming })
+    Ok(NpcPresentation {
+        slot,
+        generation,
+        motion_epoch,
+        weapon,
+        cover,
+        reload_window,
+        ammo,
+        aiming,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -808,12 +823,47 @@ mod tests {
     }
 
     #[test]
+    fn npc_record_rejects_out_of_range_slot_and_invalid_pose() {
+        let case = |slot, generation, profile, yaw| NpcPresentation {
+            slot,
+            generation,
+            cover: Some(NpcCover {
+                profile,
+                yaw,
+                since_tick: 10,
+            }),
+            ..NpcPresentation::default()
+        };
+        let mut state = full_state();
+        let mut decoded = ObjectState::default();
+        for npc in [
+            case(MAX_NPC_SLOTS, 1, 0, 0.0),
+            case(u32::MAX, 1, 0, 0.0),
+            case(0, 0, 0, 0.0),
+            case(0, 1, 6, 0.0),
+            case(0, 1, 0, f32::NAN),
+        ] {
+            state.npc = Some(npc);
+            let bytes = encode_record(&state, NetFieldMask::NPC);
+            assert_eq!(
+                DeltaReader::new(&bytes).unwrap().apply(&mut decoded),
+                Err(NetError::InvalidNpcPresentation)
+            );
+        }
+        let npc = case(MAX_NPC_SLOTS - 1, 1, 5, 0.0);
+        state.npc = Some(npc);
+        let bytes = encode_record(&state, NetFieldMask::NPC);
+        DeltaReader::new(&bytes).unwrap().apply(&mut decoded).unwrap();
+        assert_eq!(decoded.npc, Some(npc));
+    }
+
+    #[test]
     fn full_object_record_roundtrip() {
         let state = full_state();
         let bytes = encode_record(&state, NetFieldMask::ALL);
         assert!(
-            bytes.len() <= 38,
-            "full record should stay tiny, got {} bytes",
+            bytes.len() <= 39,
+            "full record without NPC data should stay tiny, got {} bytes",
             bytes.len()
         );
         let mut decoded = ObjectState::default();
@@ -1134,7 +1184,7 @@ mod tests {
     fn malformed_records_are_rejected() {
         // Mask with bits outside ALL.
         assert_eq!(
-            DeltaReader::new(&[0x80]).unwrap_err(),
+            DeltaReader::new(&[0x80, 0x01]).unwrap_err(),
             NetError::InvalidFieldMask(0x80)
         );
         // Truncated record: mask says POSITION but no bytes follow; the reader is constructed

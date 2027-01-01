@@ -106,9 +106,9 @@ pub use codec::{
 };
 pub use delta::{
     build_ack_bits, dequantize_hp, quantize_hp, read_object_fields, write_object_fields,
-    ApplyOutcome, DeltaHeader, DeltaReader, DeltaReplica, DeltaWriter, NetFieldMask, ObjectDelta,
-    NpcCover, NpcPresentation, ObjectState, SnapshotDelta, HP_MAX, HP_SCALE, MAX_DELTA_OBJECTS, MAX_OBJECT_RECORD_BYTES,
-    OBJECT_ID_INVALID, OBJECT_ID_NONE, OBJECT_ID_RESERVED,
+    ApplyOutcome, DeltaHeader, DeltaReader, DeltaReplica, DeltaWriter, NetFieldMask, NpcCover,
+    NpcPresentation, ObjectDelta, ObjectState, SnapshotDelta, HP_MAX, HP_SCALE, MAX_DELTA_OBJECTS,
+    MAX_NPC_SLOTS, MAX_OBJECT_RECORD_BYTES, OBJECT_ID_INVALID, OBJECT_ID_NONE, OBJECT_ID_RESERVED,
 };
 pub use error::{NetError, TransportError};
 pub use memory::{
