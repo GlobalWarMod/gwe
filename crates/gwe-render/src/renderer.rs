@@ -12190,13 +12190,22 @@ impl Renderer {
             }
         }
         // Detail objects (X-Ray `level.details`): per-view `WorldUniform`
-        // with the wind time in `cam_pos.w`.
+        // with the wind time in `cam_pos.w` and a travelling gust phase.
+        let period = self.weather_visual.wind_gust_period;
+        let heading = self.rain.wind_direction.to_radians();
+        let gust = if heading.is_finite() && self.anim_time.is_finite() {
+            let (z, x) = heading.sin_cos();
+            [x, z, self.weather_visual.wind_gust_factor, self.anim_time.rem_euclid(period) / period]
+        } else {
+            [0.0; 4]
+        };
         self.details.write_view_uniform(
             &*self.device,
             view_index,
             &view_proj,
             view.camera.position,
             self.anim_time,
+            gust,
         );
         // Skinned mesh: per-view view_proj (the instance model matrix lives in
         // the per-instance group 1 uniform).
