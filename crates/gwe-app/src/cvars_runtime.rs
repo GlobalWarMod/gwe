@@ -176,6 +176,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_details",
     "r_detail_density",
     "r_detail_height",
+    "r_detail_trample",
     "r_profile",
     // Weather (baseline weather file, sky, clouds, FX)
     "r_sky",
@@ -380,7 +381,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         "g_3d_scopes" => ChangeKind::Scopes3d,
         "r_view_far" => ChangeKind::ViewFar,
         "r_detail_radius" | "r_detail_scale" | "r_details" | "r_detail_density"
-        | "r_detail_height" => ChangeKind::Details,
+        | "r_detail_height" | "r_detail_trample" => ChangeKind::Details,
         "r_profile" => ChangeKind::Profile,
         "con_open" | "con_height" | "con_font_scale" | "r_showfps" => ChangeKind::Console,
         "r_rt_profile" | "r_backend" | "r_vsync" | "r_hdr" | "r_pbr" | "r_statics" | "r_cull" | "r_cull_stats"
@@ -497,6 +498,7 @@ impl CvarValues {
                 ),
                 scale: f("r_detail_scale", details::DEFAULT_SCALE),
                 height: f("r_detail_height", details::DEFAULT_HEIGHT),
+                trample: b("r_detail_trample", true),
             },
             profile: gwe_profiler::ProfileMode::parse(reg.get_enum("r_profile").unwrap_or("off")),
             sky: b("r_sky", true),
@@ -889,6 +891,7 @@ mod tests {
         assert_eq!(classify_change("g_3d_scopes"), ChangeKind::Scopes3d);
         assert_eq!(classify_change("r_view_far"), ChangeKind::ViewFar);
         assert_eq!(classify_change("r_detail_scale"), ChangeKind::Details);
+        assert_eq!(classify_change("r_detail_trample"), ChangeKind::Details);
         assert_eq!(classify_change("r_portal_cull"), ChangeKind::Ignored);
         assert_eq!(classify_change("r_profile"), ChangeKind::Profile);
         assert_eq!(classify_change("con_height"), ChangeKind::Console);

@@ -862,6 +862,7 @@ pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
     cfg.flares = b("r_flares");
     // ---- details -----------------------------------------------------------
     cfg.details = b("r_details");
+    cfg.detail_trample = b("r_detail_trample");
     cfg.detail_radius = f("r_detail_radius");
     cfg.detail_density = f("r_detail_density");
     cfg.detail_scale = f("r_detail_scale");

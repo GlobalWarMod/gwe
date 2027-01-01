@@ -72,6 +72,8 @@ pub struct DetailsOptions {
     pub scale: f32,
     /// `r__detail_height` decompression height/scale multiplier.
     pub height: f32,
+    /// Bend grass near players and actors.
+    pub trample: bool,
 }
 
 impl Default for DetailsOptions {
@@ -81,6 +83,7 @@ impl Default for DetailsOptions {
             density: gwe_assets_xray::details::DEFAULT_DETAIL_DENSITY,
             scale: DEFAULT_SCALE,
             height: DEFAULT_HEIGHT,
+            trample: true,
         }
     }
 }
@@ -105,6 +108,7 @@ impl DetailsOptions {
             ),
             scale: clamp(self.scale, MIN_SCALE, MAX_SCALE, DEFAULT_SCALE),
             height: clamp(self.height, MIN_HEIGHT, MAX_HEIGHT, DEFAULT_HEIGHT),
+            trample: self.trample,
         }
     }
 }
@@ -758,13 +762,17 @@ impl DetailsSystem {
     /// [`TRAMPLE_RADIUS_PLAYER`]) at its feet position; `cam` is the camera
     /// position used for the XZ distance cull.
     pub fn add_trampler(&mut self, feet: [f32; 3], cam: [f32; 3]) {
-        self.trample.add(feet, cam, TRAMPLE_RADIUS_PLAYER);
+        if self.opts.trample {
+            self.trample.add(feet, cam, TRAMPLE_RADIUS_PLAYER);
+        }
     }
 
     /// Records one trampler of a decorative NPC / simulated agent (footprint
     /// radius [`TRAMPLE_RADIUS_ACTOR`]) at its feet position.
     pub fn add_actor_trampler(&mut self, feet: [f32; 3], cam: [f32; 3]) {
-        self.trample.add(feet, cam, TRAMPLE_RADIUS_ACTOR);
+        if self.opts.trample {
+            self.trample.add(feet, cam, TRAMPLE_RADIUS_ACTOR);
+        }
     }
 
     /// Number of live trample footprints (stats / tests).
@@ -840,6 +848,10 @@ impl DetailsSystem {
             || (opts.height - self.opts.height).abs() > 1e-4;
         self.opts.radius = opts.radius;
         self.opts.scale = opts.scale;
+        self.opts.trample = opts.trample;
+        if !opts.trample {
+            self.trample.clear();
+        }
         self.gather.radius = opts.radius;
         self.gather.scale = opts.scale;
         reload
@@ -1221,6 +1233,7 @@ mod tests {
             density: 5.0,
             scale: 100.0,
             height: 99.0,
+            ..DetailsOptions::default()
         }
         .sanitized();
         assert_eq!((hi.radius, hi.scale, hi.height), (60.0, 4.0, 16.0));
@@ -1230,6 +1243,7 @@ mod tests {
             density: 0.0,
             scale: 0.0,
             height: 0.001,
+            ..DetailsOptions::default()
         }
         .sanitized();
         assert_eq!((lo.radius, lo.scale, lo.height), (5.0, 0.2, 0.01));
@@ -1239,10 +1253,12 @@ mod tests {
             density: f32::NAN,
             scale: f32::INFINITY,
             height: f32::NAN,
+            trample: false,
         }
         .sanitized();
         assert_eq!((nan.radius, nan.scale, nan.height), (30.0, 1.0, 1.0));
         assert!((nan.density - 0.6).abs() < 1e-6);
+        assert!(d.trample && !nan.trample);
     }
 
     #[test]
