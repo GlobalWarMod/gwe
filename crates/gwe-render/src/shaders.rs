@@ -565,11 +565,14 @@ mod tests {
             return;
         }
         for (name, source) in [
-            ("world", world_wgsl()),
+            ("world_ldr", world_wgsl()),
+            ("world_hdr", world_wgsl_for(true)),
             ("world_gbuffer", world_gbuffer_wgsl()),
         ] {
             assert!(source.contains("fn ground_leaf_litter("), "{name}");
             assert!(source.contains("let litter = ground_leaf_litter("), "{name}");
+            assert!(source.contains("fn litter_windward_trap("), "{name}");
+            assert!(source.contains("let trapped = strength * litter_windward_trap("), "{name}");
             naga_validate(name, &source);
         }
     }
