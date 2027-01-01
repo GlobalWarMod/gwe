@@ -2846,6 +2846,7 @@ impl WorldSim {
                         .then(|| VolleyRay {
                             target: j,
                             hit: combat_ray(physics, pos[i], pos[j]),
+                            dir: volley_direction(pos[i], pos[j]),
                         })
                 });
             }
@@ -3112,19 +3113,20 @@ impl WorldSim {
         // Plan 73 E0 / plan 98 E1: surface the shot on the shared event
         // stream (shooter eye position, direction to the target's eye) so
         // sound/FX consumers hear combat fire with a real position.
-        let from = self.combat_ecs_pos(i);
-        let to = self.combat_ecs_pos(t);
-        let origin = [from.x, from.y + COMBAT_EYE_HEIGHT, from.z];
-        let dx = to.x - from.x;
-        let dy = (to.y + COMBAT_EYE_HEIGHT) - origin[1];
-        let dz = to.z - from.z;
-        let len = (dx * dx + dy * dy + dz * dz).sqrt();
-        let dir = if len > 1e-6 && len.is_finite() {
-            [dx / len, dy / len, dz / len]
-        } else {
-            [0.0, 0.0, -1.0]
+        // Sensors gather ECS positions before this volley. Movement starts
+        // after fire, so a matching LOS request shares the same endpoints.
+        let (from, dir, to) = match prepared {
+            Some(ray) if ray.target == t => {
+                let from = self.combat.pos[i];
+                (from, ray.dir, self.combat.pos[t])
+            }
+            _ => {
+                let from = self.combat_ecs_pos(i);
+                let to = self.combat_ecs_pos(t);
+                (from, volley_direction(from, to), to)
+            }
         };
-        // Wave 18C: the shot is a noise event (`hear`, budgeted per tick).
+        let origin = [from.x, from.y + COMBAT_EYE_HEIGHT, from.z];
         self.combat_noise(i, ranges);
         let rng_before = self.agents[i].rng;
         let roll = {
@@ -4487,6 +4489,20 @@ struct AlternateLos {
 struct VolleyRay {
     target: usize,
     hit: (bool, bool),
+    dir: [f32; 3],
+}
+
+fn volley_direction(from: Vec3, to: Vec3) -> [f32; 3] {
+    let origin = [from.x, from.y + COMBAT_EYE_HEIGHT, from.z];
+    let dx = to.x - from.x;
+    let dy = (to.y + COMBAT_EYE_HEIGHT) - origin[1];
+    let dz = to.z - from.z;
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if len > 1e-6 && len.is_finite() {
+        [dx / len, dy / len, dz / len]
+    } else {
+        [0.0, 0.0, -1.0]
+    }
 }
 
 fn combat_ray<P: PhysicsWorld + ?Sized>(physics: &P, a: Vec3, b: Vec3) -> (bool, bool) {
@@ -5140,6 +5156,7 @@ mod tests {
                     let ray = rays[k].unwrap();
                     assert_eq!(ray.target, 1);
                     assert_eq!(ray.hit, combat_ray(&sim.physics, origin, pos[1]));
+                    assert_eq!(ray.dir, volley_direction(sim.combat_ecs_pos(i as usize), sim.combat_ecs_pos(1)));
                 }
                 if let Some(words) = ranges.get(k) {
                     let mut expected = Vec::new();

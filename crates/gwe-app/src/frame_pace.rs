@@ -262,6 +262,7 @@ pub struct FramePacer {
     /// before the first frame); a different budget restarts the schedule.
     budget: Option<Duration>,
     timer: SleepTimer,
+    acquire_slot: Option<Instant>,
 }
 
 impl FramePacer {
@@ -277,7 +278,25 @@ impl FramePacer {
 
     /// Holds the frame cadence at `cap_fps` (0 clears the schedule). Call once
     /// per frame after presenting. No-op for cap 0 / non-finite values.
+    #[cfg(test)]
     pub fn wait(&mut self, cap_fps: u32) {
+        self.wait_after_present(cap_fps, false);
+    }
+
+    // Give MT6 a bounded head start for CPU preparation. Any unused
+    // part is spent before acquiring the surface, never holding an image.
+    pub fn wait_before_acquire(&mut self, cap_fps: u32) -> Duration {
+        let Some(slot) = self.acquire_slot.take() else { return Duration::ZERO };
+        let now = Instant::now();
+        if self.budget != frame_budget(cap_fps) || slot <= now {
+            return Duration::ZERO;
+        }
+        wait_until(slot);
+        now.elapsed()
+    }
+
+    pub fn wait_after_present(&mut self, cap_fps: u32, dense: bool) {
+        self.acquire_slot = None;
         let Some(budget) = frame_budget(cap_fps) else {
             self.next_deadline = None;
             self.budget = None;
@@ -295,7 +314,15 @@ impl FramePacer {
         let now = Instant::now();
         let step = plan_pace(previous, now, budget);
         if let Some(deadline) = step.wait_until {
-            wait_until(deadline);
+            let wake = if dense && budget >= Duration::from_millis(10) {
+                self.acquire_slot = Some(deadline);
+                // Dense Factory preparation reached 6.5 ms at p95 under
+                // contention. Keep at least 60% of a slot for rendering.
+                deadline - (budget * 2 / 5).min(Duration::from_millis(7))
+            } else {
+                deadline
+            };
+            wait_until(wake);
         }
         let scheduled = step.next_deadline.unwrap_or(now + budget);
         let after = Instant::now();
@@ -873,6 +900,22 @@ impl FrameStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acquire_slot_is_consumed_once_and_cancelled_on_cap_change() {
+        let mut pacer = FramePacer::new();
+        pacer.budget = frame_budget(60);
+        pacer.acquire_slot = Some(Instant::now() + Duration::from_secs(1));
+        assert_eq!(pacer.wait_before_acquire(0), Duration::ZERO);
+        assert!(pacer.acquire_slot.is_none());
+        pacer.acquire_slot = Some(Instant::now());
+        assert_eq!(pacer.wait_before_acquire(60), Duration::ZERO);
+        assert!(pacer.acquire_slot.is_none());
+        pacer.wait_after_present(60, true);
+        pacer.wait_after_present(60, true);
+        pacer.wait_before_acquire(60);
+        assert_eq!(pacer.wait_before_acquire(60), Duration::ZERO);
+    }
 
     #[test]
     fn vsync_owns_pacing_until_disabled() {

@@ -8623,6 +8623,7 @@ fn run_windowed(
                     drop(equip_zone);
                     let autosave_t0 = if tele_metrics { Some(Instant::now()) } else { None };
                     let mut autosave_ms = 0.0f64;
+                    let acquire_wait;
                     let mut acquire_ms = 0.0f64;
                     let mut presented_cpu_ms = 0.0f32;
                     let mut presented_gpu_ms = 0.0f32;
@@ -8668,6 +8669,7 @@ fn run_windowed(
                         if let Some(t) = autosave_t0 {
                             autosave_ms = t.elapsed().as_secs_f64() * 1000.0;
                         }
+                        acquire_wait = st.frame_pacer.wait_before_acquire(fps_cap);
                         let acq_t0 = if tele_metrics { Some(Instant::now()) } else { None };
                         let _zpresent = gwe_profiler::zone!("present");
                         #[cfg(test)]
@@ -9019,12 +9021,13 @@ fn run_windowed(
                         println!("frame pacing: requested={requested} effective={fps_cap} reason={reason}");
                         st.last_cap = Some(requested);
                     }
+                    let dense = st.owner.is_some() && cfg.sim_agents >= 24_000;
                     let limiter_ms = if tele_metrics {
                         let lim_t0 = Instant::now();
-                        st.frame_pacer.wait(fps_cap);
-                        lim_t0.elapsed().as_secs_f64() * 1000.0
+                        st.frame_pacer.wait_after_present(fps_cap, dense);
+                        (acquire_wait + lim_t0.elapsed()).as_secs_f64() * 1000.0
                     } else {
-                        st.frame_pacer.wait(fps_cap);
+                        st.frame_pacer.wait_after_present(fps_cap, dense);
                         0.0
                     };
                     if let Some(dist) = attempt.finish(
