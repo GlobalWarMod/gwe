@@ -54,7 +54,7 @@ const RUN_ENTER_SPEED: f32 = 2.3;
 /// hovering around 2 m/s does not chatter between the walk and run clips
 /// (each change costs a 0.2 s cross-fade).
 const RUN_EXIT_SPEED: f32 = 1.7;
-/// Duration of the `Fire` state after a magazine drop (a shot), seconds.
+/// Duration of the fire signal after an authoritative shot, in simulation seconds.
 const FIRE_PULSE: f32 = 0.30;
 /// Duration of the `Hit` state after a hp drop, seconds.
 const HIT_PULSE: f32 = 0.45;
@@ -557,6 +557,7 @@ struct SimActor {
     last_position: Vec3,
     /// Plan 57 T1: last completed simulation tick processed into `sm`.
     anim_tick: u64,
+    shot_tick: Option<u64>,
     /// Motion discontinuity epoch observed at `anim_tick`.
     motion_epoch: u32,
     /// Cumulative horizontal path (m) consumed into `sm` at `anim_tick`.
@@ -621,6 +622,7 @@ impl SimActor {
             yaw: 0.0,
             last_position: Vec3::ZERO,
             anim_tick: 0,
+            shot_tick: None,
             motion_epoch: 0,
             last_path: 0.0,
             actual_speed: 0.0,
@@ -817,21 +819,28 @@ impl SimActor {
             (start..end).contains(&tick)
                 .then(|| (tick - start) as f32 / (end - start) as f32)
         });
-        let sync_reload = |actor: &mut Self, tick| {
+        let shot = self.shot_tick;
+        let fire_age = |tick: u64| shot.and_then(|start| tick.checked_sub(start))
+            .map(|age| age as f32 * tick_dt);
+        let sync_action = |actor: &mut Self, tick| {
+            if let Some(age) = fire_age(tick) {
+                actor.sm.sync_fire_age(lib, age);
+            }
             if let Some(phase) = reload_phase(tick) {
                 actor.sm.sync_reload_phase(lib, phase);
             }
         };
         let signals_at = |tick| AnimSignals {
+            firing: sig.firing && (shot.is_none() || fire_age(tick).is_some_and(|age| age < FIRE_PULSE)),
             reloading: sig.reloading && (reload_window.is_none() || reload_phase(tick).is_some()),
             ..*sig
         };
         let step = |actor: &mut Self, tick, path, from, to| {
             actor.step_tick(lib, &signals_at(tick), tick_dt, path, from, to);
-            sync_reload(actor, tick);
+            sync_action(actor, tick);
         };
-        let resume_reload = reload_window.is_some() && !self.primed;
-        if !self.primed && !resume_reload {
+        let resume_action = (reload_window.is_some() || sig.firing && shot.is_some()) && !self.primed;
+        if !self.primed && !resume_action {
             // First pair seen by this actor: start from the simulation origin
             // (tick 0, path 0), run the state selection once and then replay
             // every accepted tick up to the pair (a first frame that batched
@@ -855,28 +864,28 @@ impl SimActor {
                 return;
             }
         }
-        if !resume_reload && pair.curr.tick == self.anim_tick && pair.epoch == self.motion_epoch {
+        if !resume_action && pair.curr.tick == self.anim_tick && pair.epoch == self.motion_epoch {
             // Frame without a completed tick: keep the pose, refresh readouts.
             self.actual_speed = finite_nonneg(pair.actual_speed);
             self.intent_speed = finite_nonneg(pair.intent_speed);
             return;
         }
-        let history_break = resume_reload || pair.epoch != self.motion_epoch
+        let history_break = resume_action || pair.epoch != self.motion_epoch
             || pair.curr.tick < self.anim_tick
             || pair.curr.tick - self.anim_tick > MAX_CATCHUP_TICKS;
         if history_break {
             // Teleport / recovery / respawn / F9 load: two identical snapshots,
             // the stale phase, overlay and direction are dropped.
             self.reset_history(lib, sig);
-            sync_reload(self, pair.curr.tick);
+            sync_action(self, pair.curr.tick);
             let pose = capture_pose(&self.sm, lib);
             let frame = frame_from_snapshot(&pair.curr, pose);
             self.prev_frame = if pair.prev.tick.checked_add(1) == Some(pair.curr.tick)
                 && reload_phase(pair.prev.tick).is_some() && self.sm.state() == AnimState::Reload
             {
-                sync_reload(self, pair.prev.tick);
+                sync_action(self, pair.prev.tick);
                 let prev = frame_from_snapshot(&pair.prev, capture_pose(&self.sm, lib));
-                sync_reload(self, pair.curr.tick);
+                sync_action(self, pair.curr.tick);
                 prev
             } else {
                 frame
@@ -1046,12 +1055,12 @@ struct Pulse {
 }
 
 impl Pulse {
-    fn observe(&mut self, agent: &crate::world_view::AgentView, dt: f32) {
+    fn observe(&mut self, agent: &crate::world_view::AgentView, dt: f32, tick_dt: f32) {
         let new_death = !agent.alive && (self.alive || self.key != Some(agent.identity));
         if self.key != Some(agent.identity) {
             *self = Self { key: Some(agent.identity), ..Self::default() };
         } else if self.alive && agent.alive {
-            if agent.ammo < self.ammo {
+            if agent.last_shot_tick.is_none() && agent.ammo < self.ammo {
                 self.fire = FIRE_PULSE;
                 self.shot_tick = Some(agent.pair.curr.tick);
             }
@@ -1067,12 +1076,17 @@ impl Pulse {
         self.hp = agent.hp;
         self.ammo = agent.ammo;
         self.alive = agent.alive;
-        if agent.downed {
+        if let Some(start) = agent.last_shot_tick {
+            let age = agent.pair.curr.tick.checked_sub(start).map(|t| t as f32 * tick_dt);
+            self.fire = age.map_or(0.0, |s| (FIRE_PULSE - s).max(0.0));
+            self.shot_tick = age.map(|_| start);
+        }
+        if agent.downed || !agent.alive {
             self.fire = 0.0;
             self.shot_tick = None;
             self.hit = 0.0;
         }
-        self.fire = (self.fire - dt).max(0.0);
+        if agent.last_shot_tick.is_none() { self.fire = (self.fire - dt).max(0.0); }
         self.hit = (self.hit - dt).max(0.0);
     }
 }
@@ -1129,6 +1143,7 @@ impl NpcInputs {
             self.last_tick = h.tick;
             (ticks as f32 * h.dt).min(MAX_PULSE_DECAY)
         });
+        let tick_dt = world.map_or(0., |w| w.header().dt);
         let alpha = world.map_or(1., |w| w.header().alpha);
         let position = |agent: &crate::world_view::AgentView| {
             if let Some(pos) = agent.capsule {
@@ -1166,7 +1181,7 @@ impl NpcInputs {
                         agents: &[crate::world_view::AgentView]| {
                 let _z = gwe_profiler::tracy_zone!(rayon, "worker/npc/positions");
                 for ((row, pulse), agent) in rows.iter_mut().zip(pulses).zip(agents) {
-                    pulse.observe(agent, dt);
+                    pulse.observe(agent, dt, tick_dt);
                     *row = position(agent).unwrap_or((usize::MAX, Vec3::ZERO));
                 }
             };
@@ -1184,7 +1199,7 @@ impl NpcInputs {
         } else {
             self.positions.clear();
             for agent in agents {
-                self.pulses[agent.index as usize].observe(agent, dt);
+                self.pulses[agent.index as usize].observe(agent, dt, tick_dt);
                 if let Some(row) = position(agent) {
                     self.positions.push(row);
                 }
@@ -1737,6 +1752,7 @@ impl SimNpcView {
                         ..Default::default()
                     };
                     let before_transitions = actor.sm.transitions();
+                    actor.shot_tick = pulse.shot_tick;
                     actor.advance_published(
                         lib, pair, &sig, sim.header().dt, pulse.death_tick, view.reload_window,
                     );
@@ -3130,11 +3146,11 @@ mod tests {
             death_age: 48, alive: false, ..Default::default()
         };
         agent.pair.curr.tick = 100;
-        pulse.observe(&agent, 0.);
+        pulse.observe(&agent, 0., 1. / 60.);
         assert_eq!(pulse.death_tick, 52);
         agent.identity.1 += 1;
         agent.death_age = u32::MAX;
-        pulse.observe(&agent, 0.);
+        pulse.observe(&agent, 0., 1. / 60.);
         assert_eq!(pulse.death_tick, u64::MAX);
     }
 
@@ -3169,6 +3185,43 @@ mod tests {
         assert!((actor.prev_frame.pose.base.time - T1_DT).abs() < 0.001);
         assert!((actor.curr_frame.pose.base.time - 2. * T1_DT).abs() < 0.001);
         assert!(actor.sm.events().is_empty());
+    }
+
+    #[test]
+    fn replicated_shot_seeks_on_join_and_restarts_on_a_new_burst_tick() {
+        let lib = t1_library();
+        let skeleton = t1_skeleton();
+        let mut row = crate::world_view::AgentView {
+            alive: true, identity: (7, 1), ammo: 20, last_shot_tick: Some(600),
+            ..Default::default()
+        };
+        let mut pulse = Pulse::default();
+        row.pair.curr.tick = 609;
+        pulse.observe(&row, 0., T1_DT);
+        assert_eq!(pulse.shot_tick, Some(600));
+        assert!((pulse.fire - (FIRE_PULSE - 9. * T1_DT)).abs() < 0.0001);
+        for profile in [LayerProfile::LEGACY, LayerProfile::UPPER_BODY] {
+            let mut actor = SimActor::new(0, false, &lib, &skeleton, None, profile);
+            let mut sig = t1_signals(0.);
+            sig.firing = true;
+            sig.aiming = true;
+            for (shot, now) in [(600, 609), (610, 612)] {
+                actor.shot_tick = Some(shot);
+                actor.advance_published(&lib, &t1_route_pair(now, 0.), &sig, T1_DT, u64::MAX, None);
+                let pose = actor.curr_frame.pose;
+                let clip = if profile.enabled { pose.upper } else { pose.base };
+                assert_eq!(clip.clip, AnimState::Fire);
+                assert!((clip.time - (now - shot) as f32 * T1_DT).abs() < 0.0001);
+            }
+        }
+        row.pair.curr.tick = 630;
+        row.ammo -= 1;
+        pulse.observe(&row, 0., T1_DT);
+        assert_eq!(pulse.fire, 0.);
+        row.identity.1 += 1;
+        row.last_shot_tick = None;
+        pulse.observe(&row, 0., T1_DT);
+        assert_eq!(pulse.shot_tick, None);
     }
 
     #[test]

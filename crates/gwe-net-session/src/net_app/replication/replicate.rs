@@ -812,7 +812,8 @@ impl HostReplication {
                 // taking the absolute priority of health, life and team changes.
                 let motion_only_flag = kind == KIND_NPC
                     && (base_state.flags ^ state.flags) == FLAG_MOVING;
-                let critical = pose_changed || settling
+                // Preserve the first muzzle action during the transition out of cover.
+                let critical = pose_changed || settling || (cover_motion && shot_changed)
                     || (hp_or_flags_changed && (!motion_only_flag || mask.intersects(NetFieldMask::HP)));
                 let priority = if full_rate || player_like || near || recent {
                     SendPriority::High

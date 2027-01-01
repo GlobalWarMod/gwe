@@ -60,6 +60,7 @@ pub struct AgentView {
     pub cover_pose: Option<gwe_configs::cover_profiles::CoverPose>,
     pub hp: f32,
     pub ammo: u32,
+    pub last_shot_tick: Option<u64>,
     pub aiming: bool,
     /// `true` when the interpolation history of this agent must be dropped at
     /// this version: the world skipped a tick / changed epoch, the agent's
@@ -529,6 +530,31 @@ pub(crate) struct RemoteNpcWorld {
     initialized: bool,
 }
 
+/// The animator replays missing ticks up to prev, then advances once to curr.
+/// A network publication can span multiple simulation steps.
+fn remote_previous(
+    old: gwe_headless::sim::AgentTickSnapshot,
+    curr: gwe_headless::sim::AgentTickSnapshot,
+) -> gwe_headless::sim::AgentTickSnapshot {
+    let ticks = curr.tick.saturating_sub(old.tick);
+    if ticks <= 1 {
+        return old;
+    }
+    let fraction = 1.0 / ticks as f32;
+    let angle = old.yaw - curr.yaw;
+    let angle = if angle.abs() <= std::f32::consts::PI {
+        angle
+    } else {
+        angle - std::f32::consts::TAU.copysign(angle)
+    };
+    gwe_headless::sim::AgentTickSnapshot {
+        tick: curr.tick - 1,
+        position: curr.position + (old.position - curr.position) * fraction,
+        path: curr.path + (old.path - curr.path) * fraction,
+        yaw: curr.yaw + angle * fraction,
+    }
+}
+
 impl RemoteNpcWorld {
     pub(crate) fn new(root: &str, equipped: bool) -> Self {
         let mut world = Self::default();
@@ -616,7 +642,7 @@ impl RemoteNpcWorld {
                 index: npc.slot,
                 identity,
                 pair: AgentSnapshotPair {
-                    prev: previous.map_or(curr, |agent| agent.pair.curr),
+                    prev: previous.map_or(curr, |agent| remote_previous(agent.pair.curr, curr)),
                     curr,
                     actual_speed: speed,
                     intent_speed: speed,
@@ -629,6 +655,7 @@ impl RemoteNpcWorld {
                 grounded: true,
                 aiming: npc.aiming,
                 ammo: npc.ammo,
+                last_shot_tick: npc.last_shot_tick,
                 hp: npc.hp,
                 reload_window: npc.reload_window,
                 cover_pose: npc.cover,
@@ -950,6 +977,7 @@ impl WorldViewStore {
                     cover_pose: sim.agent_cover_pose(index),
                     hp: sim.agent_hp(index),
                     ammo: if combat { sim.agent_ammo(index) } else { 0 },
+                    last_shot_tick: if combat { sim.agent_last_shot_tick(index) } else { None },
                     aiming: combat && sim.agent_combat_target(index).is_some(),
                     history_reset: false,
                 })
@@ -962,6 +990,24 @@ impl WorldViewStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_shot_replay_includes_intermediate_ticks_across_yaw_wrap() {
+        let mut old = agent_view(9, 10, 0., 1).pair.curr;
+        old.yaw = 3.13;
+        old.path = 4.;
+        let mut curr = old;
+        curr.tick = 13;
+        curr.position.x += 3.;
+        curr.path += 3.;
+        curr.yaw = -3.13;
+        let prev = remote_previous(old, curr);
+        assert_eq!(prev.tick, 12);
+        assert_eq!(prev.path, 6.);
+        assert!((prev.position.x - old.position.x - 2.).abs() < 0.0001);
+        assert!((prev.yaw - curr.yaw).abs() < 0.01);
+        assert_eq!(remote_previous(prev, curr).tick, prev.tick);
+    }
 
     fn agent_view(prev_tick: u64, tick: u64, x: f32, epoch: u32) -> AgentView {
         AgentView {

@@ -628,6 +628,19 @@ impl LayeredAnimator {
         }
     }
 
+    /// Align the current shot without restarting the locomotion layer or its fades.
+    pub fn sync_fire_age(&mut self, lib: &AnimLibrary, seconds: f32) {
+        if self.state == AnimState::Fire {
+            if self.profile.enabled {
+                if let Some(upper) = &mut self.upper {
+                    upper.sync_fire_age(lib, seconds);
+                }
+            } else {
+                self.base.sync_fire_age(lib, seconds);
+            }
+        }
+    }
+
     /// Selects the directional locomotion cycle of the base layer (plan
     /// 57/L5); the upper layer keeps its aim/action clips.
     pub fn set_direction(&mut self, lib: &AnimLibrary, direction: Option<LocomotionDirection>) {

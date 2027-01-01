@@ -1371,6 +1371,14 @@ impl AnimationStateMachine {
         }
     }
 
+    pub(crate) fn sync_fire_age(&mut self, lib: &AnimLibrary, seconds: f32) {
+        if self.state == AnimState::Fire && seconds.is_finite() {
+            let end = (self.current_clip(lib).duration - 1.0 / SAMPLE_FPS).max(0.0);
+            self.time = seconds.clamp(0.0, end);
+            self.end_emitted = self.time >= end;
+        }
+    }
+
     /// Sample a reload owned by the simulation. The machine retains its
     /// cross-fade and the simulation owns completion.
     pub(crate) fn sync_reload_phase(&mut self, lib: &AnimLibrary, phase: f32) {
