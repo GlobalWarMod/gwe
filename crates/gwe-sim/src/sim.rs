@@ -33,6 +33,8 @@ mod mt_overlap;
 mod movement_ecs;
 #[path = "npc_ice.rs"]
 mod npc_ice;
+#[path = "npc_air_qa.rs"]
+mod npc_air_qa;
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -1907,6 +1909,7 @@ pub struct WorldSim {
     escort: escort::Escort,
     camps: living_world::Camps,
     living_world_fixture: living_world::Fixture,
+    npc_air_qa: bool,
     /// ECS world holding `Position`, `Velocity`, `Goal`, `Agent` and [`PhysCharacter`].
     pub world: World,
     /// Physics world owning the static level trimesh and the character controllers.
@@ -2789,6 +2792,7 @@ impl WorldSim {
                 Default::default()
             },
             living_world_fixture: living_world::Fixture::for_level(&config.level),
+            npc_air_qa: false,
             alife_squad_last_pos: vec![[f32::NAN; 3]; alife_squads],
             alife_squad_last_state: vec![0xFFu8; alife_squads],
             alife_squad_last_leader: vec![(u32::MAX, u32::MAX); alife_squads],
@@ -3971,7 +3975,7 @@ impl WorldSim {
         // a2) real combat phases (`--combat` only; near-zero cost when disabled) ------------
         let mut combat_sensors_ns = 0u64;
         let mut combat_fire_ns = 0u64;
-        if self.combat.enabled && !self.living_world_fixture.active() {
+        if self.combat.enabled && !self.living_world_fixture.active() && !self.npc_air_qa {
             let t = Instant::now();
             {
                 let _z = gwe_profiler::zone!("sim/combat_sensors");
@@ -4315,6 +4319,9 @@ impl WorldSim {
                 self.build_requests_parallel(Some(counters));
             } else {
                 self.build_requests();
+            }
+            if self.npc_air_qa {
+                self.drive_npc_air_qa();
             }
         }
         let moves_ns = t.elapsed().as_nanos() as u64;
