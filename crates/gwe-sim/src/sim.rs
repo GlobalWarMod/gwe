@@ -3364,6 +3364,7 @@ impl WorldSim {
         // slot becomes removed, in the same operation as the rest of the
         // removal, so the binding never lags behind the slot generation.
         self.release_alife_binding(index);
+        self.armament.travellers.remove(&index);
         let agent = &mut self.agents[index];
         let entity = agent.entity;
         let character = agent.character;
@@ -6425,7 +6426,11 @@ impl WorldSim {
                 let mut found: Option<usize> = None;
                 for off in 0..n {
                     let cand = (start + off) % n;
-                    if self.alife_occupied.get(cand) || self.agents[cand].squad.is_some_and(travel_label) || !self.alife_slot_live(cand) {
+                    if self.alife_occupied.get(cand)
+                        || self.agents[cand].squad.is_some_and(travel_label)
+                        || self.armament.travellers.contains_key(&cand)
+                        || !self.alife_slot_live(cand)
+                    {
                         continue;
                     }
                     if let Some(leader) = anchor {
@@ -6437,6 +6442,7 @@ impl WorldSim {
                             let j = (start + d) % n;
                             if self.alife_occupied.get(j)
                                 || self.agents[j].squad.is_some_and(travel_label)
+                                || self.armament.travellers.contains_key(&j)
                                 || !self.alife_slot_live(j)
                                 || self.agents[j].combat.team != self.agents[leader].combat.team
                             {
@@ -9606,9 +9612,14 @@ return mod
         assert!(!equipped.is_empty());
         let slot = (0..sim.agents.len()).find(|&i| sim.alife_weapon_profile(i).is_some()).unwrap();
         let initial = sim.alife_weapon_profile(slot);
+        assert!(sim.armament.ranks.iter().any(|&rank| rank != armament::NpcRank::Novice));
+        let ranks = sim.armament.ranks.clone();
         let saved = sim.save_snapshot().unwrap();
         assert!(sim.set_npc_tactical_weapon(slot, sim.agents[slot].generation, Some(Default::default())));
+        sim.armament.ranks.fill(armament::NpcRank::Novice);
+        sim.rebuild_alife_armament();
         sim.load_snapshot(&saved).unwrap();
+        assert_eq!(sim.armament.ranks, ranks);
         assert!(sim.combat.zone_weapons.is_empty());
         assert_eq!(sim.alife_weapon_profile(slot), initial);
         let mut leaders = std::collections::BTreeMap::new();
