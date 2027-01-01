@@ -588,9 +588,10 @@ pub(super) fn solve<P: PhysicsWorld + Sync>(
         }
         g.timing = timer.end(start);
     };
-    // Small batches rarely amortize the cost of a scoped job per group.
+    // Publish medium batches directly too when a wide pool could otherwise
+    // wait on a descheduled parent holding several independent groups.
     // The global lane index must survive every split for fixed-pair ranges.
-    if count > 48 {
+    if count > 48 || (width >= 8 && count >= 16) {
         project_lanes(groups, process);
     } else {
         groups.par_iter_mut().enumerate().for_each(process);
@@ -696,7 +697,7 @@ mod tests {
     #[test]
     fn scoped_groups_keep_global_indices_and_join_every_lane_once() {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-        for count in [1, 49, 63, 94, MAX_GROUPS] {
+        for count in [1, 15, 16, 21, 48, 49, 63, 94, MAX_GROUPS] {
             let mut groups: Vec<_> = (0..count).map(|_| Group::default()).collect();
             let process = |(index, group): (usize, &mut Group)| group.slots.push(index);
             pool.install(|| project_lanes(&mut groups, process));
