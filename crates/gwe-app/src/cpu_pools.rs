@@ -25,8 +25,45 @@ fn budget(available: usize, requested: usize, views: usize) -> (usize, usize) {
     (workers, encode)
 }
 
+#[cfg(any(windows, test))]
+fn affinity_limit(available: usize, process: usize, system: usize) -> usize {
+    // A zero mask can mean a process spanning multiple processor groups.
+    // A full system mask adds no restriction to the OS quota.
+    if process == 0 || process == system {
+        return available;
+    }
+    let allowed = process.count_ones() as usize;
+    if available == 0 { allowed } else { available.min(allowed) }
+}
+
+#[cfg(windows)]
+fn process_budget(available: usize) -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+
+    let (mut process, mut system) = (0, 0);
+    // SAFETY: the pseudo-handle is valid for this process and both
+    // output pointers refer to live, distinct DWORD_PTR values.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    if ok == 0 {
+        return available;
+    }
+    affinity_limit(available, process, system)
+}
+
+// Keep the host encoder reservation, then bound Rayon by the CPUs
+// allowed to this process. Encoder work can overlap or alternate with
+// simulation, so do not deduct it again from a narrower process mask.
+fn startup_budget(host: usize, available: usize, requested: usize, views: usize) -> (usize, usize) {
+    let (workers, encode) = budget(host.max(available), requested, views);
+    (workers.min(available.max(1)), encode)
+}
+
 pub(super) fn startup(headless: bool, sim: bool, demo_views: bool) {
-    let available = std::thread::available_parallelism().map_or(0, usize::from);
+    let host = std::thread::available_parallelism().map_or(0, usize::from);
+    #[cfg(not(windows))]
+    let available = host;
+    #[cfg(windows)]
+    let available = process_budget(host);
     let request = std::env::var("RAYON_NUM_THREADS").unwrap_or_default();
     let requested = match request.parse::<usize>() {
         Ok(0) => "auto",
@@ -34,7 +71,8 @@ pub(super) fn startup(headless: bool, sim: bool, demo_views: bool) {
         Err(_) if request.is_empty() => "auto",
         Err(_) => "invalid",
     };
-    let (workers, encode) = budget(
+    let (workers, encode) = startup_budget(
+        host,
         available,
         request.parse().unwrap_or(0),
         if demo_views { 3 } else { 1 },
@@ -79,6 +117,21 @@ pub(super) fn report_ecs() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn affinity_only_narrows_the_startup_budget() {
+        let mask = 0x555555;
+        let system = 0xffffff;
+        assert_eq!(affinity_limit(24, mask, system), 12);
+        assert_eq!(affinity_limit(6, mask, system), 6);
+        assert_eq!(affinity_limit(0, mask, system), 12);
+        assert_eq!(affinity_limit(96, 0, 0), 96);
+        assert_eq!(affinity_limit(96, system, system), 96);
+        assert_eq!(startup_budget(24, 12, 24, 3), (12, 3));
+        assert_eq!(startup_budget(24, 12, 4, 3), (4, 3));
+        assert_eq!(startup_budget(24, 24, 0, 3), (21, 3));
+        assert_eq!(startup_budget(24, 1, 0, 3), (1, 3));
+    }
 
     #[test]
     fn budget_fits_available_cpus_even_for_three_views() {
