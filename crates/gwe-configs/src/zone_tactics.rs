@@ -67,6 +67,22 @@ impl WeaponProfile {
 pub struct Policy {
     /// Server mode.
     pub mode: Mode,
+    /// Enable the opt-in rule modules while in Combat mode.
+    pub extra_enabled: bool,
+    /// Enable incapacitating firearm wounds.
+    pub wounds: bool,
+    /// Require a first-aid reserve for NPC treatment.
+    pub medkits: bool,
+    /// Enable zombie-specific wound recovery and nearby reactions.
+    pub zombied: bool,
+    /// Fraction of maximum health at which a torso wound incapacitates an NPC.
+    pub wound_health: f32,
+    /// Deterministic chance to survive a lethal torso hit.
+    pub wound_survival: f32,
+    /// Finishing distances while walking, marching, or already fighting.
+    pub finish_distances: [f32; 3],
+    /// Lifetime of a finishing attempt in simulation ticks.
+    pub finish_timeout: u64,
     /// Hold a shot while another friendly occupies the corridor.
     pub guard_allies: bool,
     /// Share confirmed dog attacks with nearby available allies.
@@ -155,7 +171,12 @@ impl Policy {
             .map_err(|e| format!("{PATH}: {e}"))
     }
 
-    /// Parse schema one. Extra is reserved until its authoritative implementation exists.
+    /// Whether optional rules can change the authoritative simulation.
+    pub fn extra_active(&self) -> bool {
+        self.mode == Mode::Combat && self.extra_enabled
+    }
+
+    /// Parse schema one.
     pub fn parse(text: &str, hz: u32) -> Result<Self, String> {
         let doc = LtxDocument::parse_raw(text);
         const GENERAL: &str = "gwe_zone_tactics";
@@ -167,7 +188,7 @@ impl Policy {
         for section in doc.sections() {
             let allowed = match section.name.as_str() {
                 GENERAL => "schema enabled observe_only extra_enabled guard_allies coordinate",
-                "gwe_zt_server" => "enabled observe_only guard_allies coordinate",
+                "gwe_zt_server" => "enabled observe_only extra_enabled guard_allies coordinate",
                 SQUAD => {
                     "pairs_per_squad monster_help monster_help_dist escort_alert update_interval_ms role_ttl_ms contact_ms close_combat_dist engage_dist squad_radius cover_radius flank_step min_spacing max_floor_delta stuck_ms retry_ms squads_per_tick members_per_squad temporary_covers cover_limit cover_interval_ms"
                 }
@@ -208,9 +229,6 @@ impl Policy {
                     return Err(format!("invalid or duplicate {}.{key}", section.name));
                 }
             }
-        }
-        if doc.get(GENERAL, "extra_enabled") == Some("true") {
-            return Err("Extra is unsupported".into());
         }
         // The optional authority layer is in the manifest on every peer.
         if doc.get(GENERAL, "enabled").is_none() {
@@ -255,8 +273,28 @@ impl Policy {
                 .filter(|&m| m > 0. && m <= 1_000_000.)
                 .ok_or_else(|| format!("invalid {key} range")),
         };
+        let wounds = |key, fallback, min, max| match doc.get("gwe_zt_wounds", key) {
+            None => Ok(fallback),
+            Some(value) => value.parse::<f32>().ok()
+                .filter(|&value| value >= min && value <= max)
+                .ok_or_else(|| format!("invalid wounds.{key}")),
+        };
+        let extra = |key| doc.get("gwe_zt_extra", key) != Some("false");
         Ok(Self {
             mode,
+            extra_enabled: setting("extra_enabled") == Some("true"),
+            wounds: extra("wounds"),
+            medkits: extra("medkits"),
+            zombied: extra("zombied"),
+            wound_health: wounds("health_threshold", 0.30, 0.01, 1.0)?,
+            wound_survival: wounds("survive_lethal_probability", 0.50, 0.0, 1.0)?,
+            finish_distances: [
+                wounds("finish_walk_m", 60.0, 0.0, 500.0)?,
+                wounds("finish_march_m", 25.0, 0.0, 500.0)?,
+                wounds("finish_combat_m", 15.0, 0.0, 500.0)?,
+            ],
+            finish_timeout: (f64::from(wounds("attempt_timeout_s", 45.0, 0.001, 60.0)?)
+                * f64::from(hz)).ceil() as u64,
             guard_allies: setting("guard_allies") != Some("false"),
             monster_help: doc.get(SQUAD, "monster_help") != Some("false"),
             monster_help_dist: if doc.get(SQUAD, "monster_help_dist").is_some() {
@@ -347,6 +385,27 @@ mod tests {
         let p = Policy::parse(&custom, 60).unwrap();
         assert_eq!(p.melee_range, 11.);
         assert!(Policy::parse(&custom.replace("melee = 11", "melee = 0"), 60).is_err());
+    }
+
+    #[test]
+    fn extra_rules_require_combat_and_the_master_flag() {
+        let off = PROFILE.replace("extra_enabled = false", "extra_enabled = true");
+        assert!(!Policy::parse(&off, 60).unwrap().extra_active());
+        let combat = off.replacen("enabled = false", "enabled = true", 1);
+        let policy = Policy::parse(&combat, 60).unwrap();
+        assert!(policy.extra_active() && policy.wounds && policy.medkits && policy.zombied);
+        assert_eq!(policy.finish_timeout, 2700);
+        assert_eq!(policy.finish_distances, [60., 25., 15.]);
+        let observe = format!("{combat}\n[gwe_zt_server]\nobserve_only = true");
+        assert!(!Policy::parse(&observe, 60).unwrap().extra_active());
+        for key in ["wounds", "medkits", "zombied"] {
+            let custom = combat.replace(&format!("{key} = true"), &format!("{key} = false"));
+            let policy = Policy::parse(&custom, 60).unwrap();
+            assert!(policy.extra_active());
+            assert_eq!(policy.wounds, key != "wounds");
+            assert_eq!(policy.medkits, key != "medkits");
+            assert_eq!(policy.zombied, key != "zombied");
+        }
     }
 
     #[test]
