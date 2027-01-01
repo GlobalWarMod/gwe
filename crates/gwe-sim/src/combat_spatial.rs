@@ -171,6 +171,19 @@ impl Grid {
                 let Some(&head) = self.heads.get(cz as usize * self.width + cx as usize) else {
                     return;
                 };
+                if head == EMPTY {
+                    return;
+                }
+                // SIDE is a power of two and indexed coordinates are bounded.
+                // The closed cell gives an inclusive lower bound even on a
+                // shared edge. Equal distances may still improve the slot.
+                let x0 = (cx + self.origin.0) as f32 * SIDE;
+                let z0 = (cz + self.origin.1) as f32 * SIDE;
+                let dx = (x0 - own.x).max(own.x - (x0 + SIDE)).max(0.);
+                let dz = (z0 - own.z).max(own.z - (z0 + SIDE)).max(0.);
+                if dx * dx + dz * dz > best[K - 1].0 {
+                    return;
+                }
                 let mut j = head;
                 while j != EMPTY {
                     consider(j as usize, best);
@@ -354,6 +367,26 @@ mod tests {
         assert!(!grid.build(&p, &live));
         live.fill(0);
         assert!(!grid.build(&p, &live));
+    }
+
+    #[test]
+    fn dense_cell_bounds_preserve_cross_edge_ties_and_rank() {
+        let mut grid = Grid::default();
+        for edge in [-999_992., -4., 0., 4., 999_992.] {
+            let mut p = vec![Vec3::new(edge - 1., 0., 1.), Vec3::new(edge, 0., 1.),
+                             Vec3::new(edge - 2., 0., 1.)];
+            for i in 0..256 {
+                p.push(Vec3::new(edge + (i % 16) as f32 - 8., (i % 3) as f32 + 2.,
+                                 (i / 16) as f32 - 8.));
+            }
+            let live = vec![1; p.len()];
+            assert!(grid.build(&p, &live));
+            assert_eq!(grid.nearest(true, &p, &live, 0, |j| j != 0), Some(1));
+            for i in 0..p.len() {
+                let ranked = |indexed| grid.nearest_k::<3>(indexed, &p, &live, i, |j| j != i);
+                assert_eq!(ranked(true), ranked(false));
+            }
+        }
     }
 
     #[test]

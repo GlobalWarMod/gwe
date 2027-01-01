@@ -1565,6 +1565,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom",
  "glam 0.34.4",
+ "gwe-alife",
  "gwe-assets",
  "gwe-assets-xray",
  "gwe-configs",
@@ -1730,6 +1731,7 @@ dependencies = [
  "gwe-configs",
  "gwe-core",
  "gwe-goap",
+ "gwe-items",
  "gwe-lua-api",
  "gwe-nav",
  "gwe-physics",

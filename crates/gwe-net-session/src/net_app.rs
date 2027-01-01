@@ -66,6 +66,7 @@ mod props;
 mod shot_audio;
 mod orders;
 mod order_wire;
+mod living_world;
 pub use shot_audio::ShotFlyby;
 pub use props::MAX_PROP_SNAPSHOT_BYTES;
 mod travel;
@@ -1020,6 +1021,7 @@ enum ClientPhase {
 struct JoinedClient {
     // A transport slot can be reused between two complete roster updates.
     incarnation: u32,
+    living_world: living_world::Cursor,
     peer: PeerId,
     name: String,
 }
@@ -1085,6 +1087,7 @@ struct PendingClient {
 
 /// Active host/client session driven by the frame loop (`poll` every frame).
 pub struct NetSession {
+    living_world: living_world::LivingWorld,
     order_root: String,
     order_template: gwe_lua_api::SharedDialogs,
     escort_changes: Vec<(PeerId, Option<PeerId>)>,
@@ -1258,6 +1261,7 @@ impl NetSession {
                     travel: travel::Travel::default(),
                     props: props::PropStream::default(),
                     shot_audio: shot_audio::ShotAudio::default(),
+                    living_world: Default::default(),
                     order_root: Default::default(),
                     order_template: Default::default(),
                     escort_changes: Vec::new(),
@@ -1342,6 +1346,7 @@ impl NetSession {
                     travel: travel::Travel::default(),
                     props: props::PropStream::default(),
                     shot_audio: shot_audio::ShotAudio::default(),
+                    living_world: Default::default(),
                     order_root: Default::default(),
                     order_template: Default::default(),
                     escort_changes: Vec::new(),
@@ -2510,7 +2515,7 @@ impl NetSession {
                         }
                         self.join_count += 1;
                         self.clients
-                            .push(JoinedClient { peer, incarnation: self.join_count.wrapping_add(self.reconnect.stats.resumed) as u32, name: client_name.clone() });
+                            .push(JoinedClient { peer, living_world: Default::default(), incarnation: self.join_count.wrapping_add(self.reconnect.stats.resumed) as u32, name: client_name.clone() });
                         self.host_rep.client_joined(peer);
                         self.wave22c.authority.peer_joined(peer);
                         self.rtt_ms.entry(peer).or_insert(0.0);
@@ -2727,6 +2732,7 @@ impl NetSession {
                 }
                 self.props = props::PropStream::default();
                 self.shot_audio.reset();
+                self.reset_living_world();
                 if !matches!(self.phase, Some(ClientPhase::Rejected | ClientPhase::Failed) | None)
                     && self.schedule_return(now)
                 {
@@ -3132,6 +3138,7 @@ impl NetSession {
         if !self.host_rep.publish_world_tick(Tick::new(sim.tick), sim.hz) {
             return;
         }
+        self.publish_living_world(sim);
         self.sync_client_viewers_from_players();
         let mut objects = replication::objects_from_sim(sim);
         objects.extend(self.wave22c.authority.replicated_objects());
@@ -3887,7 +3894,7 @@ impl NetSession {
             );
             return;
         }
-        if self.handle_order_rpc(sender, &call) { return; }
+        if self.handle_living_world(sender, &call) || self.handle_order_rpc(sender, &call) { return; }
         if let Err(error) = validate_rpc_name(&call.name) {
             log::warn!(
                 "net: rpc with invalid name from peer {} dropped: {error}",
@@ -4307,7 +4314,7 @@ mod tests {
     mod order_large;
     use super::*;
 
-    fn test_identity(name: &str) -> LevelIdentity {
+    pub(super) fn test_identity(name: &str) -> LevelIdentity {
         LevelIdentity {
             name: name.to_owned(),
             configs_hash: 0x1111_2222_3333_4444,

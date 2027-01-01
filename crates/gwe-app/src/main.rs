@@ -4493,11 +4493,13 @@ fn run_headless(
                 player.as_ref().map(audio_app::listener_position),
             )
         });
-        renderer.set_campfire_lights(
-            published.into_iter().flat_map(|view| view.lit_campfires()).map(|fire| fire.position),
-        );
-        let after_publish = phase();
         let audio_epoch = published.map_or(audio_epoch, |view| view.header().epoch);
+        let remote_camps = net.as_ref().filter(|net| net.role() == net_app::NetRole::Client)
+            .map(|net| (audio_epoch, net.remote_campfires()));
+        let camps = remote_camps.map(|(_, camps)| camps)
+            .or_else(|| published.map(world_view::WorldView::lit_campfires));
+        renderer.set_campfire_lights(camps.into_iter().flatten().map(|fire| fire.position));
+        let after_publish = phase();
         if let Some(audio) = trace_audio.as_mut() {
             let gait = player.as_ref().map(|p| (audio_epoch, p.controller.gait_cycles_at(p.alpha())));
             let materials = player.as_ref().map_or([None; 2], player::PlayerSystem::step_materials);
@@ -4510,7 +4512,7 @@ fn run_headless(
             let shots = trace_shots.as_mut().and_then(|shots| shots.take(world_epoch));
             audio.apply_combat_settings(&cvars);
             let pl_state = player.as_ref().map(audio_app::player_state);
-            audio.frame(false, pl_state, gait, surfaces, shots, published);
+            audio.frame(false, pl_state, gait, surfaces, shots, published, remote_camps);
             audio.update_swim(&cvars, false, pl_state,
                 player.as_ref().is_some_and(player::PlayerSystem::swimming), audio_epoch);
             audio.play_flybys(&flybys);
@@ -4652,7 +4654,9 @@ fn run_headless(
             let marker_world = save_store.level().zip(published).map(|(level, view)| {
                 pda_app::MarkerWorld { level, view, traffic: &journey.traffic }
             });
-            if let Err(e) = lua_ui.frame(fixed_dt, &mut renderer, marker_world) {
+            if let Err(e) = lua_ui.frame(fixed_dt, &mut renderer, marker_world, net.as_ref()
+                .filter(|net| net.role() == net_app::NetRole::Client)
+                .map(|net| (audio_epoch, net.remote_squad_reports()))) {
                 log::warn!("ui_lua frame failed: {e}");
             }
         }
@@ -7871,9 +7875,14 @@ fn run_windowed(
                     } else {
                         st.world_views.reader().pin(st.world_views.epoch())
                     };
+                    let remote_camps = st.net.as_ref()
+                        .filter(|net| net.role() == net_app::NetRole::Client)
+                        .map(|net| net.remote_campfires());
+                    let camps = remote_camps.or_else(|| {
+                        frame_world.as_deref().map(world_view::WorldView::lit_campfires)
+                    });
                     st.renderer.set_campfire_lights(
-                        frame_world.as_deref().into_iter()
-                            .flat_map(|view| view.lit_campfires()).map(|fire| fire.position),
+                        camps.into_iter().flatten().map(|fire| fire.position),
                     );
                     if st.live_dialog_speaker.is_some_and(|speaker| {
                         frame_world.as_deref().is_some_and(|view| !speaker.is_alive(view))
@@ -8302,7 +8311,9 @@ fn run_windowed(
                         };
                         let gait = gait_cycles.map(|cycles| (st.world_views.epoch(), cycles));
                         aud.apply_combat_settings(&cvars_for_handler);
-                        aud.frame(paused, pl_state, gait, surfaces, sim_shots, frame_world.as_deref());
+                        let remote_camps = st.net.as_ref().filter(|net| net.role() == net_app::NetRole::Client)
+                            .map(|net| (st.world_views.epoch(), net.remote_campfires()));
+                        aud.frame(paused, pl_state, gait, surfaces, sim_shots, frame_world.as_deref(), remote_camps);
                         let swimming = st.player.as_ref().map(player::PlayerSystem::swimming)
                             .or_else(|| st.owner.as_ref().map(|o| o.frame.swimming))
                             .unwrap_or(false);
@@ -8347,6 +8358,8 @@ fn run_windowed(
                             ui_lua: lua_slot,
                             console,
                             renderer,
+                            net,
+                            world_views,
                             ..
                         } = st;
                         if let Some(lua_ui) = lua_slot.as_mut() {
@@ -8364,7 +8377,9 @@ fn run_windowed(
                                 .map(|(level, view)| pda_app::MarkerWorld {
                                     level, view, traffic: &journey.traffic,
                                 });
-                            if let Err(e) = lua_ui.frame(dt, renderer, marker_world) {
+                            if let Err(e) = lua_ui.frame(dt, renderer, marker_world, net.as_ref()
+                                .filter(|net| net.role() == net_app::NetRole::Client)
+                                .map(|net| (world_views.epoch(), net.remote_squad_reports()))) {
                                 log::warn!("ui_lua frame failed: {e}");
                             }
                         }

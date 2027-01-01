@@ -428,6 +428,7 @@ impl NetSession {
         self.wave22c.pending_game_events.clear();
         self.props = super::props::PropStream::default();
         self.shot_audio.reset();
+        self.reset_living_world();
         self.wave22c.authority.configure_items(&[], |_| Vec::new());
         // A reliable packet from the new map may arrive in the same poll as
         // COMMIT, before the client has installed its new world epoch.

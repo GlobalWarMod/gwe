@@ -11,6 +11,7 @@ use gwe_configs::ConfigDb;
 use gwe_render::{Camera, Renderer, SkinnedMaterial, SkinnedMesh, ViewId, WorldTexture};
 
 use crate::npc::preview_weapon::{Grip, LiveWeapon};
+use crate::npc::weapon_arms::WeaponArms;
 use crate::player::CAPSULE_CENTER;
 use crate::world_view::WorldView;
 
@@ -111,7 +112,7 @@ mod stock;
 
 pub(super) struct Weapons {
     support: Option<usize>,
-    arms: Option<stock::StockArms>,
+    arms: Option<WeaponArms>,
     loader: Option<Loader>,
     upload: Option<Upload>,
     libraries: [AnimLibrary; 4],
@@ -169,7 +170,7 @@ impl Weapons {
             ],
             scratch: LayeredScratch::default(),
             support: skeleton.find_bone("bip01_l_finger1"),
-            arms: stock::StockArms::new(skeleton),
+            arms: WeaponArms::new(skeleton),
             loader: Loader::start(root, skeleton.clone())
                 .map_err(|e| log::warn!("live npc weapon loader: {e}"))
                 .ok(),
@@ -455,10 +456,21 @@ impl Weapons {
         for (i, &slot) in selected.iter().enumerate() {
             let library = Self::library(&self.libraries, &self.equipment, world, slot, fallback);
             let view = &mut views[i];
-            if !std::ptr::eq(library, fallback) {
+            let equipped = !std::ptr::eq(library, fallback);
+            if equipped {
                 retime_reload(view, fallback, library);
+            }
+            // The async mesh loader can finish halfway through a hit.
+            // Apply the same envelope on both sides of that boundary.
+            if view.additive > 0.0 {
+                if let Some(world) = world {
+                    let window = world.agent(slot).and_then(|a| a.reload_window);
+                    reconcile_flinch(view, window, world.header().tick, library);
+                }
+            }
+            if equipped {
                 if view.replace_weight == 0.0
-                    && view.additive == 0.0
+                    && (view.additive == 0.0 || view.additive_clip == AnimState::Hit)
                     && reload_pose_weight(view) == 0.0
                     && matches!(
                         view.base.clip,
@@ -510,12 +522,21 @@ impl Weapons {
                 },
                 reload_pose_weight,
             );
+            let mut clearance = 0.0;
+            if !equipped.single_handed
+                && agent.is_some_and(|a| a.alive && !a.swimming)
+                && (reload > 0.0 || view.is_none())
+            {
+                if let Some(arms) = &self.arms {
+                    clearance = arms.clear_head(skeleton, palette);
+                }
+            }
             let transform = if equipped.single_handed || reload >= 1.0 {
-                equipped.grip.transform(skeleton, pose, true)
+                equipped.grip.transform(skeleton, palette, true)
             } else {
-                let ready = equipped.grip.transform(skeleton, pose, false);
+                let ready = equipped.grip.transform(skeleton, palette, false);
                 if reload > 0.0 && ready.is_finite() {
-                    let releasing = equipped.grip.transform(skeleton, pose, true);
+                    let releasing = equipped.grip.transform(skeleton, palette, true);
                     if releasing.is_finite() {
                         blend_grip(ready, releasing, reload)
                     } else {
@@ -527,6 +548,9 @@ impl Weapons {
             };
             if transform.is_finite() {
                 matrix = transform;
+                if let Some(arms) = &self.arms {
+                    matrix = arms.level_raised_reload(skeleton, palette, matrix, clearance * reload);
+                }
                 selection.1 |= equipped.mask;
                 if reload > 0.0 {
                     if let (Some(anchor), Some(joint), Some((start, end))) = (
@@ -538,14 +562,14 @@ impl Weapons {
                             + world.header().alpha
                             - 1.0)
                             / end.saturating_sub(start).max(1) as f32;
-                        let palm = (pose[joint] * skeleton.bind_global(joint))
+                        let palm = (palette[joint] * skeleton.bind_global(joint))
                             .w_axis
                             .truncate();
                         mag_shift = magazine_shift(phase, reload, matrix, anchor, palm);
                     }
                 }
                 if let Some(agent) =
-                    agent.filter(|a| a.alive && !a.swimming && reload == 0.0 && equipped.slot != 0)
+                    agent.filter(|a| a.alive && !a.swimming && reload == 0.0 && equipped.slot != 0 && clearance == 0.0)
                 {
                     // The grip references finger joints, so adjust digits only after attachment.
                     fingers::apply(skeleton, palette, pose, equipped.slot == 1);
@@ -563,6 +587,30 @@ impl Weapons {
 
     pub(super) fn palette(&self, index: usize) -> &[Mat4] {
         &self.palettes[index]
+    }
+}
+
+// A static hit FX replaces the upper state while the simulation keeps
+// reloading. Retain the timed hand motion under the flinch, even on first sight.
+pub(super) fn reconcile_flinch(
+    view: &mut LayeredPoseView,
+    window: Option<(u64, u64)>,
+    tick: u64,
+    lib: &AnimLibrary,
+) {
+    if view.additive_clip != AnimState::Hit || view.additive <= 0.0 {
+        return;
+    }
+    view.additive *= 0.18;
+    if let Some((start, end)) = window.filter(|&(start, end)| start <= tick && tick < end) {
+        let phase = (tick - start) as f32 / (end - start) as f32;
+        view.upper = LayerPoseView {
+            clip: AnimState::Reload,
+            time: phase * (lib.clip(AnimState::Reload).duration - 1.0 / SAMPLE_FPS).max(0.0),
+            holds: true,
+            ..Default::default()
+        };
+        view.replace_weight = 1.0;
     }
 }
 
