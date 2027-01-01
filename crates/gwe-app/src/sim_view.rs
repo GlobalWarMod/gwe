@@ -1466,7 +1466,7 @@ impl SimNpcView {
     pub(crate) fn follow_live_weapon(&mut self, world: &WorldView, renderer: &mut Renderer) {
         if let Some(weapons) = &mut self.weapons {
             let eye = SimCull::from_primary(renderer, 0.0).eye;
-            weapons.camera(world, eye, &self.model.skeleton, renderer);
+            weapons.camera(world, eye, renderer);
         }
     }
 
@@ -1500,6 +1500,9 @@ impl SimNpcView {
         let _z = gwe_profiler::zone!("sim/npc_update");
         if !self.placed {
             return Ok(SimNpcFrameStats::default());
+        }
+        if let Some(weapons) = &mut self.weapons {
+            weapons.publish(renderer);
         }
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let alpha = sim.map_or(1.0, |view| view.header().alpha);
@@ -1849,7 +1852,7 @@ impl SimNpcView {
         }
         if let Some(weapons) = &mut self.weapons {
             let skeleton = &self.model.skeleton;
-            weapons.prepare(sim, &self.selected, skeleton, renderer);
+            weapons.prepare(sim, &self.selected);
             weapons.sample(sim, &self.selected, skeleton, self.layer_mask.weights(),
                 &mut self.render_poses, &mut self.palettes, lib);
         } else if !self.dirty_slots.is_empty() {
