@@ -3,6 +3,8 @@
 В приложении `gwe` зарегистрированы 308 встроенных CVar. [Ядро](../crates/gwe-core/src/cvars.rs)
 регистрирует 92, [приложение](../crates/gwe-app/src/cvars_app.rs) добавляет 216.
 Отдельная утилита `gwe-headless` регистрирует только набор ядра.
+[Движение веток, листовой покров, сток и сохранение воды](../plans/visual-controls-56.md) · [Галерея](file:///D:/Games/gwe-targets/visual-acceptance/stage56/compare.html)
+
 [Кроны, листопад, лужи и GI](../plans/visual-controls-55.md) · [Галерея](file:///D:/Games/gwe-targets/visual-acceptance/stage55/compare.html)
 
 [Окружение и трассировка лучей](../plans/visual-controls-54.md) · [Галерея](file:///D:/Games/gwe-targets/visual-acceptance/stage54/compare.html)
