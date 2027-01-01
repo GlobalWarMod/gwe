@@ -114,6 +114,7 @@ pub(super) struct Weapons {
     palettes: Vec<Vec<Mat4>>,
     pub(super) inspect: bool,
     filter: Option<String>,
+    angle: f32,
     event: Option<String>,
     tracking: Option<(u64, u64)>,
     pub(super) capture: Option<String>,
@@ -172,6 +173,7 @@ impl Weapons {
             filter: std::env::var("GWE_LIVE_NPC_SECTION")
                 .ok()
                 .filter(|s| !s.is_empty()),
+            angle: std::env::var("GWE_LIVE_NPC_ANGLE").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).to_radians(),
             event: std::env::var("GWE_LIVE_NPC_EVENT").ok().filter(|s| matches!(s.as_str(), "reload" | "cover")),
             tracking: None,
             capture: None,
@@ -334,7 +336,7 @@ impl Weapons {
         let yaw = agent
             .cover_pose
             .map_or(agent.pair.curr.yaw, |pose| pose.yaw);
-        let offset = Mat4::from_rotation_y(yaw).transform_vector3(Vec3::new(1.7, 0.30, 1.45));
+        let offset = Mat4::from_rotation_y(yaw + self.angle).transform_vector3(Vec3::new(1.7, 0.30, 1.45));
         primary.camera = Camera::look_at(target + offset, target, 40.0);
         let identity = Some((epoch, agent.identity));
         if let Some(kind) = &self.event {
