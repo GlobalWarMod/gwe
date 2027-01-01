@@ -823,6 +823,7 @@ impl SimActor {
         });
         let shot = self.shot_tick;
         let air = self.air_since_tick;
+        let was_falling = self.sm.state() == AnimState::Fall;
         let fire_age = |tick: u64| shot.and_then(|start| tick.checked_sub(start))
             .map(|age| age as f32 * tick_dt);
         let sync_action = |actor: &mut Self, tick: u64| {
@@ -838,6 +839,9 @@ impl SimActor {
         };
         let signals_at = |tick| AnimSignals {
             grounded: sig.grounded || air.is_some_and(|start| tick < start),
+            // Between publications the exact apex is unknown. Use the new
+            // descent signal on the tick for which it was measured.
+            falling: sig.falling && (was_falling || tick == pair.curr.tick),
             firing: sig.firing && (shot.is_none() || fire_age(tick).is_some_and(|age| age < FIRE_PULSE)),
             reloading: sig.reloading && (reload_window.is_none() || reload_phase(tick).is_some()),
             ..*sig
@@ -1745,6 +1749,10 @@ impl SimNpcView {
                     let sig = AnimSignals {
                         speed: finite_nonneg(pair.actual_speed),
                         grounded: view.grounded,
+                        // A client pair can span skipped server snapshots.
+                        // Use the velocity of the current tick at the apex.
+                        falling: !view.swimming && view.vertical_speed.is_finite()
+                            && view.vertical_speed < -0.05,
                         aiming,
                         firing: pulse.fire > 0.0 && !reloading,
                         reloading,
@@ -2689,14 +2697,14 @@ mod tests {
         Skeleton::from_ogf(&ogf).expect("synthetic skeleton")
     }
 
-    /// Synthetic animation library with the ten default state clip names
+    /// Synthetic animation library with the default state clip names
     /// (idle 2 s, walk 1 s, run 0.8 s, ...).
     fn t1_library() -> AnimLibrary {
         t1_library_with_reload(30)
     }
 
     fn t1_library_with_reload(reload_keys: u32) -> AnimLibrary {
-        let names: [(&str, u32); 10] = [
+        let names: [(&str, u32); 11] = [
             ("norm_idle_0", 60),
             ("norm_walk_fwd_0", 30),
             ("norm_run_fwd_0", 24),
@@ -2707,6 +2715,7 @@ mod tests {
             ("norm_damage_0", 12),
             ("norm_death_0", 24),
             ("norm_jump_idle", 12),
+            ("norm_jump_idle_", 21),
         ];
         let clips: Vec<AnimationClip> = names
             .iter()
@@ -2955,7 +2964,7 @@ mod tests {
     }
 
     #[test]
-    fn late_air_snapshot_seeks_from_takeoff_then_lands() {
+    fn late_air_snapshot_seeks_from_takeoff_then_falls_and_lands() {
         let lib = t1_library();
         let skeleton = t1_skeleton();
         for profile in [LayerProfile::LEGACY, LayerProfile::UPPER_BODY] {
@@ -2968,10 +2977,33 @@ mod tests {
                 assert_eq!(actor.sm.state(), AnimState::Jump);
                 assert!((actor.curr_frame.pose.base.time - (tick - 600) as f32 * T1_DT).abs() < 0.0001);
             }
+            // The first descending publication can arrive several ticks later.
+            sig.falling = true;
+            sig.firing = true;
+            let pair = t1_route_pair(615, 0.);
+            actor.advance_published(&lib, &pair, &sig, T1_DT, u64::MAX, None);
+            assert_eq!(actor.prev_frame.pose.base.clip, AnimState::Jump);
+            assert_eq!(actor.curr_frame.pose.base.clip, AnimState::Fall);
+            assert_eq!(actor.sm.state(), AnimState::Fall);
+            assert!((actor.curr_frame.pose.base.time - 15.0 * T1_DT).abs() < 0.0001);
+
+            let mut late = SimActor::new(0, false, &lib, &skeleton, None, profile);
+            late.air_since_tick = actor.air_since_tick;
+            let first_pair = AgentSnapshotPair { prev: pair.curr, ..pair };
+            late.advance_published(&lib, &first_pair, &sig, T1_DT, u64::MAX, None);
+            assert_eq!(late.curr_frame.pose.base.clip, AnimState::Fall);
+            assert_eq!(late.curr_frame.pose.base.time, actor.curr_frame.pose.base.time);
+
             sig.grounded = true;
+            sig.firing = false;
             actor.air_since_tick = None;
-            actor.advance_published(&lib, &t1_route_pair(611, 0.), &sig, T1_DT, u64::MAX, None);
-            assert_ne!(actor.sm.state(), AnimState::Jump);
+            actor.advance_published(&lib, &t1_route_pair(616, 0.), &sig, T1_DT, u64::MAX, None);
+            assert_eq!(actor.sm.state(), AnimState::Idle);
+
+            sig.grounded = false;
+            sig.dead = true;
+            actor.advance_published(&lib, &t1_route_pair(617, 0.), &sig, T1_DT, 617, None);
+            assert_eq!(actor.sm.state(), AnimState::Death);
         }
     }
 
