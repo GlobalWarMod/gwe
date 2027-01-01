@@ -1851,6 +1851,8 @@ pub struct Renderer {
     /// detail), samplers and the material uniform.
     world_texture_layout: BindGroupLayout,
     seasonal_leaves_uniform: Buffer,
+    winter_leaf_uniforms: [Buffer; 6],
+    winter_leaf_values: [[f32; 8]; 6],
     unseasonal_leaves_uniform: Buffer,
     seasonal_leaves: [f32; 4],
     tree_wind_uniform: Buffer,
@@ -3233,8 +3235,16 @@ impl Renderer {
             device.write_buffer(&buffer, 0, &[0; 32][..size]);
             Ok::<_, RhiError>(buffer)
         };
-        let seasonal_leaves_uniform = leaf_uniform("seasonal-leaves", 16)?;
-        let unseasonal_leaves_uniform = leaf_uniform("unseasonal-leaves", 16)?;
+        let seasonal_leaves_uniform = leaf_uniform("seasonal-leaves", 32)?;
+        let winter_leaf_uniforms = [
+            leaf_uniform("winter-tree", 32)?,
+            leaf_uniform("winter-shrub", 32)?,
+            leaf_uniform("winter-lod", 32)?,
+            leaf_uniform("winter-tree-seasonal", 32)?,
+            leaf_uniform("winter-shrub-seasonal", 32)?,
+            leaf_uniform("winter-lod-seasonal", 32)?,
+        ];
+        let unseasonal_leaves_uniform = leaf_uniform("unseasonal-leaves", 32)?;
         let tree_wind_uniform = leaf_uniform("tree-wind", 32)?;
         let still_canopy_uniform = leaf_uniform("still-canopy", 32)?;
         // UI viewport uniform: physical pixel size of the Primary target.
@@ -5169,6 +5179,8 @@ impl Renderer {
             world_layout,
             world_texture_layout,
             seasonal_leaves_uniform,
+            winter_leaf_uniforms,
+            winter_leaf_values: [[0.; 8]; 6],
             unseasonal_leaves_uniform,
             seasonal_leaves: [0.; 4],
             tree_wind_uniform,
@@ -5785,10 +5797,15 @@ impl Renderer {
             // Every render-relevant material field, `water` (wave 20B) included.
             let foliage = rain_cover.is_some_and(|c| c.is_foliage(b.index_start));
             let seasonal = b.seasonal_leaves && b.blend == WorldBlendMode::AlphaTest;
+            let winter = if b.blend == WorldBlendMode::AlphaTest {
+                b.winter_leaves as usize
+            } else {
+                0
+            };
             let tree_wind = b.tree_wind && b.blend == WorldBlendMode::AlphaTest;
             let key: [u32; 16] = [
                 tree_wind as u32,
-                seasonal as u32,
+                (winter * 2 + usize::from(seasonal)) as u32,
                 foliage as u32,
                 b.texture,
                 b.lightmap,
@@ -5929,13 +5946,15 @@ impl Renderer {
                             BindGroupEntry {
                                 binding: 12,
                                 resource: BindingResource::UniformBuffer {
-                                    buffer: if seasonal {
+                                    buffer: if winter != 0 {
+                                        self.winter_leaf_uniforms[winter - 1 + 3 * usize::from(seasonal)].clone()
+                                    } else if seasonal {
                                         self.seasonal_leaves_uniform.clone()
                                     } else {
                                         self.unseasonal_leaves_uniform.clone()
                                     },
                                     offset: 0,
-                                    size: 16,
+                                    size: 32,
                                 },
                             },
                             BindGroupEntry {
@@ -6499,6 +6518,8 @@ impl Renderer {
         std::mem::swap(&mut self.seasonal_leaves_uniform, &mut staged.seasonal_leaves_uniform);
         std::mem::swap(&mut self.unseasonal_leaves_uniform, &mut staged.unseasonal_leaves_uniform);
         std::mem::swap(&mut self.seasonal_leaves, &mut staged.seasonal_leaves);
+        std::mem::swap(&mut self.winter_leaf_uniforms, &mut staged.winter_leaf_uniforms);
+        std::mem::swap(&mut self.winter_leaf_values, &mut staged.winter_leaf_values);
         std::mem::swap(&mut self.tree_wind_uniform, &mut staged.tree_wind_uniform);
         std::mem::swap(&mut self.still_canopy_uniform, &mut staged.still_canopy_uniform);
         std::mem::swap(&mut self.uploaded_tree_wind, &mut staged.uploaded_tree_wind);
@@ -7832,6 +7853,11 @@ impl Renderer {
 
     /// Apply visual weights from the calendar's winter, spring, summer and autumn.
     pub fn set_seasonal_leaves(&mut self, season: [f32; 4], strength: f32) {
+        self.set_winter_leaves(season, strength, 0.);
+    }
+
+    /// The winter cutout profiles share the calendar and foliage strength.
+    pub fn set_winter_leaves(&mut self, season: [f32; 4], strength: f32, branches: f32) {
         let [winter, spring, _, autumn] = season;
         let next = [
             spring * strength,
@@ -7842,6 +7868,25 @@ impl Renderer {
         if self.seasonal_leaves != next {
             self.seasonal_leaves = next;
             write_uniform_f32(&*self.device, &self.seasonal_leaves_uniform, &next, &mut [0; 16]);
+        }
+        let branches = if branches.is_finite() { branches.clamp(0., 1.) } else { 0. };
+        for (i, previous) in self.winter_leaf_values.iter_mut().enumerate() {
+            let mut profile = [0.; 8];
+            if i >= 3 || branches > 0. {
+                for (value, seasonal) in profile[..4].iter_mut().zip(next) {
+                    *value = seasonal * if i >= 3 { 1. } else { branches };
+                }
+            }
+            profile[4] = winter * strength * branches;
+            if profile[4] > 0. {
+                // Tree, shrub, and a coarse mask for filtered distant cards.
+                profile[5] = [1., 0.90, 0.98][i % 3];
+                profile[6] = [0.62, 0.54, 0.43][i % 3];
+            }
+            if *previous != profile {
+                *previous = profile;
+                write_uniform_f32(&*self.device, &self.winter_leaf_uniforms[i], &profile, &mut [0; 32]);
+            }
         }
     }
 
@@ -14624,6 +14669,7 @@ pub(crate) mod tests {
             batch.blend = WorldBlendMode::AlphaTest;
         }
         batches[0].seasonal_leaves = true;
+        batches[0].winter_leaves = crate::WinterLeaves::Tree;
         for deferred in [false, true] {
             r.set_deferred(deferred).unwrap();
             // Keep the full mesh and both batch ranges. A single batch can
@@ -14665,6 +14711,13 @@ pub(crate) mod tests {
                 "unexpected autumn coverage {autumn_gaps}/{coverage}, deferred={deferred}");
             assert!(winter_gaps * 2 > coverage, "winter should shed most leaves");
             assert!(winter_gaps > autumn_gaps, "winter should reveal more background");
+            r.set_winter_leaves([1., 0., 0., 0.], 1., 1.);
+            let bare_branches = render_bytes(&mut r, &device, 2);
+            assert!(restored_background(&bare_branches) > winter_gaps);
+            r.set_winter_leaves([1., 0., 0., 0.], 1., 0.);
+            let legacy_winter = render_bytes(&mut r, &device, 2);
+            assert!(legacy_winter == winter, "turning branches off must restore winter");
+
 
             r.set_seasonal_leaves([0., 0., 0., 1.], 0.);
             let disabled = render_bytes(&mut r, &device, 2);
