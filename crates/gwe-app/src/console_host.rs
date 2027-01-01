@@ -344,7 +344,7 @@ impl AppConsoleHost<'_> {
         let reg = cvars_app::lock(&self.cvars);
         format!(
             "weather visual: on={} fog={} fog_density={} fog_falloff={} fog_base={} fog_top={} wet={} rain_layers={} gust={} gust_period={}",
-            reg.get("r_weather_visual").unwrap_or("0"),
+            reg.get("r_weather_visual").unwrap_or("1"),
             reg.get("r_weather_fog").unwrap_or("0"),
             reg.get("r_weather_fog_density").unwrap_or("0"),
             reg.get("r_weather_fog_falloff").unwrap_or("0.12"),

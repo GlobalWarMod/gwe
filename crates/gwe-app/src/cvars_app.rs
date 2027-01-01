@@ -199,9 +199,9 @@ impl VisualOptions {
                 fog_volume: reg.get_f32("r_fog_volume").unwrap_or(0.0),
                 terrain_stochastic: reg.get_f32("r_terrain_stochastic").unwrap_or(0.0),
                 terrain_relief: reg.get_f32("r_terrain_relief").unwrap_or(0.0),
-                wet_patches: reg.get_f32("r_wet_patches").unwrap_or(0.0),
-                puddle_runoff: reg.get_f32("r_puddle_runoff").unwrap_or(0.0),
-                puddle_dynamic: reg.get_f32("r_puddle_dynamic").unwrap_or(0.0) >= 0.5,
+                wet_patches: reg.get_f32("r_wet_patches").unwrap_or(1.0),
+                puddle_runoff: reg.get_f32("r_puddle_runoff").unwrap_or(1.0),
+                puddle_dynamic: reg.get_f32("r_puddle_dynamic").unwrap_or(1.0) >= 0.5,
                 rain_splashes: reg.get_f32("r_rain_splashes").unwrap_or(0.0),
                 rain_slant: reg.get_f32("r_rain_slant").unwrap_or(0.0),
                 wet_drying: reg.get_f32("r_wet_drying").unwrap_or(0.0),
@@ -311,9 +311,9 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_fog_volume", "0", 0.0, 1.0, "Patchy low mist around the height fog base (0 m when height fog is off)"),
         ("r_terrain_stochastic", "0", 0.0, 1.0, "Blend offset patches of the terrain detail texture"),
         ("r_terrain_relief", "0", 0.0, 1.0, "Filtered local terrain relief"),
-        ("r_wet_patches", "0", 0.0, 1.0, "World-space puddles on level surfaces and a drained wet film on slopes"),
-        ("r_puddle_runoff", "0", 0.0, 1.0, "Blend puddles towards runoff and pooling in terrain depressions (requires r_wet_patches)"),
-        ("r_puddle_dynamic", "0", 0.0, 1.0, "Simulate downhill puddle flow, rainfall and evaporation (requires r_puddle_runoff and r_wet_patches)"),
+        ("r_wet_patches", "1", 0.0, 1.0, "World-space puddles on level surfaces and a drained wet film on slopes"),
+        ("r_puddle_runoff", "1", 0.0, 1.0, "Blend puddles towards runoff and pooling in terrain depressions (requires r_wet_patches)"),
+        ("r_puddle_dynamic", "1", 0.0, 1.0, "Simulate downhill puddle flow, rainfall and evaporation (requires r_puddle_runoff and r_wet_patches)"),
         ("r_rain_splashes", "0", 0.0, 1.0, "Close raindrop splashes on exposed ground"),
         ("r_rain_slant", "0", 0.0, 1.0, "Wind exposure of wet surfaces"),
         ("r_wet_drying", "0", 0.0, 1.0, "Sun and wind dependent evaporation"),
@@ -442,8 +442,7 @@ pub fn register_save_cvars(registry: &mut CVars) {
 /// `r_weather_wet`, `r_weather_rain_layers`, `r_weather_gust*`) and dynamic
 /// weather (`r_weather_dynamic`, seed, hold/blend), all archived except the
 /// runtime machine state (`r_weather_dynamic_state`, carried by saves in the
-/// `Weather/Time` section). Defaults are neutral: visual off, dynamic off,
-/// so a default run is bit-identical to one without the integration.
+/// `Weather/Time` section). Automatic wetness is on by default. Dynamic weather stays off.
 pub fn register_weather_cvars(registry: &mut CVars) {
     crate::climate::register(registry);
     use gwe_core::{CVarDef, CVarFlags, CVarKind};
@@ -459,7 +458,7 @@ pub fn register_weather_cvars(registry: &mut CVars) {
     };
     def(
         "r_weather_visual",
-        "0",
+        "1",
         CVarKind::Bool,
         "Weather visual v2 master switch (height fog, wet surfaces, 2nd rain layer, gusts)",
     );
@@ -1385,6 +1384,22 @@ fn clamp_f32(text: &str, lo: f32, hi: f32) -> String {
 mod tests {
     use super::*;
     use gwe_core::CVarFlags;
+
+    #[test]
+    fn runoff_defaults_follow_rain_and_allow_explicit_opt_out() {
+        let registry = new_registry();
+        let mut reg = lock(&registry);
+        let weather = weather_from_cvars(&reg);
+        assert!(weather.visual.enabled);
+        assert_eq!(weather.visual.wet, -1.0);
+        let sky = VisualOptions::read(&reg).sky;
+        assert_eq!((sky.wet_patches, sky.puddle_runoff), (1.0, 1.0));
+        assert!(sky.puddle_dynamic);
+        reg.set("r_puddle_dynamic", "0").unwrap();
+        assert!(!VisualOptions::read(&reg).sky.puddle_dynamic);
+        reg.set("r_weather_visual", "0").unwrap();
+        assert!(!weather_from_cvars(&reg).visual.enabled);
+    }
 
     #[test]
     fn cvar_reference_covers_each_registered_setting_once() {

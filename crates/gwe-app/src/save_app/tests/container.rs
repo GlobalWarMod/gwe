@@ -691,7 +691,7 @@ fn console_saves_lists_previews_and_deletes_slots() {
 fn weather_integration_fields_roundtrip_and_old_slots_load() {
     // Old-slot payload written before the weather integration: only the
     // original entries, decoded without errors and leaving the added cvars
-    // at their neutral defaults.
+    // at their current defaults.
     let mut w = Writer::new();
     w.u32(2);
     w.str("r_weather");
@@ -711,7 +711,7 @@ fn weather_integration_fields_roundtrip_and_old_slots_load() {
         let reg = cvars_app::lock(&cvars);
         assert_eq!(reg.get("r_weather"), Some("weather_default_clear"));
         assert_eq!(reg.get_i32("r_weather_hour"), Some(7));
-        assert_eq!(reg.get_bool("r_weather_visual"), Some(false));
+        assert_eq!(reg.get_bool("r_weather_visual"), Some(true));
         assert_eq!(reg.get_bool("r_weather_dynamic"), Some(false));
         assert_eq!(reg.get_i32("r_weather_dynamic_seed"), Some(1));
         assert_eq!(reg.get_f32("r_weather_dynamic_hold"), Some(240.0));

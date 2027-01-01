@@ -19854,7 +19854,7 @@ pub(crate) mod tests {
             crate::Camera::look_at(Vec3::new(0.0, 5.0, 5.0), Vec3::ZERO, 48.0);
         for deferred in [false, true] {
             r.set_deferred(deferred).unwrap();
-            r.set_sky_controls(Default::default());
+            r.set_sky_controls(crate::celestial::SkyControls { wet_patches: 0.0, ..Default::default() });
             r.set_weather_visual(WeatherVisualSettings { wetness: 1.0, ..Default::default() });
             let wet = render_bytes(&mut r, &device, 2);
             r.set_sky_controls(crate::celestial::SkyControls {
@@ -19866,7 +19866,7 @@ pub(crate) mod tests {
 
             r.set_weather_visual(Default::default());
             let dry_with_patches = render_bytes(&mut r, &device, 2);
-            r.set_sky_controls(Default::default());
+            r.set_sky_controls(crate::celestial::SkyControls { wet_patches: 0.0, ..Default::default() });
             let dry = render_bytes(&mut r, &device, 2);
             assert_eq!(dry_with_patches, dry, "dry ground, deferred={deferred}");
             let pooled = patchy.chunks_exact(4).zip(wet.chunks_exact(4)).zip(dry.chunks_exact(4))

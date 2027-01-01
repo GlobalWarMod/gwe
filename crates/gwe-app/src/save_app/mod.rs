@@ -369,7 +369,7 @@ pub(super) fn now_ms() -> u64 {
 fn runoff_enabled(cvars: &SharedCVars) -> bool {
     let reg = crate::cvars_app::lock(cvars);
     reg.get_bool("r_puddle_save").unwrap_or(false)
-        && reg.get_f32("r_puddle_dynamic").unwrap_or(0.0) >= 0.5
+        && reg.get_f32("r_puddle_dynamic").unwrap_or(1.0) >= 0.5
 }
 
 // ---------------------------------------------------------------------------
