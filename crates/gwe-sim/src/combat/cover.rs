@@ -349,7 +349,7 @@ mod tests {
             let (shape, position) = match expected {
                 CoverProfile::LowWall => (ColliderShape::cuboid(1.5, 0.85, 0.1), Vec3::new(0.28, 0.85, 1.15)),
                 CoverProfile::LowBlock => (ColliderShape::cuboid(1.5, 0.79, 0.1), Vec3::new(0.28, 0.79, 1.15)),
-                CoverProfile::CornerLeft => (ColliderShape::cuboid(0.65, 1.15, 0.1), Vec3::new(0.78, 1.15, 1.15)),
+                CoverProfile::CornerLeft => (ColliderShape::cuboid(0.65, 1.15, 0.1), Vec3::new(0.55, 1.15, 1.15)),
                 CoverProfile::CornerRight => (ColliderShape::cuboid(0.65, 1.15, 0.1), Vec3::new(-0.22, 1.15, 1.15)),
                 CoverProfile::TreeLeft | CoverProfile::TreeRight => (ColliderShape::capsule(1.25, 0.35), Vec3::new(0.28, 1.5, 1.15)),
             };

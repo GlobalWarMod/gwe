@@ -1920,7 +1920,11 @@ impl WorldSim {
                 let shared_memory = self.agents[j].squad.is_some() && self.zone_combat().is_some();
                 if shared_memory {
                     self.remember_squad_threat(j, shooter, pos, memory::ThreatSource::Hearing, tick);
-                } else if self.combat_pos_dist(j, shooter) <= self.combat.weapons[j].range {
+                }
+                // A direct listener still gets its own normal sight check.
+                // Sharing the sound must not stall local acquisition or keep
+                // scanning this listener for every shot in the same volley.
+                if self.combat_pos_dist(j, shooter) <= self.combat.weapons[j].range {
                     self.agents[j].combat.los_candidate = Some(shooter as u32);
                     self.agents[j].combat.candidate_since_tick = tick;
                     // Only a claimed LOS slot excludes later shots. Hearing
