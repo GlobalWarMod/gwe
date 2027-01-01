@@ -376,9 +376,7 @@ impl WorldSim {
     }
 
     fn combat_clear_maneuver(&mut self, i: usize) {
-        let state = &mut self.agents[i].combat;
-        state.maneuver = None;
-        state.cover_until_tick = 0;
+        self.agents[i].combat.clear_maneuver();
     }
 
     fn combat_pick_maneuver(
@@ -601,12 +599,13 @@ fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
     (a.x - b.x).hypot(a.z - b.z)
 }
 
-pub(super) fn encode(w: &mut Writer, combat: &AgentCombat) {
+pub(super) fn encode(w: &mut Writer, combat: &AgentCombat, level_archive: bool) {
     w.u64(combat.suppressed_until);
     w.u64(combat.supporting_until);
     w.u32(combat.pressure_source.unwrap_or(u32::MAX));
-    w.bool(combat.maneuver.is_some());
-    if let Some(m) = combat.maneuver {
+    let maneuver = combat.maneuver.filter(|_| !level_archive);
+    w.bool(maneuver.is_some());
+    if let Some(m) = maneuver {
         w.u32(m.node);
         w.f32(m.destination.x);
         w.f32(m.destination.y);

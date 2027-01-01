@@ -399,6 +399,11 @@ impl AgentCombat {
             mutant_contact_until: 0,
         }
     }
+
+    fn clear_maneuver(&mut self) {
+        self.maneuver = None;
+        self.cover_until_tick = 0;
+    }
 }
 
 /// Decoded `Combat` section payload (plan 67, W2/T2): owned state fully
@@ -1446,7 +1451,11 @@ impl WorldSim {
             let side = if (i & 1) == 0 { WALK_SPEED } else { -WALK_SPEED };
             return Vec3::new(side, 0.0, 0.0);
         }
-        if let Some(maneuver) = c.maneuver.filter(|m| tick < m.deadline || tick < c.cover_until_tick) {
+        if let Some(maneuver) = c.maneuver.filter(|m| {
+            (tick < m.deadline || tick < c.cover_until_tick)
+                && alive(m.threat as usize)
+                && m.support.is_none_or(|slot| alive(slot as usize))
+        }) {
             let delta = maneuver.next_position() - position(i);
             let planar = Vec3::new(delta.x, 0.0, delta.z);
             return if planar.length() <= tactics::ARRIVAL_RADIUS {
@@ -1645,8 +1654,7 @@ impl WorldSim {
             }
             let state = &mut self.agents[i].combat;
             if state.maneuver.is_some_and(|m| m.threat == id || m.support == Some(id)) {
-                state.maneuver = None;
-                state.cover_until_tick = 0;
+                state.clear_maneuver();
             }
             if state.los_candidate == Some(id) {
                 state.los_candidate = None;
@@ -1668,12 +1676,12 @@ impl WorldSim {
 
     fn clear_combat_target(&mut self, i: usize) {
         let state = &mut self.agents[i].combat;
+        if state.maneuver.is_some_and(|m| m.support.is_some() || state.target == Some(m.threat)) {
+            state.clear_maneuver();
+        }
         state.target = None;
         state.mutant_contact_until = 0;
         state.supporting_until = 0;
-        if state.maneuver.is_some_and(|m| m.support.is_some()) {
-            state.maneuver = None;
-        }
         if let Some(word) = self.combat.listener_slots.get_mut(i / 64) {
             *word |= 1 << (i % 64);
         }
@@ -1727,8 +1735,7 @@ impl WorldSim {
         {
             let c = &mut self.agents[victim].combat;
             c.panic = true;
-            c.maneuver = None;
-            c.cover_until_tick = 0;
+            c.clear_maneuver();
             c.panic_until_tick = tick.saturating_add(hold);
         }
         self.combat.panics += 1;
@@ -1879,8 +1886,15 @@ impl WorldSim {
         if let Some(record) = self.combat.tactics_metrics.as_mut().and_then(|m| m.first_contact.get_mut(i)) {
             record.0.get_or_insert(tick);
         }
-        self.agents[i].combat.target = Some(t as u32);
-        self.agents[i].combat.los_candidate = None;
+        let state = &mut self.agents[i].combat;
+        let target = Some(t as u32);
+        if state.maneuver.is_some_and(|m| {
+            target != Some(m.threat) && (m.support.is_some() || state.target == Some(m.threat))
+        }) {
+            state.clear_maneuver();
+        }
+        state.target = target;
+        state.los_candidate = None;
         // Never restart weapon cooldown on enemy acquisition.
         self.agents[i].combat.aim_since = tick;
         let wpn = self.combat.weapons[i];
@@ -2422,8 +2436,7 @@ impl WorldSim {
             a.timed_action = NO_ACTION;
             a.panic = false;
             a.cover_side = 0;
-            a.maneuver = None;
-            a.cover_until_tick = 0;
+            a.clear_maneuver();
             a.supporting_until = 0;
             a.suppressed_until = 0;
             a.pressure_source = None;
@@ -3519,7 +3532,7 @@ impl WorldSim {
     // ---- snapshot section (`Combat`, id 6) ----------------------------------
 
     /// Encodes the whole combat state into the `Combat` snapshot section.
-    pub(crate) fn encode_combat_section(&self) -> Result<Vec<u8>, SnapshotError> {
+    pub(crate) fn encode_combat_section(&self, level_archive: bool) -> Result<Vec<u8>, SnapshotError> {
         let n = self.agents.len();
         let mut w = Writer::with_capacity(64 + n * 48);
         // Preserve the v6 payload for worlds with purely ballistic damage.
@@ -3557,12 +3570,12 @@ impl WorldSim {
             w.bool(c.panic);
             w.u64(c.panic_until_tick);
             w.u8(c.cover_side as u8);
-            w.u64(c.cover_until_tick);
+            w.u64(if level_archive { 0 } else { c.cover_until_tick });
             // Plan 67 W2 (section version 3): scheduling age marks of the
             // bounded combat queues.
             w.u64(c.candidate_since_tick);
             w.u64(c.contact_checked_tick);
-            tactics::encode(&mut w, c);
+            tactics::encode(&mut w, c, level_archive);
             w.u64(c.aim_since);
             if version >= 8 { w.u64(c.mutant_contact_until); }
         }
@@ -4961,10 +4974,53 @@ mod tests {
         assert_eq!(sim.agents[0].combat.cover_until_tick, 3 + sim.combat.timing.cover_ticks);
         assert_eq!(sim.combat.covers, 1);
         assert_eq!(sim.combat_velocity(0, Vec3::ZERO), Vec3::ZERO);
-        let bytes = sim.encode_combat_section().unwrap();
+        let bytes = sim.encode_combat_section(false).unwrap();
         let snapshot = sim.decode_combat_section(Some(&bytes), 3, |_| false).unwrap().unwrap();
         assert_eq!(snapshot.states[0].maneuver.unwrap().destination, p);
         assert_eq!(snapshot.states[0].cover_until_tick, 3 + sim.combat.timing.cover_ticks);
+
+        let bytes = sim.encode_combat_section(true).unwrap();
+        let archived = sim.decode_combat_section(Some(&bytes), 3, |_| false).unwrap().unwrap();
+        assert!(archived.states[0].maneuver.is_none());
+        assert_eq!(archived.states[0].cover_until_tick, 0);
+        assert!(sim.agents[0].combat.maneuver.is_some());
+    }
+
+    #[test]
+    fn tactical_cover_released_on_death_travel_and_replan() {
+        if !combat_assets_available() {
+            return;
+        }
+        let releases: [fn(&mut WorldSim, &mut TickCounters); 4] = [
+            |sim, counts| sim.combat_kill(0, 1, counts),
+            |sim, _| assert_eq!(sim.export_party(0).unwrap().len(), 1),
+            |sim, _| sim.combat_drop_target(0, true),
+            |sim, counts| sim.combat_acquire_contact(0, 3, 2, counts),
+        ];
+        for release in releases {
+            let mut sim = tactical_test_world(4, true);
+            sim.agents[0].combat.target = Some(1);
+            for slot in [0, 2] {
+                sim.agents[slot].combat.last_attacker = Some(1);
+                sim.agents[slot].combat.retreating = true;
+            }
+            let mut counts = TickCounters::default();
+            sim.combat_tactics(0, &mut counts);
+            let cover = sim.agents[0].combat.maneuver.expect("first owner reserves cover");
+            let p = cover.destination;
+            place_agent(&mut sim, 0, p.x, p.y, p.z);
+            sim.tick = 2;
+            sim.combat_tactics(2, &mut counts);
+            assert_ne!(sim.agents[0].combat.cover_until_tick, 0);
+            assert!(sim.agents[2].combat.maneuver.is_none());
+
+            release(&mut sim, &mut counts);
+            assert!(sim.agents[0].combat.maneuver.is_none());
+            assert_eq!(sim.agents[0].combat.cover_until_tick, 0);
+            sim.combat_tactics(2, &mut counts);
+            let next = sim.agents[2].combat.maneuver.expect("waiting NPC can reserve cover");
+            assert_eq!(next.destination, p);
+        }
     }
 
     #[test]
@@ -5190,7 +5246,7 @@ mod tests {
         assert_eq!(maneuver.destination.z, 8.0);
         let turn = maneuver.next_position();
         assert_eq!(turn.z, 4.0);
-        let bytes = sim.encode_combat_section().unwrap();
+        let bytes = sim.encode_combat_section(false).unwrap();
         let snapshot = sim.decode_combat_section(Some(&bytes), 0, |_| false).unwrap().unwrap();
         assert_eq!(snapshot.states[0].maneuver.unwrap().next_position(), turn);
 
