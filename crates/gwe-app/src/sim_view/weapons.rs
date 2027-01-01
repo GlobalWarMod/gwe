@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 
 use glam::{Mat4, Vec3};
 use gwe_anim::{AnimClipSet, AnimLibrary, AnimState, LayeredPoseView, LayeredScratch, Skeleton};
 use gwe_assets::AssetRoot;
 use gwe_configs::ConfigDb;
-use gwe_render::{Camera, Renderer, SkinnedMaterial, ViewId};
+use gwe_render::{Camera, Renderer, SkinnedMaterial, SkinnedMesh, ViewId, WorldTexture};
 
 use crate::npc::preview_weapon::{Grip, LiveWeapon};
 use crate::player::CAPSULE_CENTER;
@@ -12,22 +13,104 @@ use crate::world_view::WorldView;
 
 #[derive(Clone, Copy)]
 struct Equipped {
+    stock: Option<stock::StockContact>,
     grip: Grip,
     single_handed: bool,
     mask: u64,
     slot: usize,
 }
 
+const MAX_PENDING: usize = 8;
+// Bit 63 is reserved for the optional face part.
+const END_BIT: usize = 63;
+
+struct Upload {
+    section: String,
+    path: String,
+    equipped: Equipped,
+    parts: std::vec::IntoIter<(SkinnedMesh, WorldTexture)>,
+}
+
+struct Loader {
+    requests: SyncSender<String>,
+    results: Receiver<(String, Result<Upload, String>)>,
+    // A section counts against the limit until its GPU upload finishes.
+    pending: HashSet<String>,
+}
+
+impl Loader {
+    fn start(root: AssetRoot, skeleton: Skeleton) -> std::io::Result<Self> {
+        let (requests, jobs) = mpsc::sync_channel::<String>(MAX_PENDING);
+        let (results, completed) = mpsc::sync_channel(MAX_PENDING);
+        std::thread::Builder::new()
+            .name("gwe-npc-weapons".into())
+            .spawn(move || {
+                let mut config = None;
+                while let Ok(section) = jobs.recv() {
+                    let _z = gwe_profiler::zone!("npc/weapon_load");
+                    let config = config.get_or_insert_with(|| ConfigDb::load(root.root_path()));
+                    let result =
+                        LiveWeapon::load(&root, &skeleton, config, &section).map(|weapon| {
+                            let value = |key| config.value(&section, key).map(str::trim);
+                            Upload {
+                                section: section.clone(),
+                                path: weapon.path,
+                                equipped: Equipped {
+                                    stock: stock::StockContact::from_weapon(
+                                        &section,
+                                        &weapon.parts,
+                                    ),
+                                    grip: weapon.grip,
+                                    single_handed: matches!(
+                                        value("single_handed"),
+                                        Some("1" | "true" | "on")
+                                    ),
+                                    mask: 0,
+                                    slot: match value("animation_slot") {
+                                        Some("1") => 1,
+                                        Some("2") => 2,
+                                        _ => 0,
+                                    },
+                                },
+                                parts: weapon.parts.into_iter(),
+                            }
+                        });
+                    if results.send((section, result)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            requests,
+            results: completed,
+            pending: HashSet::new(),
+        })
+    }
+
+    fn request(&mut self, section: &str) {
+        if self.pending.len() < MAX_PENDING && !self.pending.contains(section) {
+            let section = section.to_owned();
+            if self.requests.try_send(section.clone()).is_ok() {
+                self.pending.insert(section);
+            }
+        }
+    }
+}
+
+mod fingers;
+mod stock;
+
 pub(super) struct Weapons {
-    root: AssetRoot,
-    config: Option<ConfigDb>,
+    arms: Option<stock::StockArms>,
+    loader: Option<Loader>,
+    upload: Option<Upload>,
     libraries: [AnimLibrary; 4],
     scratch: LayeredScratch,
     equipment: HashMap<String, Option<Equipped>>,
-    // Bit 63 is reserved for the optional face part.
     first_bit: usize,
     next_bit: usize,
     palettes: Vec<Vec<Mat4>>,
+    pub(super) inspect: bool,
     filter: Option<String>,
     focus: Option<(u64, (u32, u32))>,
 }
@@ -71,12 +154,16 @@ impl Weapons {
                 library(false, true)?,
             ],
             scratch: LayeredScratch::default(),
-            root,
-            config: None,
+            arms: stock::StockArms::new(skeleton),
+            loader: Loader::start(root, skeleton.clone())
+                .map_err(|e| log::warn!("live npc weapon loader: {e}"))
+                .ok(),
+            upload: None,
             equipment: HashMap::new(),
-            first_bit: 63,
-            next_bit: 63,
+            first_bit: END_BIT,
+            next_bit: END_BIT,
             palettes: Vec::new(),
+            inspect: crate::world_view::live_npc_grip_enabled(),
             filter: std::env::var("GWE_LIVE_NPC_SECTION")
                 .ok()
                 .filter(|s| !s.is_empty()),
@@ -88,72 +175,82 @@ impl Weapons {
         self.first_bit = first_bit;
         self.next_bit = first_bit;
         self.equipment.clear();
-    }
-
-    fn equip(&mut self, section: &str, skeleton: &Skeleton, renderer: &mut Renderer) {
-        if self.equipment.contains_key(section) || self.next_bit >= 63 {
-            return;
+        // Completed CPU data is independent of the renderer attachment.
+        // Any partial upload owns bits from the previous attachment.
+        if let (Some(loader), Some(upload)) = (&mut self.loader, self.upload.take()) {
+            loader.pending.remove(&upload.section);
         }
-        let config = self
-            .config
-            .get_or_insert_with(|| ConfigDb::load(self.root.root_path()));
-        let equipped = match LiveWeapon::load(&self.root, skeleton, config, section) {
-            Ok(weapon) => {
-                let mut mask = 0;
-                // New crowd parts must be registered before publishing the replacement batch.
-                if renderer.set_skinned_batch(&[]).is_ok() {
-                    for (mesh, texture) in &weapon.parts {
-                        if self.next_bit == 63 {
-                            break;
-                        }
-                        let bit = 1u64 << self.next_bit;
-                        match renderer.add_skinned_part(
-                            bit,
-                            mesh,
-                            texture,
-                            SkinnedMaterial::opaque(),
-                        ) {
-                            Ok(()) => {
-                                mask |= bit;
-                                self.next_bit += 1;
-                            }
-                            Err(e) => log::warn!("live npc weapon {section} surface: {e}"),
-                        }
-                    }
-                }
-                (mask != 0).then(|| {
-                    log::info!("live npc weapon {section}: {}", weapon.path);
-                    Equipped {
-                        slot: match config.value(section, "animation_slot").map(str::trim) {
-                            Some("1") => 1,
-                            Some("2") => 2,
-                            _ => 0,
-                        },
-                        grip: weapon.grip,
-                        single_handed: matches!(
-                            config.value(section, "single_handed").map(str::trim),
-                            Some("1" | "true" | "on")
-                        ),
-                        mask,
-                    }
-                })
-            }
-            Err(e) => {
-                log::warn!("live npc weapon {section}: {e}");
-                None
-            }
-        };
-        self.equipment.insert(section.to_owned(), equipped);
     }
 
-    pub(super) fn camera(
-        &mut self,
-        world: &WorldView,
-        eye: Vec3,
-        skeleton: &Skeleton,
-        renderer: &mut Renderer,
-    ) -> bool {
-        if self.first_bit >= 63 {
+    fn request(&mut self, section: &str) {
+        if self.next_bit < END_BIT && !self.equipment.contains_key(section) {
+            if let Some(loader) = &mut self.loader {
+                loader.request(section);
+            }
+        }
+    }
+
+    // One surface upload per NPC update. Publish the selection mask only
+    // after the section's final upload so actors never use half a model.
+    pub(super) fn publish(&mut self, renderer: &mut Renderer) {
+        let Some(loader) = &mut self.loader else {
+            return;
+        };
+        if self.upload.is_none() {
+            match loader.results.try_recv() {
+                Ok((_, Ok(upload))) => self.upload = Some(upload),
+                Ok((section, Err(e))) => {
+                    log::warn!("live npc weapon {section}: {e}");
+                    loader.pending.remove(&section);
+                    self.equipment.insert(section, None);
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    log::warn!("live npc weapon loader stopped");
+                    self.loader = None;
+                    return;
+                }
+            }
+        }
+        let upload = self.upload.as_mut().expect("completed weapon load");
+        if upload.parts.len() > END_BIT.saturating_sub(self.next_bit) {
+            // Reserve enough bits for the complete model before the first upload.
+            upload.equipped.mask = 0;
+        } else if self.next_bit < END_BIT {
+            let _z = gwe_profiler::zone!("npc/weapon_publish");
+            let (mesh, texture) = upload.parts.next().expect("nonempty weapon surfaces");
+            // Register the new part before the crowd submits its replacement batch.
+            let bit = 1u64 << self.next_bit;
+            let result = renderer.set_skinned_batch(&[]).and_then(|()| {
+                renderer.add_skinned_part(bit, &mesh, &texture, SkinnedMaterial::opaque())
+            });
+            match result {
+                Ok(()) => {
+                    upload.equipped.mask |= bit;
+                    self.next_bit += 1;
+                }
+                Err(e) => {
+                    log::warn!("live npc weapon {} surface: {e}", upload.section);
+                    upload.equipped.mask = 0;
+                    upload.parts = Vec::new().into_iter();
+                }
+            }
+            if self.next_bit < END_BIT && !upload.parts.as_slice().is_empty() {
+                return;
+            }
+        }
+        let upload = self.upload.take().expect("finished weapon upload");
+        loader.pending.remove(&upload.section);
+        let equipped = (upload.equipped.mask != 0).then(|| {
+            log::info!("live npc weapon {}: {}", upload.section, upload.path);
+            upload.equipped
+        });
+        self.equipment.insert(upload.section, equipped);
+    }
+
+    pub(super) fn camera(&mut self, world: &WorldView, eye: Vec3, renderer: &mut Renderer) -> bool {
+        if self.first_bit >= END_BIT {
             return false;
         }
         let epoch = world.header().epoch;
@@ -169,7 +266,10 @@ impl Weapons {
                     || !agent.grounded
                     || agent.swimming
                     || !capsule(agent.pair.curr.position).is_finite()
-                    || self.equipment.get(section).is_some_and(Option::is_none)
+                    || match self.equipment.get(section) {
+                        Some(item) => item.is_none(),
+                        None => self.next_bit >= END_BIT || self.loader.is_none(),
+                    }
                 {
                     return None;
                 }
@@ -188,7 +288,7 @@ impl Weapons {
         else {
             return false;
         };
-        self.equip(section, skeleton, renderer);
+        self.request(section);
         if !self.equipment.get(section).is_some_and(Option::is_some) {
             return false;
         }
@@ -226,18 +326,12 @@ impl Weapons {
         true
     }
 
-    pub(super) fn prepare(
-        &mut self,
-        world: Option<&WorldView>,
-        selected: &[usize],
-        skeleton: &Skeleton,
-        renderer: &mut Renderer,
-    ) {
+    pub(super) fn prepare(&mut self, world: Option<&WorldView>, selected: &[usize]) {
         for section in selected
             .iter()
             .filter_map(|&slot| world?.npc_weapon_section(slot))
         {
-            self.equip(section, skeleton, renderer);
+            self.request(section);
         }
         if self.palettes.len() < selected.len() {
             self.palettes.resize_with(selected.len(), Vec::new);
@@ -323,6 +417,9 @@ impl Weapons {
         skeleton: &Skeleton,
         pose: &[Mat4],
     ) {
+        let palette = &mut self.palettes[index];
+        palette.clear();
+        palette.extend_from_slice(pose);
         let mut matrix = Mat4::IDENTITY;
         if let Some((world, equipped)) = world.and_then(|world| {
             let section = world.npc_weapon_section(slot)?;
@@ -336,11 +433,20 @@ impl Weapons {
             if transform.is_finite() {
                 matrix = transform;
                 selection.1 |= equipped.mask;
+                if let Some(agent) = world
+                    .agent(slot)
+                    .filter(|a| a.alive && !a.swimming && !reload && equipped.slot != 0)
+                {
+                    // The grip references finger joints, so adjust digits only after attachment.
+                    fingers::apply(skeleton, palette, pose, equipped.slot == 1);
+                    if agent.aiming && agent.grounded && !equipped.single_handed {
+                        if let (Some(arms), Some(contact)) = (&self.arms, equipped.stock) {
+                            matrix = arms.apply(contact, skeleton, palette, matrix);
+                        }
+                    }
+                }
             }
         }
-        let palette = &mut self.palettes[index];
-        palette.clear();
-        palette.extend_from_slice(pose);
         palette.push(matrix);
     }
 
@@ -351,4 +457,93 @@ impl Weapons {
 
 fn capsule(position: gwe_physics::Vec3) -> Vec3 {
     Vec3::from_array(position.to_array())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pending_budget_includes_work_already_taken_by_the_worker() {
+        let (requests, jobs) = mpsc::sync_channel(MAX_PENDING);
+        let (_completed, results) = mpsc::sync_channel(MAX_PENDING);
+        let mut loader = Loader {
+            requests,
+            results,
+            pending: HashSet::new(),
+        };
+        loader.request("wpn_rifle");
+        assert_eq!(jobs.try_recv().unwrap(), "wpn_rifle");
+        loader.request("wpn_rifle");
+        assert!(jobs.try_recv().is_err());
+
+        for index in 1..MAX_PENDING {
+            let section = format!("wpn_{index}");
+            loader.request(&section);
+            assert_eq!(jobs.try_recv().unwrap(), section);
+        }
+        loader.request("wpn_next");
+        assert_eq!(loader.pending.len(), MAX_PENDING);
+        assert!(jobs.try_recv().is_err());
+
+        loader.pending.remove("wpn_rifle");
+        loader.request("wpn_next");
+        assert_eq!(jobs.try_recv().unwrap(), "wpn_next");
+    }
+
+    #[test]
+    fn full_or_closed_request_channel_leaves_section_unqueued() {
+        let (requests, jobs) = mpsc::sync_channel(1);
+        let (_completed, results) = mpsc::sync_channel(MAX_PENDING);
+        let mut loader = Loader {
+            requests,
+            results,
+            pending: HashSet::new(),
+        };
+        loader.requests.try_send("wpn_other".into()).unwrap();
+        loader.request("wpn_rifle");
+        assert!(loader.pending.is_empty());
+
+        drop(jobs);
+        loader.request("wpn_rifle");
+        assert!(loader.pending.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires installed NPC and rifle assets"]
+    fn worker_returns_a_textured_rifle_and_reports_invalid_sections() {
+        let root = AssetRoot::open(std::env::var("GWE_TEST_ROOT").unwrap()).unwrap();
+        let bytes = root
+            .read("meshes/actors/stalker_hero/stalker_hero_1.ogf")
+            .unwrap();
+        let ogf = gwe_assets_xray::ogf::OgfFile::parse(&bytes).unwrap();
+        let skeleton = Skeleton::from_ogf(&ogf).unwrap();
+        let bone_count = skeleton.bone_count();
+        let mut loader = Loader::start(root, skeleton).unwrap();
+
+        loader.request("wpn_gwe_test_unknown");
+        loader.request("wpn_ak74_isg");
+        let (section, result) = loader
+            .results
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(section, "wpn_gwe_test_unknown");
+        assert!(result.is_err());
+
+        let (section, result) = loader
+            .results
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(section, "wpn_ak74_isg");
+        let upload = result.unwrap();
+        assert_eq!(upload.equipped.mask, 0);
+        assert_eq!(upload.equipped.slot, 2);
+        let parts = upload.parts.as_slice();
+        assert!(!parts.is_empty());
+        for (mesh, texture) in parts {
+            assert_eq!(mesh.bone_count as usize, bone_count + 1);
+            assert!(!texture.data.is_empty());
+        }
+    }
 }

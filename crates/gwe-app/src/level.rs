@@ -3055,12 +3055,17 @@ fn load_inner(
     // --- spawn static objects + debug collider overlay --------------------
     cancel.check()?;
     let registry = registry();
+    let catalogue = std::path::Path::new(root_path).join("gamedata/configs/game_maps_single.ltx");
+    let underground = std::fs::read(catalogue).is_ok_and(|data| {
+        gwe_net_session::player::underground_map(&String::from_utf8_lossy(&data), &level_name)
+    });
     let statics_stats = crate::statics::append_to_level(
         &root,
         &registry,
         cancel,
         budget.bias,
         &level_name,
+        underground,
         crate::statics::StaticOptions {
             statics: opts.statics,
             prop_doors: opts.prop_doors,
@@ -3102,10 +3107,6 @@ fn load_inner(
     budget.check(ram, vram)?;
     report.push(format!("memory: world geometry={geometry} textures={texture_bytes} cform={collision_bytes} ram={ram}/{} vram={vram}/{} cpu_gpu_payload_overlap={}",
         budget.ram, budget.vram, ram - collision_bytes + vram));
-    let catalogue = std::path::Path::new(root_path).join("gamedata/configs/game_maps_single.ltx");
-    let underground = std::fs::read(catalogue).is_ok_and(|data| {
-        gwe_net_session::player::underground_map(&String::from_utf8_lossy(&data), &level_name)
-    });
     let npc_openable_doors = if opts.prop_doors {
         crate::moving_prop::npc_openable_doors(&root, statics_stats.spawn.as_ref())
     } else {

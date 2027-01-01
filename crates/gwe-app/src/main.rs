@@ -6398,6 +6398,7 @@ fn run_windowed(
                         world_barrier::set_active_world(world_id);
                         save_store_for_handler.borrow_mut().bind_world(world_id);
                         let mut world_views = world_view::WorldViewStore::new(epoch);
+                        world_views.publish_weapons = cfg.sim_render > 0 && world_view::equipment_enabled(cfg.travel_alife);
                         if let Some(rt) = sim.as_ref() {
                             world_views.publish_world(&rt.sim, rt.alpha());
                         }
@@ -10588,7 +10589,7 @@ fn load_display(
         if cfg.sim_render > 0 && root_exists {
             let _z = gwe_profiler::zone!("assets/load_npcs");
             let t = Instant::now();
-            match sim_view::SimNpcView::load(&cfg.root, cfg.sim_render) {
+            match sim_view::SimNpcView::load_equipped(&cfg.root, cfg.sim_render, world_view::equipment_enabled(cfg.travel_alife)) {
                 Ok(mut v) => {
                     cancel.check()?;
                     v.model.load_outfits(cfg, cancel)?;

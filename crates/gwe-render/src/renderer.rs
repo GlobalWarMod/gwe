@@ -102,6 +102,21 @@ mod rt_objects;
 mod scope_material;
 use floor_probes::FloorProbes;
 
+/// Pack local indirect lighting in the existing vertex_light format for
+/// underground spawn meshes without atlas UVs. Drop the grid after placement.
+pub fn prop_lighting(mesh: &WorldMesh, textures: &[WorldTexture], batches: &[MaterialBatch])
+    -> impl Fn([f32; 3]) -> [f32; 2] + use<>
+{
+    let probes = FloorProbes::build(mesh, textures, batches);
+    move |position| {
+        let light = probes.as_ref().map_or(glam::Vec3::ZERO, |p| {
+            p.sample(glam::Vec3::from_array(position), glam::Vec3::ZERO)
+        });
+        let [r, g, b] = light.to_array().map(|x| (x.clamp(0.075, 2.) * 127.5).round() as u32);
+        [(r | (g << 8) | (b << 16)) as f32, -65536.]
+    }
+}
+
 fn skin_tint(
     world: Option<&WorldGpu>,
     env: &Environment,

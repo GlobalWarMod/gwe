@@ -520,7 +520,7 @@ impl FloorProbes {
         Ok(out)
     }
 
-    fn sample(&self, pos: Vec3, sunlight: Vec3) -> Vec3 {
+    pub(super) fn sample(&self, pos: Vec3, sunlight: Vec3) -> Vec3 {
         let mut nearest = 1.5;
         let mut hit = None;
         let bucket_ids =
@@ -981,6 +981,12 @@ mod tests {
         let probes = FloorProbes::build(&mesh, &textures, &batches).unwrap();
         assert_eq!(probes.sample(Vec3::ZERO, Vec3::ONE), Vec3::ZERO);
         assert_eq!(probes.sample(Vec3::NEG_Y * 0.5, Vec3::ONE), Vec3::X);
+        let prop = super::super::prop_lighting(&mesh, &textures, &batches);
+        let [fallback, tag] = prop([0.; 3]);
+        assert_eq!(tag, -65536.);
+        assert_eq!(fallback as u32, 0x0a0a0a);
+        let [red, _] = prop([0., -0.5, 0.]);
+        assert_eq!(red as u32, 0x0a0a80);
         assert_eq!(probes.sample(Vec3::X * 1.9, Vec3::ONE), Vec3::ZERO);
         // Same directory bucket, a kilometre away from the floor.
         assert_eq!(
