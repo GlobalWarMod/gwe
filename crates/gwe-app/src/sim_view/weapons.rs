@@ -21,6 +21,7 @@ struct Equipped {
     grip: Grip,
     magazine: Option<Vec3>,
     single_handed: bool,
+    compact: bool,
     mask: u64,
     slot: usize,
 }
@@ -75,10 +76,11 @@ impl Loader {
                                         value("single_handed"),
                                         Some("1" | "true" | "on")
                                     ),
+                                    compact: stock.is_none() && value("kind") == Some("w_smg"),
                                     mask: 0,
                                     slot: match value("animation_slot") {
                                         _ if stock.is_some() => 2,
-                                        _ if value("kind") == Some("w_smg") => 1,
+                                        _ if value("kind") == Some("w_smg") => 2,
                                         Some("1") => 1,
                                         Some("2") => 2,
                                         _ => 0,
@@ -577,6 +579,21 @@ impl Weapons {
                             .w_axis
                             .truncate();
                         mag_shift = magazine_shift(phase, reload, matrix, anchor, palm);
+                    }
+                }
+                // Compact weapons have no long fore-end. Keep the support
+                // hand on the magazine well even in a rifle-sized cover pose.
+                if equipped.compact && !equipped.single_handed && reload < 1.0 {
+                    if let (Some(arms), Some(anchor), Some(joint)) =
+                        (&self.arms, equipped.magazine, self.support)
+                    {
+                        let finger = (palette[joint] * skeleton.bind_global(joint)).w_axis.truncate();
+                        let target = matrix.transform_point3(anchor - Vec3::Y * 0.025);
+                        let shift = (target - finger).clamp_length_max(0.35) * (1.0 - reload);
+                        let joints = arms.left.positions(skeleton, palette);
+                        if let Some(fix) = crate::npc::weapon_arms::arm_correction(joints, shift) {
+                            arms.left.apply(palette, fix, Mat4::from_translation(shift));
+                        }
                     }
                 }
                 if let Some(agent) =

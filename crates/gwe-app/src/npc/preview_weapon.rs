@@ -244,9 +244,10 @@ impl LiveWeapon {
         // receiver. Only attach it if the configured grip still lacks a tail.
         let mut extra = Vec::new();
         let mut attach = |offset: &str, path: &str, moving: bool| {
-            let Some((frame, addon)) = attachment(root, &ogf, offset, &path) else {
-                return;
+            let Some((frame, addon)) = attachment(root, &ogf, offset, path) else {
+                return false;
             };
+            let first = extra.len();
             for node in if addon.children.is_empty() {
                 std::slice::from_ref(&addon)
             } else {
@@ -285,7 +286,9 @@ impl LiveWeapon {
                     }
                 }
             }
+            extra.len() > first
         };
+        let mut attached_stock = false;
         if !parts
             .iter()
             .flat_map(|(m, _)| &m.vertices)
@@ -295,7 +298,10 @@ impl LiveWeapon {
                 let Some(addon) = config
                     .value(section, &format!("slot_{slot}"))
                     .map(str::trim)
-                    .filter(|s| s.contains("_stock_"))
+                    .filter(|s| {
+                        (!attached_stock && s.contains("_stock_"))
+                            || (read("kind") == Some("w_shotgun") && s.contains("_barrel_"))
+                    })
                 else {
                     continue;
                 };
@@ -309,8 +315,9 @@ impl LiveWeapon {
                 else {
                     continue;
                 };
-                attach(offset, &path, false);
-                break;
+                if attach(offset, &path, false) && addon.contains("_stock_") {
+                    attached_stock = true;
+                }
             }
         }
         // A modular magazine may have a socket but no receiver vertices.
@@ -325,15 +332,12 @@ impl LiveWeapon {
                 attach(offset, &path, true);
             }
         }
-        let mut attached_stock = false;
         for (mesh, _) in &extra {
             for vertex in &mesh.vertices {
                 if vertex.bones[0] == (count + 1) as u16 {
                     let pos = Vec3::from_array(vertex.position);
                     lo = lo.min(pos);
                     hi = hi.max(pos);
-                } else {
-                    attached_stock = true;
                 }
             }
         }
