@@ -60,7 +60,7 @@ fn disabled_mode_creates_nothing_and_touches_no_files() {
     // root — even a non-existent root path is never touched.
     let missing_root = r"Z:\definitely\not\an\asset\root";
     for preset in MaskPreset::ALL {
-        assert!(BodyApp::from_cli(missing_root, false, None, preset, false)
+        assert!(BodyApp::from_cli(missing_root, false, None, preset, false, false)
             .expect("disabled mode never fails")
             .is_none());
         assert!(BodyApp::from_cli(
@@ -68,26 +68,28 @@ fn disabled_mode_creates_nothing_and_touches_no_files() {
             false,
             Some("actors/stalker_hero/stalker_hero_1.ogf"),
             preset,
-            true
+            true,
+            true,
         )
         .expect("disabled mode never fails")
         .is_none());
     }
     // Enabled on a missing root: a plain error message, not a panic.
-    let err = match BodyApp::from_cli(missing_root, true, None, MaskPreset::Lower, false) {
+    let err = match BodyApp::from_cli(missing_root, true, None, MaskPreset::Lower, false, false) {
         Ok(_) => panic!("missing root must be reported, not loaded"),
         Err(e) => e,
     };
     assert!(!err.is_empty());
     assert!(err.contains("asset root") || err.contains("read"), "{err}");
     // An invalid override path is rejected before any file access too.
-    assert!(BodyApp::from_cli(missing_root, true, Some("../evil.ogf"), MaskPreset::Lower, false).is_err());
+    assert!(BodyApp::from_cli(missing_root, true, Some("../evil.ogf"), MaskPreset::Lower, false, false).is_err());
     assert!(BodyApp::from_cli(
         missing_root,
         true,
         Some("/abs/hero.ogf"),
         MaskPreset::Lower,
-        false
+        false,
+        false,
     )
     .is_err());
 }

@@ -61,6 +61,7 @@ pub mod gait;
 mod feet;
 mod outfit;
 pub(crate) use feet::{FootProbes, ProbeCache};
+mod cut_caps;
 pub mod mask;
 pub mod model;
 #[cfg(test)]
@@ -220,26 +221,38 @@ impl BodyApp {
         model: Option<&str>,
         preset: MaskPreset,
         cast_shadow: bool,
+        cut_caps: bool,
     ) -> Result<Option<Self>, String> {
         if !enabled {
             return Ok(None);
         }
-        Self::load(root_path, model, preset, cast_shadow).map(Some)
+        Self::load_with_caps(root_path, model, preset, cast_shadow, cut_caps).map(Some)
     }
 
     /// Resolves the model path (see [`config::resolve_visual`]) and loads it
     /// from `root_path` with `preset`'s mask.
+    #[cfg(test)]
     pub fn load(
         root_path: &str,
         model: Option<&str>,
         preset: MaskPreset,
         cast_shadow: bool,
     ) -> Result<Self, String> {
+        Self::load_with_caps(root_path, model, preset, cast_shadow, false)
+    }
+
+    fn load_with_caps(
+        root_path: &str,
+        model: Option<&str>,
+        preset: MaskPreset,
+        cast_shadow: bool,
+        cut_caps: bool,
+    ) -> Result<Self, String> {
         let root =
             AssetRoot::open(root_path).map_err(|e| format!("asset root '{root_path}': {e}"))?;
         // Start with the actor until the shared equipment state is available.
         let resolved = config::resolve_visual(&root, model, None)?;
-        let body = BodyModel::load_in(&root, &resolved.relative, &preset.mask())?;
+        let body = BodyModel::load_in_with_caps(&root, &resolved.relative, &preset.mask(), cut_caps)?;
         Ok(Self::from_model(body, resolved, preset, cast_shadow))
     }
 
