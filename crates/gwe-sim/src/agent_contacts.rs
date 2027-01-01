@@ -1085,9 +1085,10 @@ impl Pass<'_> {
             let dx = pa.x - pb.x;
             let dz = pa.z - pb.z;
             let dh2 = dx * dx + dz * dz;
-            // Most watched pairs never close. This bound is valid on every
-            // sweep: req_h² cannot exceed MIN_SEPARATION² even on a slope.
-            if dh2 >= MIN_SEPARATION * MIN_SEPARATION {
+            // req_h never exceeds MIN_SEPARATION. CROSSING_SQ is the
+            // first squared distance whose rounded sqrt reaches that
+            // separation minus PENETRATION_EPS (see boundary tests).
+            if dh2 >= CROSSING_SQ {
                 continue;
             }
             let dy = ((pa.y - pb.y).abs() - 2.0 * AGENT_HALF_HEIGHT).max(0.0);
@@ -1183,9 +1184,11 @@ impl Pass<'_> {
             // A wall can prevent separation along the pair normal. Retreat
             // along the incoming path only if that reduces penetration. Keep
             // the solved height, movement budget and static collision checks.
+            // Only successful shifts change the distance used by both
+            // retreat attempts and the final veto.
+            let mut distance = capsule_distance(positions[ii], positions[jj]);
             for (k, other) in [(ii, jj), (jj, ii)] {
                 let current = positions[k];
-                let distance = capsule_distance(current, positions[other]);
                 if distance >= MIN_SEPARATION - RESIDUAL_EPS {
                     break;
                 }
@@ -1201,6 +1204,7 @@ impl Pass<'_> {
                     if planar > PENETRATION_EPS {
                         let scale = remaining / planar;
                         if self.try_shift(physics, positions, k, delta.x * scale, delta.z * scale, report) {
+                            distance = capsule_distance(positions[ii], positions[jj]);
                             changed = true;
                             continue;
                         }
@@ -1209,15 +1213,17 @@ impl Pass<'_> {
                 let mut target = agents[k].old;
                 target.y = current.y;
                 if capsule_distance(target, positions[other]) > distance + PENETRATION_EPS {
-                    changed |= self.try_shift(
+                    if self.try_shift(
                         physics, positions, k, target.x - current.x, target.z - current.z, report,
-                    );
+                    ) {
+                        distance = capsule_distance(positions[ii], positions[jj]);
+                        changed = true;
+                    }
                 }
             }
             // If projections exhausted the budget against a neighbour, veto
             // the step as a whole. A residual from a preceding tick must
             // not disable this guard and allow a deeper penetration.
-            let distance = capsule_distance(positions[ii], positions[jj]);
             if distance < 2. * AGENT_RADIUS {
                 let diameter = capsule_distance(agents[ii].old, agents[jj].old)
                     .min(2. * AGENT_RADIUS);
