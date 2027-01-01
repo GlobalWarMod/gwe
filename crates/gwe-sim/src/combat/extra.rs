@@ -94,6 +94,13 @@ impl NpcState {
 }
 
 impl WorldSim {
+    /// An incapacitated NPC still occupies its living actor slot.
+    pub fn agent_downed(&self, slot: usize) -> bool {
+        self.agents.get(slot).is_some_and(|agent| {
+            !agent.removed && agent.combat.alive && agent.combat.extra.downed
+        })
+    }
+
     fn extra_policy(&self) -> Option<Policy> {
         self.combat.zone_policy.filter(Policy::extra_active)
     }

@@ -9,6 +9,34 @@ use gwe_assets_xray::OmfFile;
 use gwe_configs::cover_profiles::CoverProfile;
 
 const BANK: &str = "actors/stalker_smart_cover_animation";
+const WOUNDED_BANK: &str = "actors/stalker_scripts_animation";
+const WOUNDED_HOLD: &str = "wounded_3_idle_0";
+
+pub(super) fn load_wounded(
+    root: &AssetRoot,
+    motion_refs: &[String],
+    skeleton: &Skeleton,
+) -> Option<AnimationClip> {
+    let decode = || {
+        let reference = motion_refs.iter().map(|name| name.replace('\\', "/").to_ascii_lowercase())
+            .find(|name| name.strip_suffix(".omf").unwrap_or(name) == WOUNDED_BANK)?;
+        let resource = format!("meshes/{}.omf", reference.strip_suffix(".omf").unwrap_or(&reference));
+        let omf = OmfFile::parse(&root.read(&resource).ok()?).ok()?;
+        let params = omf.smparams.as_ref()?;
+        let motion = omf.motions.as_ref()?.motions.iter().find(|m| m.name == WOUNDED_HOLD)?;
+        let mut mapped = skeleton.clone();
+        if mapped.apply_smparams(params) != skeleton.bone_count() {
+            return None;
+        }
+        AnimationClip::from_motion_chunk_with_params(motion, Some(params), &mapped).ok()
+            .filter(|clip| clip.track_count() == skeleton.bone_count() && clip.duration > 0.0)
+    };
+    let clip = decode();
+    if clip.is_none() {
+        log::warn!("npc: no compatible {WOUNDED_HOLD} motion in {WOUNDED_BANK}");
+    }
+    clip
+}
 
 #[derive(Default)]
 pub(crate) struct CoverAnimations(BTreeMap<CoverProfile, CoverClips>);

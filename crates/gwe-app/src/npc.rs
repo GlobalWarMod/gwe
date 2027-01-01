@@ -577,6 +577,7 @@ pub struct NpcModel {
     /// (plan 57 L3/L5). `None` when the OMF carried no parameters.
     pub sm_params: Option<SmParams>,
     cover: cover::CoverAnimations,
+    pub(crate) wounded: Option<AnimationClip>,
 }
 
 impl NpcModel {
@@ -700,22 +701,22 @@ impl NpcModel {
             ));
         }
         // Decode during model preparation, never on the first rendered hold.
-        let cover = if preview {
-            cover::CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
-        } else {
-            match gwe_configs::zone_tactics::Policy::load(&root, 60) {
-                Ok(Some(p))
-                    if p.mode == gwe_configs::zone_tactics::Mode::Combat && p.temporary_covers =>
-                {
-                    cover::CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
-                }
-                Err(error) => {
-                    log::warn!("npc: skipping SmartCover animations: {error}");
-                    Default::default()
-                }
-                _ => Default::default(),
+        let policy = match gwe_configs::zone_tactics::Policy::load(&root, 60) {
+            Ok(policy) => policy,
+            Err(error) => {
+                log::warn!("npc: skipping tactical animations: {error}");
+                None
             }
         };
+        let cover = if preview || policy.is_some_and(|p| {
+            p.mode == gwe_configs::zone_tactics::Mode::Combat && p.temporary_covers
+        }) {
+            cover::CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
+        } else {
+            Default::default()
+        };
+        let wounded = policy.filter(|p| p.extra_active() && (p.wounds || p.zombied))
+            .and_then(|_| cover::load_wounded(&root, &ogf.motion_refs, &skeleton));
         report.push(format!(
             "npc load done: {:.1} ms total (CPU)",
             t_all.elapsed().as_secs_f64() * 1000.0
@@ -733,6 +734,7 @@ impl NpcModel {
             report,
             sm_params,
             cover,
+            wounded,
         })
     }
 
@@ -1836,6 +1838,25 @@ fn ground_raycast_y_brute(mesh: &GroundMesh, x: f32, z: f32, y_ref: f32) -> Opti
 mod tests {
     use super::*;
     use gwe_assets_xray::ogf::FSlideWindow;
+
+    #[test]
+    #[ignore = "requires installed NPC assets at GWE_ROOT"]
+    fn installed_wounded_hold_places_the_head_and_pelvis_near_the_ground() {
+        let root = AssetRoot::open(&std::env::var("GWE_ROOT").unwrap()).unwrap();
+        let ogf = OgfFile::parse(&root.read(HERO_OGF).unwrap()).unwrap();
+        let skeleton = Skeleton::from_ogf(&ogf).unwrap();
+        let clip = cover::load_wounded(&root, &ogf.motion_refs, &skeleton).unwrap();
+        assert_eq!(clip.name, "wounded_3_idle_0");
+        let mut pose = gwe_anim::LocalPose::new();
+        gwe_anim::sample_clip_into(&skeleton, &clip, 0.0, clip.wrap(), &mut pose);
+        let mut bones = vec![Mat4::IDENTITY; skeleton.bone_count()];
+        gwe_anim::compute_global_matrices(&skeleton, &pose, &mut bones);
+        let position = |name| bones[skeleton.find_bone(name).unwrap()].w_axis.truncate();
+        let head = position("bip01_head");
+        let pelvis = position("bip01_pelvis");
+        assert!(head.y.abs() < 0.35 && pelvis.y.abs() < 0.35);
+        assert!((head - pelvis).length() > 0.45);
+    }
 
     fn ogf_vertices(format: u32, stride: u32, raw: Vec<u8>) -> OgfVertices {
         OgfVertices {

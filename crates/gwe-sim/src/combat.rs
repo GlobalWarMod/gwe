@@ -5445,8 +5445,9 @@ mod tests {
         sim.combat.zone_policy = Some(extra_test_policy());
         let survived = sim.apply_net_damage(0, 1000.0).unwrap();
         assert!(!survived.killed && survived.hp_after > 0.0);
-        assert!(sim.agents[0].combat.extra.downed);
+        assert!(sim.agent_downed(0) && sim.agent_alive(0));
         assert!(sim.apply_net_damage(0, 1000.0).unwrap().killed);
+        assert!(!sim.agent_downed(0) && !sim.agent_alive(0));
         assert!(sim.apply_net_damage(0, 1000.0).is_none());
         assert_eq!(sim.combat_hp_after_damage(1, 100.0, 1000.0, Some((8, true))), 0.0);
         assert!(!sim.agents[1].combat.extra.downed);
@@ -5475,6 +5476,7 @@ mod tests {
         let snapshot = sim.decode_combat_section(Some(&bytes), 4, |_| false).unwrap().unwrap();
         assert!(snapshot.states[1].extra.downed);
         sim.agents[1].combat.extra = snapshot.states[1].extra;
+        assert!(sim.agent_downed(1) && sim.agent_alive(1));
         assert!(!sim.extra_claim_finish(2, 1, 4));
         sim.agents[0].combat.target = Some(3);
         assert!(sim.extra_claim_finish(2, 1, 4));
