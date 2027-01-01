@@ -9368,6 +9368,9 @@ impl Renderer {
                         upload = field.advance(
                             cover, rain, dt, controls.puddle_fill_time,
                             controls.puddle_evaporation_time / drying_rate,
+                            (controls.puddle_shelter > 0.0).then_some((
+                                &world.dynamic_cover, self.views[0].camera.position, controls.puddle_shelter,
+                            )),
                         ) || !was_dynamic;
                     }
                 } else if was_dynamic {
@@ -9512,6 +9515,9 @@ impl Renderer {
                 packed[atmosphere + 27] = z;
             }
             packed[atmosphere + 31] = controls.puddle_depth.clamp(0.0, 1.0);
+            if self.world.as_ref().is_some_and(|world| world.runoff_field.is_some()) {
+                packed[atmosphere + 35] = controls.puddle_shelter.clamp(0.0, 1.0);
+            }
         }
         // Mask every weather update, including interpolated cycles and flashes.
         if self.underground {
