@@ -1251,13 +1251,16 @@ mod tests {
         assert_eq!(decoded_part.spawns[1].kind, 2);
         assert_eq!(decoded.encode_envelope(), bytes, "canonical re-encode");
 
-        // Wrong version rejects a part like any other envelope.
+        // The previous NPC layout is rejected before payload decoding.
         let mut wrong = bytes.clone();
-        wrong[0] = (PROTOCOL_VERSION + 1) as u8;
-        assert!(matches!(
+        wrong[0] = (PROTOCOL_VERSION - 1) as u8;
+        assert_eq!(
             NetMessage::decode_envelope(&wrong),
-            Err(NetError::UnsupportedProtocol { .. })
-        ));
+            Err(NetError::UnsupportedProtocol {
+                found: PROTOCOL_VERSION - 1,
+                supported: PROTOCOL_VERSION,
+            })
+        );
 
         // Index outside the part count and zero/oversized part counts are rejected.
         let encode_bad = |part_count: u32, part_index: u32| {

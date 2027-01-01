@@ -360,6 +360,9 @@ pub(super) fn hash_state(hash: &mut u64, state: &ObjectState) {
     hash_bytes(hash, &state.anim_phase.to_bits().to_le_bytes());
     hash_bytes(hash, &state.hp.to_bits().to_le_bytes());
     hash_bytes(hash, &state.flags.to_le_bytes());
+    if let Some(tick) = state.npc.and_then(|npc| npc.last_shot_tick) {
+        hash_bytes(hash, &tick.to_le_bytes());
+    }
 }
 
 /// Content fingerprint of a delta ignoring `tick` (for stale-delta coalescing).

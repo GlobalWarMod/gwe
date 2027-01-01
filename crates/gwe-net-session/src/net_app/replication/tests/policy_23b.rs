@@ -788,3 +788,35 @@ fn distant_idle_npc_shot_publishes_immediately_and_keeps_the_clock_through_recoi
     }
     assert!(host.replicate(Tick::new(25), &[npc]).is_empty());
 }
+
+#[test]
+fn npc_shot_delivery_follows_cover_before_regular_motion_under_budget() {
+    let config = ReplicationConfig::default()
+        .with_interest(1000.0, 0.0)
+        .with_send_budget_kbps(64.0 * 20.0 / 1024.0);
+    let mut host = HostReplication::new(config);
+    let mut client = ClientReplication::new();
+    host.client_joined(peer1());
+    let mut objects = [object(1, 1.0, 100.0), object(2, 2.0, 100.0), object(3, 800.0, 100.0)];
+    for (slot, object) in objects.iter_mut().enumerate() {
+        object.state.npc = Some(gwe_net::NpcPresentation {
+            slot: slot as u32,
+            generation: 1,
+            ..Default::default()
+        });
+    }
+    apply_all(&mut client, &host.replicate(Tick::new(1), &objects));
+    assert!(host.ack_client(peer1(), Tick::new(1)));
+
+    objects[0].state.velocity = [3.0, 0.0, 0.0];
+    objects[1].state.npc.as_mut().unwrap().cover = Some(gwe_net::NpcCover {
+        profile: 1, yaw: 0.5, since_tick: 2,
+    });
+    objects[2].state.npc.as_mut().unwrap().last_shot_tick = Some(2);
+    apply_all(&mut client, &host.replicate(Tick::new(2), &objects));
+    assert_eq!(client.tick(), Tick::new(2));
+    let states: Vec<_> = client.objects().map(|(_, _, state)| *state).collect();
+    assert_eq!(states[0].velocity, [1.0, 0.0, 0.0]);
+    assert!(states[1].npc.unwrap().cover.is_some());
+    assert_eq!(states[2].npc.unwrap().last_shot_tick, Some(2));
+}
