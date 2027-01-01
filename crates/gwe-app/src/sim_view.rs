@@ -1032,6 +1032,7 @@ fn layer_mask_for(
 #[derive(Clone, Copy, Default)]
 struct Pulse {
     death_tick: u64,
+    shot_tick: Option<u64>,
     key: Option<(u32, u32)>,
     hp: f32,
     ammo: u32,
@@ -1046,7 +1047,10 @@ impl Pulse {
         if self.key != Some(agent.identity) {
             *self = Self { key: Some(agent.identity), ..Self::default() };
         } else if self.alive && agent.alive {
-            if agent.ammo < self.ammo { self.fire = FIRE_PULSE; }
+            if agent.ammo < self.ammo {
+                self.fire = FIRE_PULSE;
+                self.shot_tick = Some(agent.pair.curr.tick);
+            }
             if agent.hp + 0.5 < self.hp { self.hit = HIT_PULSE; }
         }
         if new_death {
@@ -1149,7 +1153,7 @@ pub struct SimNpcView {
     palettes: Vec<Vec<Mat4>>,
     stance: stance::Batch,
     ragdoll_rig: Option<crate::moving_prop::ragdolls::Rig>,
-    ragdoll_palettes: Vec<(usize, Vec<Mat4>)>,
+    override_palettes: Vec<(usize, Vec<Mat4>)>,
     /// Reusable model matrices of the selected agents.
     models: Vec<Mat4>,
     /// Last selection / cull result.
@@ -1228,7 +1232,7 @@ impl SimNpcView {
             palettes: Vec::new(),
             stance: Default::default(),
             ragdoll_rig,
-            ragdoll_palettes: Vec::new(),
+            override_palettes: Vec::new(),
             models: Vec::new(),
             last_select: SelectStats::default(),
             last_distance: DEFAULT_CULL_DISTANCE,
@@ -1846,25 +1850,62 @@ impl SimNpcView {
             &self.model.library,
             self.layer_mask.weights(),
         );
-        let mut ragdoll_count = 0;
-        if let (Some(sim), Some(ragdolls), Some(rig)) = (sim, ragdolls, &self.ragdoll_rig) {
+        enum CoverOrRagdoll<C, P, R> {
+            Cover(C),
+            Ragdoll(P, R),
+        }
+        let mut override_count = 0;
+        if let Some(sim) = sim {
+            let mut scratch = gwe_anim::PoseScratch::new();
             for (i, &slot) in self.selected.iter().enumerate() {
-                let Some(agent) = sim.agent(slot).filter(|agent| !agent.alive) else {
-                    continue;
+                let Some(agent) = sim.agent(slot) else { continue };
+                let skin = if agent.alive {
+                    let pulse = self.inputs.pulses[slot];
+                    let Some(pose) = agent.cover_pose.filter(|_| {
+                        agent.grounded && !agent.swimming && pulse.hit == 0.0
+                    }) else { continue };
+                    let Some(clips) = self.model.cover_clips(pose.profile) else { continue };
+                    let tick = agent.pair.curr.tick;
+                    let elapsed = |start| {
+                        ((tick.saturating_sub(start) as f32 + alpha - 1.0).max(0.0))
+                            * sim.header().dt
+                    };
+                    let shot = pulse.shot_tick.filter(|&at| at >= pose.since_tick).map(elapsed);
+                    let reload = agent.reload_window.map(|(start, _)| elapsed(start));
+                    let (clip, time) = clips.sample(elapsed(pose.since_tick), reload, shot);
+                    let feet = self.models[i].w_axis.truncate();
+                    self.models[i] = Mat4::from_translation(feet) * Mat4::from_rotation_y(pose.yaw);
+                    let anim = gwe_anim::ActorAnim {
+                        skeleton: &self.model.skeleton,
+                        clip,
+                        time,
+                        fade_clip: None,
+                        fade_time: 0.0,
+                        fade: 0.0,
+                    };
+                    CoverOrRagdoll::Cover(anim)
+                } else {
+                    let (Some(ragdolls), Some(rig)) = (ragdolls, &self.ragdoll_rig) else { continue };
+                    let Some(pose) = ragdolls.pose(slot, agent.identity, sim.header().tick, alpha) else {
+                        continue;
+                    };
+                    CoverOrRagdoll::Ragdoll(pose, rig)
                 };
-                let Some(pose) = ragdolls.pose(slot, agent.identity, sim.header().tick, alpha) else {
-                    continue;
-                };
-                if self.ragdoll_palettes.len() == ragdoll_count {
-                    self.ragdoll_palettes.push((i, Vec::new()));
+                if self.override_palettes.len() == override_count {
+                    self.override_palettes.push((i, Vec::new()));
                 }
-                let (index, palette) = &mut self.ragdoll_palettes[ragdoll_count];
+                let (index, palette) = &mut self.override_palettes[override_count];
                 *index = i;
-                let model = self.models[i];
-                let displayed = pose.translate_model(model);
-                pose.skin(model, displayed, rig, &self.palettes[i], palette);
-                self.models[i] = displayed;
-                ragdoll_count += 1;
+                match skin {
+                    CoverOrRagdoll::Cover(anim) => gwe_anim::sample_skinning_actor(&anim, &mut scratch, palette),
+                    CoverOrRagdoll::Ragdoll(pose, rig) => {
+                        let model = self.models[i];
+                        let displayed = pose.translate_model(model);
+                        pose.skin(model, displayed, rig, &self.palettes[i], palette);
+                        self.models[i] = displayed;
+                    }
+                }
+                override_count += 1;
             }
         }
         self.last_sample_ms = t_sample.elapsed().as_secs_f64() * 1000.0;
@@ -1881,10 +1922,10 @@ impl SimNpcView {
                     u64::from(id) | (u64::from(generation) << 32)
                 })
             }));
-            let mut ragdoll_skins = self.ragdoll_palettes[..ragdoll_count].iter().peekable();
+            let mut override_skins = self.override_palettes[..override_count].iter().peekable();
             let mut skin_for = |i: usize| {
-                if ragdoll_skins.peek().is_some_and(|(slot, _)| *slot == i) {
-                    return ragdoll_skins.next().unwrap().1.as_slice();
+                if override_skins.peek().is_some_and(|(slot, _)| *slot == i) {
+                    return override_skins.next().unwrap().1.as_slice();
                 }
                 self.stance.skin(i, &palettes[i])
             };
