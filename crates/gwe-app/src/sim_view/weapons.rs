@@ -127,6 +127,7 @@ pub(super) struct Weapons {
     palettes: Vec<Vec<Mat4>>,
     pub(super) inspect: bool,
     filter: Option<String>,
+    slot_filter: Option<u32>,
     angle: f32,
     event: Option<String>,
     tracking: Option<(u64, u64)>,
@@ -187,6 +188,9 @@ impl Weapons {
             filter: std::env::var("GWE_LIVE_NPC_SECTION")
                 .ok()
                 .filter(|s| !s.is_empty()),
+            slot_filter: std::env::var("GWE_LIVE_NPC_SLOT")
+                .ok()
+                .and_then(|slot| slot.parse().ok()),
             angle: std::env::var("GWE_LIVE_NPC_ANGLE")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
@@ -285,7 +289,13 @@ impl Weapons {
             return false;
         }
         let epoch = world.header().epoch;
-        let tick = world.header().tick;
+        if self.focus.is_some_and(|(focus_epoch, identity)| {
+            focus_epoch != epoch || !world.agents().iter().any(|a| a.alive && a.identity == identity)
+        }) {
+            self.focus = None;
+            self.tracking = None;
+            self.capture = None;
+        }
         let reload = self.event.as_deref() == Some("reload");
         let wound = self.event.as_deref() == Some("wound");
         let active = |a: &crate::world_view::AgentView| {
@@ -301,6 +311,9 @@ impl Weapons {
             .agents()
             .iter()
             .filter_map(|agent| {
+                if !agent.alive || self.slot_filter.is_some_and(|slot| slot != agent.index) {
+                    return None;
+                }
                 // Detached combat fixtures have no ALife weapon assignment.
                 // Keep following the same actor through the exit blend.
                 let section = match world.npc_weapon_section(agent.index as usize) {
@@ -380,11 +393,19 @@ impl Weapons {
             Mat4::from_rotation_y(yaw + self.angle).transform_vector3(Vec3::new(1.7, 0.30, 1.45))
                 * if cover { 1.55 } else { 1.0 };
         primary.camera = Camera::look_at(target + offset, target, 40.0);
+        let tick = agent.pair.curr.tick;
         let identity = Some((epoch, agent.identity));
         if let Some(kind) = &self.event {
             let on = active(agent);
             if on && self.tracking.is_none() {
-                self.tracking = Some((tick, tick));
+                let start = if cover {
+                    agent.cover_pose.map_or(tick, |pose| pose.since_tick)
+                } else if reload {
+                    agent.reload_window.map_or(tick, |(start, _)| start)
+                } else {
+                    tick
+                };
+                self.tracking = Some((start, tick));
             }
             if let Some((start, next)) = &mut self.tracking {
                 if tick >= *next && tick.saturating_sub(*start) <= 144 {
