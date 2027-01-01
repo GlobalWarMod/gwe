@@ -12,11 +12,17 @@ const LOW_EXPOSURE_HEIGHT: f32 = 0.82;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Probe {
     next_tick: u64,
+    door_revision: u64,
     pose: Option<CoverPose>,
     exit: Option<Vec3>,
 }
 
 impl WorldSim {
+    fn current_cover_probe(&self, slot: usize) -> Option<Probe> {
+        self.agents[slot].combat.cover_probe
+            .filter(|probe| probe.door_revision == self.tactical_door_revision)
+    }
+
     fn cover_profiles_enabled(&self) -> bool {
         self.combat
             .zone_policy
@@ -44,7 +50,7 @@ impl WorldSim {
             return None;
         }
         self.held_cover(slot, self.tick)?;
-        self.agents[slot].combat.cover_probe?.pose
+        self.current_cover_probe(slot)?.pose
     }
 
     pub(in crate::sim) fn combat_cover_profiles(&mut self, tick: u64, counters: &mut TickCounters) {
@@ -63,7 +69,8 @@ impl WorldSim {
             }
             let state = &self.agents[slot].combat;
             let probe = state.cover_probe;
-            let occupied_here = probe.is_some_and(|probe| probe.pose.is_some());
+            let current = self.current_cover_probe(slot);
+            let occupied_here = current.is_some_and(|probe| probe.pose.is_some());
             occupied += usize::from(occupied_here);
             let due = probe.map_or(
                 state
@@ -71,7 +78,7 @@ impl WorldSim {
                     .saturating_sub(self.combat.timing.cover_ticks),
                 |probe| probe.next_tick,
             );
-            if due <= tick {
+            if due <= tick || (probe.is_some() && current.is_none()) {
                 let request = (!occupied_here, due, slot);
                 if request < requests[PROBES_PER_TICK - 1] {
                     requests[PROBES_PER_TICK - 1] = request;
@@ -94,6 +101,9 @@ impl WorldSim {
             };
             let mut search = std::mem::take(&mut self.combat.search);
             let nav_step = |step: Vec3| {
+                if !self.tactical_door_passage_clear(position, step) {
+                    return false;
+                }
                 let floor = position.y - self.nav_y_offset;
                 let filter = NodeFilter::floor(floor, NAV_ARRIVAL_HEIGHT.min(0.35));
                 let clearance = crate::spawn_layout::SPAWN_MIN_SEPARATION;
@@ -129,7 +139,7 @@ impl WorldSim {
                                     other != slot && (state.maneuver.is_some_and(|maneuver| {
                                         maneuver.node == node || occupied(maneuver.destination)
                                     }) || (self.held_cover(other, tick).is_some()
-                                        && state.cover_probe.and_then(|probe| probe.exit)
+                                        && self.current_cover_probe(other).and_then(|probe| probe.exit)
                                             .is_some_and(occupied)))
                                 })
                         })
@@ -137,8 +147,7 @@ impl WorldSim {
             };
             let result = classify(&mut geometry, position, enemy, nav_step);
             self.combat.search = search;
-            let state = &mut self.agents[slot].combat;
-            let previous = state.cover_probe.and_then(|probe| probe.pose);
+            let previous = self.current_cover_probe(slot).and_then(|probe| probe.pose);
             let pose = result.map(|(profile, yaw, _)| CoverPose {
                 profile,
                 yaw,
@@ -148,8 +157,9 @@ impl WorldSim {
             });
             occupied -= usize::from(!new);
             occupied += usize::from(pose.is_some());
-            state.cover_probe = Some(Probe {
+            self.agents[slot].combat.cover_probe = Some(Probe {
                 next_tick: tick.saturating_add(policy.cover_interval.max(1)),
+                door_revision: self.tactical_door_revision,
                 pose,
                 exit: result.map(|(_, _, exit)| exit),
             });
