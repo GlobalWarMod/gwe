@@ -44,6 +44,7 @@ pub(crate) struct Prop {
     server_body: Option<BodyId>,
     tick: u64,
     previous: Option<Transform>,
+    model_light: bool,
 }
 
 // Prefer actual doors and physics classes. Factory only has inventory
@@ -606,6 +607,7 @@ impl Prop {
             half: ((hi - lo) * 0.5).max(Vec3::splat(0.01)),
             tick: 0,
             previous: None,
+            model_light: false,
             body: None,
             server_body: None,
             vertices,
@@ -778,17 +780,29 @@ impl Prop {
                 self.tick, pose.position, pose.rotation
             );
         }
-        if self
-            .previous
+        let model_light = renderer.dynamic_model_light();
+        if self.model_light == model_light && self.previous
             .is_some_and(|p| p.position == pose.position && p.rotation == pose.rotation)
         {
             return Ok(());
         }
-        self.previous = Some(pose);
         self.pose(pose);
+        if model_light || self.model_light {
+            let center = Vec3::from_array(pose.position.to_array());
+            let rotation = Quat::from_array(pose.rotation.to_array());
+            let vertical_extent = (rotation.conjugate() * Vec3::Y).abs().dot(self.half);
+            let probe = renderer.moving_model_light(center - Vec3::Y * vertical_extent);
+            for (src, dst) in self.rest.chunks_exact(STRIDE).zip(self.frame.chunks_exact_mut(STRIDE)) {
+                if src[9] == -65536. {
+                    dst[8..10].copy_from_slice(&probe.unwrap_or([src[8], src[9]]));
+                }
+            }
+        }
         renderer
             .update_world_vertices(&self.frame, self.vertices.clone(), self.batches.clone())
             .map_err(|e| e.to_string())?;
+        self.previous = Some(pose);
+        self.model_light = model_light;
         renderer.set_world_rigid_pose(self.vertices.clone(), self.center, self.half, || {
             glam::Mat4::from_rotation_translation(
                 Quat::from_array(pose.rotation.to_array()),
@@ -838,6 +852,7 @@ mod tests {
             half: Vec3::new(0.5, 0.2, 0.05),
             tick: 0,
             previous: None,
+            model_light: false,
         }
     }
 
