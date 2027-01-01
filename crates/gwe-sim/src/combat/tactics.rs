@@ -495,13 +495,31 @@ impl WorldSim {
                 else {
                     continue;
                 };
+                // Reject impossible firing angles before grid scans and A*.
+                let [x, y, z] = graph.node_position(node);
+                let destination = Vec3::new(x, y + self.nav_y_offset, z);
+                if let Some(support) = support {
+                    let gunner = self.combat_ecs_pos(support as usize);
+                    let movement = destination - own;
+                    let bearing = gunner - enemy;
+                    let final_bearing = destination - enemy;
+                    let lateral_change =
+                        (bearing.x * final_bearing.z - bearing.z * final_bearing.x).abs();
+                    let cross_start = bearing.x * (own.z - enemy.z) - bearing.z * (own.x - enemy.x);
+                    let cross_end = bearing.x * final_bearing.z - bearing.z * final_bearing.x;
+                    if !(movement.length() <= MANEUVER_REACH
+                        && cross_start * cross_end >= 0.0
+                        && lateral_change >= horizontal_distance(gunner, enemy) * 1.5
+                        && horizontal_distance(destination, enemy) <= self.combat.weapons[i].range) {
+                        continue;
+                    }
+                }
                 if reserved.contains(&node)
                     || graph.can_reach_with_options(start, node, &self.nav_options) == Some(false)
                 {
                     continue;
                 }
                 if let Some(policy) = policy {
-                    let [x, y, z] = graph.node_position(node);
                     if (y - floor).abs() > policy.floor || reserved.iter().any(|&other| {
                         let [a, b, c] = graph.node_position(other);
                         (b-y).abs() <= policy.floor && (x-a).powi(2) + (z-c).powi(2) < policy.spacing.powi(2)
@@ -513,13 +531,14 @@ impl WorldSim {
                     let extent = Vec3::new(clearance, policy.floor, clearance);
                     let positions = &self.combat.pos;
                     let mut occupied = false;
-                    self.combat.search.visit_box(positions, &self.combat.scan_alive,
+                    self.combat.search.visit_box_until(positions, &self.combat.scan_alive,
                         center - extent, center + extent, |other| {
                             if other != i && !self.agents[other].removed && self.agents[other].combat.alive {
                                 let d = positions[other] - center;
-                                occupied |= d.y.abs() <= policy.floor
+                                occupied = d.y.abs() <= policy.floor
                                     && d.x * d.x + d.z * d.z < clearance * clearance;
                             }
+                            occupied
                         });
                     if occupied { continue; }
                 }
@@ -529,7 +548,6 @@ impl WorldSim {
                 else {
                     continue;
                 };
-                let [x, y, z] = graph.node_position(node);
                 if path.cost > MANEUVER_REACH
                     || path
                         .nodes
@@ -538,21 +556,8 @@ impl WorldSim {
                 {
                     continue;
                 }
-                let destination = Vec3::new(x, y + self.nav_y_offset, z);
-                let valid = if let Some(support) = support {
-                    let gunner = self.combat_ecs_pos(support as usize);
-                    let movement = destination - own;
-                    let bearing = gunner - enemy;
-                    let final_bearing = destination - enemy;
-                    let lateral_change =
-                        (bearing.x * final_bearing.z - bearing.z * final_bearing.x).abs();
-                    let cross_start = bearing.x * (own.z - enemy.z) - bearing.z * (own.x - enemy.x);
-                    let cross_end = bearing.x * final_bearing.z - bearing.z * final_bearing.x;
-                    movement.length() <= MANEUVER_REACH
-                        && cross_start * cross_end >= 0.0
-                        && lateral_change >= horizontal_distance(gunner, enemy) * 1.5
-                        && horizontal_distance(destination, enemy) <= self.combat.weapons[i].range
-                        && record_los(combat_ray(&self.physics, destination, enemy), counters)
+                let valid = if support.is_some() {
+                    record_los(combat_ray(&self.physics, destination, enemy), counters)
                 } else {
                     self.combat_protected(enemy, destination, counters)
                 };
