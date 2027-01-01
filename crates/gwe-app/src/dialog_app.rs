@@ -1102,10 +1102,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires campaign catalog and live dialogue"]
     fn companion_reply_waits_for_the_authoritative_offer() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/campaign");
+        let root = std::env::var("GWE_ROOT").unwrap();
         let strings = Arc::new(gwe_ui_xray::StringTable::empty("rus"));
         let dialogs = SharedDialogs::from_root(&root, SharedInventory::empty());
+        dialogs.set_live_speaker(Some(("factory", 1, 1)));
         let mut app = DialogApp::from_theme(test_theme(), dialogs, strings);
         app.open_dialog(crate::live_dialog::ID).unwrap();
         let regular_replies = app.reply_count();
