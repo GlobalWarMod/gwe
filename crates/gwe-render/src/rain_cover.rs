@@ -107,6 +107,12 @@ const SOUTH: u8 = 4;
 const CANOPY: u8 = 8;
 const ROOFED_GROUND: u8 = 16;
 
+struct SpillEdge {
+    upper: u32,
+    lower: u32,
+    drop: f32,
+}
+
 pub(crate) struct RunoffField {
     links: Vec<u8>,
     depth: Vec<f32>,
@@ -117,6 +123,7 @@ pub(crate) struct RunoffField {
     elapsed: f32,
     peak: f32,
     lower: Option<Box<RunoffField>>,
+    spill_edges: Option<Vec<SpillEdge>>,
 }
 
 impl RunoffField {
@@ -181,7 +188,8 @@ impl RunoffField {
             depth[i] = peak * if *flag & ROOFED_GROUND != 0 { 0.0 } else { 1.0 };
         }
         Self {
-            links, depth, exposure, sheltered: Vec::new(), east, south, elapsed: 0.0, peak, lower: None,
+            links, depth, exposure, sheltered: Vec::new(), east, south, elapsed: 0.0, peak,
+            lower: None, spill_edges: None,
         }
     }
 
@@ -192,6 +200,7 @@ impl RunoffField {
         dt: f32,
         fill: f32,
         dry: f32,
+        spill: bool,
         shelter: Option<(&DynamicCover, Vec3, f32)>,
     ) -> bool {
         let previous_phase = self.elapsed;
@@ -203,8 +212,58 @@ impl RunoffField {
             if rain <= 0.0 && !upper_changed && self.elapsed == previous_phase {
                 self.elapsed = lower.elapsed;
             }
+            if spill && upper_changed && self.peak > 0.0 {
+                let edges = self.spill_edges.get_or_insert_with(|| {
+                    Self::spill_edges(cover, &self.links, &lower.links)
+                });
+                // Process only cached ledges, leaving full-grid routing to each layer.
+                // The upper peak remains a conservative bound until its next step.
+                for source in edges.chunk_by(|a, b| a.upper == b.upper) {
+                    let depth = &mut self.depth[source[0].upper as usize];
+                    let limit = *depth * 0.25 / source.len() as f32;
+                    if limit == 0.0 {
+                        continue;
+                    }
+                    for edge in source {
+                        let ground = &mut lower.depth[edge.lower as usize];
+                        let head = edge.drop + *depth - *ground;
+                        let flow = (head * 0.25).clamp(0.0, limit);
+                        // Deposit the depth actually removed from the source.
+                        let remaining = *depth - flow;
+                        *ground += *depth - remaining;
+                        *depth = remaining;
+                        lower.peak = lower.peak.max(*ground);
+                    }
+                }
+            }
         }
         upper_changed || lower_changed
+    }
+
+    fn spill_edges(cover: &RainCover, upper: &[u8], lower: &[u8]) -> Vec<SpillEdge> {
+        let tops = cover.runoff_floors();
+        let ground = cover.ground.as_ref().unwrap();
+        let width = cover.size[0] as usize;
+        let mut edges = Vec::new();
+        for (i, &flags) in upper.iter().enumerate() {
+            if flags & LIVE == 0 {
+                continue;
+            }
+            let x = i % width;
+            let neighbours = [
+                (x > 0).then(|| i - 1),
+                (x + 1 < width).then_some(i + 1),
+                i.checked_sub(width),
+                (i + width < upper.len()).then_some(i + width),
+            ];
+            for j in neighbours.into_iter().flatten() {
+                let drop = tops[i] - ground[j];
+                if lower[j] & LIVE != 0 && tops[j] == ground[j] && drop > cover.grid[3] {
+                    edges.push(SpillEdge { upper: i as u32, lower: j as u32, drop });
+                }
+            }
+        }
+        edges
     }
 
     fn advance_layer(
@@ -825,8 +884,7 @@ impl RainCover {
 mod tests {
     use super::*;
 
-    #[test]
-    fn layered_runoff_keeps_deck_water_separate_from_sheltered_ground() {
+    fn deck_cover() -> RainCover {
         let strip = |left, right, y| {
             let a = [left, y, 0.0];
             let b = [right, y, 0.0];
@@ -834,14 +892,19 @@ mod tests {
             let d = [left, y, 0.5];
             [[a, b, c], [a, c, d]]
         };
-        let cover = RainCover::from_triangles(
+        RainCover::from_triangles(
             [0., 0., 0., 2., 2., 0.5],
             strip(0., 2., 0.).into_iter().chain(strip(0.5, 1.5, 2.)),
-        ).unwrap();
+        ).unwrap()
+    }
+
+    #[test]
+    fn layered_runoff_keeps_deck_water_separate_from_sheltered_ground() {
+        let cover = deck_cover();
         assert_eq!(cover.runoff_floors(), [0., 2., 2., 0.]);
         assert_eq!(cover.ground.as_deref().unwrap().as_slice(), [0.; 4]);
         let mut field = RunoffField::layered(&cover, 0.0, true);
-        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 0.05, 2.0, None));
+        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 0.05, 2.0, false, None));
         let ground = field.lower.as_ref().unwrap();
         assert_eq!(field.depth[0], 0.0);
         assert_eq!(field.depth[3], 0.0);
@@ -856,6 +919,38 @@ mod tests {
     }
 
     #[test]
+    fn layered_runoff_spills_at_ledges_on_fixed_steps_and_conserves_depth() {
+        let cover = deck_cover();
+        let mut field = RunoffField::layered(&cover, 1.0, true);
+        let saved = field.snapshot(&cover);
+        let mut control = RunoffField::restore(&cover, field.snapshot(&cover), true).unwrap();
+        let advance = |field: &mut RunoffField, dt, spill| {
+            field.advance(&cover, 0.0, dt, f32::INFINITY, f32::INFINITY, spill, None)
+        };
+
+        assert!(!advance(&mut field, RUNOFF_STEP / 2.0, true));
+        assert_eq!(field.snapshot(&cover).depth, saved.depth);
+        assert!(advance(&mut control, RUNOFF_STEP, false));
+        assert!(advance(&mut field, RUNOFF_STEP / 2.0, true));
+        assert!(control.spill_edges.is_none());
+        assert_eq!(field.spill_edges.as_ref().unwrap().len(), 2);
+
+        let routed = field.snapshot(&cover).depth;
+        let uncoupled = control.snapshot(&cover).depth;
+        assert!(routed[1] < uncoupled[1] && routed[2] < uncoupled[2]);
+        assert!(routed[4] > uncoupled[4] && routed[7] > uncoupled[7]);
+        assert_eq!(&routed[5..7], &uncoupled[5..7]);
+        let total = saved.depth.iter().sum::<f32>();
+        assert!((routed.iter().sum::<f32>() - total).abs() < 1e-6);
+        assert!(routed.iter().all(|&depth| depth >= 0.0));
+
+        let mut restored = RunoffField::restore(&cover, field.snapshot(&cover), true).unwrap();
+        assert!(advance(&mut restored, RUNOFF_STEP, true));
+        assert!(advance(&mut field, RUNOFF_STEP, true));
+        assert_eq!(restored.snapshot(&cover).depth, field.snapshot(&cover).depth);
+    }
+
+    #[test]
     fn runoff_snapshot_restores_cell_depths_and_phase_for_matching_geometry() {
         let mut cover = RainCover::from_triangles(
             [0., 0., 0., 1.5, 1., 0.5],
@@ -863,8 +958,8 @@ mod tests {
         ).unwrap();
         cover.heights = vec![0.06, 0.0, NO_ROOF].into();
         let mut field = RunoffField::new(&cover, 1.0);
-        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 1.0, f32::INFINITY, None));
-        assert!(!field.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY, None));
+        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 1.0, f32::INFINITY, false, None));
+        assert!(!field.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY, false, None));
         assert_ne!(field.depth[0], field.depth[1]);
         let restored = RunoffField::from_snapshot(&cover, field.snapshot(&cover)).ok().unwrap();
         assert_eq!(restored.depth, field.depth);
@@ -940,7 +1035,7 @@ mod tests {
                     if links & EAST != 0 { transfer(i + 1); }
                     if links & SOUTH != 0 { transfer(i + width); }
                 }
-                assert!(field.advance(&cover, rain, RUNOFF_STEP, fill, dry, None));
+                assert!(field.advance(&cover, rain, RUNOFF_STEP, fill, dry, false, None));
                 let cutoff = if rain == 0.0 { 0.00005 } else { 0.0 };
                 for depth in &mut expected {
                     if *depth < cutoff { *depth = 0.0; }
@@ -960,14 +1055,14 @@ mod tests {
         ).unwrap();
         cover.heights = floors.to_vec().into();
         let mut runoff = RunoffField::new(&cover, 1.0);
-        assert!(!runoff.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY, None));
+        assert!(!runoff.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY, false, None));
         assert_eq!(runoff.depth, [RAIN_DEPTH; 5]);
-        assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY, None));
+        assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY, false, None));
         let first = runoff.depth.clone();
         assert!(first[0] < RAIN_DEPTH && first[3] > RAIN_DEPTH);
         assert!((first.iter().sum::<f32>() - 5.0 * RAIN_DEPTH).abs() < 1e-6);
         for _ in 0..16 {
-            assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP, f32::INFINITY, f32::INFINITY, None));
+            assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP, f32::INFINITY, f32::INFINITY, false, None));
         }
         assert!(runoff.depth[3] > first[3]);
         assert!(runoff.depth.iter().all(|&d| d >= 0.0));
@@ -987,11 +1082,11 @@ mod tests {
         let eye = Vec3::new(1.25, 0.0, 0.25);
         let mut moving = DynamicCover::default();
         moving.replace(eye, [(eye + Vec3::Y, Vec3::new(0.2, 0.1, 0.2), Quat::IDENTITY)].into_iter());
-        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 0.1, 1.0, Some((&moving, eye, 1.0))));
+        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 0.1, 1.0, false, Some((&moving, eye, 1.0))));
         assert!(field.depth[2] < 0.00001);
         assert!(field.depth[3] > 0.01);
         moving.replace(eye, [(eye + Vec3::new(0.5, 1.0, 0.0), Vec3::new(0.2, 0.1, 0.2), Quat::IDENTITY)].into_iter());
-        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 0.1, 1.0, Some((&moving, eye, 1.0))));
+        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 0.1, 1.0, false, Some((&moving, eye, 1.0))));
         assert!(field.depth[2] > 0.01);
     }
 
@@ -1005,18 +1100,18 @@ mod tests {
         cover.heights = vec![0., 0.75, 0.].into();
         cover.shore = Some(vec![0, 0, 16].into());
         let mut runoff = RunoffField::new(&cover, 0.0);
-        assert!(!runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, None));
-        assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP, 1.0, 0.1, None));
+        assert!(!runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, false, None));
+        assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP, 1.0, 0.1, false, None));
         assert!(runoff.depth[0] > runoff.depth[1] && runoff.depth[1] > 0.0);
         assert_eq!(runoff.depth[2], 0.0);
         let wet_film = runoff.film();
-        assert!(runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, None));
+        assert!(runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, false, None));
         assert!(runoff.film() < wet_film);
         for _ in 0..4 {
-            runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, None);
+            runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, false, None);
         }
         assert_eq!(runoff.film(), 0.0);
-        assert!(!runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, None));
+        assert!(!runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, false, None));
     }
 
     #[test]
