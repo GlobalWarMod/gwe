@@ -2175,6 +2175,8 @@ pub struct Renderer {
     /// Default = empty pools: nothing built, no draw call, frame unchanged.
     breath: breath::Breath,
     bullet_fx: BulletFx,
+    impact_profiles: bool,
+    smoke_flash: bool,
     /// Additive bullet FX pipeline (`bullet_fx.wgsl`): tracer ribbons,
     /// muzzle flares, impact sparks (depth-tested, no depth write).
     bullet_fx_pipeline: Pipeline,
@@ -5389,6 +5391,8 @@ impl Renderer {
         fx_env_flashed: false,
         breath: Default::default(),
         bullet_fx: BulletFx::new(),
+        impact_profiles: false,
+        smoke_flash: false,
         bullet_fx_pipeline,
         bullet_dust_pipeline,
         dust_depth_layout,
@@ -9642,6 +9646,12 @@ impl Renderer {
         self.fx_gpu.view_quads.iter().copied().max().unwrap_or(0)
     }
 
+    /// Enable material profiles and local muzzle flash scattering independently.
+    pub fn set_combat_fx_profiles(&mut self, impact_profiles: bool, smoke_flash: bool) {
+        self.impact_profiles = impact_profiles;
+        self.smoke_flash = smoke_flash;
+    }
+
     /// Applies the bullet visual FX settings (`bullet_fx.rs`): master switch,
     /// width / lifetime / size scales and per-pool caps (sanitized). The
     /// default settings with empty pools build nothing and record no draw
@@ -10277,9 +10287,11 @@ impl Renderer {
                 cam_pos,
                 Some((view.camera.target - view.camera.position).to_array()),
                 wind,
+                self.impact_profiles,
             );
-            if self.underground && dust > 0 && (self.flashlight || !self.indoor_lamps.is_empty()) {
-                let torch = self.flashlight.then(|| {
+            let local_light = self.underground && (self.flashlight || !self.indoor_lamps.is_empty());
+            if dust > 0 && (local_light || self.smoke_flash) {
+                let torch = (local_light && self.flashlight).then(|| {
                     let eye = &self.views[0].camera;
                     (eye.position, (eye.target - eye.position).normalize_or_zero())
                 });
@@ -10288,9 +10300,10 @@ impl Renderer {
                     .filter(|b| b.table(&self.indoor_lamps).is_some());
                 crate::bullet_fx::light_smoke(
                     &mut staging[start..],
-                    &self.indoor_lamps,
+                    if local_light { &self.indoor_lamps } else { &[] },
                     |i, center| blockers.is_some_and(|b| b.blocked(i, center)),
                     torch,
+                    if self.smoke_flash { self.bullet_fx.flashes() } else { &[] },
                 );
             }
             let vapour = if vi == PRIMARY_VIEW_INDEX && self.breath.active() {
