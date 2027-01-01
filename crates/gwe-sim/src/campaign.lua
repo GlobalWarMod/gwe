@@ -234,11 +234,9 @@ function campaign.on_load()
             local item = tm.task_info[id]
             local entry = item and item.t
             if entry and not entry.gwe_order then
-                local result
-                if tm:task_complete(id) then result = task.completed
-                elseif tm:task_fail(id) then result = task.fail end
-                if result and tasks[id] == entry then
-                    task_manager.task_callback(entry, result)
+                local result = item.last_check_task
+                if (result == "complete" or result == "fail") and tasks[id] == entry then
+                    task_manager.task_callback(entry, result == "complete" and task.completed or task.fail)
                     if tasks[id] == entry then
                         tasks[id] = nil
                         if active_id == id then active_id = nil end
