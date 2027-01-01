@@ -47,6 +47,7 @@
 
 mod creatures;
 pub mod manifest;
+pub mod cover_profiles;
 pub mod zone_tactics;
 mod raw;
 mod trade;

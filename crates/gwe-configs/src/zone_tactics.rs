@@ -41,12 +41,18 @@ pub struct Policy {
     pub contact_ticks: u64,
     /// Maximum lifetime of a flank assignment in ticks.
     pub role_ttl: u64,
+    /// Time without progress before choosing a new route.
+    pub stuck_ticks: u64,
+    /// Time to avoid a failed destination.
+    pub retry_ticks: u64,
     /// Maximum independent targets per group.
     pub pairs: usize,
     /// Radius of cooperation in metres.
     pub radius: f32,
     /// Distance to a confirmed enemy in metres.
     pub engage: f32,
+    /// Tactical ceiling for generic NPC firearms, in metres.
+    pub primary_range: f32,
     /// Horizontal separation of simultaneous reservations.
     pub spacing: f32,
     /// Maximum height difference of cover candidates.
@@ -55,10 +61,17 @@ pub struct Policy {
     pub flank_step: f32,
     /// Local cover search radius.
     pub cover_radius: f32,
+    /// Enable animated poses in temporary cover.
+    pub temporary_covers: bool,
 }
 
 impl Policy {
-    /// Load once at world creation. Invalid present profiles never silently enable AI.
+    /// Bound coordinated fire by both the policy and the physical weapon range.
+    pub fn effective_fire_range(&self, weapon_range: f32) -> f32 {
+        self.engage.min(self.primary_range).min(weapon_range)
+    }
+
+    /// Read the optional profile.
     pub fn load(root: &AssetRoot, hz: u32) -> Result<Option<Self>, String> {
         if !root.exists(PATH) {
             return Ok(None);
@@ -158,6 +171,10 @@ impl Policy {
         if members < 2 {
             return Err("squad coordination needs at least two members".into());
         }
+        let duration = |key, fallback| -> Result<u64, String> {
+            let ms = if doc.get(SQUAD, key).is_some() { count(key, 60000)? } else { fallback };
+            Ok((ms as u64 * u64::from(hz)).div_ceil(1000))
+        };
         Ok(Self {
             mode,
             guard_allies: setting("guard_allies") != Some("false"),
@@ -174,13 +191,22 @@ impl Policy {
             pairs,
             contact_ticks: (count("contact_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
             role_ttl: (count("role_ttl_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
+            stuck_ticks: duration("stuck_ms", 2500)?,
+            retry_ticks: duration("retry_ms", 4000)?,
             interval: (count("update_interval_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
             radius: number("squad_radius", 500.)?,
             engage: number("engage_dist", 500.)?,
+            primary_range: match doc.get("gwe_zt_weapon_range", "primary") {
+                None => number("engage_dist", 500.)?,
+                Some(value) => value.parse::<f32>().ok()
+                    .filter(|&m| m > 0. && m <= 1_000_000.)
+                    .ok_or("invalid primary range")?,
+            },
             spacing: number("min_spacing", 30.)?,
             floor: number("max_floor_delta", 10.)?,
             flank_step: number("flank_step", 18.)?,
             cover_radius: number("cover_radius", 18.)?,
+            temporary_covers: doc.get(SQUAD, "temporary_covers") != Some("false"),
         })
     }
 }
@@ -189,6 +215,15 @@ impl Policy {
 mod tests {
     use super::*;
     const PROFILE: &str = include_str!("../../../plans/zone-tactics/zone_tactics.ltx");
+    #[test]
+    fn zone_fire_range_respects_both_limits() {
+        let p = Policy::parse(PROFILE, 60).unwrap();
+        assert_eq!(p.effective_fire_range(30.), 30.);
+        assert_eq!(p.effective_fire_range(120.), 65.);
+        assert_eq!(Policy { engage: 50., ..p }.effective_fire_range(120.), 50.);
+        assert!(Policy::parse(&PROFILE.replace("primary = 65", "primary = 0"), 60).is_err());
+    }
+
     #[test]
     fn profile_modes_and_invalid_budgets() {
         let p = Policy::parse(PROFILE, 61).unwrap();
