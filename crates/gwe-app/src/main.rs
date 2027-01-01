@@ -4733,6 +4733,7 @@ fn run_headless(
         // at the player's feet, after the camera/player are final and before
         // `renderer.frame`; `None` (flag absent) = no HUD calls at all.
         if let Some(b) = body.as_mut() {
+            b.set_sole_probes(cvars_app::lock(&cvars).get_bool("r_body_sole_probes").unwrap_or(false));
             if let Some(ui) = ui_lua.as_ref() {
                 b.sync_outfit(&mut renderer, &cfg.root, ui.api().equipment());
             }
@@ -8566,6 +8567,7 @@ fn run_windowed(
                     // are final and before `renderer.frame`. Disabled
                     // (`--body-rig` absent) = `None`, no HUD API calls at all.
                     if let Some(b) = st.body.as_mut() {
+                        b.set_sole_probes(cvars_app::lock(&cvars).get_bool("r_body_sole_probes").unwrap_or(false));
                         if let Some(ui) = st.ui_lua.as_ref() {
                             b.sync_outfit(&mut st.renderer, &cfg.root, ui.api().equipment());
                         }

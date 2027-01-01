@@ -31,6 +31,7 @@ struct Platform {
 pub(crate) struct FootProbes {
     ankles: [Vec3; 2],
     reach: f32,
+    pub(super) sole_probes: bool,
 }
 
 impl FootProbes {
@@ -42,7 +43,7 @@ impl FootProbes {
 
 #[derive(Default)]
 pub(crate) struct ProbeCache {
-    last: Option<([Vec3; 2], [Option<Surface>; 2])>,
+    last: Option<([Vec3; 2], [Option<Surface>; 2], bool)>,
     age: f32,
 }
 
@@ -65,15 +66,18 @@ impl ProbeCache {
             .positions(phase)
             .map(|p| model.transform_point3(Vec3::new(p.x, PROBE_HEIGHT, p.z)));
         self.age += dt;
-        if let Some((prev, planes)) = self.last {
+        if let Some((prev, planes, sole_probes)) = self.last {
             // Periodic refresh still detects support changes under an idle actor.
-            if self.age < 0.1 && (0..2).all(|i| prev[i].distance_squared(points[i]) < 1e-6) {
+            if sole_probes == probes.sole_probes
+                && self.age < 0.1
+                && (0..2).all(|i| prev[i].distance_squared(points[i]) < 1e-6)
+            {
                 input.support = planes;
                 return;
             }
         }
         let _zone = gwe_profiler::zone!("body/probe");
-        input.support = points.map(|p| {
+        let cast = |p: Vec3| {
             let hit = world.cast_ray_world(V::new(p.x, p.y, p.z), -V::Y, PROBE_HEIGHT + MAX_STEP);
             let height = PROBE_HEIGHT - hit.distance;
             if !hit.hit || hit.character.is_some() || !height.is_finite() || height.abs() > MAX_STEP
@@ -121,7 +125,7 @@ impl ProbeCache {
                 }
                 // Inclined terrain has a fixed world frame, including mesh
                 // hits without a body handle. Ignore flat-ground normal noise.
-                _ if n.y < 0.999 => {
+                _ if probes.sole_probes || n.y < 0.999 => {
                     let point = Vec3::from_array(hit.point.to_array());
                     point.is_finite().then_some(Platform {
                         id: None,
@@ -138,6 +142,14 @@ impl ProbeCache {
                 normal,
                 platform,
             })
+        };
+        let longitudinal = model.z_axis.truncate() * 0.09;
+        input.support = points.map(|p| {
+            let center = cast(p);
+            if !probes.sole_probes {
+                return center;
+            }
+            select_sole_support(center, cast(p - longitudinal), cast(p + longitudinal), p)
         });
         self.age = 0.0;
         // An idle player's probes can stand still while the deck moves.
@@ -146,7 +158,64 @@ impl ProbeCache {
             .iter()
             .flatten()
             .any(|s| s.platform.and_then(|p| p.id).is_some()))
-        .then_some((points, input.support));
+        .then_some((points, input.support, probes.sole_probes));
+    }
+}
+
+/// Bridge a small seam only when both ends saw the same support plane.
+fn select_sole_support(
+    center: Option<Surface>,
+    heel: Option<Surface>,
+    toe: Option<Surface>,
+    probe: Vec3,
+) -> Option<Surface> {
+    let Some((mut heel, toe)) = heel.zip(toe) else {
+        return center;
+    };
+    let Some((a, b)) = heel.platform.zip(toe.platform) else {
+        return center;
+    };
+    if a.id != b.id
+        || a.plane_normal.dot(b.plane_normal) < 0.97
+        || a.plane_normal.dot(b.point - a.point).abs() > 0.025
+    {
+        return center;
+    }
+    if let Some(center) = center {
+        let Some(c) = center.platform else {
+            return Some(center);
+        };
+        if c.id != a.id
+            || c.plane_normal.dot(a.plane_normal) < 0.97
+            || a.plane_normal.dot(c.point - a.point).abs() > 0.025
+        {
+            return Some(center);
+        }
+    }
+    heel.height = (heel.height + toe.height) * 0.5;
+    heel.normal = (heel.normal + toe.normal).normalize();
+    heel.platform = Some(Platform {
+        point: probe.with_y((a.point.y + b.point.y) * 0.5),
+        plane_normal: (a.plane_normal + b.plane_normal).normalize(),
+        ..a
+    });
+    Some(heel)
+}
+
+pub(super) fn raise_for_snow(
+    support: &mut [Option<Surface>; 2],
+    snow: &gwe_render::snow_tracks::SnowTracks,
+) {
+    for s in support.iter_mut().flatten() {
+        let Some(p) = s.platform.as_mut().filter(|p| p.id.is_none()) else {
+            continue;
+        };
+        let depth = snow.footing(p.point.to_array()).depth_cm;
+        // A boot compresses the accumulation. Limit lift relative to physics
+        // so deep snow cannot push the knee outside the IK correction range.
+        let lift = (depth * 0.004).clamp(0.0, 0.06);
+        s.height += lift;
+        p.point.y += lift;
     }
 }
 
@@ -384,6 +453,7 @@ impl Feet {
         Some(FootProbes {
             ankles: [legs[0].ankle, legs[1].ankle],
             reach: gait.amplitude() * (0.27 - 0.09 * gait.crouch_weight()),
+            sole_probes: false,
         })
     }
 
@@ -526,6 +596,45 @@ impl Feet {
 }
 
 #[cfg(test)]
+mod sole_probe_tests {
+    use super::*;
+
+    fn support(point: Vec3, normal: Vec3) -> Surface {
+        Surface {
+            height: point.y,
+            normal,
+            platform: Some(Platform {
+                id: None,
+                position: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                point,
+                plane_normal: normal,
+            }),
+        }
+    }
+
+    #[test]
+    fn sole_bridges_seam_on_slope_but_rejects_split_step() {
+        let normal = Vec3::new(0.0, 1.0, -0.3).normalize();
+        let heel = support(Vec3::new(0.0, -0.027, -0.09), normal);
+        let toe = support(Vec3::new(0.0, 0.027, 0.09), normal);
+        let probe = Vec3::Y * PROBE_HEIGHT;
+        let seam = select_sole_support(None, Some(heel), Some(toe), probe).unwrap();
+        assert_eq!(seam.height, 0.0);
+        assert!(seam.normal.distance(normal) < 1e-6);
+        assert_eq!(seam.platform.unwrap().point, Vec3::ZERO);
+
+        let heel = support(Vec3::new(0.0, 0.0, -0.09), Vec3::Y);
+        let toe = support(Vec3::new(0.0, 0.16, 0.09), Vec3::Y);
+        assert_eq!(select_sole_support(None, Some(heel), Some(toe), probe), None);
+        assert_eq!(
+            select_sole_support(Some(heel), Some(heel), Some(toe), probe),
+            Some(heel)
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::body_app::{
@@ -541,6 +650,7 @@ mod tests {
         let probes = FootProbes {
             ankles: [Vec3::new(-0.15, 0.12, 0.0), Vec3::new(0.15, 0.12, 0.0)],
             reach: 0.25,
+            sole_probes: false,
         };
         ProbeCache::default().sample(world, probes, input, DT);
     }
@@ -682,6 +792,7 @@ mod tests {
             let probes = FootProbes {
                 ankles: [Vec3::new(-0.15, 0.12, 0.0), Vec3::new(0.15, 0.12, 0.0)],
                 reach: 0.0,
+                sole_probes: false,
             };
             let mut cache = ProbeCache::default();
             let mut previous = None;

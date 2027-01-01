@@ -253,6 +253,10 @@ impl VisualOptions {
 fn register_visual_cvars(reg: &mut CVars) {
     use gwe_core::{CVarDef, CVarFlags};
     let archive = CVarFlags::new().archive();
+    reg.register(CVarDef::new(
+        "r_body_sole_probes", "0", CVarKind::Bool,
+        "Sample heel and toe support, plant flat soles and account for packed snow",
+    ).flags(archive));
     reg.register(CVarDef::new("r_npc_face_material", "1", CVarKind::Bool,
         "Bind the separate NPC face texture at level load when available").flags(archive));
     reg.register(CVarDef::new("g_swim_sound", "1", CVarKind::Bool, "Swimming sounds").flags(archive));
