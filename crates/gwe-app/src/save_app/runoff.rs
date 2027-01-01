@@ -6,15 +6,19 @@ use gwe_save::{Reader, SaveError, Writer};
 pub(super) const SECTION: &str = "Weather/Runoff";
 pub(super) const VERSION: u32 = 1;
 const MAX_EDGE: u16 = 1024;
+// Width uses at most eleven bits. The high bit marks a second depth plane.
+const LAYERED: u16 = 1 << 15;
 const MAX_DEPTH: f32 = 32_768.0;
 const QUANTA: f32 = u16::MAX as f32;
 const HEADER_BYTES: usize = 36;
 
 pub(super) fn encode(snapshot: &RunoffSnapshot) -> Result<Vec<u8>, String> {
     let [width, height] = snapshot.size.map(|edge| edge as u16);
+    let count = usize::from(width) * usize::from(height);
+    let layered = snapshot.depth.len() == 2 * count;
     if snapshot.size != [u32::from(width), u32::from(height)]
         || !valid_grid(width, height, snapshot.grid, snapshot.elapsed)
-        || snapshot.depth.len() != usize::from(width) * usize::from(height)
+        || (!layered && snapshot.depth.len() != count)
         || snapshot.depth.iter().any(|&v| !(0.0..=MAX_DEPTH).contains(&v))
     {
         return Err(format!("{SECTION}: invalid live runoff field"));
@@ -23,7 +27,7 @@ pub(super) fn encode(snapshot: &RunoffSnapshot) -> Result<Vec<u8>, String> {
     let peak = snapshot.depth.iter().copied().fold(0.0_f32, f32::max);
     let cells_bytes = if peak > 0.0 { snapshot.depth.len() * 2 } else { 0 };
     let mut w = Writer::with_capacity(HEADER_BYTES + cells_bytes);
-    w.u16(width);
+    w.u16(width | if layered { LAYERED } else { 0 });
     w.u16(height);
     for component in snapshot.grid {
         w.f32(component);
@@ -51,7 +55,9 @@ fn valid_grid(width: u16, height: u16, grid: [f32; 4], elapsed: f32) -> bool {
 pub(super) fn decode(payload: &[u8]) -> Result<RunoffSnapshot, String> {
     let mut r = Reader::new(payload);
     let read = |error: SaveError| format!("{SECTION}: {error}");
-    let width = r.u16().map_err(read)?;
+    let packed_width = r.u16().map_err(read)?;
+    let width = packed_width & !LAYERED;
+    let planes = if packed_width & LAYERED != 0 { 2 } else { 1 };
     let height = r.u16().map_err(read)?;
     let grid = [
         r.f32().map_err(read)?,
@@ -65,7 +71,7 @@ pub(super) fn decode(payload: &[u8]) -> Result<RunoffSnapshot, String> {
     if !valid_grid(width, height, grid, elapsed) || !(0.0..=MAX_DEPTH).contains(&peak) {
         return Err(format!("{SECTION}: invalid grid, peak depth or step phase"));
     }
-    let count = usize::from(width) * usize::from(height);
+    let count = planes * usize::from(width) * usize::from(height);
     let expected = if peak > 0.0 { count * 2 } else { 0 };
     if r.remaining() != expected {
         return Err(format!("{SECTION}: invalid cell payload length"));
@@ -129,5 +135,17 @@ mod tests {
         let payload = encode(&snapshot).unwrap();
         assert_eq!(payload.len(), HEADER_BYTES);
         assert_eq!(decode(&payload).unwrap().depth, snapshot.depth);
+
+        snapshot.depth.extend_from_slice(&[0.0, 0.02, 0.0, 0.06]);
+        let payload = encode(&snapshot).unwrap();
+        assert_eq!(payload.len(), HEADER_BYTES + 2 * snapshot.depth.len());
+        let restored = decode(&payload).unwrap();
+        assert_eq!(restored.size, snapshot.size);
+        assert_eq!(restored.depth.len(), snapshot.depth.len());
+        for (decoded, original) in restored.depth.into_iter().zip(&snapshot.depth) {
+            assert!((decoded - original).abs() <= 0.06 / QUANTA);
+        }
+        snapshot.depth.fill(0.0);
+        assert_eq!(decode(&encode(&snapshot).unwrap()).unwrap().depth, snapshot.depth);
     }
 }

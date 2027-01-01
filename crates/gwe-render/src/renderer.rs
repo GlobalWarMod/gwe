@@ -9332,7 +9332,7 @@ impl Renderer {
         let previous = world.runoff_field.take().is_some();
         if controls.puddle_dynamic && controls.puddle_runoff > 0.0 && !world.runoff_upload_failed {
             if let Some(snapshot) = snapshot {
-                match crate::rain_cover::RunoffField::from_snapshot(cover, snapshot) {
+                match crate::rain_cover::RunoffField::restore(cover, snapshot, controls.puddle_layers) {
                     Ok(field) => world.runoff_field = Some(field),
                     Err(error) => log::warn!("puddle runoff restore skipped: {error}"),
                 }
@@ -9374,13 +9374,19 @@ impl Renderer {
                 let dynamic = level.is_some() && controls.puddle_dynamic && controls.puddle_runoff > 0.0;
                 let was_dynamic = world.runoff_field.is_some();
                 let mut upload = false;
+                if world.runoff_field.as_ref().is_some_and(|field| {
+                    field.has_lower() != (controls.puddle_layers && cover.has_runoff_layers())
+                }) {
+                    world.runoff_field = None;
+                    upload = true;
+                }
                 if dynamic && !world.runoff_upload_failed {
                     let rain = rain.unwrap_or(0.0);
                     if was_dynamic || rain > 0.0 || previous > 0.0 {
                         let field = world.runoff_field.get_or_insert_with(|| {
-                            crate::rain_cover::RunoffField::new(cover, previous)
+                            crate::rain_cover::RunoffField::layered(cover, previous, controls.puddle_layers)
                         });
-                        upload = field.advance(
+                        upload |= field.advance(
                             cover, rain, dt, controls.puddle_fill_time,
                             controls.puddle_evaporation_time / drying_rate,
                             (controls.puddle_shelter > 0.0).then_some((
@@ -9530,8 +9536,9 @@ impl Renderer {
                 packed[atmosphere + 27] = z;
             }
             packed[atmosphere + 31] = controls.puddle_depth.clamp(0.0, 1.0);
-            if self.world.as_ref().is_some_and(|world| world.runoff_field.is_some()) {
-                packed[atmosphere + 35] = controls.puddle_shelter.clamp(0.0, 1.0);
+            if let Some(field) = self.world.as_ref().and_then(|world| world.runoff_field.as_ref()) {
+                let shelter = controls.puddle_shelter.clamp(0.0, 1.0);
+                packed[atmosphere + 35] = if field.has_lower() { -1.0 - shelter } else { shelter };
             }
         }
         // Mask every weather update, including interpolated cycles and flashes.
