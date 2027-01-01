@@ -631,7 +631,7 @@ impl Renderer {
                 s.quality as f32,
                 self.snow_visible as u8 as f32,
                 f32::from(self.snow_drift_half_cm) * 0.005,
-                0.,
+                if self.snow_drift_shape { 1. } else { 0. },
                 0.,
                 0.,
             ];

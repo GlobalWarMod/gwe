@@ -268,6 +268,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_leaf_drift",
     "r_snow_quality",
     "r_snow_drift",
+    "r_snow_drift_shape",
     "r_snow_mesh",
     "r_snow_mesh_height",
     "r_snow_mesh_tracks",
@@ -356,7 +357,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_snow_history" | "g_snow_npc_radius" | "g_snow_npc_budget"
         | "g_snow_compaction" | "g_snow_slowdown" | "r_snow_tracks" | "snd_snow_steps"
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
-        | "r_snow_drift" | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
+        | "r_snow_drift" | "r_snow_drift_shape" | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
         | "r_snow_mesh_budget_kib" | "g_water_freeze" | "g_ice_heat_exchange"
         | "g_swim"
         | "g_swim_depth"
@@ -928,6 +929,7 @@ mod tests {
         let mut runtime = RuntimeCvars::new(&registry);
         for (name, value) in [
             ("r_snow_drift", "0.75"),
+            ("r_snow_drift_shape", "1"),
             ("r_snow_mesh", "2"),
             ("r_snow_mesh_height", "1.5"),
             ("r_snow_mesh_tracks", "0.5"),

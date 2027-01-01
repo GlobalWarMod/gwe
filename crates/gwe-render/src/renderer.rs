@@ -2049,6 +2049,7 @@ pub struct Renderer {
     leaf_drift: f32,
     snow_cover: [f32; 2],
     snow_drift_half_cm: u8,
+    snow_drift_shape: bool,
     snow_mesh: snow_mesh::Layer,
     snow_tracks: crate::snow_tracks::SnowTracks,
     snow_track_buffer: Buffer,
@@ -5329,6 +5330,7 @@ impl Renderer {
         leaf_drift: 0.,
         snow_cover: [0.; 2],
         snow_drift_half_cm: 0,
+        snow_drift_shape: false,
         snow_mesh: Default::default(),
         snow_tracks: Default::default(),
         snow_track_buffer,
@@ -7965,6 +7967,13 @@ impl Renderer {
         }
     }
 
+    pub fn set_snow_drift_shape(&mut self, smooth: bool) {
+        if self.snow_drift_shape != smooth {
+            self.snow_drift_shape = smooth;
+            self.env_visual_dirty = true;
+        }
+    }
+
     /// While playing an event, pause the renderer's hourly weather override.
     pub fn set_weather_event(&mut self, glow: Option<f32>) {
         self.sky_clock.effect = glow;
@@ -9500,6 +9509,10 @@ impl Renderer {
             let tracks = u32::from(self.snow_visible) << 18;
             let drift = u32::from(self.snow_drift_half_cm) << 19;
             packed[slot + 1] += (tracks | drift) as f32;
+            // Keep the 24-bit payload exact and store the profile in the sign.
+            if self.snow_drift_shape && drift != 0 {
+                packed[slot + 1] = -packed[slot + 1];
+            }
         }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();

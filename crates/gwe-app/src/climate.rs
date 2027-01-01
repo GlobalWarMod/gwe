@@ -334,6 +334,7 @@ pub(crate) fn register(registry: &mut CVars) {
             "Footprint relief strength, independent of movement",
         ),
         ("r_snow_drift", "0", Float { min: 0., max: 1. }, "Snow drifts along solid obstacles"),
+        ("r_snow_drift_shape", "0", Bool, "Smooth distance-based profile for snow drifts"),
         (
             "r_snow_quality",
             "2",
@@ -481,6 +482,7 @@ pub(crate) struct ClimateSettings {
     step_gain: f32,
     quality: u8,
     pub(crate) drift: f32,
+    drift_shape: bool,
     mesh_quality: u8,
     mesh_height: f32,
     mesh_tracks: f32,
@@ -559,6 +561,7 @@ impl ClimateSettings {
             step_gain: f("snd_snow_steps", 1.),
             quality: reg.get_i32("r_snow_quality").unwrap_or(2) as u8,
             drift: f("r_snow_drift", 0.),
+            drift_shape: reg.get_bool("r_snow_drift_shape").unwrap_or(false),
             mesh_quality: reg.get_i32("r_snow_mesh").unwrap_or(0) as u8,
             mesh_height: f("r_snow_mesh_height", 1.),
             mesh_tracks: f("r_snow_mesh_tracks", 1.),
@@ -687,6 +690,7 @@ pub(crate) fn parse_leaf_litter_snapshot(text: &str) -> Option<f64> {
 
 struct Resume {
     water: f64,
+    drift_cm: Option<f64>,
     ground: f32,
     year: f64,
     marks: String,
@@ -706,8 +710,9 @@ fn encode_snapshot(
     marks: &str,
     ice: Option<&WaterHeat>,
     damage: &str,
+    drift_cm: Option<f64>,
 ) -> String {
-    if let Some(heat) = ice {
+    let state = if let Some(heat) = ice {
         let initial = heat.initial_c;
         let energy = heat.ice.snapshot();
         if damage.is_empty() {
@@ -717,6 +722,11 @@ fn encode_snapshot(
         }
     } else {
         format!("v1;{water};{ground};{year};{marks}")
+    };
+    if let Some(depth) = drift_cm {
+        format!("v4;{depth};{state}")
+    } else {
+        state
     }
 }
 
@@ -724,6 +734,16 @@ fn parse_snapshot(src: &str) -> Option<Resume> {
     if src.len() > STATE_MAX {
         return None;
     }
+    let (drift_cm, src) = if let Some(data) = src.strip_prefix("v4;") {
+        let (depth, state) = data.split_once(';')?;
+        let depth = depth.parse::<f64>().ok()?;
+        if !(0.0..=15.5).contains(&depth) {
+            return None;
+        }
+        (Some(depth), state)
+    } else {
+        (None, src)
+    };
     let mut fields = src.split(';');
     let version = fields.next()?;
     let water = fields.next()?.parse::<f64>().ok()?;
@@ -763,6 +783,7 @@ fn parse_snapshot(src: &str) -> Option<Resume> {
     }
     Some(Resume {
         water,
+        drift_cm,
         ground,
         year,
         marks: marks.to_owned(),
@@ -811,6 +832,7 @@ impl ClimateRuntime {
         if force || self.pending.is_some() {
             self.clock = Default::default();
             self.snow = Default::default();
+            self.drift_cm = 0.;
             self.water_heat = None;
             self.tracks.reset_ice();
             if let Some(saved) = &self.pending {
@@ -886,7 +908,7 @@ impl ClimateRuntime {
             if saved.ice.is_none() || saved.ice.as_ref().filter(keep_heat).is_some() {
                 return;
             }
-            encode_snapshot(saved.water, saved.ground, saved.year, &saved.marks, None, "")
+            encode_snapshot(saved.water, saved.ground, saved.year, &saved.marks, None, "", saved.drift_cm)
         } else if let Some(sample) = &self.thermal {
             encode_snapshot(
                 self.snow.water_mm,
@@ -895,6 +917,7 @@ impl ClimateRuntime {
                 &self.tracks.snapshot(),
                 self.water_heat.as_ref().filter(keep_heat),
                 &self.tracks.ice_snapshot(),
+                self.settings.filter(|cfg| cfg.drift > 0.).map(|_| self.drift_cm),
             )
         } else {
             String::new()
@@ -940,6 +963,7 @@ impl ClimateRuntime {
             renderer.set_snowfall(0., 1.);
             renderer.set_snow_cover(0., 0, 0., 0.);
             renderer.set_snow_drift(0.);
+            renderer.set_snow_drift_shape(false);
             renderer.set_water_ice([0.; 3], 0);
             renderer.set_ice_surface(0., &[]);
             self.tracks.reset_ice();
@@ -1025,7 +1049,9 @@ impl ClimateRuntime {
                 thermal.ground,
             );
         }
-        if !underground {
+        if let Some(depth) = saved.as_ref().and_then(|saved| saved.drift_cm) {
+            self.drift_cm = depth;
+        } else if !underground {
             self.drift_cm = advance_drift(
                 self.drift_cm, cfg, now.elapsed, reset || saved.is_some(),
                 self.flux * solid, thermal.air, thermal.ground,
@@ -1081,6 +1107,7 @@ impl ClimateRuntime {
         } else {
             self.drift_cm as f32 * cfg.drift
         });
+        renderer.set_snow_drift_shape(cfg.drift_shape);
         renderer.set_snow_cover(
             if underground {
                 0.
@@ -1174,6 +1201,34 @@ mod tests {
 
     fn settings() -> ClimateSettings {
         ClimateSettings::read(&lock(&new_registry()))
+    }
+
+    #[test]
+    fn snow_snapshot_preserves_drift_and_reads_legacy_state() {
+        for depth in [0., 3.125, 15.5] {
+            let state = encode_snapshot(9., -2., 1200., "", None, "", Some(depth));
+            let saved = parse_snapshot(&state).unwrap();
+            assert_eq!(saved.drift_cm, Some(depth));
+            assert_eq!(saved.water, 9.);
+        }
+        let heat = WaterHeat { initial_c: 3., ice: Ice::new(3.) };
+        let state = encode_snapshot(9., -2., 1200., "", Some(&heat), "", Some(4.));
+        let saved = parse_snapshot(&state).unwrap();
+        assert_eq!(saved.drift_cm, Some(4.));
+        assert_eq!(saved.ice.unwrap().initial_c, 3.);
+        assert_eq!(parse_snapshot("v1;9;-2;1200;").unwrap().drift_cm, None);
+        for depth in ["-0.1", "15.6", "NaN", "inf"] {
+            assert!(parse_snapshot(&format!("v4;{depth};v1;9;-2;1200;")).is_none());
+        }
+    }
+
+    #[test]
+    fn drift_shape_is_opt_in() {
+        let cvars = new_registry();
+        let mut reg = lock(&cvars);
+        assert!(!ClimateSettings::read(&reg).drift_shape);
+        reg.set("r_snow_drift_shape", "1").unwrap();
+        assert!(ClimateSettings::read(&reg).drift_shape);
     }
 
     #[test]
