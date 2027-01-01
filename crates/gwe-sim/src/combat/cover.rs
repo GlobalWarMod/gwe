@@ -147,7 +147,10 @@ impl WorldSim {
             };
             let result = classify(&mut geometry, position, enemy, nav_step);
             self.combat.search = search;
-            let previous = self.current_cover_probe(slot).and_then(|probe| probe.pose);
+            // The new geometry has now passed all checks. Reuse only the
+            // animation clock if the same profile survived a moving door.
+            // Never reuse a stale exit or visibility result.
+            let previous = self.agents[slot].combat.cover_probe.and_then(|probe| probe.pose);
             let pose = result.map(|(profile, yaw, _)| CoverPose {
                 profile,
                 yaw,

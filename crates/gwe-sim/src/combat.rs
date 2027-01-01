@@ -5991,7 +5991,8 @@ mod tests {
         assert!(sim.agent_cover_pose(0).is_none());
         sim.tick = 3;
         sim.combat_cover_profiles(3, &mut counters);
-        assert_eq!(sim.agent_cover_pose(0).unwrap().since_tick, 3);
+        // The probe was revalidated but the pose did not change.
+        assert_eq!(sim.agent_cover_pose(0).unwrap().since_tick, 2);
     }
 
     #[test]
