@@ -633,7 +633,7 @@ impl WorldSim {
         let Some(toward) = Vec3::new(line.x, 0., line.z).try_normalize() else { return };
         let lateral = Vec3::new(-toward.z, 0., toward.x);
         let previous = agent.combat.lane_step.filter(|step| {
-            step.target == target && step.from.distance_squared(from) < 0.02 * 0.02
+            step.target == target && (step.from - from).length_squared() < 0.02 * 0.02
                 && step.toward.dot(toward) > 0.999
         });
         if previous.is_some_and(|step| {
