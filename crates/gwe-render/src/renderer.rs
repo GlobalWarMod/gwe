@@ -9352,7 +9352,7 @@ impl Renderer {
             }
         }
         if previous || world.runoff_field.is_some() {
-            if let Err(error) = cover.update_runoff(&*self.device, texture, world.runoff_field.as_ref()) {
+            if let Err(error) = cover.update_runoff(&*self.device, texture, world.runoff_field.as_mut()) {
                 log::warn!("puddle runoff restore upload failed: {error}");
                 world.runoff_field = None;
                 world.runoff_upload_failed = true;
@@ -9413,7 +9413,7 @@ impl Renderer {
                     upload = true;
                 }
                 if upload {
-                    if let Err(error) = cover.update_runoff(&*self.device, texture, world.runoff_field.as_ref()) {
+                    if let Err(error) = cover.update_runoff(&*self.device, texture, world.runoff_field.as_mut()) {
                         log::warn!("puddle runoff upload failed: {error}");
                         world.runoff_field = None;
                         world.runoff_upload_failed = true;
