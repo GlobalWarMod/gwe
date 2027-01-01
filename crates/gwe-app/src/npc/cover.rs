@@ -143,35 +143,44 @@ mod tests {
         let mut ogf = OgfFile::parse(&data).unwrap();
         let skeleton = Skeleton::from_ogf(&ogf).unwrap();
         let bank = CoverAnimations::load(&root, &ogf.motion_refs, &skeleton);
-        let low = bank
-            .get(CoverProfile::LowWall)
-            .expect("hero's low wall motion set");
-        let (enter, enter_time) = low.sample(0., None, None);
-        let (hold, hold_time) = low.sample(5., None, None);
-        assert_eq!(enter.name, CoverProfile::LowWall.motions().enter);
-        assert_eq!(hold.name, CoverProfile::LowWall.motions().hold);
-        assert_eq!(low.sample(5., Some(0.), None).0.name, low.reload.name);
-        assert_eq!(low.sample(5., None, Some(0.)).0.name, low.expose.name);
         let mut a = Vec::new();
         let mut b = Vec::new();
         let mut scratch = PoseScratch::new();
-        for (clip, time, out) in [(enter, enter_time, &mut a), (hold, hold_time, &mut b)] {
-            sample_skinning_actor(
-                &ActorAnim {
-                    skeleton: &skeleton,
-                    clip,
-                    time,
-                    fade_clip: None,
-                    fade_time: 0.0,
-                    fade: 0.0,
-                },
-                &mut scratch,
-                out,
+        for profile in CoverProfile::ALL {
+            let clips = bank
+                .get(profile)
+                .unwrap_or_else(|| panic!("missing {profile:?} motion set"));
+            let (enter, enter_time) = clips.sample(0., None, None);
+            let held = enter.duration / enter.speed.max(0.01) + 0.1;
+            let (hold, hold_time) = clips.sample(held, None, None);
+            assert_eq!(enter.name, profile.motions().enter);
+            assert_eq!(hold.name, profile.motions().hold);
+            assert_eq!(
+                clips.sample(held, Some(0.), None).0.name,
+                profile.motions().reload
             );
+            assert_eq!(
+                clips.sample(held, None, Some(0.)).0.name,
+                profile.motions().expose
+            );
+            for (clip, time, out) in [(enter, enter_time, &mut a), (hold, hold_time, &mut b)] {
+                sample_skinning_actor(
+                    &ActorAnim {
+                        skeleton: &skeleton,
+                        clip,
+                        time,
+                        fade_clip: None,
+                        fade_time: 0.0,
+                        fade: 0.0,
+                    },
+                    &mut scratch,
+                    out,
+                );
+            }
+            assert_eq!(a.len(), skeleton.bone_count());
+            assert!(a.iter().chain(&b).all(|m| m.is_finite()));
+            assert_ne!(a, b, "{profile:?} entry and hold");
         }
-        assert_eq!(a.len(), skeleton.bone_count());
-        assert!(a.iter().chain(&b).all(|m| m.is_finite()));
-        assert_ne!(a, b);
         ogf.motion_refs.clear();
         assert!(CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
             .get(CoverProfile::LowWall)
