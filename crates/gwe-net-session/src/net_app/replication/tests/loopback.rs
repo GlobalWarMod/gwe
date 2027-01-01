@@ -268,7 +268,9 @@ fn npc_cover_round_trip_tracks_life_and_pose_clock() {
         reload_window: Some((1, 60)),
         ammo: 3,
         aiming: true,
+        ..Default::default()
     });
+    object.state.flags |= FLAG_GROUNDED;
 
     fn wait_for(
         host: &mut NetSession,
@@ -303,6 +305,7 @@ fn npc_cover_round_trip_tracks_life_and_pose_clock() {
     assert_eq!(npc.weapon, 0xb310_21fa_59c0_ae07);
     assert_eq!(npc.reload_window, Some((1, 60)));
     assert_eq!(npc.last_shot_tick, None);
+    assert!(npc.alive && npc.grounded && !npc.swimming && !npc.downed);
     wait_for(&mut host, &mut client, &mut tick, &object, |client| {
         client.remote_npcs().any(|current| current.tick > npc.tick)
     });
@@ -335,17 +338,44 @@ fn npc_cover_round_trip_tracks_life_and_pose_clock() {
         client.remote_npcs().any(|npc| npc.last_shot_tick == Some(shot_tick) && npc.ammo == 3)
     });
 
-    object.state.flags &= !FLAG_ALIVE;
+    let takeoff_tick = tick;
+    object.state.flags &= !FLAG_GROUNDED;
+    object.state.velocity = [1.0, 3.0, 0.0];
+    object.state.npc.as_mut().unwrap().air_since_tick = Some(takeoff_tick);
     wait_for(&mut host, &mut client, &mut tick, &object, |client| {
-        client.remote_npcs().next().is_none()
+        client.remote_npcs().any(|npc| {
+            !npc.grounded && npc.velocity[1] == 3.0 && npc.air_since_tick == Some(takeoff_tick)
+        })
+    });
+
+    object.state.flags |= FLAG_SWIMMING;
+    object.state.npc.as_mut().unwrap().air_since_tick = None;
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().any(|npc| npc.swimming && npc.air_since_tick.is_none())
+    });
+    object.state.flags = FLAG_ALIVE | FLAG_GROUNDED | FLAG_DOWNED;
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().any(|npc| npc.alive && npc.grounded && npc.downed && !npc.swimming)
+    });
+
+    let death_tick = tick;
+    object.state.flags = FLAG_GROUNDED;
+    object.state.hp = 0.0;
+    object.state.npc.as_mut().unwrap().death_tick = Some(death_tick);
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().any(|npc| {
+            !npc.alive && !npc.downed && npc.death_tick == Some(death_tick) && npc.hp == 0.0
+        })
     });
     object.key = npc_key((7, 2));
     let npc = object.state.npc.as_mut().unwrap();
     npc.generation = 2;
     npc.last_shot_tick = None;
+    npc.death_tick = None;
     object.state.flags |= FLAG_ALIVE;
+    object.state.hp = 100.0;
     wait_for(&mut host, &mut client, &mut tick, &object, |client| {
         client.remote_npcs().any(|npc| npc.generation == 2 && npc.cover.is_none()
-            && npc.last_shot_tick.is_none())
+            && npc.last_shot_tick.is_none() && npc.death_tick.is_none())
     });
 }

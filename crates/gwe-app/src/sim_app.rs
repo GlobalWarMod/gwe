@@ -205,11 +205,20 @@ impl SimRuntime {
             nav_budget_us: 0,
             ..SimConfig::default()
         };
-        let sim = if let Some(profile) = crate::level::cover_capture_profile(level)? {
+        let cover_profile = crate::level::cover_capture_profile(level)?;
+        let npc_air_qa = std::env::var("GWE_NPC_AIR_QA").as_deref() == Ok("1");
+        if npc_air_qa && cover_profile != Some(gwe_configs::cover_profiles::CoverProfile::LowWall) {
+            return Err("GWE_NPC_AIR_QA requires GWE_COVER_CAPTURE_PROFILE=LowWall".into());
+        }
+        let sim = if let Some(profile) = cover_profile {
             if agents != 2 || !combat || alife || campaign {
                 return Err("cover capture requires --sim --sim-agents 2 --combat".into());
             }
-            WorldSim::new_cover_capture(&cfg, profile)?
+            if npc_air_qa {
+                WorldSim::new_npc_air_qa(&cfg)?
+            } else {
+                WorldSim::new_cover_capture(&cfg, profile)?
+            }
         } else {
             let mut sim = WorldSim::new_with_cform_and_ice(&cfg, prepared, prepare_ice)
                 .map_err(|e| format!("world sim: {e}"))?;

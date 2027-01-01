@@ -208,7 +208,16 @@ pub struct NpcPresentation {
     pub reload_window: Option<(u64, u64)>,
     pub ammo: u32,
     pub aiming: bool,
+    /// First completed tick of the current unsupported movement interval.
+    pub air_since_tick: Option<u64>,
+    /// Authoritative death onset. Restored corpses have no onset tick.
+    pub death_tick: Option<u64>,
 }
+
+const NPC_AIMING: u8 = 1 << 0;
+const NPC_HAS_AIR_TICK: u8 = 1 << 1;
+const NPC_HAS_DEATH_TICK: u8 = 1 << 2;
+const NPC_PRESENTATION_FLAGS: u8 = NPC_AIMING | NPC_HAS_AIR_TICK | NPC_HAS_DEATH_TICK;
 
 /// A held SmartCover pose. Profile ids 0 through 5 are assigned by the session.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -281,7 +290,17 @@ pub fn write_object_fields(
             w.write_varint_u32(npc.motion_epoch);
             w.write_u64_le(npc.weapon);
             w.write_varint_u32(npc.ammo);
-            w.write_bool(npc.aiming);
+            let mut flags = 0;
+            if npc.aiming {
+                flags |= NPC_AIMING;
+            }
+            if npc.air_since_tick.is_some() {
+                flags |= NPC_HAS_AIR_TICK;
+            }
+            if npc.death_tick.is_some() {
+                flags |= NPC_HAS_DEATH_TICK;
+            }
+            w.write_u8(flags);
             w.write_bool(npc.cover.is_some());
             if let Some(cover) = npc.cover {
                 w.write_u8(cover.profile);
@@ -293,6 +312,12 @@ pub fn write_object_fields(
             if let Some((start, end)) = npc.reload_window {
                 w.write_varint_u64(start);
                 w.write_varint_u64(end);
+            }
+            if let Some(tick) = npc.air_since_tick {
+                w.write_varint_u64(tick);
+            }
+            if let Some(tick) = npc.death_tick {
+                w.write_varint_u64(tick);
             }
         }
     }
@@ -346,7 +371,10 @@ fn read_npc(r: &mut NetReader<'_>) -> Result<NpcPresentation, NetError> {
     let motion_epoch = r.read_varint_u32()?;
     let weapon = r.read_u64_le()?;
     let ammo = r.read_varint_u32()?;
-    let aiming = r.read_bool()?;
+    let flags = r.read_u8()?;
+    if flags & !NPC_PRESENTATION_FLAGS != 0 {
+        return Err(NetError::InvalidNpcPresentation);
+    }
     let cover = if r.read_bool()? {
         let profile = r.read_u8()?;
         let yaw = r.read_f32()?;
@@ -374,6 +402,8 @@ fn read_npc(r: &mut NetReader<'_>) -> Result<NpcPresentation, NetError> {
     } else {
         None
     };
+    let air_since_tick = if flags & NPC_HAS_AIR_TICK != 0 { Some(r.read_varint_u64()?) } else { None };
+    let death_tick = if flags & NPC_HAS_DEATH_TICK != 0 { Some(r.read_varint_u64()?) } else { None };
     Ok(NpcPresentation {
         slot,
         generation,
@@ -383,7 +413,9 @@ fn read_npc(r: &mut NetReader<'_>) -> Result<NpcPresentation, NetError> {
         last_shot_tick,
         reload_window,
         ammo,
-        aiming,
+        aiming: flags & NPC_AIMING != 0,
+        air_since_tick,
+        death_tick,
     })
 }
 
@@ -754,9 +786,11 @@ impl DeltaReplica {
             updates.insert(object.object_id, state);
         }
         for state in updates.values() {
-            if state.npc.and_then(|npc| npc.last_shot_tick)
-                .is_some_and(|tick| tick == 0 || tick > delta.tick.raw())
-            {
+            if state.npc.is_some_and(|npc| {
+                npc.last_shot_tick == Some(0)
+                    || [npc.last_shot_tick, npc.air_since_tick, npc.death_tick]
+                        .into_iter().flatten().any(|tick| tick > delta.tick.raw())
+            }) {
                 return Err(NetError::InvalidNpcPresentation);
             }
         }
@@ -898,6 +932,43 @@ mod tests {
         assert_eq!(replica.apply(&delta), Err(NetError::InvalidNpcPresentation));
         assert_eq!(replica.tick(), Tick::new(12));
         assert_eq!(replica.object(42).unwrap().npc.unwrap().last_shot_tick, Some(12));
+    }
+
+    #[test]
+    fn npc_motion_ticks_round_trip_and_reject_future_onsets() {
+        let mut state = full_state();
+        let mut npc = NpcPresentation { generation: 1, air_since_tick: Some(12), ..Default::default() };
+        state.npc = Some(npc);
+        let mut replica = DeltaReplica::new();
+        let mut full = SnapshotDelta::new(Tick::new(11), DeltaHeader::default());
+        full.spawns.push(SpawnRecord::new(42, 0, state));
+        assert_eq!(replica.apply(&full), Err(NetError::InvalidNpcPresentation));
+        full.tick = Tick::new(12);
+        replica.apply(&full).unwrap();
+        assert_eq!(replica.object(42).unwrap().npc, Some(npc));
+
+        let mut delta = SnapshotDelta::new(Tick::new(13), DeltaHeader {
+            base_tick: Tick::new(12), ..Default::default()
+        });
+        npc.air_since_tick = None;
+        npc.death_tick = Some(14);
+        state.npc = Some(npc);
+        delta.objects.push(ObjectDelta::new(42, encode_record(&state, NetFieldMask::NPC)));
+        assert_eq!(replica.apply(&delta), Err(NetError::InvalidNpcPresentation));
+        assert_eq!(replica.tick(), Tick::new(12));
+        assert_eq!(replica.object(42).unwrap().npc.unwrap().air_since_tick, Some(12));
+
+        delta.tick = Tick::new(14);
+        replica.apply(&delta).unwrap();
+        assert_eq!(replica.object(42).unwrap().npc, Some(npc));
+
+        // Death at simulation tick zero is distinct from an unknown onset.
+        npc.death_tick = Some(0);
+        state.npc = Some(npc);
+        let bytes = encode_record(&state, NetFieldMask::NPC);
+        let mut decoded = ObjectState::default();
+        DeltaReader::new(&bytes).unwrap().apply(&mut decoded).unwrap();
+        assert_eq!(decoded.npc, Some(npc));
     }
 
     #[test]

@@ -12,6 +12,7 @@ const MAX_MANEUVER_ATTEMPTS: usize = 8;
 const MAX_MANEUVER_RESERVATIONS: usize = 16;
 // Body clearance used by the guarded NPC walk. Leave room for the stair nose.
 const FLANK_BODY_HALF_HEIGHT: f32 = 0.46;
+const FLANK_CLEARANCE_MAX_SPACING: f32 = WALK_SPEED * (1.0 / 60.0);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Maneuver {
@@ -850,7 +851,11 @@ impl WorldSim {
         let controller = npc_controller(from);
         let radius = controller.radius;
         let min_normal = controller.max_slope_climb_angle.cos();
-        let samples = (horizontal_distance(from, to) / (radius * 0.5)).ceil().max(1.0) as u32;
+        // A low crest can leave a narrow strip where the ground snap puts
+        // the body into its trailing face. Sample at 60 Hz walk-step spacing
+        // to catch narrow blocked strips and bound the work at higher rates.
+        let sample_spacing = FLANK_CLEARANCE_MAX_SPACING.min(radius * 0.5);
+        let samples = (horizontal_distance(from, to) / sample_spacing).ceil().max(1.0) as u32;
         // Cover the controller's lateral gap.
         // Keep the existing vertical allowance for low steps.
         let margin = controller.offset;
@@ -1021,3 +1026,29 @@ pub(super) fn decode(
 
 #[path = "tactics/zone.rs"]
 mod zone;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires Factory assets"]
+    fn flank_rejects_ground_snap_into_low_crest() {
+        let sim = WorldSim::new(&SimConfig {
+            root: std::env::var("GWE_ROOT").unwrap(),
+            level: "factory".into(),
+            agents: 1,
+            hz: 60,
+            ..Default::default()
+        })
+        .unwrap();
+        let from = Vec3::new(-49.581245, 1.042181, 175.00122);
+        let to = Vec3::new(-49.000015, 1.0357257, 175.0);
+        let mut counters = TickCounters::default();
+
+        // The centre remains in sight, but the support drops right behind the
+        // crest while the rear of the capsule still overlaps it.
+        assert!(sim.combat_clear_leg(from, to, &mut counters));
+        assert!(!sim.flank_leg_has_room(from, to, &mut counters));
+    }
+}

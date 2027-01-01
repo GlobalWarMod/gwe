@@ -1371,6 +1371,18 @@ impl AnimationStateMachine {
         }
     }
 
+    pub(crate) fn sync_air_age(&mut self, lib: &AnimLibrary, age: f32) {
+        if self.state != AnimState::Jump || !age.is_finite() { return; }
+        let clip = self.current_clip(lib);
+        self.time = if clip.holds_last_key() {
+            age.min((clip.duration - 1. / SAMPLE_FPS).max(0.))
+        } else if clip.duration > 0. {
+            age.rem_euclid(clip.duration)
+        } else {
+            0.
+        };
+    }
+
     pub(crate) fn sync_fire_age(&mut self, lib: &AnimLibrary, seconds: f32) {
         if self.state == AnimState::Fire && seconds.is_finite() {
             let end = (self.current_clip(lib).duration - 1.0 / SAMPLE_FPS).max(0.0);

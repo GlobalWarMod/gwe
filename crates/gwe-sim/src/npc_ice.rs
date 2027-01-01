@@ -186,6 +186,11 @@ fn step_ice_exit(
 }
 
 impl WorldSim {
+    pub(super) fn clear_swimmer_air_history(&mut self) {
+        for &index in self.npc_ice.swimming.keys() {
+            self.agents[index].motion.air_since_tick = None;
+        }
+    }
     /// One local fixed step. Treat a closed ice surface and liquid as
     /// separate inputs so open-water swimming also works without seasons.
     pub fn tick_with_npc_water(

@@ -52,6 +52,7 @@ pub struct AgentView {
     pub community: u8,
     pub hostile_to_player: bool,
     pub grounded: bool,
+    pub air_since_tick: Option<u64>,
     pub swimming: bool,
     /// Ticks since lethal damage, saturated for restored corpses.
     pub death_age: u32,
@@ -605,7 +606,9 @@ impl RemoteNpcWorld {
         self.view.agents.clear();
         self.view.weapon_ids.clear();
         for npc in session.remote_npcs() {
-            let weapon = if npc.weapon == 0 {
+            let weapon = if !npc.alive {
+                0
+            } else if npc.weapon == 0 {
                 self.fixture_weapon
             } else {
                 self.weapon_sections.get(&npc.weapon).copied().unwrap_or(0)
@@ -651,8 +654,15 @@ impl RemoteNpcWorld {
                     ..Default::default()
                 },
                 capsule: Some(position),
-                alive: true,
-                grounded: true,
+                alive: npc.alive,
+                grounded: npc.grounded,
+                air_since_tick: npc.air_since_tick,
+                swimming: npc.swimming,
+                downed: npc.downed,
+                death_age: if npc.alive { 0 } else {
+                    npc.death_tick.and_then(|start| tick.checked_sub(start))
+                        .and_then(|age| u32::try_from(age).ok()).unwrap_or(u32::MAX)
+                },
                 aiming: npc.aiming,
                 ammo: npc.ammo,
                 last_shot_tick: npc.last_shot_tick,
@@ -971,6 +981,7 @@ impl WorldViewStore {
                         .map(|s|s.faction.as_str())),
                     hostile_to_player: combat && sim.is_hostile_to_player(index),
                     grounded: sim.character_supported(index),
+                    air_since_tick: sim.agent_air_since_tick(index),
                     swimming: sim.npc_swimming(index),
                     death_age: sim.agent_death_age(index),
                     reload_window: if combat { sim.agent_reload_window(index) } else { None },

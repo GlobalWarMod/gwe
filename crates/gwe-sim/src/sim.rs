@@ -33,6 +33,8 @@ mod mt_overlap;
 mod movement_ecs;
 #[path = "npc_ice.rs"]
 mod npc_ice;
+#[path = "npc_air_qa.rs"]
+mod npc_air_qa;
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -1347,6 +1349,8 @@ struct MotionTrack {
     intent: bool,
     epoch: u32,
     corrections: u32,
+    /// First completed tick without support in the current airborne interval.
+    air_since_tick: Option<u64>,
     /// A discontinuity was requested before the next commit (recovery).
     cut: bool,
     /// At least one committed snapshot exists.
@@ -1370,6 +1374,7 @@ impl MotionTrack {
             intent: false,
             epoch: 0,
             corrections: 0,
+            air_since_tick: None,
             cut: false,
             primed: true,
         }
@@ -1463,6 +1468,7 @@ impl MotionTrack {
     /// Re-seeds the history after a snapshot restore (F9): two identical
     /// snapshots at the restored position, path and speed reset, epoch bumped.
     fn restore(&mut self, position: Vec3, tick: u64, live: bool) {
+        self.air_since_tick = None;
         if !live {
             self.primed = false;
             self.actual_speed = 0.0;
@@ -1881,6 +1887,7 @@ fn commit_motion(
         })
         .filter(|s| s.is_finite())
         .unwrap_or(0.0);
+    let epoch = agent.motion.epoch;
     agent.motion.commit(
         old,
         out.position,
@@ -1889,6 +1896,11 @@ fn commit_motion(
         requested_speed,
         agent.motion.intent,
     );
+    if out.grounded || !agent.combat.alive {
+        agent.motion.air_since_tick = None;
+    } else if agent.motion.epoch != epoch || agent.motion.air_since_tick.is_none() {
+        agent.motion.air_since_tick = Some(completed_tick);
+    }
 }
 
 /// Capsule-centre snapshots of the spawn diagnostics checkpoints (plan 55, N1).
@@ -1907,6 +1919,7 @@ pub struct WorldSim {
     escort: escort::Escort,
     camps: living_world::Camps,
     living_world_fixture: living_world::Fixture,
+    npc_air_qa: bool,
     /// ECS world holding `Position`, `Velocity`, `Goal`, `Agent` and [`PhysCharacter`].
     pub world: World,
     /// Physics world owning the static level trimesh and the character controllers.
@@ -2789,6 +2802,7 @@ impl WorldSim {
                 Default::default()
             },
             living_world_fixture: living_world::Fixture::for_level(&config.level),
+            npc_air_qa: false,
             alife_squad_last_pos: vec![[f32::NAN; 3]; alife_squads],
             alife_squad_last_state: vec![0xFFu8; alife_squads],
             alife_squad_last_leader: vec![(u32::MAX, u32::MAX); alife_squads],
@@ -3104,6 +3118,16 @@ impl WorldSim {
     /// Controller support at the last committed move, without a terrain query.
     pub fn character_supported(&self, index: usize) -> bool {
         self.agents.get(index).and_then(|a| self.physics.character_grounded(a.character)) == Some(true)
+    }
+
+    /// The start tick of the current airborne interval, for animation sampling.
+    pub fn agent_air_since_tick(&self, index: usize) -> Option<u64> {
+        let agent = self.agents.get(index)?;
+        let tick = agent.motion.air_since_tick?;
+        if agent.removed || !agent.combat.alive || self.character_supported(index) {
+            return None;
+        }
+        Some(tick)
     }
 
     /// Centre of a grounded foot contact at the controller's last support height.
@@ -3971,7 +3995,7 @@ impl WorldSim {
         // a2) real combat phases (`--combat` only; near-zero cost when disabled) ------------
         let mut combat_sensors_ns = 0u64;
         let mut combat_fire_ns = 0u64;
-        if self.combat.enabled && !self.living_world_fixture.active() {
+        if self.combat.enabled && !self.living_world_fixture.active() && !self.npc_air_qa {
             let t = Instant::now();
             {
                 let _z = gwe_profiler::zone!("sim/combat_sensors");
@@ -4107,6 +4131,7 @@ impl WorldSim {
         {
             let _z = gwe_profiler::zone!("sim/commit");
             self.commit(&outcomes, &mut counters);
+            self.clear_swimmer_air_history();
             // Keep initialized rows so dense movement workers can overwrite
             // disjoint slices on the next step, even if the crowd shrinks.
             // Match the Rapier dense path, including medium-sized crowds.
@@ -4315,6 +4340,9 @@ impl WorldSim {
                 self.build_requests_parallel(Some(counters));
             } else {
                 self.build_requests();
+            }
+            if self.npc_air_qa {
+                self.drive_npc_air_qa();
             }
         }
         let moves_ns = t.elapsed().as_nanos() as u64;
