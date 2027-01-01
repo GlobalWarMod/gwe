@@ -186,9 +186,10 @@ impl LiveWeapon {
             // World models may include detachable addon surfaces as OGF siblings.
             if node.texture.as_ref().is_some_and(|texture| {
                 texture.textures.iter().any(|name| {
-                    name.to_ascii_lowercase()
-                        .replace('\\', "/")
-                        .starts_with("wpn/wpn_addons/")
+                    let path = name.to_ascii_lowercase().replace('\\', "/");
+                    path.starts_with("wpn/wpn_addons/")
+                        && !path.starts_with("wpn/wpn_addons/wpn_stock_")
+                        && !path.starts_with("wpn/wpn_addons/wpn_pistolgrip_")
                 })
             }) {
                 continue;
@@ -238,6 +239,73 @@ impl LiveWeapon {
         if parts.is_empty() {
             return Err("no textured world weapon surfaces".into());
         }
+        // Some modular exports omit the entire shoulder stock from the
+        // receiver. Only attach it if the configured grip still lacks a tail.
+        if !parts
+            .iter()
+            .flat_map(|(m, _)| &m.vertices)
+            .any(|v| grip.offset.transform_point3(Vec3::from_array(v.position)).z < -0.16)
+        {
+            for slot in 1..=8 {
+                let Some(addon) = config.value(section, &format!("slot_{slot}"))
+                    .map(str::trim)
+                    .filter(|s| s.contains("_stock_"))
+                else {
+                    continue;
+                };
+                let Some(offset) = config.value(section, &format!("addon_slot_{slot}_offset")) else {
+                    continue;
+                };
+                let Some(path) = config
+                    .value(addon, "visual")
+                    .and_then(crate::statics::visual_virtual_path)
+                else {
+                    continue;
+                };
+                let Some((frame, stock)) = stock_attachment(root, &ogf, offset, &path) else {
+                    continue;
+                };
+                for node in if stock.children.is_empty() {
+                    std::slice::from_ref(&stock)
+                } else {
+                    &stock.children
+                } {
+                    let mut mesh = SkinnedMesh {
+                        bone_count: (count + 2) as u32,
+                        ..Default::default()
+                    };
+                    let (mut textures, mut notes) = (Vec::new(), Vec::new());
+                    if collect_visual(
+                        node,
+                        stock.bones.len().max(1),
+                        &mut mesh.vertices,
+                        &mut mesh.indices,
+                        &mut textures,
+                        &mut notes,
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    for v in &mut mesh.vertices {
+                        v.position = frame
+                            .transform_point3(Vec3::from_array(v.position))
+                            .to_array();
+                        v.normal = frame
+                            .transform_vector3(Vec3::from_array(v.normal))
+                            .to_array();
+                        v.bones = [count as u16, 0, 0, 0];
+                        v.weights = [1., 0., 0., 0.];
+                    }
+                    if mesh.validate().is_ok() {
+                        if let Some((_, texture)) = load_ogf_texture(root, &textures, &mut notes) {
+                            parts.push((mesh, texture));
+                        }
+                    }
+                }
+                break;
+            }
+        }
         let magazine = (lo.is_finite() && hi.is_finite() && (hi - lo).max_element() < 0.42)
             .then(|| lo.lerp(hi, 0.5));
         // A few world exports carry an extra root translation. Only trust
@@ -277,6 +345,29 @@ impl LiveWeapon {
             parts,
         })
     }
+}
+
+fn stock_attachment(
+    root: &AssetRoot,
+    weapon: &OgfFile,
+    offset: &str,
+    path: &str,
+) -> Option<(Mat4, OgfFile)> {
+    let mut fields = offset.split(',').map(str::trim);
+    fields.next()?;
+    let mut values = [0.0f32; 6];
+    for value in &mut values {
+        *value = fields.next()?.parse().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+    }
+    let rig = Skeleton::from_ogf(weapon).ok()?;
+    let socket = rig.bind_global(rig.find_bone(fields.next()?)?);
+    let [x, y, z, h, p, b] = values;
+    let frame = socket * crate::statics::hpb_matrix([x, y, z], [h, p, b]);
+    let stock = OgfFile::parse(&root.read(path).ok()?).ok()?;
+    Some((frame, stock))
 }
 
 fn vector(section: &str, key: &str, value: Option<&str>) -> Result<[f32; 3], String> {
