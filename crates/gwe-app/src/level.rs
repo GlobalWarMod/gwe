@@ -1857,7 +1857,7 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     load_with_options(root_path, level_arg, LoadOptions::default())
 }
 
-mod cover_capture;
+pub(crate) mod cover_capture;
 pub(crate) use cover_capture::profile as cover_capture_profile;
 
 /// Keep the active world's Rayon jobs independent of parallel material

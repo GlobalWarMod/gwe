@@ -5779,6 +5779,8 @@ fn run_windowed(
     registries: registry_app::RegistryApp,
     status: Rc<RefCell<RunStatus>>,
 ) -> Result<(), String> {
+    // Keep the short synthetic encounter at tick zero until both cameras exist.
+    let mut wait_for_cover_peer = cfg.net_host && std::env::var_os("GWE_COVER_CAPTURE_PROFILE").is_some();
     let scenario = RunScenario::from_config(cfg);
     if !scenario.requires_window() {
         return Err(format!(
@@ -7803,7 +7805,10 @@ fn run_windowed(
                     // Consume each local player step immediately before its matching
                     // world step. Only the final committed view is pinned for rendering.
                     let mut sim_snap = None;
-                    let world_plan = st.sim.as_mut().map(|rt| rt.schedule_paced(dt_raw, paused, fps_cap));
+                    if wait_for_cover_peer && st.net.as_ref().is_some_and(|net| !net.joined_peers().is_empty()) {
+                        wait_for_cover_peer = false;
+                    }
+                    let world_plan = st.sim.as_mut().map(|rt| rt.schedule_paced(dt_raw, paused || wait_for_cover_peer, fps_cap));
                     if let Some(plan) = world_plan {
                         st.frame_stats.timeline.schedule(&plan);
                         let WindowedState {
@@ -9637,8 +9642,11 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                         // Share the sim physics world (one level trimesh).
                         Some(rt) => {
                             // Use the same walkable indoor floor with and without NPC simulation.
-                            let focus = player::underground_focus(&cfg.root, &a.level_name)
-                                .unwrap_or(focus);
+                            let focus = if level::cover_capture_profile(&a.level_name).ok().flatten().is_some() {
+                                focus
+                            } else {
+                                player::underground_focus(&cfg.root, &a.level_name).unwrap_or(focus)
+                            };
                             let foliage = rt.sim.foliage.clone();
                             player::PlayerSystem::new_shared(
                                 &mut rt.sim.physics,
@@ -10106,13 +10114,14 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
         match assets.as_deref() {
             Some(a) => {
                 let pcfg = player::PlayerConfig::from_root(&cfg.root);
-                match session.configure_players(
-                    &cfg.root,
-                    &a.level_name,
-                    pcfg,
-                    a.focus,
-                    a.water.clone(),
-                ) {
+                let arena = level::cover_capture_profile(&a.level_name).ok().flatten();
+                let configured = if let Some(profile) = arena.filter(|_| cfg.net_host) {
+                    level::cover_capture::server(profile, pcfg, a)
+                        .and_then(|players| session.install_server_players(players))
+                } else {
+                    session.configure_players(&cfg.root, &a.level_name, pcfg, a.focus, a.water.clone())
+                };
+                match configured {
                     Ok(()) => {
                         let line = format!(
                             "net: player layer enabled (level '{}', role {:?}, tick {} Hz, state {} Hz)",
