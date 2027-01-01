@@ -293,6 +293,7 @@ impl WorldSim {
                 #[cfg(test)]
                 if let Some(metrics) = &mut self.combat.tactics_metrics {
                     metrics.assigned += 1;
+                    metrics.flank_assignments += 1;
                 }
             }
         }

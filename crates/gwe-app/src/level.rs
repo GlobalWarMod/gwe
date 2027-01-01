@@ -1857,6 +1857,9 @@ pub fn load(root_path: &str, level_arg: Option<&str>) -> Result<LevelAssets, Str
     load_with_options(root_path, level_arg, LoadOptions::default())
 }
 
+mod cover_capture;
+pub(crate) use cover_capture::profile as cover_capture_profile;
+
 /// Keep the active world's Rayon jobs independent of parallel material
 /// lookup, file reads and texture decoding. Foreground startup retains its
 /// existing pool. Reuse this small pool across consecutive transitions.
@@ -1939,6 +1942,10 @@ fn load_inner(
     cancel: &crate::startup::Cancel,
     registry: impl FnOnce() -> gwe_items::ItemRegistry,
 ) -> Result<LevelAssets, String> {
+    if let Some(profile) = cover_capture_profile(level_arg.unwrap_or_default())? {
+        cancel.check()?;
+        return Ok(cover_capture::assets(profile, registry()));
+    }
     let budget = WorldBudget::from_env()?;
     let t_all = Instant::now();
     let root = AssetRoot::open(root_path).map_err(|e| e.to_string())?;
