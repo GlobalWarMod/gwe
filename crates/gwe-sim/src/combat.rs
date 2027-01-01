@@ -85,6 +85,8 @@ use super::*;
 
 #[path = "combat/cover.rs"]
 mod cover;
+#[path = "combat/extra.rs"]
+mod extra;
 #[path = "combat/mutant_support.rs"]
 mod mutant_support;
 #[path = "combat/tactics.rs"]
@@ -224,7 +226,7 @@ pub(crate) const SECTION_COMBAT: u32 = 6;
 /// [`validate_combat_states`]: the reader enforces it on load, the writer gate
 /// ([`WorldSim::validate_combat_save_state`]) before a snapshot is encoded, so
 /// a payload the reader would reject is never written (plan 72 S1, 70 B2).
-const COMBAT_SECTION_VERSION: u32 = 9;
+const COMBAT_SECTION_VERSION: u32 = 10;
 /// Sentinel of `AgentCombat::timed_action` (no timed action tracked).
 pub(crate) const NO_ACTION: u32 = u32::MAX;
 
@@ -384,6 +386,7 @@ pub(crate) struct AgentCombat {
     supporting_until: u64,
     mutant_contact_until: u64,
     zone_retry: Option<(NodeId, u64)>,
+    extra: extra::NpcState,
 }
 
 impl AgentCombat {
@@ -418,6 +421,7 @@ impl AgentCombat {
             supporting_until: 0,
             mutant_contact_until: 0,
             zone_retry: None,
+            extra: extra::NpcState::default(),
         }
     }
 
@@ -1453,7 +1457,7 @@ impl WorldSim {
         position: impl Fn(usize) -> Vec3,
         alive: impl Fn(usize) -> bool,
     ) -> Vec3 {
-        if !c.alive {
+        if !c.alive || c.extra.downed {
             return Vec3::ZERO;
         }
         // Wave 18C: panic (low hp / heavy hit) — flee from the last attacker.
@@ -1915,7 +1919,7 @@ impl WorldSim {
     /// ([`Self::combat_hostile`]) is never taken as a target and the call is a
     /// no-op.
     fn combat_acquire(&mut self, i: usize, t: usize, tick: u64, counters: &mut TickCounters) {
-        if self.agent_is_dog(i) || !self.combat_hostile(i, t) {
+        if self.agent_is_dog(i) || self.agents[i].combat.extra.downed || !self.combat_hostile(i, t) {
             return;
         }
         self.combat_acquire_contact(i, t, tick, counters);
@@ -2410,6 +2414,7 @@ impl WorldSim {
         counters: &mut TickCounters,
     ) {
         let dog_support = self.agent_is_dog(i) && self.combat_note_mutant_attack(i, t, tick, counters);
+        self.extra_alert_zombies(i, t, tick, counters);
         if hp_after <= 0.0 {
             // Wave 18C: a killed member alerts its squad before it dies.
             if !dog_support {
@@ -2466,6 +2471,7 @@ impl WorldSim {
         {
             let a = &mut self.agents[victim].combat;
             a.alive = false;
+            a.extra.clear_wound();
             self.combat.steering_alive[victim] = 0;
             a.death_tick = self.tick;
             let team = a.team as usize;
@@ -2546,6 +2552,9 @@ impl WorldSim {
             return None;
         }
         let c = &agents[i].combat;
+        if c.extra.downed {
+            return None;
+        }
         let action = brain
             .current_action()
             .filter(|&a| !brain.dirty && brain.has_plan() && is_timed_action(a))
@@ -2855,7 +2864,7 @@ impl WorldSim {
         tick: u64,
         counters: &mut TickCounters,
     ) -> bool {
-        if self.combat_expire_mutant_contact(i, tick) {
+        if self.agents[i].combat.extra.downed || self.combat_expire_mutant_contact(i, tick) {
             return false;
         }
         let n = self.agents.len();
@@ -2949,6 +2958,9 @@ impl WorldSim {
         if self.shots.bullet_ids_exhausted() || !self.combat_flight_available() {
             return false;
         }
+        if !self.extra_claim_finish(i, t, tick) {
+            return true;
+        }
         self.agents[i].combat.last_shot_tick = tick;
         let ammo = self.agents[i].combat.ammo.saturating_sub(1);
         self.agents[i].combat.ammo = ammo;
@@ -3030,7 +3042,12 @@ impl WorldSim {
                 i, Vec3::from_array(origin), to + Vec3::Y * COMBAT_EYE_HEIGHT, Some(t), tick, counters,
             );
             let hp_before = if hit { self.combat_hp(t) } else { 0.0 };
-            let hp_after = (hp_before - wpn.damage).max(0.0);
+            let hp_after = if hit {
+                let key = tick ^ (u64::from(seed) << 32) ^ u64::from(self.agents[i].id);
+                self.combat_hp_after_damage(t, hp_before, wpn.damage, Some((key, false)))
+            } else {
+                0.0
+            };
             // Record actual HP loss, including overkill, as for world hitscan.
             if self.shots.push_combat_shot(
                 tick, i as u32, origin, dir, seed, ammo, kind, end, target, hp_before - hp_after,
@@ -3313,6 +3330,9 @@ impl WorldSim {
         if tick.saturating_sub(self.agents[i].combat.last_damaged_tick)
             >= self.combat.timing.heal_safe_ticks
         {
+            if !self.extra_allow_heal(i) {
+                return;
+            }
             let hp = self.combat_hp(i);
             let max_hp = self
                 .world
@@ -3322,6 +3342,7 @@ impl WorldSim {
             let new_hp = (hp + COMBAT_HEAL_RATE * self.dt).min(max_hp);
             self.combat_set_hp(i, new_hp);
             if new_hp >= npc::HEAL_GOAL_HP {
+                self.extra_finish_heal(i);
                 // Plan 58 C1: the pre-action WS still holds the wounded state
                 // (`F_LOW_HP`, `N_HP < 40`); the real healed hp and the cleared
                 // trigger are confirmed afterwards on the actual result.
@@ -3398,6 +3419,7 @@ impl WorldSim {
     /// target search left unused in this tick); the other timed actions keep
     /// their own passes. The search phase never spends the fire reserve.
     pub(crate) fn combat_fire(&mut self, tick: u64, counters: &mut TickCounters) {
+        self.extra_recover_wounded(tick, counters);
         let n = self.agents.len();
         let fire_zone = gwe_profiler::zone!("combat/prepare_fire");
         let mut fire_reqs = std::mem::take(&mut self.combat.fire_reqs);
@@ -3602,11 +3624,13 @@ impl WorldSim {
         let mut w = Writer::with_capacity(64 + n * 48);
         // Preserve the v6 payload for worlds with purely ballistic damage.
         let physical = self.counters.non_ballistic_hits;
-        let version = if !level_archive && self.agents.iter().any(|a| {
+        let version = if self.agents.iter().any(|a| a.combat.extra.has_state()) {
+            10
+        } else if !level_archive && self.agents.iter().any(|a| {
             a.combat.maneuver.is_some_and(|m| m.pair.is_some())
                 || a.combat.zone_retry.is_some_and(|(_, until)| self.tick < until)
         }) {
-            COMBAT_SECTION_VERSION
+            9
         } else if self.agents.iter().any(|a| a.combat.mutant_contact_until != 0) {
             8
         } else if physical != 0 {
@@ -3655,6 +3679,9 @@ impl WorldSim {
                     w.u32(node);
                     w.u64(until);
                 }
+            }
+            if version >= 10 {
+                c.extra.encode(&mut w, level_archive);
             }
         }
         w.u64(self.counters.shots);
@@ -3796,7 +3823,18 @@ impl WorldSim {
             } else {
                 None
             };
+            let mut extra = if version >= 10 {
+                extra::NpcState::decode(&mut r, n, tick, self.hz, alive)?
+            } else {
+                extra::NpcState::default()
+            };
+            if let Some(policy) = self.combat.zone_policy.filter(ZonePolicy::extra_active) {
+                extra.retain_wound(policy);
+            } else {
+                extra.clear_wound();
+            }
             states.push(AgentCombat {
+                extra,
                 mutant_contact_until,
                 zone_retry,
                 aim_since,
@@ -4220,7 +4258,8 @@ impl WorldSim {
         if amount >= hp_before && self.lua.is_some() && self.facts.len() >= super::MAX_EXTERNAL_FACTS {
             return None;
         }
-        let hp_after = (hp_before - amount).max(0.0);
+        let firearm = shot.then_some((self.counters.hits ^ self.tick.rotate_left(32), false));
+        let hp_after = self.combat_hp_after_damage(target, hp_before, amount, firearm);
         self.combat_set_hp(target, hp_after);
         if shot {
             self.counters.shots += 1;
@@ -5348,6 +5387,84 @@ mod tests {
             sim.combat_tactics(10, &mut TickCounters::default());
             assert_eq!(sim.zone_tactics_counts()[1], 0);
         }
+    }
+
+    fn extra_test_policy() -> ZonePolicy {
+        let profile = include_str!("../../../plans/zone-tactics/zone_tactics.ltx");
+        ZonePolicy {
+            mode: gwe_configs::zone_tactics::Mode::Combat,
+            extra_enabled: true,
+            wound_survival: 1.0,
+            ..ZonePolicy::parse(profile, 60).unwrap()
+        }
+    }
+
+    #[test]
+    fn extra_torso_survival_does_not_repeat_or_apply_to_head_and_physics() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(4);
+        sim.combat.zone_policy = Some(extra_test_policy());
+        let survived = sim.apply_net_damage(0, 1000.0).unwrap();
+        assert!(!survived.killed && survived.hp_after > 0.0);
+        assert!(sim.agents[0].combat.extra.downed);
+        assert!(sim.apply_net_damage(0, 1000.0).unwrap().killed);
+        assert!(sim.apply_net_damage(0, 1000.0).is_none());
+        assert_eq!(sim.combat_hp_after_damage(1, 100.0, 1000.0, Some((8, true))), 0.0);
+        assert!(!sim.agents[1].combat.extra.downed);
+        assert!(sim.apply_physics_damage(2, 1000.0).unwrap().killed);
+        sim.combat.zone_policy.as_mut().unwrap().extra_enabled = false;
+        assert!(sim.apply_net_damage(3, 1000.0).unwrap().killed);
+    }
+
+    #[test]
+    fn extra_finish_reservation_survives_snapshot_and_releases_on_new_contact() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(4);
+        sim.combat.zone_policy = Some(extra_test_policy());
+        place_agent(&mut sim, 0, 0., TEST_Y, 0.);
+        place_agent(&mut sim, 1, 4., TEST_Y, 0.);
+        place_agent(&mut sim, 2, 5., TEST_Y, 0.);
+        begin_combat_tick(&mut sim, 4);
+        assert!(!sim.apply_net_damage(1, 80.0).unwrap().killed);
+        sim.agents[0].combat.target = Some(1);
+        sim.agents[2].combat.target = Some(1);
+        assert!(sim.extra_claim_finish(0, 1, 4));
+        assert!(!sim.extra_claim_finish(2, 1, 4));
+        let bytes = sim.encode_combat_section(false).unwrap();
+        let snapshot = sim.decode_combat_section(Some(&bytes), 4, |_| false).unwrap().unwrap();
+        assert!(snapshot.states[1].extra.downed);
+        sim.agents[1].combat.extra = snapshot.states[1].extra;
+        assert!(!sim.extra_claim_finish(2, 1, 4));
+        sim.agents[0].combat.target = Some(3);
+        assert!(sim.extra_claim_finish(2, 1, 4));
+        let bytes = sim.encode_combat_section(true).unwrap();
+        let archive = sim.decode_combat_section(Some(&bytes), 4, |_| false).unwrap().unwrap();
+        sim.agents[1].combat.extra = archive.states[1].extra;
+        assert!(sim.extra_claim_finish(0, 1, 4));
+    }
+
+    #[test]
+    fn extra_medkit_reserve_recovers_once_per_incarnation() {
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = combat_test_world(1);
+        sim.combat.zone_policy = Some(extra_test_policy());
+        let mut counters = TickCounters::default();
+        assert!(!sim.apply_net_damage(0, 80.0).unwrap().killed);
+        for tick in 1..600 {
+            sim.extra_recover_wounded(tick, &mut counters);
+        }
+        assert!(!sim.agents[0].combat.extra.downed);
+        assert_eq!(counters.heals, 1);
+        assert!(!sim.extra_allow_heal(0));
+        assert!(sim.remove_agent(0));
+        assert!(sim.respawn_agent(0, None));
+        assert!(sim.extra_allow_heal(0));
     }
 
     #[test]
