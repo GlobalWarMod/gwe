@@ -29,6 +29,8 @@ pub struct RayOptions {
     pub shadow_isolation: bool,
     /// Prefer nearby screen hits, with a ray query for unreliable or missing samples.
     pub reflection_hybrid: bool,
+    /// Stabilize reflection radiance using its own depth-validated history.
+    pub reflection_temporal: bool,
     /// Gloss-dependent reflection filtering.
     pub roughness: f32,
     /// Reproject nearby skinned receivers using bone motion.
@@ -67,6 +69,7 @@ impl Default for RayOptions {
             shadow_filter: false,
             shadow_isolation: false,
             reflection_hybrid: false,
+            reflection_temporal: false,
             roughness: 0.0,
             motion_vectors: false,
             resolution_scale: 1.0,
@@ -121,6 +124,7 @@ pub(super) struct Variant {
     rough: bool,
     motion: bool,
     reactive: bool,
+    pub(super) reflection_temporal: bool,
     disk: bool,
     shadow_filter: bool,
     volume: bool,
@@ -170,6 +174,7 @@ impl RayOptions {
             rough: reflections && (self.roughness > 0.0 || self.reflection_hybrid),
             motion: temporal && self.motion_vectors,
             reactive: temporal && flags & VISUAL_RT_TEMPORAL_REACTIVE != 0,
+            reflection_temporal: temporal && reflections && self.reflection_temporal,
             disk: self.shadow_radius != 1.0 || self.shadow_isolation,
             shadow_filter: flags & VISUAL_RT_SOFT != 0
                 && self.shadow_filter
