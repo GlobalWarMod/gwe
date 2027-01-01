@@ -1478,7 +1478,7 @@ impl WorldSim {
         }
         let agents = &self.agents;
         Self::steer_combat(
-            &agents[i].combat, self.brains.brain(i), self.tick, i, current, agents.len(),
+            &agents[i].combat, self.brains.brain(i), self.tick, self.dt, i, current, agents.len(),
             |slot| Self::combat_position(&self.world, agents[slot].entity),
             |slot| agents.get(slot).is_some_and(|a| a.combat.alive),
         )
@@ -1491,6 +1491,7 @@ impl WorldSim {
         c: &AgentCombat,
         brain: Option<&AgentBrain>,
         tick: u64,
+        dt: f32,
         i: usize,
         current: Vec3,
         n: usize,
@@ -1526,10 +1527,18 @@ impl WorldSim {
         }) {
             let delta = maneuver.next_position() - position(i);
             let planar = Vec3::new(delta.x, 0.0, delta.z);
-            return if planar.length() <= maneuver.arrival_radius() {
+            let distance = planar.length();
+            return if distance <= maneuver.arrival_radius() {
                 Vec3::ZERO
             } else {
-                planar.normalize_or_zero() * WALK_SPEED
+                // Preserve the smaller turn tolerance when a tick is long enough
+                // to cross the turn in a single step.
+                let speed = if maneuver.pair.is_some() && maneuver.turns_left != 0 {
+                    WALK_SPEED.min(distance / dt)
+                } else {
+                    WALK_SPEED
+                };
+                planar.normalize_or_zero() * speed
             };
         }
         if c.retreating {
@@ -5978,7 +5987,11 @@ mod tests {
             maneuver.turns_left = 1;
             sim.agents[0].combat.maneuver = Some(maneuver);
             place_agent(&mut sim, 0, destination.x + 0.2, destination.y, destination.z);
-            assert!(sim.combat_velocity(0, Vec3::ZERO).x < 0.0);
+            let dt = sim.dt;
+            sim.dt = 0.1;
+            let displacement = sim.combat_velocity(0, Vec3::ZERO) * sim.dt;
+            assert!((displacement.x + 0.2).abs() < 1e-5);
+            sim.dt = dt;
             place_agent(&mut sim, 0, destination.x, destination.y, destination.z);
             if loses_support {
                 sim.agents[2].combat.supporting_until = 0;
@@ -6004,7 +6017,7 @@ mod tests {
         if !combat_assets_available() {
             return;
         }
-        for (x, z) in [(0.30, 1.0), (0.0, 2.3)] {
+        for (x, z) in [(0.30, 1.0), (0.44, 1.0), (0.0, 2.3)] {
             let mut sim = tactical_test_world(3, false);
             sim.combat.zone_policy = Some(ZonePolicy {
                 mode: gwe_configs::zone_tactics::Mode::Combat,

@@ -4502,6 +4502,7 @@ impl WorldSim {
         let positions = &self.combat.pos;
         let alive = &self.combat.steering_alive;
         let tick = self.tick;
+        let dt = self.dt;
         // Each steering lane overwrites its entire request range.
         let nav = self.nav.is_some();
         let max_turn = NAV_TURN_RATE * self.dt;
@@ -4613,7 +4614,7 @@ impl WorldSim {
                     };
                     let velocity = if combat {
                         Self::steer_combat(
-                            &ag.combat, br_chunk.get(k), tick, i, velocity, n,
+                            &ag.combat, br_chunk.get(k), tick, dt, i, velocity, n,
                             |slot| positions[slot],
                             |slot| alive.get(slot) == Some(&1),
                         )
