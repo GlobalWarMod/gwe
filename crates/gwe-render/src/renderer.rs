@@ -14019,7 +14019,12 @@ pub(crate) mod tests {
         batches[0].seasonal_leaves = true;
         for deferred in [false, true] {
             r.set_deferred(deferred).unwrap();
-            r.set_world_batches(&mesh, &textures, &batches[1..]).unwrap();
+            // Keep the full mesh and both batch ranges. A single batch can
+            // use the whole-mesh fast path, which also draws the left quad.
+            let mut reference = batches.clone();
+            reference[0].texture = 1;
+            let transparent = [solid_texture([72, 152, 40, 255]), solid_texture([0, 0, 0, 0])];
+            r.set_world_batches(&mesh, &transparent, &reference).unwrap();
             let bare = render_bytes(&mut r, &device, 2);
             r.set_world_batches(&mesh, &textures, &batches).unwrap();
             r.set_seasonal_leaves([0., 0., 1., 0.], 1.);
@@ -14046,7 +14051,12 @@ pub(crate) mod tests {
             };
             let autumn_gaps = restored_background(&autumn);
             let winter_gaps = restored_background(&winter);
-            assert!(autumn_gaps > 32, "autumn leaf gaps absent, deferred={deferred}");
+            // Measure the fraction of the actual leaf silhouette. Its pixel
+            // area depends on view layout and rasterization.
+            let coverage = restored_background(&bare);
+            assert!(autumn_gaps * 10 > coverage && autumn_gaps * 2 < coverage,
+                "unexpected autumn coverage {autumn_gaps}/{coverage}, deferred={deferred}");
+            assert!(winter_gaps * 2 > coverage, "winter should shed most leaves");
             assert!(winter_gaps > autumn_gaps, "winter should reveal more background");
 
             r.set_seasonal_leaves([0., 0., 0., 1.], 0.);

@@ -1,8 +1,10 @@
 # Консольные переменные GWE
 
-В приложении `gwe` зарегистрированы 294 встроенных CVar. [Ядро](../crates/gwe-core/src/cvars.rs)
-регистрирует 92, [приложение](../crates/gwe-app/src/cvars_app.rs) добавляет 202.
+В приложении `gwe` зарегистрированы 297 встроенных CVar. [Ядро](../crates/gwe-core/src/cvars.rs)
+регистрирует 92, [приложение](../crates/gwe-app/src/cvars_app.rs) добавляет 205.
 Отдельная утилита `gwe-headless` регистрирует только набор ядра.
+[Окружение и трассировка лучей](../plans/visual-controls-54.md) · [Галерея](file:///D:/Games/gwe-targets/visual-acceptance/stage54/compare.html)
+
 [Выход NPC, течение и звуки плавания](../plans/visual-controls-53.md) показаны в [галерее](file:///D:/Games/gwe-targets/visual-acceptance/stage53/compare.html).
 
 [Плавание NPC, выход из полыньи и плавучесть](../plans/visual-controls-52.md) показаны в [галерее](file:///D:/Games/gwe-targets/visual-acceptance/stage52/compare.html).
