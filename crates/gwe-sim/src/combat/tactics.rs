@@ -850,7 +850,10 @@ impl WorldSim {
         let controller = npc_controller(from);
         let radius = controller.radius;
         let min_normal = controller.max_slope_climb_angle.cos();
-        let samples = (horizontal_distance(from, to) / radius).ceil().max(1.0) as u32;
+        let samples = (horizontal_distance(from, to) / (radius * 0.5)).ceil().max(1.0) as u32;
+        // Cover the controller's lateral gap.
+        // Keep the existing vertical allowance for low steps.
+        let margin = controller.offset;
         let mut previous_y = from.y;
         (1..=samples).all(|step| {
             let point = from + (to - from) * (step as f32 / samples as f32);
@@ -872,7 +875,11 @@ impl WorldSim {
             }
             previous_y = y;
             let center = Vec3::new(point.x, y, point.z);
-            !self.physics.capsule_blocked(center, FLANK_BODY_HALF_HEIGHT, radius)
+            !self.physics.capsule_blocked(
+                center,
+                FLANK_BODY_HALF_HEIGHT - margin,
+                radius + margin,
+            )
         })
     }
 }
