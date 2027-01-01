@@ -284,6 +284,7 @@ pub struct ViewModelApp {
     /// Applied HUD model transform (`applied` item_root) of the last
     /// [`ViewModelApp::update`] frame — the frame the laser bone is read in.
     last_applied: Option<Mat4>,
+    laser_zero: bool,
     /// Camera-local rig transform of the weapon slot: [`hud_rig_local`] by
     /// default, replaced by the resolved right HUD profile when `--hud-suit` /
     /// `--hud-item` are given (plan 48, wave 2C-2).
@@ -384,6 +385,7 @@ impl ViewModelApp {
             laser_generation: laser::next_generation(),
             laser_mount: None,
             last_applied: None,
+            laser_zero: false,
             rig_local: hud_rig_local(),
         }
     }
@@ -594,7 +596,7 @@ impl ViewModelApp {
         self.rig.item_root = item_root;
         let sight = self.optic.as_ref().and_then(optic::Optic::sight);
         let slot = match self.laser.as_ref() {
-            Some(laser) if sight.is_none() && !self.model.has_scope_bone
+            Some(laser) if !self.laser_zero && sight.is_none() && !self.model.has_scope_bone
                 && self.model.bones.get(&laser.config.dot_bone).is_some() => AimSlot::Laser,
             _ => AimSlot::Primary,
         };
@@ -709,6 +711,13 @@ impl ViewModelApp {
     /// `Renderer::frame`. Call `prepare_aim` before `prepare_optic` and this update.
     pub(crate) fn update(&mut self, renderer: &mut Renderer, dt: f32, hud: Framing) {
         let _z = gwe_profiler::zone!("viewmodel/update");
+        if self.laser_zero != hud.laser_zero {
+            self.laser_zero = hud.laser_zero;
+            self.laser_generation = laser::next_generation();
+        }
+        if let Some(hands) = &mut self.hands {
+            hands.set_grip_lock(hud.grip_lock);
+        }
         self.last_applied = None;
         let Some(cam) = primary_camera(renderer.views()).filter(|_| self.visible) else {
             renderer.clear_hud_skinned_instance(HudLayer::Weapon);
@@ -907,6 +916,11 @@ impl ViewModelApp {
         } else {
             dot_world
         };
+        let target = if self.laser_zero && !self.near_wall.as_ref().is_some_and(near_wall::Pose::blocks_aim) {
+            laser::ads_target(cam.position, forward, target, self.aim_blend.weight())
+        } else {
+            target
+        };
         Some((cam.position, target))
     }
 
@@ -987,6 +1001,8 @@ impl AimStatusName for AimStatus {
 pub(crate) struct Framing {
     fov: f32,
     offset: f32,
+    laser_zero: bool,
+    grip_lock: bool,
 }
 
 impl Framing {
@@ -994,7 +1010,12 @@ impl Framing {
         let reg = crate::cvars_app::lock(vars);
         let fov = reg.get_f32("hud_fov").unwrap_or(52.0);
         renderer.set_hud_fov(fov);
-        Self { fov, offset: reg.get_f32("hud_offset_z").unwrap_or(-0.09) }
+        Self {
+            fov,
+            offset: reg.get_f32("hud_offset_z").unwrap_or(-0.09),
+            laser_zero: reg.get_bool("g_hud_laser_zero").unwrap_or(false),
+            grip_lock: reg.get_bool("g_hud_grip_lock").unwrap_or(false),
+        }
     }
 
     fn place(self, rig: Mat4) -> Mat4 {

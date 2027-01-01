@@ -314,8 +314,36 @@ impl Request {
     }
 }
 
+const ZERO_DISTANCE_M: f32 = 25.0;
+
+pub(super) fn ads_target(eye: Vec3, forward: Vec3, hip_target: Vec3, weight: f32) -> Vec3 {
+    if weight <= 0.0 {
+        return hip_target;
+    }
+    let Some(axis) = forward.try_normalize() else {
+        return hip_target;
+    };
+    // Blend directions so a distant rail target does not bias the ADS ramp.
+    let hip = (hip_target - eye).try_normalize().unwrap_or(axis);
+    eye + hip.lerp(axis, weight.clamp(0.0, 1.0)) * ZERO_DISTANCE_M
+}
+
+#[test]
+fn ads_zero_converges_on_the_view_axis_at_steep_pitch() {
+    let eye = Vec3::new(4.0, 2.0, 8.0);
+    let forward = Vec3::new(0.1, 0.96, -0.15);
+    let hip = eye + Vec3::new(0.4, 1.6, -0.5);
+    let hip_axis = (hip - eye).normalize();
+    let axis = forward.normalize();
+    let direction = |weight| (ads_target(eye, forward, hip, weight) - eye).normalize();
+    assert!(direction(0.0).abs_diff_eq(hip_axis, 1e-6));
+    assert!(direction(1.0).abs_diff_eq(axis, 1e-6));
+    assert!(direction(0.5).dot(axis) > direction(0.0).dot(axis));
+    assert_eq!(ads_target(eye, Vec3::ZERO, hip, 1.0), hip);
+}
+
 pub(super) fn rail_target(socket: Vec3, forward: Vec3) -> Vec3 {
-    socket + forward.normalize_or_zero() * 25.0
+    socket + forward.normalize_or_zero() * ZERO_DISTANCE_M
 }
 
 #[test]
