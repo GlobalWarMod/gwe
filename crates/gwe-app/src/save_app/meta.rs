@@ -714,6 +714,12 @@ fn validate_weather_value(name: &str, value: &str) -> Result<(), String> {
     if name == "r_puddle_state" && !value.is_empty() && crate::weather_app::parse_puddles(value).is_none() {
         return Err("Weather/Time: invalid puddle snapshot".to_owned());
     }
+    if name == crate::climate::LEAF_LITTER_STATE
+        && !value.is_empty()
+        && crate::climate::parse_leaf_litter_snapshot(value).is_none()
+    {
+        return Err("Weather/Time: invalid leaf litter snapshot".to_owned());
+    }
     if name == crate::climate::SNOW_STATE {
         if value.len() > crate::climate::STATE_MAX || !crate::climate::valid_snapshot(value) {
             return Err("Weather/Time: invalid snow snapshot".to_owned());
@@ -827,6 +833,14 @@ pub(super) fn encode_weather(cvars: &SharedCVars) -> Result<Vec<u8>, String> {
             continue;
         };
         if *name == "r_puddle_state" && (value.is_empty() || !reg.get_bool("r_puddle_save").unwrap_or(false)) {
+            continue;
+        }
+        if *name == crate::climate::LEAF_LITTER_STATE
+            && (value.is_empty()
+                || !reg
+                    .get_bool(crate::climate::LEAF_LITTER_SAVE)
+                    .unwrap_or(false))
+        {
             continue;
         }
         validate_weather_value(name, value)?;
@@ -1954,6 +1968,52 @@ mod tests {
         }
         cvars_app::lock(&reg).set("r_puddle_save", "0").unwrap();
         assert_eq!(read(), None);
+    }
+
+    #[test]
+    fn leaf_litter_snapshot_is_optional_and_validated_on_write_and_read() {
+        use crate::climate::{LEAF_LITTER_SAVE, LEAF_LITTER_STATE};
+
+        let cvars = cvars_app::new_registry();
+        let entries = || decode_weather(&encode_weather(&cvars).unwrap()).unwrap();
+        let snapshot = || {
+            entries()
+                .into_iter()
+                .find(|(name, _)| name == LEAF_LITTER_STATE)
+                .map(|(_, value)| value)
+        };
+        assert_eq!(snapshot(), None);
+        let state = "v1:3fd8000000000000";
+        cvars_app::lock(&cvars).set(LEAF_LITTER_STATE, state).unwrap();
+        assert_eq!(snapshot().as_deref(), Some(state));
+        cvars_app::lock(&cvars).set(LEAF_LITTER_SAVE, "0").unwrap();
+        assert_eq!(snapshot(), None);
+        {
+            let mut reg = cvars_app::lock(&cvars);
+            assert!(reg.set(LEAF_LITTER_SAVE, "invalid").is_err());
+            assert!(reg.set(LEAF_LITTER_STATE, "v1:3ff00000000000001").is_err());
+            let archive = reg.archive_text();
+            assert!(archive.contains(LEAF_LITTER_SAVE));
+            assert!(!archive.contains(LEAF_LITTER_STATE));
+        }
+        cvars_app::lock(&cvars).set(LEAF_LITTER_SAVE, "1").unwrap();
+        for bad in [
+            "v2:3fd8000000000000",
+            "v1:7ff8000000000000",
+            "v1:7ff0000000000000",
+            "v1:bfd8000000000000",
+            "v1:3ff0000000000001",
+            "v1:3fd800000000000",
+            "v1:+000000000000000",
+        ] {
+            cvars_app::lock(&cvars).set(LEAF_LITTER_STATE, bad).unwrap();
+            assert!(encode_weather(&cvars).is_err(), "{bad}");
+            let mut payload = Writer::new();
+            payload.u32(1);
+            payload.str(LEAF_LITTER_STATE);
+            payload.str(bad);
+            assert!(decode_weather(&payload.into_vec()).is_err(), "{bad}");
+        }
     }
 
     #[test]

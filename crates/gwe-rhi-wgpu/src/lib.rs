@@ -1083,6 +1083,47 @@ impl Device for WgpuDevice {
         Ok(handle)
     }
 
+    fn write_texture_rows(
+        &self,
+        texture: &rhi::TextureResource,
+        first_row: u32,
+        row_count: u32,
+        data: &[u8],
+    ) -> Result<(), RhiError> {
+        check_device(&self.lost)?;
+        let wt = texture.texture().backend::<WgpuTexture>()
+            .ok_or_else(|| RhiError::Backend("texture from another adapter".into()))?;
+        let width = texture.width();
+        let pitch = texture.format().row_bytes(width);
+        if texture.format().is_block_compressed()
+            || matches!(texture.format(), rhi::Format::Depth16Unorm | rhi::Format::Depth24Plus | rhi::Format::Depth32Float)
+            || !wt.texture.usage().contains(wgpu::TextureUsages::COPY_DST)
+            || wt.texture.sample_count() != 1
+            || row_count == 0
+            || first_row.saturating_add(row_count) > texture.height()
+            || pitch == 0 || pitch > u64::from(u32::MAX)
+            || pitch.checked_mul(u64::from(row_count)) != Some(data.len() as u64)
+        {
+            return Err(RhiError::Backend("invalid texture row upload".into()));
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &wt.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: first_row, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch as u32),
+                rows_per_image: Some(row_count),
+            },
+            wgpu::Extent3d { width, height: row_count, depth_or_array_layers: 1 },
+        );
+        Ok(())
+    }
+
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, RhiError> {
         check_device(&self.lost)?;
         // Anisotropy needs every filter linear; the backend clamps the

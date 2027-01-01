@@ -8,6 +8,67 @@ use crate::cvars_app;
 use crate::player::{PlayerConfig, PlayerController};
 
 #[test]
+fn leaf_litter_local_slot_restores_and_old_slot_clears_coverage() {
+    use crate::climate::{LEAF_LITTER_SAVE, LEAF_LITTER_STATE};
+    use crate::weather_app::WeatherRuntime;
+
+    let root = fake_level_root("leaf_litter");
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    let cvars = cvars_app::new_registry();
+    let state = "v1:3fd8000000000000"; // 0.375
+    cvars_app::lock(&cvars).set("g_seasons", "1").unwrap();
+    let inputs = SaveInputs {
+        props: None,
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cvars: &cvars,
+    };
+    save_to_slot(&mut store, "old", &inputs).unwrap();
+    cvars_app::lock(&cvars).set(LEAF_LITTER_STATE, state).unwrap();
+    save_to_slot(&mut store, "leaves", &inputs).unwrap();
+    let mut runtime = WeatherRuntime::new(&crate::Config::default());
+    let mut targets = LoadTargets {
+        props: None,
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cull: None,
+        cvars: &cvars,
+    };
+    let snapshot = || {
+        cvars_app::lock(&cvars)
+            .get(LEAF_LITTER_STATE)
+            .unwrap()
+            .to_owned()
+    };
+
+    for _ in 0..2 {
+        load_slot(&mut store, "leaves", &mut targets).unwrap();
+        assert_eq!(snapshot(), state);
+        runtime.sync_state(&cvars);
+        cvars_app::lock(&cvars).set(LEAF_LITTER_STATE, "").unwrap();
+        runtime.sync_state(&cvars);
+        assert_eq!(snapshot(), state);
+
+        load_slot(&mut store, "old", &mut targets).unwrap();
+        assert_eq!(snapshot(), "");
+        runtime.sync_state(&cvars);
+        assert_eq!(snapshot(), "");
+    }
+
+    cvars_app::lock(&cvars).set(LEAF_LITTER_SAVE, "0").unwrap();
+    load_slot(&mut store, "leaves", &mut targets).unwrap();
+    runtime.sync_state(&cvars);
+    cvars_app::lock(&cvars).set(LEAF_LITTER_SAVE, "1").unwrap();
+    runtime.sync_state(&cvars);
+    assert_eq!(snapshot(), "");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn weather_roundtrip_and_unknown_cvar_rejected() {
     let cvars = cvars_app::new_registry();
     {

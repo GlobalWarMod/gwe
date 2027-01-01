@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use gwe_rhi as rhi;
 use gwe_rhi::{
     BindGroup, BindGroupDesc, BindGroupEntry, BindGroupLayout, BindGroupLayoutDesc,
@@ -336,6 +336,60 @@ fn pack_tree_wind(weather: RainSettings, time: f32, strength: f32, branches: f32
     let (z, x) = weather.wind_direction.to_radians().sin_cos();
     let amplitude = 0.48 * strength * (weather.wind_velocity / 20.0).min(1.0);
     [x, z, amplitude, time, branches, 0.0, 0.0, 0.0]
+}
+
+#[derive(Default)]
+struct BranchSpring {
+    time: Option<f32>,
+    bend: Vec2,
+    velocity: Vec2,
+}
+
+impl BranchSpring {
+    fn advance(&mut self, time: f32, target: Vec2) -> Vec2 {
+        let previous = self.time.replace(time);
+        let Some(previous) = previous.filter(|&previous| previous <= time) else {
+            // A new world or a rewound clock has no prior wind history.
+            self.bend = target;
+            self.velocity = Vec2::ZERO;
+            return self.bend;
+        };
+        let dt = time - previous;
+        if dt == 0.0 {
+            return self.bend;
+        }
+
+        // Exact solution of the underdamped spring for this frame's load.
+        const DECAY: f32 = 2.8;
+        const FREQUENCY: f32 = 5.0;
+        if dt >= 5.0 {
+            self.bend = target;
+            self.velocity = Vec2::ZERO;
+            return self.bend;
+        }
+        let relative = self.bend - target;
+        let (sin, cos) = (FREQUENCY * dt).sin_cos();
+        let decay = (-DECAY * dt).exp();
+        let coefficient = (self.velocity + DECAY * relative) / FREQUENCY;
+        let oscillation = relative * cos + coefficient * sin;
+        self.bend = target + decay * oscillation;
+        self.velocity = decay * (FREQUENCY * (coefficient * cos - relative * sin) - DECAY * oscillation);
+        if target == Vec2::ZERO && self.bend.length_squared() < 1e-8 && self.velocity.length_squared() < 1e-8 {
+            self.bend = Vec2::ZERO;
+            self.velocity = Vec2::ZERO;
+        }
+        self.bend
+    }
+
+    fn pack(&mut self, mut wind: [f32; 8], time: f32, strength: f32, mix: f32) -> [f32; 8] {
+        let heading = Vec2::new(wind[0], wind[1]);
+        let gust = 0.66 + 0.34 * (time * 2.4).sin();
+        let bend = self.advance(time, heading * (wind[2] * gust)) * (strength * mix);
+        wind[4] *= 1.0 - mix;
+        wind[5] = bend.x;
+        wind[6] = bend.y;
+        wind
+    }
 }
 
 fn append_snow_vertices(out: &mut Vec<f32>, quads: u32, eye: Vec3, time: f32, weather: &RainSettings) {
@@ -1100,6 +1154,9 @@ struct WorldGpu {
     // Keep queued uniform writes alive until the first submitted frame.
     _shore: Option<(gwe_rhi::TextureResource, Buffer)>,
     rain_cover_group: BindGroup,
+    runoff_cover: Option<(crate::rain_cover::RainCover, TextureResource)>,
+    runoff_field: Option<crate::rain_cover::RunoffField>,
+    runoff_upload_failed: bool,
     dynamic_cover: crate::rain_cover::DynamicCover,
     vertex_count: u32,
     index_count: u32,
@@ -1800,6 +1857,8 @@ pub struct Renderer {
     still_canopy_uniform: Buffer,
     tree_wind_strength: f32,
     branch_wind_strength: f32,
+    branch_spring_mix: f32,
+    branch_spring: BranchSpring,
     uploaded_tree_wind: [f32; 8],
     /// World geometry pipeline (opaque + alpha-test): same lighting as
     /// `scene_pipeline`, double sided (X-Ray level geometry is D3D9-compiled
@@ -5116,6 +5175,8 @@ impl Renderer {
             still_canopy_uniform,
             tree_wind_strength: 1.0,
             branch_wind_strength: 1.0,
+            branch_spring_mix: 1.0,
+            branch_spring: BranchSpring::default(),
             uploaded_tree_wind: [0.; 8],
             world_pipeline,
             world_blend_pipeline,
@@ -6087,6 +6148,10 @@ impl Renderer {
             _rain_cover_grid: rain_cover_grid,
             _shore: shore,
             rain_cover_group,
+            runoff_cover: rain_cover.filter(|_| !self.underground)
+                .map(|cover| (cover.clone(), rain_cover_texture)),
+            runoff_field: None,
+            runoff_upload_failed: false,
             vertex_count: stats.vertices,
             index_count: stats.indices,
             texture_width: stats.texture_width,
@@ -6115,6 +6180,7 @@ impl Renderer {
             uniforms,
             view_bind_groups,
         });
+        self.branch_spring = BranchSpring::default();
         self.upload_lamp_blockers();
         self.refresh_ray_lighting();
         Ok(stats)
@@ -6412,6 +6478,7 @@ impl Renderer {
         self.ray_lighting = None;
         self.water_contacts.fill([0., 0., 0., -10.]);
         self.world = None;
+        self.branch_spring = BranchSpring::default();
         self.snow_mesh.invalidate();
         self.env_visual_dirty = true;
     }
@@ -6435,6 +6502,8 @@ impl Renderer {
         std::mem::swap(&mut self.tree_wind_uniform, &mut staged.tree_wind_uniform);
         std::mem::swap(&mut self.still_canopy_uniform, &mut staged.still_canopy_uniform);
         std::mem::swap(&mut self.uploaded_tree_wind, &mut staged.uploaded_tree_wind);
+        self.branch_spring = BranchSpring::default();
+        staged.branch_spring = BranchSpring::default();
         self.snow_tracks.exchange_cover(&staged.snow_tracks);
         self.snow_visible = false;
         staged.snow_visible = false;
@@ -8017,6 +8086,11 @@ impl Renderer {
         };
     }
 
+    /// Blend the procedural branch motion into a damped wind response.
+    pub fn set_branch_spring(&mut self, mix: f32) {
+        self.branch_spring_mix = if mix.is_finite() { mix.clamp(0.0, 1.0) } else { 1.0 };
+    }
+
     /// Change procedural cloud radiance without affecting opacity or shadows.
     pub fn set_cloud_brightness(&mut self, scale: f32) {
         self.cloud_brightness = if scale.is_finite() { scale.clamp(0.25, 2.0) } else { 1.0 };
@@ -9146,14 +9220,15 @@ impl Renderer {
     /// Advances the outdoor puddle level independently of the surface film.
     pub fn advance_rain_puddles(&mut self, rain: Option<f32>, dt: f32) -> f32 {
         let controls = self.sky_clock.controls;
+        let previous = self.puddle_level.unwrap_or(0.0);
+        let drying_rate = self.surface_drying_rate();
         let level = match rain {
             Some(target) if !self.underground && controls.wet_patches > 0.0 => {
-                let previous = self.puddle_level.unwrap_or(0.0);
                 let next = if target >= previous {
                     crate::weather_visual::step_puddle_level(previous, target, dt, controls.puddle_fill_time)
                 } else {
                     crate::weather_visual::step_puddle_level(
-                        previous, target, dt * self.surface_drying_rate(), controls.puddle_evaporation_time,
+                        previous, target, dt * drying_rate, controls.puddle_evaporation_time,
                     )
                 };
                 Some(next)
@@ -9164,7 +9239,43 @@ impl Renderer {
             self.puddle_level = level;
             self.env_visual_dirty = true;
         }
+        if let Some(world) = &mut self.world {
+            if let Some((cover, texture)) = &world.runoff_cover {
+                let dynamic = level.is_some() && controls.puddle_dynamic && controls.puddle_runoff > 0.0;
+                let was_dynamic = world.runoff_field.is_some();
+                let mut upload = false;
+                if dynamic && !world.runoff_upload_failed {
+                    let rain = rain.unwrap_or(0.0);
+                    if was_dynamic || rain > 0.0 || previous > 0.0 {
+                        let field = world.runoff_field.get_or_insert_with(|| {
+                            crate::rain_cover::RunoffField::new(cover, previous)
+                        });
+                        upload = field.advance(
+                            cover, rain, dt, controls.puddle_fill_time,
+                            controls.puddle_evaporation_time / drying_rate,
+                        ) || !was_dynamic;
+                    }
+                } else if was_dynamic {
+                    world.runoff_field = None;
+                    upload = true;
+                }
+                if upload {
+                    if let Err(error) = cover.update_runoff(&*self.device, texture, world.runoff_field.as_ref()) {
+                        log::warn!("puddle runoff upload failed: {error}");
+                        world.runoff_field = None;
+                        world.runoff_upload_failed = true;
+                    }
+                }
+                self.env_visual_dirty |= was_dynamic != world.runoff_field.is_some();
+            }
+        }
         level.unwrap_or(0.0)
+    }
+
+    /// Keeps the wet-material path active while low pockets still hold water.
+    pub fn runoff_film(&self) -> f32 {
+        self.world.as_ref().and_then(|world| world.runoff_field.as_ref())
+            .map_or(0.0, crate::rain_cover::RunoffField::film)
     }
 
     /// Weather visual v2 settings currently applied (sanitized).
@@ -9218,11 +9329,13 @@ impl Renderer {
             packed[surface + 1] = controls.terrain_relief.clamp(0., 1.);
             let gain = controls.wet_patches.clamp(0., 1.);
             packed[surface + 2] = match self.puddle_level {
-                // Two unorm8 values and a unorm7 fit exactly in the existing float.
+                // Two unorm8 values, a unorm7 and the dynamic flag fit in a float.
                 Some(level) if gain > 0.0 => {
                     let runoff = controls.puddle_runoff.clamp(0.0, 1.0);
-                    2.0 + (runoff * 127.0).round() * 65536.0
-                        + (gain * 255.0).round() * 256.0 + (level * 255.0).round()
+                    let dynamic = self.world.as_ref().is_some_and(|world| world.runoff_field.is_some());
+                    let flags = (u32::from(dynamic) << 23) | ((runoff * 127.0).round() as u32) << 16;
+                    let level = (level * 255.0).round().min(if dynamic { 254.0 } else { 255.0 });
+                    2.0 + flags as f32 + (gain * 255.0).round() * 256.0 + level
                 }
                 _ => gain,
             };
@@ -9672,10 +9785,12 @@ impl Renderer {
             self.apply_weather_cycle();
         }
         if self.world.as_ref().is_some_and(|world| world.has_tree_wind) {
-            let next = if self.underground {
+            let next = if self.underground || self.tree_wind_strength == 0.0 {
+                self.branch_spring = BranchSpring::default();
                 [0.; 8]
             } else {
-                pack_tree_wind(self.rain, self.anim_time, self.tree_wind_strength, self.branch_wind_strength)
+                let wind = pack_tree_wind(self.rain, self.anim_time, self.tree_wind_strength, self.branch_wind_strength);
+                self.branch_spring.pack(wind, self.anim_time, self.branch_wind_strength, self.branch_spring_mix)
             };
             if self.uploaded_tree_wind != next {
                 write_uniform_f32(&*self.device, &self.tree_wind_uniform, &next, &mut [0; 32]);
@@ -14352,6 +14467,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn branch_spring_keeps_momentum_and_returns_after_wind_stops() {
+        let mut spring = BranchSpring::default();
+        let wind = RainSettings { wind_velocity: 20., wind_direction: 0., ..Default::default() };
+        let load = |time| pack_tree_wind(wind, time, 1.0, 1.0);
+        assert_eq!(spring.pack([0.; 8], 0.0, 1.0, 1.0), [0.; 8]);
+        let rising = spring.pack(load(0.10), 0.10, 1.0, 1.0);
+        assert!(rising[5] > 0.0 && rising[5] < 0.1);
+        assert_eq!(rising[4], 0.0);
+        assert_eq!(spring.pack(load(0.10), 0.10, 1.0, 1.0), rising);
+
+        let residual = spring.pack([0.; 8], 0.15, 1.0, 1.0);
+        assert_eq!(&residual[..5], &[0.; 5]);
+        assert!(residual[5] > rising[5]);
+        let overshoot = spring.pack([0.; 8], 0.85, 1.0, 1.0);
+        assert!(overshoot[5] < 0.0);
+        assert_eq!(spring.pack([0.; 8], 5.0, 1.0, 1.0), [0.; 8]);
+        assert_eq!(spring.pack(load(0.0), 0.0, 1.0, 0.0), load(0.0));
+    }
+
+    #[test]
+    fn branch_spring_constant_load_is_independent_of_frame_cadence() {
+        let mut single = BranchSpring::default();
+        let mut stepped = BranchSpring::default();
+        for spring in [&mut single, &mut stepped] {
+            spring.advance(0.0, Vec2::ZERO);
+        }
+        let target = Vec2::new(0.24, -0.12);
+        single.advance(1.0, target);
+        for step in 1..=60 {
+            stepped.advance(step as f32 / 60.0, target);
+        }
+        assert!((single.bend - stepped.bend).length() < 1e-6);
+        assert!((single.velocity - stepped.velocity).length() < 1e-6);
+    }
+
+    #[test]
     fn tree_wind_moves_only_authored_canopies_in_both_world_passes() {
         if !crate::shader_files::canonical_shader_dir().join("tree_wind.wgsl").is_file() {
             return;
@@ -14401,7 +14552,17 @@ pub(crate) mod tests {
             assert!(branch_pixels > 8, "branch wind absent, deferred={deferred}");
             r.set_branch_wind(1.);
 
+            r.set_rain(RainSettings::default());
+            r.set_time(3.1);
+            let settling = render_bytes(&mut r, &device, 2);
+            assert_ne!(settling, rest, "branches snapped back in calm, deferred={deferred}");
+            r.set_time(10.);
+            let settled = render_bytes(&mut r, &device, 2);
+            assert_eq!(settled, rest, "branches did not settle, deferred={deferred}");
+            r.set_rain(RainSettings { wind_velocity: 20., wind_direction: 0., ..Default::default() });
+
             r.set_tree_wind(0.);
+            r.set_time(3.);
             let disabled = render_bytes(&mut r, &device, 2);
             assert_eq!(disabled, rest, "zero strength must restore the original silhouette");
         }
@@ -19670,6 +19831,35 @@ pub(crate) mod tests {
                 .count();
             assert!(pooled > 20, "pools retain full wetness, deferred={deferred}");
         }
+    }
+
+    #[test]
+    fn dynamic_runoff_starts_on_rain_and_releases_state_when_disabled() {
+        let _gpu = gpu_test_lock();
+        let Some((_, mut renderer)) = test_renderer() else { return };
+        let (mesh, textures, batches) = flat_world_quad(0.0, 0, WorldBlendMode::Opaque);
+        let cover = crate::rain_cover::RainCover::from_triangles(
+            [-1., 0., -1., 1., 1., 1.],
+            [[[-1., 0., -1.], [1., 0., -1.], [1., 0., 1.]]],
+        ).unwrap();
+        renderer.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&cover)).unwrap();
+        let controls = crate::celestial::SkyControls {
+            wet_patches: 1.0,
+            puddle_runoff: 1.0,
+            puddle_dynamic: true,
+            ..Default::default()
+        };
+        renderer.set_sky_controls(controls);
+        renderer.advance_rain_puddles(Some(0.0), 0.25);
+        assert!(renderer.world.as_ref().unwrap().runoff_field.is_none());
+        renderer.advance_rain_puddles(Some(1.0), 0.25);
+        assert!(renderer.runoff_film() > 0.0);
+
+        renderer.set_sky_controls(crate::celestial::SkyControls { puddle_dynamic: false, ..controls });
+        renderer.advance_rain_puddles(Some(1.0), 0.25);
+        let world = renderer.world.as_ref().unwrap();
+        assert!(world.runoff_field.is_none());
+        assert!(!world.runoff_upload_failed);
     }
 
     #[test]

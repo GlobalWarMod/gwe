@@ -456,7 +456,7 @@ impl WeatherRuntime {
             self.puddle_snapshot = Some((wetness, puddles));
             // Avoid rewriting the renderer settings for sub-visible changes.
             // Keep the material wet path active while slow puddles outlast the film.
-            visual.wetness = (wetness.max(0.08 * puddles) * 255.0).round() / 255.0;
+            visual.wetness = (wetness.max(0.08 * puddles).max(renderer.runoff_film()) * 255.0).round() / 255.0;
         } else {
             renderer.advance_rain_puddles(None, 0.0);
             self.puddle_snapshot = None;
