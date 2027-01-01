@@ -603,13 +603,10 @@ impl RainCover {
         let height = self.size[1];
         let depth = field.map_or(self.runoff.as_slice(), |field| field.depth.as_slice());
         device.write_texture_rows(texture, 2 * height, height, bytemuck::cast_slice(depth))?;
-        if self.ground.is_some() {
-            if let Some(lower) = field.and_then(|field| field.lower.as_deref()) {
-                device.write_texture_rows(texture, 4 * height, height, bytemuck::cast_slice(&lower.depth))?;
-            } else {
-                let disabled = vec![-1.0_f32; depth.len()];
-                device.write_texture_rows(texture, 4 * height, height, bytemuck::cast_slice(&disabled))?;
-            }
+        // The signed shelter uniform gates all lower-plane reads. A new
+        // lower field is uploaded on creation before the shader can use it.
+        if let Some(lower) = field.and_then(|field| field.lower.as_deref()) {
+            device.write_texture_rows(texture, 4 * height, height, bytemuck::cast_slice(&lower.depth))?;
         }
         Ok(())
     }
