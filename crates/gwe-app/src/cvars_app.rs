@@ -200,6 +200,8 @@ impl VisualOptions {
                 rain_splashes: reg.get_f32("r_rain_splashes").unwrap_or(0.0),
                 rain_slant: reg.get_f32("r_rain_slant").unwrap_or(0.0),
                 wet_drying: reg.get_f32("r_wet_drying").unwrap_or(0.0),
+                puddle_fill_time: reg.get_f32("r_puddle_fill_time").unwrap_or(12.0),
+                puddle_evaporation_time: reg.get_f32("r_puddle_evaporation_time").unwrap_or(45.0),
             },
             convection: gwe_render::clouds_profile::CloudConvection {
                 enabled: reg.get_bool("r_cloud_physics").unwrap_or(true),
@@ -296,6 +298,8 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_rain_splashes", "0", 0.0, 1.0, "Close raindrop splashes on exposed ground"),
         ("r_rain_slant", "0", 0.0, 1.0, "Wind exposure of wet surfaces"),
         ("r_wet_drying", "0", 0.0, 1.0, "Sun and wind dependent evaporation"),
+        ("r_puddle_fill_time", "12", 0.0, 600.0, "Seconds to fill puddles at full rain intensity, zero applies immediately"),
+        ("r_puddle_evaporation_time", "45", 0.0, 600.0, "Seconds for full puddles to evaporate in dry weather, zero applies immediately"),
         ("r_sky_stars", "1", 0., 3., "Night star brightness, zero skips the star field"),
         ("r_sky_moon", "1", 0., 2., "Moon disk and outdoor moonlight strength"),
         ("r_moon_phase", "0.5", 0., 1., "Lunar phase from new through full (0.5) to new"),
