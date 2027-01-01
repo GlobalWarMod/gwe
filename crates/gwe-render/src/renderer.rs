@@ -9402,6 +9402,7 @@ impl Renderer {
                         upload |= field.advance(
                             cover, rain, dt, controls.puddle_fill_time,
                             controls.puddle_evaporation_time / drying_rate,
+                            controls.puddle_spill,
                             (controls.puddle_shelter > 0.0).then_some((
                                 &world.dynamic_cover, self.views[0].camera.position, controls.puddle_shelter,
                             )),
