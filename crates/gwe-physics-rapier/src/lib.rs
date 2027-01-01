@@ -1995,6 +1995,12 @@ impl CrowdStep {
     const WALK_REUSED: u8 = 8;
     const MOTION_BLOCK: usize = 128;
 
+    // Keep publication bounded even on very wide hosts. At 50k this
+    // covers both 391 blocks on 12 workers and 625 on 21 workers.
+    fn publish_motion_blocks(count: usize, workers: usize) -> bool {
+        workers >= 8 && count <= workers.saturating_mul(48).min(1024)
+    }
+
     // An early block can also be the last one to finish after a context
     // switch. Bound every claim, with 16-row granularity to avoid large
     // jumps as the pool width changes. Keep tiny pools on coarse blocks.
@@ -4855,7 +4861,8 @@ impl RapierPhysicsWorld {
                             .zip(outcomes.chunks_mut(block))
                             .zip(self.crowd.decisions.chunks_mut(block));
                         let resolve = &resolve;
-                        let workers = rayon::current_num_threads().min(samples.len());
+                        let block_count = samples.len();
+                        let workers = rayon::current_num_threads().min(block_count);
                         #[cfg(windows)]
                         let dispatch = self.crowd.worker_dispatch.prepare(samples.len());
                         #[cfg(not(windows))]
@@ -4881,9 +4888,8 @@ impl RapierPhysicsWorld {
                                 *time = (begin, elapsed());
                             },
                         );
-                        if dense_len <= 16_384 && workers >= 8 {
-                            // At most 256 blocks. Let Rayon steal them directly
-                            // without serializing every claim on a shared lock.
+                        // A preempted worker must not hold the next claim.
+                        if CrowdStep::publish_motion_blocks(block_count, workers) {
                             rayon::in_place_scope(|scope| {
                                 let mut jobs = jobs;
                                 let first = jobs.next().expect("nonempty dense batch");

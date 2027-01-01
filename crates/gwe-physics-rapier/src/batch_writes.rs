@@ -32,6 +32,20 @@ fn crowd_colliders_share_only_identical_capsule_geometry() {
 
 #[cfg(feature = "parallel")]
 #[test]
+fn direct_motion_publication_covers_factory_and_bounds_large_queues() {
+    for width in [12, 21, 24] {
+        let count = 50_000usize.div_ceil(CrowdStep::motion_block(50_000, width));
+        assert!(CrowdStep::publish_motion_blocks(count, width));
+    }
+    assert!(!CrowdStep::publish_motion_blocks(100, 7));
+    assert!(CrowdStep::publish_motion_blocks(384, 8));
+    assert!(!CrowdStep::publish_motion_blocks(385, 8));
+    assert!(CrowdStep::publish_motion_blocks(1024, 32));
+    assert!(!CrowdStep::publish_motion_blocks(1025, 32));
+}
+
+#[cfg(feature = "parallel")]
+#[test]
 fn dense_motion_grain_keeps_full_blocks_when_enough_work_is_available() {
     assert_eq!(CrowdStep::motion_block(8191, 21), 128);
     assert_eq!(CrowdStep::motion_block(8192, 21), 64);
