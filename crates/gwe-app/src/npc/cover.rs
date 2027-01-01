@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use gwe_anim::{AnimationClip, Skeleton, SAMPLE_FPS};
+use glam::Mat4;
+use gwe_anim::{
+    sample_skinning_actor, ActorAnim, AnimationClip, PoseScratch, Skeleton, SAMPLE_FPS,
+};
 use gwe_assets::AssetRoot;
 use gwe_assets_xray::OmfFile;
 use gwe_configs::cover_profiles::CoverProfile;
@@ -84,6 +87,18 @@ impl CoverAnimations {
 }
 
 impl CoverClips {
+    fn preview_actions(&self) -> [(&'static str, &AnimationClip); PREVIEW_ACTIONS] {
+        [
+            ("enter", &self.enter),
+            ("hold", &self.hold),
+            ("expose", &self.expose),
+            ("aim", &self.aim),
+            ("fire", &self.fire),
+            ("conceal", &self.conceal),
+            ("reload", &self.reload),
+        ]
+    }
+
     /// Resolve a visual action from elapsed simulation time, preserving its
     /// phase when an actor becomes visible halfway through a hold.
     pub(crate) fn sample(
@@ -124,10 +139,103 @@ impl CoverClips {
         )
     }
 }
+
+const PREVIEW_ACTIONS: usize = 7;
+
+/// Diagnostic playback for decorative actor zero. The normal NPC upload
+/// consumes the skinning palette produced here.
+#[derive(Default)]
+pub(super) struct Preview {
+    step: usize,
+    elapsed: f32,
+    sampled_time: f32,
+    logged: Option<usize>,
+    scratch: PoseScratch,
+}
+
+impl Preview {
+    pub(super) fn new(animations: &CoverAnimations) -> Result<Self, String> {
+        for profile in CoverProfile::ALL {
+            if animations.get(profile).is_none() {
+                return Err(format!(
+                    "npc SmartCover preview: missing {profile:?} motion set"
+                ));
+            }
+        }
+        Ok(Self::default())
+    }
+
+    fn action<'a>(
+        &self,
+        animations: &'a CoverAnimations,
+    ) -> (CoverProfile, &'static str, &'a AnimationClip) {
+        let profile = CoverProfile::ALL[self.step / PREVIEW_ACTIONS];
+        let clips = animations
+            .get(profile)
+            .expect("validated preview motion set");
+        let (action, clip) = clips.preview_actions()[self.step % PREVIEW_ACTIONS];
+        (profile, action, clip)
+    }
+
+    pub(super) fn sample(
+        &mut self,
+        dt: f32,
+        animations: &CoverAnimations,
+        skeleton: &Skeleton,
+        palette: &mut Vec<Mat4>,
+    ) {
+        let (_, action, clip) = self.action(animations);
+        let minimum = if matches!(action, "hold" | "aim") {
+            0.8
+        } else {
+            0.35
+        };
+        let duration = (clip.duration / clip.speed.max(0.01)).max(minimum);
+        if self.elapsed >= duration {
+            self.step = (self.step + 1) % (CoverProfile::ALL.len() * PREVIEW_ACTIONS);
+            self.elapsed = 0.0;
+        }
+        let (_, action, clip) = self.action(animations);
+        let clip_time = self.elapsed * clip.speed.max(0.01);
+        self.sampled_time = if matches!(action, "hold" | "aim") {
+            clip_time.rem_euclid(clip.duration.max(1.0 / SAMPLE_FPS))
+        } else {
+            clip_time.min((clip.duration - 1.0 / SAMPLE_FPS).max(0.0))
+        };
+        sample_skinning_actor(
+            &ActorAnim {
+                skeleton,
+                clip,
+                time: self.sampled_time,
+                fade_clip: None,
+                fade_time: 0.0,
+                fade: 0.0,
+            },
+            &mut self.scratch,
+            palette,
+        );
+        self.elapsed += dt.max(0.0);
+    }
+
+    pub(super) fn log_uploaded(&mut self, animations: &CoverAnimations, palette: &[Mat4]) {
+        if self.logged == Some(self.step) {
+            return;
+        }
+        self.logged = Some(self.step);
+        let (family, pose, clip) = self.action(animations);
+        log::info!(
+            "npc SmartCover preview: actor=0 family={family:?} pose={pose} clip={} t={:.3}s bones={} finite={}",
+            clip.name,
+            self.sampled_time,
+            palette.len(),
+            palette.iter().all(|matrix| matrix.is_finite())
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gwe_anim::{sample_skinning_actor, ActorAnim, PoseScratch};
     use gwe_assets_xray::ogf::OgfFile;
 
     #[test]
@@ -146,6 +254,7 @@ mod tests {
         let mut a = Vec::new();
         let mut b = Vec::new();
         let mut scratch = PoseScratch::new();
+        let mut preview = Preview::new(&bank).unwrap();
         for profile in CoverProfile::ALL {
             let clips = bank
                 .get(profile)
@@ -180,7 +289,29 @@ mod tests {
             assert_eq!(a.len(), skeleton.bone_count());
             assert!(a.iter().chain(&b).all(|m| m.is_finite()));
             assert_ne!(a, b, "{profile:?} entry and hold");
+
+            let names = profile.motions();
+            for name in [
+                names.enter,
+                names.hold,
+                names.expose,
+                names.aim,
+                names.fire,
+                names.conceal,
+                names.reload,
+            ] {
+                preview.sample(60.0, &bank, &skeleton, &mut a);
+                let (sampled_profile, _, sampled_clip) = preview.action(&bank);
+                assert_eq!(
+                    (sampled_profile, sampled_clip.name.as_str()),
+                    (profile, name)
+                );
+                assert_eq!(a.len(), skeleton.bone_count());
+                assert!(a.iter().all(|matrix| matrix.is_finite()));
+            }
         }
+        preview.sample(60.0, &bank, &skeleton, &mut a);
+        assert_eq!(preview.action(&bank).0, CoverProfile::LowWall);
         ogf.motion_refs.clear();
         assert!(CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
             .get(CoverProfile::LowWall)

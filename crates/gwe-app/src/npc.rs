@@ -581,6 +581,10 @@ pub struct NpcModel {
 impl NpcModel {
     /// Loads the hero model + skeleton + clips from the asset root.
     pub fn load(root_path: &str) -> Result<Self, String> {
+        Self::load_with_cover(root_path, false)
+    }
+
+    fn load_with_cover(root_path: &str, preview: bool) -> Result<Self, String> {
         let root = AssetRoot::open(root_path).map_err(|e| format!("asset root: {e}"))?;
         let mut report = Vec::new();
         let t_all = Instant::now();
@@ -695,15 +699,21 @@ impl NpcModel {
             ));
         }
         // Decode during model preparation, never on the first rendered hold.
-        let cover = match gwe_configs::zone_tactics::Policy::load(&root, 60) {
-            Ok(Some(p)) if p.mode == gwe_configs::zone_tactics::Mode::Combat && p.temporary_covers => {
-                cover::CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
+        let cover = if preview {
+            cover::CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
+        } else {
+            match gwe_configs::zone_tactics::Policy::load(&root, 60) {
+                Ok(Some(p))
+                    if p.mode == gwe_configs::zone_tactics::Mode::Combat && p.temporary_covers =>
+                {
+                    cover::CoverAnimations::load(&root, &ogf.motion_refs, &skeleton)
+                }
+                Err(error) => {
+                    log::warn!("npc: skipping SmartCover animations: {error}");
+                    Default::default()
+                }
+                _ => Default::default(),
             }
-            Err(error) => {
-                log::warn!("npc: skipping SmartCover animations: {error}");
-                Default::default()
-            }
-            _ => Default::default(),
         };
         report.push(format!(
             "npc load done: {:.1} ms total (CPU)",
@@ -817,6 +827,7 @@ pub(crate) fn state_counts_line<T: Copy + Into<u64>>(counts: &[T; AnimState::COU
 
 pub struct NpcSystem {
     pub(crate) model: NpcModel,
+    cover_preview: Option<cover::Preview>,
     actors: Vec<Actor>,
     palettes: Vec<Vec<Mat4>>,
     /// Reused per-frame model matrices of the actors (no allocation once warm).
@@ -856,7 +867,15 @@ impl NpcSystem {
     /// Loads the model and creates `count` actors with varied animation
     /// profiles and their own state machines.
     pub fn load(root_path: &str, count: usize) -> Result<Self, String> {
-        let model = NpcModel::load(root_path)?;
+        let preview = count > 0 && std::env::var("GWE_SMARTCOVER_PREVIEW").as_deref() == Ok("1");
+        let model = if preview {
+            NpcModel::load_with_cover(root_path, true)?
+        } else {
+            NpcModel::load(root_path)?
+        };
+        let cover_preview = preview
+            .then(|| cover::Preview::new(&model.cover))
+            .transpose()?;
         let bone_count = model.skeleton.bone_count();
         let layer_profile = LayerProfile::UPPER_BODY;
         // Plan 63/G4: the actor count is validated against the skinned batch
@@ -882,6 +901,7 @@ impl NpcSystem {
         let palettes = Vec::new();
         Ok(Self {
             model,
+            cover_preview,
             actors,
             palettes,
             elapsed: 0.0,
@@ -1112,7 +1132,11 @@ impl NpcSystem {
         let Some(fwd_xz) = Vec3::new(fwd.x, 0.0, fwd.z).try_normalize() else {
             return false;
         };
-        let dist = ((r * 0.12).clamp(2.4, 9.0) * 1.3).max(5.0);
+        let dist = if self.cover_preview.is_some() {
+            3.2
+        } else {
+            ((r * 0.12).clamp(2.4, 9.0) * 1.3).max(5.0)
+        };
         let half_arc = 0.52f32;
         let eye_floor = cam.position.y - PLAYER_EYE_HEIGHT;
         let n = self.actors.len();
@@ -1225,6 +1249,16 @@ impl NpcSystem {
             }
             sample_layered_skinning_batch(lib, skeleton, mask, views, palettes);
         }
+        if self.front_placed {
+            if let Some(preview) = &mut self.cover_preview {
+                preview.sample(
+                    dt,
+                    &self.model.cover,
+                    &self.model.skeleton,
+                    &mut self.palettes[0],
+                );
+            }
+        }
         self.last_sample_ms = t.elapsed().as_secs_f64() * 1000.0;
     }
 
@@ -1285,7 +1319,7 @@ impl NpcSystem {
         renderer: &mut Renderer,
     ) -> Result<NpcFrameStats, String> {
         let _z = gwe_profiler::zone!("anim/npc_update");
-        if self.placed && !self.front_placed && self.player_camera {
+        if self.placed && !self.front_placed && (self.player_camera || self.cover_preview.is_some()) {
             // First frames after attach: the camera pose is live now. Latch
             // `front_placed` only when the placement actually happened, so an
             // unusable camera is retried on the next frame.
@@ -1313,6 +1347,11 @@ impl NpcSystem {
         let t = Instant::now();
         self.upload(renderer)?;
         let upload_ms = t.elapsed().as_secs_f64() * 1000.0;
+        if self.placed && self.front_placed {
+            if let Some(preview) = &mut self.cover_preview {
+                preview.log_uploaded(&self.model.cover, &self.palettes[0]);
+            }
+        }
         self.updates += 1;
         self.sample_ms_sum += self.last_sample_ms;
         self.upload_ms_sum += upload_ms;
