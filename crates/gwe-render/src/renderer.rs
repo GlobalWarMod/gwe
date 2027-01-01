@@ -2003,6 +2003,7 @@ pub struct Renderer {
     shadow_pass_layout: BindGroupLayout,
     /// Depth-only pipeline for world batches (world vertex stride).
     shadow_world_pipeline: Pipeline,
+    shadow_world_cutaway_pipeline: Pipeline,
     /// Alpha-tested world shadow pipeline (`flora\leaf_wave`, `def_aref[_v]`):
     /// same light transform, fragment samples the material base texture
     /// (group 1 = `world_texture_layout`) and discards cut-out texels.
@@ -3058,11 +3059,18 @@ impl Renderer {
         // with its 80-byte `{ view_proj, bones }` uniform.
         let shadow_pass_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "shadow-pass-layout".to_string(),
-            entries: vec![BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::VERTEX,
-                ty: BindingType::UniformBuffer,
-            }],
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+            ],
         })?;
 
         // Sky pass group 0: `SkyUniform` (binding 0, 208 bytes), the shared
@@ -3747,6 +3755,51 @@ impl Renderer {
             },
             fragment: Some(FragmentState {
                 shader: shadow_alpha_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: Vec::new(),
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        let shadow_world_cutaway = device.create_shader(&ShaderDesc {
+            label: "shadow-world-cutaway".to_string(),
+            source: rhi::ShaderSource::Wgsl(
+                crate::cutaway::shadow_shader().map_err(RhiError::Backend)?,
+            ),
+        })?;
+        let shadow_world_cutaway_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "shadow-world-cutaway-pipeline".to_string(),
+            layout: vec![shadow_pass_layout.clone()],
+            vertex: VertexState {
+                shader: shadow_world_cutaway.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: WORLD_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 20,
+                            format: VertexFormat::Float32x3,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: shadow_world_cutaway,
                 entry_point: "fs_main".to_string(),
                 targets: Vec::new(),
             }),
@@ -4598,14 +4651,24 @@ impl Renderer {
             device.create_bind_group(&BindGroupDesc {
                 label: label.to_string(),
                 layout: shadow_pass_layout.clone(),
-                entries: vec![BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::UniformBuffer {
-                        buffer: buf.clone(),
-                        offset: 0,
-                        size,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: buf.clone(),
+                            offset: 0,
+                            size,
+                        },
                     },
-                }],
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: cutaway_uniform.clone(),
+                            offset: 0,
+                            size: CUTAWAY_UNIFORM_BYTES,
+                        },
+                    },
+                ],
             })
         };
         let n_views = views.len();
@@ -5289,6 +5352,7 @@ impl Renderer {
             shadow_pass_layout,
             shadow_pipeline,
             shadow_world_pipeline,
+            shadow_world_cutaway_pipeline,
             shadow_world_alpha_pipeline,
             shadow_skin_pipeline,
             shadow_skin_batch_pipeline,
@@ -14278,6 +14342,7 @@ impl Renderer {
         index_start: u32,
         index_count: u32,
         material: u32,
+        cutaway: bool,
         alpha_bound: &mut Option<bool>,
         material_bound: &mut u32,
     ) {
@@ -14290,6 +14355,8 @@ impl Renderer {
         if *alpha_bound != Some(alpha) {
             let pipeline = if alpha {
                 &self.shadow_world_alpha_pipeline
+            } else if cutaway {
+                &self.shadow_world_cutaway_pipeline
             } else {
                 &self.shadow_world_pipeline
             };
@@ -14346,6 +14413,10 @@ impl Renderer {
                     pe.set_vertex_buffer(0, &world.vb, 0);
                     pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, pass_bg, &[]);
+                    let cutaway = view_index == PRIMARY_VIEW_INDEX
+                        && self.cutaway.cut_shadows
+                        && self.cutaway.mode == crate::cutaway::CutawayMode::Hide
+                        && self.cutaway_uploaded[0] > 0.0;
                     let mut alpha_bound = None;
                     let mut material_bound = u32::MAX;
                     match self.world_shadow_ranges(view_index, cascade) {
@@ -14358,6 +14429,7 @@ impl Renderer {
                                     r.index_start,
                                     r.index_count,
                                     r.material,
+                                    cutaway,
                                     &mut alpha_bound,
                                     &mut material_bound,
                                 );
@@ -14371,6 +14443,7 @@ impl Renderer {
                                     batch.index_start,
                                     batch.index_count,
                                     batch.material,
+                                    cutaway,
                                     &mut alpha_bound,
                                     &mut material_bound,
                                 );
