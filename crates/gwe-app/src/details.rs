@@ -548,7 +548,7 @@ impl DetailsGather {
                         hemi: inst.hemi,
                         sun: inst.sun,
                         wave: inst.wave as f32,
-                        bend: local.bend_at(inst.pos_x, inst.pos_z),
+                        bend: local.bend_at([inst.pos_x, inst.pos_y, inst.pos_z]),
                     });
                 }
             }
@@ -1150,7 +1150,7 @@ mod tests {
         let target = gather.instances[0];
         let mut field = TrampleField::new();
         field.begin(0.0);
-        field.add([target.pos[0], 0.0, target.pos[2]], [0.0, 1.7, 0.0], 0.3);
+        field.add(target.pos, [0.0, 1.7, 0.0], 0.3);
         gather.gather([1.0, 0.5, 1.0], 1920, 1080, &field);
         assert_eq!(gather.instances.len(), 25);
         let near = &gather.instances[0];
@@ -1201,7 +1201,7 @@ mod tests {
             gather.gather(cam, 1920, 1080, &field);
             assert_eq!(gather.instances.len(), 25);
             for i in &gather.instances {
-                assert_eq!(i.bend, field.bend_at(i.pos[0], i.pos[2]));
+                assert_eq!(i.bend, field.bend_at(i.pos));
             }
             if tick == 0 {
                 assert_eq!(gather.cell_trample.len(), 4);
