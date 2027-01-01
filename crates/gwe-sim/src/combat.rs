@@ -5067,6 +5067,29 @@ mod tests {
     }
 
     #[test]
+    fn zone_field_rejects_out_of_range_covering_shot() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() { return; }
+        let profile = include_str!("../../../plans/zone-tactics/zone_tactics.ltx");
+        for (primary, weapon) in [(7., 35.), (65., 7.)] {
+            let mut sim = tactical_test_world(3, false);
+            sim.combat.zone_policy = Some(Policy {
+                mode: Mode::Combat, interval: 1, primary_range: primary,
+                ..Policy::parse(profile, 60).unwrap()
+            });
+            for i in [0, 2] {
+                sim.agents[i].squad = Some(0);
+                sim.agents[i].combat.target = Some(1);
+            }
+            sim.combat_apply_position_fire(2, 1, 9);
+            sim.combat.weapons[2].range = weapon;
+            sim.tick = 10;
+            sim.combat_tactics(10, &mut TickCounters::default());
+            assert_eq!(sim.zone_tactics_counts()[1], 0);
+        }
+    }
+
+    #[test]
     fn zone_roles_observe_without_orders_and_commit_only_with_support() {
         use gwe_configs::zone_tactics::{Mode, Policy};
         if !combat_assets_available() { return; }

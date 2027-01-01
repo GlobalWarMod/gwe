@@ -139,9 +139,17 @@ impl WorldSim {
                     continue;
                 }
                 let own = self.combat_ecs_pos(i);
-                let dist = (own - self.combat_ecs_pos(target as usize)).length_squared();
+                // A previous shot does not guarantee that the gunner can
+                // still cover this target after either actor has moved.
+                let threat = self.combat_ecs_pos(target as usize);
+                let gunner = self.combat_ecs_pos(leader as usize);
+                let range = p.effective_fire_range(self.combat.weapons[leader as usize].range);
+                if (gunner - threat).length_squared() > range * range {
+                    continue;
+                }
+                let dist = (own - threat).length_squared();
                 if dist > p.engage.powi(2)
-                    || (own - self.combat_ecs_pos(leader as usize)).length_squared()
+                    || (own - gunner).length_squared()
                         > p.radius.powi(2)
                 {
                     continue;
