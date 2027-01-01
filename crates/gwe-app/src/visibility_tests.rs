@@ -266,6 +266,7 @@ impl QuickSlot {
             &mut store,
             save_app::QUICK_SLOT,
             &save_app::SaveInputs {
+                renderer: None,
                 props: None,
                 items: Some(&picked),
                 sim: None,

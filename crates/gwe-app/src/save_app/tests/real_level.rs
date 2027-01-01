@@ -29,6 +29,7 @@ fn real_level_sim_save_load_continuation_is_bit_exact() {
         &mut store,
         &slot,
         &SaveInputs {
+            renderer: None,
             props: None,
             sim: Some(&rt),
             player: None,
@@ -142,6 +143,7 @@ fn real_level_autosave_is_a_pure_side_effect() {
     let before = rt.sim.save_snapshot().expect("snapshot before autosave");
     let cvars = cvars_app::new_registry();
     let inputs = SaveInputs {
+        renderer: None,
         props: None,
         sim: Some(&rt),
         player: None,
@@ -253,6 +255,7 @@ fn real_level_player_items_weather_roundtrip() {
         &mut store,
         &slot,
         &SaveInputs {
+            renderer: None,
             props: None,
             sim: None,
             player: Some(&player),
@@ -353,6 +356,7 @@ fn real_level_factory_quick_read_overlap() {
     store.bind_world(world);
     let at = rt.sim.tick;
     let inputs = SaveInputs {
+        renderer: None,
         props: None,
         sim: Some(&rt), player: None, items: None, ui_lua: None, cvars: &cvars,
     };
@@ -407,6 +411,7 @@ fn real_level_factory_1000_agents_timing() {
     let cvars = cvars_app::new_registry();
     let slot = format!("gwe-test-1000-{}", std::process::id());
     let inputs = SaveInputs {
+        renderer: None,
         props: None,
         sim: Some(&rt),
         player: None,
@@ -510,6 +515,7 @@ fn player_edge_grace_roundtrips_and_refused_restore_applies_nothing() {
         &mut store,
         &slot,
         &SaveInputs {
+            renderer: None,
             props: None,
             sim: None,
             player: Some(&player),

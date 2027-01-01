@@ -69,6 +69,7 @@ pub struct AppConsoleHost<'a> {
     pub save_store: Option<&'a mut save_app::SaveStore>,
     /// Startup exec runs before the live weather owner exists.
     pub weather_owner: Option<&'a mut crate::weather_app::WeatherRuntime>,
+    pub save_renderer: Option<&'a gwe_render::Renderer>,
     /// Registry hub of the application (`registry_list` / `registry_owner`,
     /// plan 45 API-2b); `None` = the hub is not available in this session.
     pub registries: Option<&'a crate::registry_app::RegistryApp>,
@@ -167,6 +168,7 @@ impl AppConsoleHost<'_> {
             lua,
             save_store,
             weather_owner,
+            save_renderer,
             cvars,
             ..
         } = self;
@@ -184,6 +186,7 @@ impl AppConsoleHost<'_> {
             player.as_deref(),
             items.as_deref(),
             lua.as_deref(),
+            *save_renderer,
             cvars,
         )
     }
@@ -790,6 +793,7 @@ mod tests {
             items: None,
             cull: None,
             weather_owner: None,
+            save_renderer: None,
             save_store: None,
             registries: Some(&registries),
             mandatory_failure: None,
@@ -917,6 +921,7 @@ mod tests {
             items: None,
             cull: None,
             weather_owner: None,
+            save_renderer: None,
             save_store: None,
             registries: None,
             mandatory_failure: None,
@@ -973,6 +978,7 @@ mod tests {
             items: None,
             cull: None,
             weather_owner: None,
+            save_renderer: None,
             save_store: Some(&mut store),
             registries: None,
             mandatory_failure: None,
@@ -1024,6 +1030,7 @@ mod tests {
             items: None,
             cull: None,
             weather_owner: None,
+            save_renderer: None,
             save_store: None,
             registries: None,
             mandatory_failure: None,
@@ -1057,6 +1064,7 @@ mod tests {
             items: None,
             cull: None,
             weather_owner: None,
+            save_renderer: None,
             save_store: None,
             registries: Some(&registries),
             mandatory_failure: None,
@@ -1152,6 +1160,7 @@ mod tests {
             items: None,
             cull: None,
             weather_owner: None,
+            save_renderer: None,
             save_store: None,
             registries: None,
             mandatory_failure: None,
@@ -1191,6 +1200,7 @@ mod tests {
             items: None,
             cull: None,
             weather_owner: None,
+            save_renderer: None,
             save_store: None,
             registries: None,
             mandatory_failure: None,
@@ -1275,6 +1285,7 @@ mod tests {
 
     fn plan70_inputs(cvars: &gwe_core::SharedCVars) -> save_app::SaveInputs<'_> {
         save_app::SaveInputs {
+            renderer: None,
             props: None,
             sim: None,
             player: None,
@@ -1320,6 +1331,7 @@ mod tests {
             items: None,
             cull: None,
             weather_owner: None,
+            save_renderer: None,
             save_store: Some(store),
             registries: None,
             mandatory_failure: None,
@@ -1491,6 +1503,7 @@ gwe.save.on_load(function(r) r:u32(); error("boom in on_load") end)
             &mut store,
             "hookslot",
             &save_app::SaveInputs {
+                renderer: None,
                 props: None,
                 sim: None,
                 player: None,
@@ -1519,6 +1532,7 @@ gwe.save.on_load(function(r) r:u32(); error("boom in on_load") end)
             items: None,
             cull: None,
             weather_owner: None,
+            save_renderer: None,
             save_store: Some(&mut store),
             registries: None,
             mandatory_failure: None,

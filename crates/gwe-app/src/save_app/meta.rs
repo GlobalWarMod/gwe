@@ -148,6 +148,8 @@ pub struct SaveStore {
     identity: Option<SaveIdentity>,
     atlas: super::atlas::Archive,
     unknown: Vec<Section>,
+    /// Outer option distinguishes a committed load from an ordinary frame.
+    pub(super) runoff_restore: Option<Option<gwe_render::rain_cover::RunoffSnapshot>>,
     /// Background IO writer, created lazily on the first background save.
     io: Option<Arc<SlotIo>>,
     // The slot reader reserves payload space alongside the current scene.
@@ -191,6 +193,7 @@ impl SaveStore {
             identity: None,
             atlas: Default::default(),
             unknown: Vec::new(),
+            runoff_restore: None,
             io: None,
             scene_bytes: 0,
             reader: std::sync::Weak::new(),
@@ -314,6 +317,13 @@ impl SaveStore {
         if self.level != level {
             self.level = level;
             self.identity = None;
+            self.runoff_restore = None;
+        }
+    }
+
+    pub(crate) fn apply_runoff_restore(&mut self, renderer: &mut gwe_render::Renderer, cvars: &SharedCVars) {
+        if let Some(snapshot) = self.runoff_restore.take() {
+            renderer.restore_puddle_runoff(snapshot.filter(|_| super::runoff_enabled(cvars)));
         }
     }
 
