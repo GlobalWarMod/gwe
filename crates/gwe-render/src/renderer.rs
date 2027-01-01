@@ -9108,8 +9108,12 @@ impl Renderer {
             packed[surface + 1] = controls.terrain_relief.clamp(0., 1.);
             let gain = controls.wet_patches.clamp(0., 1.);
             packed[surface + 2] = match self.puddle_level {
-                // Values above one carry gain and water level as unorm8, preserving the uniform layout.
-                Some(level) if gain > 0.0 => 2.0 + (gain * 255.0).round() * 256.0 + (level * 255.0).round(),
+                // Two unorm8 values and a unorm7 fit exactly in the existing float.
+                Some(level) if gain > 0.0 => {
+                    let runoff = controls.puddle_runoff.clamp(0.0, 1.0);
+                    2.0 + (runoff * 127.0).round() * 65536.0
+                        + (gain * 255.0).round() * 256.0 + (level * 255.0).round()
+                }
                 _ => gain,
             };
             if self.rain.enabled && self.rain.density > 0. {
