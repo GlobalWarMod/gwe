@@ -372,8 +372,9 @@ impl WorldSim {
         if kind == BulletKind::ActorHit {
             if let Some(t) = target_agent {
                 if self.agents[t].combat.alive {
+                    let head = hit.point.y - self.combat_ecs_pos(t).y > COMBAT_EYE_HEIGHT + 0.12;
                     if let Some(out) =
-                        self.apply_shot_damage(shooter_actor, t, damage, tick, counters)
+                        self.apply_shot_damage(shooter_actor, t, damage, tick, counters, (bullet_id, head))
                     {
                         outcome = Some((t, out));
                         if npc {
@@ -449,6 +450,7 @@ impl WorldSim {
         amount: f32,
         tick: u64,
         counters: &mut TickCounters,
+        firearm: (u64, bool),
     ) -> Option<ShotDamageOutcome> {
         if target >= self.agents.len() || !self.agents[target].combat.alive {
             return None;
@@ -457,7 +459,7 @@ impl WorldSim {
             return None;
         }
         let hp_before = self.combat_hp(target);
-        let hp_after = (hp_before - amount).max(0.0);
+        let hp_after = self.combat_hp_after_damage(target, hp_before, amount, Some(firearm));
         self.combat_set_hp(target, hp_after);
         counters.hits += 1;
         counters.damage_total += f64::from(hp_before - hp_after);

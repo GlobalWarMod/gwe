@@ -1905,6 +1905,7 @@ struct SpawnCheckpoints {
 /// One simulated world: ECS agents, physics world and GOAP brains.
 pub struct WorldSim {
     escort: escort::Escort,
+    camps: living_world::Camps,
     /// ECS world holding `Position`, `Velocity`, `Goal`, `Agent` and [`PhysCharacter`].
     pub world: World,
     /// Physics world owning the static level trimesh and the character controllers.
@@ -2761,6 +2762,11 @@ impl WorldSim {
             campaign_scale: 1,
             alife_order_cursor: 0,
             escort: Default::default(),
+            camps: if config.combat {
+                living_world::Camps::load(&root, &config.level)?
+            } else {
+                Default::default()
+            },
             alife_squad_last_pos: vec![[f32::NAN; 3]; alife_squads],
             alife_squad_last_state: vec![0xFFu8; alife_squads],
             alife_squad_last_leader: vec![(u32::MAX, u32::MAX); alife_squads],
@@ -3364,6 +3370,7 @@ impl WorldSim {
         // slot becomes removed, in the same operation as the rest of the
         // removal, so the binding never lags behind the slot generation.
         self.release_alife_binding(index);
+        self.extra_release_finish(index);
         self.armament.travellers.remove(&index);
         let agent = &mut self.agents[index];
         let entity = agent.entity;
@@ -4087,6 +4094,7 @@ impl WorldSim {
         let t = Instant::now();
         let lua_zone = gwe_profiler::zone!("sim/lua");
         self.run_lua_step(tick);
+        self.step_campfires(tick);
         drop(lua_zone);
         let lua_ns = t.elapsed().as_nanos() as u64;
 
@@ -8801,6 +8809,9 @@ pub use shots::{
 mod npc_travel;
 #[path = "escort.rs"]
 mod escort;
+#[path = "living_world.rs"]
+mod living_world;
+pub use living_world::{CampfireView, SquadReport};
 pub use escort::EscortOrder;
 // The upper half of the label space is reserved for travelling parties.
 // These groups share combat alerts but have no local ALife member slots.
@@ -9608,6 +9619,38 @@ return mod
             .eval("if gwe_demo and gwe_demo.stats then return gwe_demo.stats() else return nil end")
             .expect("eval stats");
         assert!(stats != gwe_lua_api::ScriptValue::Nil, "sample module exports stats()");
+    }
+
+    #[test]
+    #[ignore = "requires installed labx8 and ALife data"]
+    fn extra_squad_reports_only_follow_the_authenticated_owner() {
+        let mut sim = WorldSim::new(&unified_config(256, None)).unwrap();
+        let profile = include_str!("../../../plans/zone-tactics/zone_tactics.ltx")
+            .replace("enabled = false", "enabled = true");
+        sim.combat.zone_policy = Some(gwe_configs::zone_tactics::Policy::parse(&profile, sim.hz).unwrap());
+        for _ in 0..4 {
+            sim.tick();
+        }
+        let (slot, id) = (0..sim.agent_count())
+            .find_map(|slot| Some((slot, sim.agent_squad(slot)?)))
+            .expect("live ALife member");
+        assert!(sim.set_escort_order(slot, Some(EscortOrder::Follow(7))));
+        let mut reports = Vec::new();
+        sim.squad_reports(8, &mut reports);
+        assert!(reports.is_empty());
+        sim.squad_reports(7, &mut reports);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].id, id);
+        assert_eq!(reports[0].follow, 1);
+
+        sim.rebind_companions(7, Some(8));
+        sim.squad_reports(7, &mut reports);
+        assert!(reports.is_empty());
+        sim.squad_reports(8, &mut reports);
+        assert_eq!(reports.len(), 1);
+        sim.remove_agent(slot);
+        sim.squad_reports(8, &mut reports);
+        assert!(reports.is_empty());
     }
 
     #[test]

@@ -45,6 +45,19 @@ pub(super) struct Escort {
     counts: [u64; 3],
 }
 
+impl Escort {
+    pub(super) fn orders_for(&self, player: u32) -> impl Iterator<Item = (usize, u32, EscortOrder)> + '_ {
+        self.assignments.iter().filter_map(move |(&slot, assignment)| {
+            (assignment.order.player() == player)
+                .then_some((slot, assignment.generation, assignment.order))
+        })
+    }
+
+    pub(super) fn has_order(&self, slot: usize) -> bool {
+        self.assignments.contains_key(&slot)
+    }
+}
+
 impl WorldSim {
     /// Follow the authenticated session on resume or release on final expiry.
     pub fn rebind_companions(&mut self, old: u32, new: Option<u32>) {

@@ -508,6 +508,10 @@ impl WorldSim {
         } else {
             [1., -1.]
         };
+        // Different sample points can snap to the same node. Position, route
+        // and ray checks use only that node and this immutable attempt.
+        let mut visited = [None; 8];
+        let mut visited_count = 0;
         for distance in distances {
             if policy.is_some_and(|p| support.is_none() && distance > p.cover_radius) { continue; }
             for side in sides {
@@ -517,6 +521,11 @@ impl WorldSim {
                 else {
                     continue;
                 };
+                if visited[..visited_count].contains(&Some(node)) {
+                    continue;
+                }
+                visited[visited_count] = Some(node);
+                visited_count += 1;
                 // Reject impossible firing angles before grid scans and A*.
                 let [x, y, z] = graph.node_position(node);
                 let destination = Vec3::new(x, y + self.nav_y_offset, z);
@@ -656,11 +665,17 @@ impl WorldSim {
     // A held shot may translate the shooter sideways along a verified leg.
     // Re-evaluate the firing lane on every attempt.
     pub(super) fn try_lane_step(&mut self, slot: usize, target: usize, tick: u64, preferred: i8, counters: &mut TickCounters) {
+        if self.zone_combat().is_none() {
+            return;
+        }
+        // A blocked firing lane invalidates this gunner's support even when
+        // no sidestep is possible. Only another confirmed shot can renew it.
+        self.agents[slot].combat.supporting_until = 0;
         let Some(graph) = self.nav.as_ref() else { return };
         let agent = &self.agents[slot];
         if agent.order.active || agent.combat.retreating || agent.combat.maneuver.is_some()
             || tick < agent.combat.suppressed_until || self.combat_is_panicking(slot)
-            || self.combat_is_healing(slot) || self.zone_combat().is_none() {
+            || self.combat_is_healing(slot) {
             return;
         }
         let from = self.combat_ecs_pos(slot);

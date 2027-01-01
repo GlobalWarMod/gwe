@@ -145,10 +145,10 @@ impl WorldSim {
             let roster = self.alife.as_ref().and_then(|b| b.world.squad(squad));
             // Online ALife already indexes each member by generation. Only
             // detached travel groups require a scan, shared by all their members.
-            let mut scanned = 0;
             let size = roster.map_or_else(|| detached[&squad].len(), |r| r.members.len());
             let start = roster_start(size, p.members, tick / p.interval);
-            for offset in 0..size {
+            // Offline and stale roster entries count toward the scan budget too.
+            for offset in 0..size.min(p.members) {
                 let index = (start + offset) % size;
                 let i = if let Some(r) = roster {
                     let id = r.members[index] as usize;
@@ -168,10 +168,6 @@ impl WorldSim {
                 let a = &self.agents[i];
                 if a.squad != Some(squad) {
                     continue;
-                }
-                scanned += 1;
-                if scanned > p.members {
-                    break;
                 }
                 if a.removed
                     || !a.combat.alive

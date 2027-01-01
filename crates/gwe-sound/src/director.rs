@@ -713,6 +713,36 @@ impl SoundDirector {
         self.start_voice(desc, VoiceKind::Other).is_some()
     }
 
+    /// Reconcile the closest lit campfire with the positional voice budget.
+    pub fn reconcile_campfire(
+        &mut self,
+        current: Option<VoiceId>,
+        position: Option<[f32; 3]>,
+        changed: bool,
+    ) -> Option<VoiceId> {
+        if let Some(id) = current.filter(|id| self.active.contains_key(id)) {
+            if !changed {
+                return Some(id);
+            }
+            if self.engine.stop_voice(id).is_err() {
+                self.stats.command_errors += 1;
+                return Some(id);
+            }
+            self.active.remove(&id);
+        }
+        let sound = self.bank.sound("campfire")?;
+        let desc = VoiceDesc::new(VoiceId(0), sound)
+            .with_volume(0.35)
+            .with_looping(true)
+            .with_spatial(position?, Attenuation {
+                min_distance: 1.0,
+                max_distance: 16.0,
+                rolloff: 1.2,
+            })
+            .with_priority(PRIORITY_AMBIENT);
+        self.start_voice(desc, VoiceKind::Other)
+    }
+
     pub fn blast_muffle(&self, exposure: f32) {
         let _ = self.engine.send_command(gwe_audio::AudioCommand::BlastMuffle(exposure));
     }

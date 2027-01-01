@@ -105,19 +105,21 @@ impl WorldSim {
                             && candidate.combat.team == victim_agent.combat.team
                     }
                 };
+                let protects_order = |source| matches!(source, OrderSource::Lua | OrderSource::Alife);
                 if slot == mutant
                     || candidate.removed
                     || !candidate.combat.alive
                     || !same_group
+                    || self.agent_is_dog(slot)
+                    || self.combat_is_healing(slot)
+                    || self.combat_is_panicking(slot)
+                    || self.combat_hp(slot) < self.combat.heal_threshold
                     || candidate
                         .combat
                         .target
                         .is_some_and(|t| t as usize != mutant)
-                    || candidate.order.active
-                        && matches!(
-                            candidate.order.source,
-                            OrderSource::Lua | OrderSource::Alife
-                        )
+                    || candidate.order.active && protects_order(candidate.order.source)
+                    || candidate.pending_order.is_some_and(|order| protects_order(order.source))
                 {
                     return;
                 }
@@ -145,13 +147,6 @@ impl WorldSim {
         for (_, slot) in shortlist {
             if slot == usize::MAX || tested == budget {
                 break;
-            }
-            if self.agent_is_dog(slot)
-                || self.combat_is_healing(slot)
-                || self.combat_is_panicking(slot)
-                || self.combat_hp(slot) < self.combat.heal_threshold
-            {
-                continue;
             }
             tested += 1;
             let ray = combat_ray(&self.physics, self.combat.pos[slot], threat);

@@ -1067,9 +1067,30 @@ impl Pulse {
         self.hp = agent.hp;
         self.ammo = agent.ammo;
         self.alive = agent.alive;
+        if agent.downed {
+            self.fire = 0.0;
+            self.shot_tick = None;
+            self.hit = 0.0;
+        }
         self.fire = (self.fire - dt).max(0.0);
         self.hit = (self.hit - dt).max(0.0);
     }
+}
+
+fn wounded_target<'a>(
+    agent: &crate::world_view::AgentView,
+    clip: Option<&'a gwe_anim::AnimationClip>,
+    seconds: f32,
+    yaw: f32,
+) -> Option<cover::Target<'a>> {
+    let clip = clip?;
+    (agent.alive && agent.downed).then(|| cover::Target {
+        clip,
+        time: (seconds * clip.speed).rem_euclid(clip.duration),
+        hold: true,
+        since_tick: 0,
+        yaw,
+    })
 }
 
 /// Inputs shared by frames that consume the same immutable publication.
@@ -1229,7 +1250,7 @@ impl SimNpcView {
         let layer_mask = layer_mask_for(&mut mask_cache, &model, layer_profile);
         let ragdoll_rig = crate::moving_prop::ragdolls::Rig::new(&model.skeleton);
         let weapons = if equipped {
-            check_skinned_batch_need(max_instances, model.skeleton.bone_count() + 1)?;
+            check_skinned_batch_need(max_instances, model.skeleton.bone_count() + 2)?;
             let root = gwe_assets::AssetRoot::open(root_path).map_err(|e| e.to_string())?;
             Some(weapons::Weapons::new(root, &model.skeleton)?)
         } else {
@@ -1411,7 +1432,7 @@ impl SimNpcView {
         let _z = gwe_profiler::zone!("sim/npc_attach");
         cancel.check()?;
         if let Some(weapons) = &mut self.weapons {
-            self.model.mesh.bone_count = (self.model.skeleton.bone_count() + 1) as u32;
+            self.model.mesh.bone_count = (self.model.skeleton.bone_count() + 2) as u32;
             let first_bit = self.model.outfits.set_palette_size(self.model.mesh.bone_count);
             weapons.attach(first_bit);
         }
@@ -1906,26 +1927,35 @@ impl SimNpcView {
                 let actor = self.states[slot].as_deref_mut().expect("selected pose");
                 if agent.alive {
                     let pulse = self.inputs.pulses[slot];
-                    let target = agent.cover_pose.filter(|_| {
-                        agent.grounded && !agent.swimming && pulse.hit == 0.0
-                    }).and_then(|pose| {
-                        let clips = self.model.cover_clips(pose.profile)?;
-                        let tick = agent.pair.curr.tick;
-                        let elapsed = |start| {
-                            (tick.saturating_sub(start) as f32 + alpha - 1.0).max(0.0)
-                                * sim.header().dt
-                        };
-                        let shot = pulse.shot_tick.filter(|&at| at >= pose.since_tick).map(elapsed);
-                        let reload = agent.reload_window.map(|(start, _)| elapsed(start));
-                        let (clip, time) = clips.sample(elapsed(pose.since_tick), reload, shot);
-                        Some(cover::Target {
-                            clip,
-                            time,
-                            hold: clip.name == pose.profile.motions().hold,
-                            since_tick: pose.since_tick,
-                            yaw: pose.yaw,
-                        })
-                    });
+                    let base_yaw = if alpha < 1.0 {
+                        lerp_angle(actor.prev_frame.yaw, actor.curr_frame.yaw, alpha)
+                    } else {
+                        actor.curr_frame.yaw
+                    };
+                    let tick = agent.pair.curr.tick;
+                    let elapsed = |start| {
+                        (tick.saturating_sub(start) as f32 + alpha - 1.0).max(0.0)
+                            * sim.header().dt
+                    };
+                    let target = if agent.downed {
+                        wounded_target(agent, self.model.wounded.as_ref(), elapsed(0), base_yaw)
+                    } else {
+                        agent.cover_pose
+                            .filter(|_| agent.grounded && !agent.swimming && pulse.hit == 0.0)
+                            .and_then(|pose| {
+                                let clips = self.model.cover_clips(pose.profile)?;
+                                let shot = pulse.shot_tick.filter(|&at| at >= pose.since_tick).map(elapsed);
+                                let reload = agent.reload_window.map(|(start, _)| elapsed(start));
+                                let (clip, time) = clips.sample(elapsed(pose.since_tick), reload, shot);
+                                Some(cover::Target {
+                                    clip,
+                                    time,
+                                    hold: clip.name == pose.profile.motions().hold,
+                                    since_tick: pose.since_tick,
+                                    yaw: pose.yaw,
+                                })
+                            })
+                    };
                     if actor.cover.as_ref().is_some_and(|state| {
                         state.last_frame.checked_add(1) != Some(self.updates)
                     }) {
@@ -1935,12 +1965,12 @@ impl SimNpcView {
                         continue;
                     }
                     let state = actor.cover.get_or_insert_with(Default::default);
+                    if agent.downed && agent.history_reset {
+                        if let Some(target) = target {
+                            state.snap_to(target);
+                        }
+                    }
                     let base = self.stance.skin(i, &self.palettes[i]);
-                    let base_yaw = if alpha < 1.0 {
-                        lerp_angle(actor.prev_frame.yaw, actor.curr_frame.yaw, alpha)
-                    } else {
-                        actor.curr_frame.yaw
-                    };
                     if !state.sample(skeleton, target, base, base_yaw, dt, &mut scratch) {
                         actor.cover = None;
                         continue;
@@ -3015,6 +3045,36 @@ mod tests {
             "resumed root moves: {} vs stop {stop_x}",
             frame.feet.x
         );
+    }
+
+    #[test]
+    fn wounded_pose_resumes_on_restore_and_is_released_on_recovery() {
+        let skeleton = t1_skeleton();
+        let clip = gwe_anim::AnimationClip::from_tracks(
+            "wounded",
+            30,
+            vec![Some(gwe_anim::BoneTrack::constant(glam::Quat::IDENTITY, Vec3::X))],
+        );
+        let mut agent = crate::world_view::AgentView {
+            alive: true,
+            downed: true,
+            history_reset: true,
+            ..Default::default()
+        };
+        let target = wounded_target(&agent, Some(&clip), 4.25, 0.).unwrap();
+        assert!((target.time - 0.25).abs() < 0.001);
+        let mut state = cover::State::default();
+        let mut scratch = gwe_anim::LocalPose::new();
+        state.snap_to(target);
+        assert!(state.sample(&skeleton, Some(target), &[Mat4::IDENTITY], 0., 0., &mut scratch));
+        assert_eq!(state.pose.bone(0).unwrap().translation, Vec3::X);
+        agent.downed = false;
+        assert!(wounded_target(&agent, Some(&clip), 5., 0.).is_none());
+        assert!(state.sample(&skeleton, None, &[Mat4::IDENTITY], 0., 0., &mut scratch));
+        assert!(!state.sample(&skeleton, None, &[Mat4::IDENTITY], 0., 0.2, &mut scratch));
+        agent.alive = false;
+        agent.downed = true;
+        assert!(wounded_target(&agent, Some(&clip), 5., 0.).is_none());
     }
 
     #[test]

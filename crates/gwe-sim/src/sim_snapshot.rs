@@ -117,6 +117,7 @@ pub const SECTION_SCHEDULE: u32 = 11;
 /// Optional camp and creature state.
 pub const SECTION_LIFE: u32 = 14;
 const SECTION_ESCORT: u32 = 15;
+const SECTION_CAMPS: u32 = 17;
 /// Version of the `Alife` section payload (version 2 added the full offline
 /// world state, version 3 the plan 58 A1/A2 member bindings and order keys;
 /// container format version 2).
@@ -279,6 +280,7 @@ struct PreparedSnapshot {
     shots: ShotManager,
     combat: Option<combat::CombatSnapshot>,
     escort: escort::Escort,
+    camps: living_world::Camps,
 }
 
 /// Decoded `Nav` section.
@@ -1955,6 +1957,10 @@ impl WorldSim {
         if let Some(data) = escort.as_deref() {
             sections.push((SECTION_ESCORT, data));
         }
+        let camps = self.camps.encode_snapshot();
+        if let Some(data) = camps.as_deref() {
+            sections.push((SECTION_CAMPS, data));
+        }
         container::append_streamed_container(
             &header, &sections, prefix, trailer_capacity,
             Some((SECTION_SIM, 96 + self.agents.len() * 512)),
@@ -3220,6 +3226,7 @@ impl WorldSim {
                 && *id != SECTION_SCHEDULE
                 && *id != SECTION_LIFE
                 && *id != SECTION_ESCORT
+                && *id != SECTION_CAMPS
             {
                 return Err(format!(
                     "cannot load snapshot: unknown section id {id} (format version {})",
@@ -4006,12 +4013,14 @@ impl WorldSim {
             let agent = d.sim.agents.get(slot)?;
             (!agent.removed && agent.hp > 0.0).then_some(agent.generation)
         })?;
+        let camps = self.camps.decode_snapshot(parsed.section(SECTION_CAMPS), d.sim.tick)?;
         Ok(PreparedSnapshot {
             lua: prepared_lua,
             alife_world: prepared_world,
             shots,
             combat,
             escort,
+            camps,
         })
     }
 
@@ -4032,8 +4041,10 @@ impl WorldSim {
             shots: prepared_shots,
             combat: prepared_combat,
             escort,
+            camps,
         } = prepared;
         self.escort = escort;
+        self.camps = camps;
         self.tick = d.sim.tick;
         self.counters = d.counters;
         // Plan 79/E5: `d.times` / `d.measured_ticks` are profiler data of the

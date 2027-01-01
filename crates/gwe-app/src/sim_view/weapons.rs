@@ -18,6 +18,7 @@ use crate::world_view::WorldView;
 struct Equipped {
     stock: Option<stock::StockContact>,
     grip: Grip,
+    magazine: Option<Vec3>,
     single_handed: bool,
     mask: u64,
     slot: usize,
@@ -55,14 +56,19 @@ impl Loader {
                     let result =
                         LiveWeapon::load(&root, &skeleton, config, &section).map(|weapon| {
                             let value = |key| config.value(&section, key).map(str::trim);
-                            let stock =
-                                stock::StockContact::from_weapon(config, &section, &weapon.parts);
+                            let stock = stock::StockContact::from_weapon(
+                                config,
+                                &section,
+                                &weapon.parts,
+                                weapon.grip.offset,
+                            );
                             Upload {
                                 section: section.clone(),
                                 path: weapon.path,
                                 equipped: Equipped {
                                     stock,
                                     grip: weapon.grip,
+                                    magazine: weapon.magazine,
                                     single_handed: matches!(
                                         value("single_handed"),
                                         Some("1" | "true" | "on")
@@ -104,6 +110,7 @@ mod fingers;
 mod stock;
 
 pub(super) struct Weapons {
+    support: Option<usize>,
     arms: Option<stock::StockArms>,
     loader: Option<Loader>,
     upload: Option<Upload>,
@@ -161,6 +168,7 @@ impl Weapons {
                 library(false, true)?,
             ],
             scratch: LayeredScratch::default(),
+            support: skeleton.find_bone("bip01_l_finger1"),
             arms: stock::StockArms::new(skeleton),
             loader: Loader::start(root, skeleton.clone())
                 .map_err(|e| log::warn!("live npc weapon loader: {e}"))
@@ -182,7 +190,7 @@ impl Weapons {
                 .to_radians(),
             event: std::env::var("GWE_LIVE_NPC_EVENT")
                 .ok()
-                .filter(|s| matches!(s.as_str(), "reload" | "cover")),
+                .filter(|s| matches!(s.as_str(), "reload" | "cover" | "wound")),
             tracking: None,
             capture: None,
             focus: None,
@@ -274,8 +282,11 @@ impl Weapons {
         let epoch = world.header().epoch;
         let tick = world.header().tick;
         let reload = self.event.as_deref() == Some("reload");
+        let wound = self.event.as_deref() == Some("wound");
         let active = |a: &crate::world_view::AgentView| {
-            if reload {
+            if wound {
+                a.downed
+            } else if reload {
                 a.reload_window.is_some()
             } else {
                 a.cover_pose.is_some()
@@ -345,7 +356,8 @@ impl Weapons {
         };
         let center =
             capsule(agent.pair.prev.position).lerp(capsule(agent.pair.curr.position), alpha);
-        let target = center + Vec3::Y * (1.15 - CAPSULE_CENTER);
+        let height = if wound && agent.downed { 0.32 } else { 1.15 };
+        let target = center + Vec3::Y * (height - CAPSULE_CENTER);
         let yaw = agent
             .cover_pose
             .map_or(agent.pair.curr.yaw, |pose| pose.yaw);
@@ -479,8 +491,12 @@ impl Weapons {
         palette.clear();
         palette.extend_from_slice(pose);
         let mut matrix = Mat4::IDENTITY;
+        let mut mag_shift = Vec3::ZERO;
         if let Some((world, equipped)) = world.and_then(|world| {
             let section = world.npc_weapon_section(slot)?;
+            if world.agent(slot)?.downed {
+                return None;
+            }
             Some((world, self.equipment.get(section).copied().flatten()?))
         }) {
             let agent = world.agent(slot);
@@ -512,6 +528,22 @@ impl Weapons {
             if transform.is_finite() {
                 matrix = transform;
                 selection.1 |= equipped.mask;
+                if reload > 0.0 {
+                    if let (Some(anchor), Some(joint), Some((start, end))) = (
+                        equipped.magazine,
+                        self.support,
+                        agent.and_then(|a| a.reload_window),
+                    ) {
+                        let phase = (world.header().tick.saturating_sub(start) as f32
+                            + world.header().alpha
+                            - 1.0)
+                            / end.saturating_sub(start).max(1) as f32;
+                        let palm = (pose[joint] * skeleton.bind_global(joint))
+                            .w_axis
+                            .truncate();
+                        mag_shift = magazine_shift(phase, reload, matrix, anchor, palm);
+                    }
+                }
                 if let Some(agent) =
                     agent.filter(|a| a.alive && !a.swimming && reload == 0.0 && equipped.slot != 0)
                 {
@@ -526,6 +558,7 @@ impl Weapons {
             }
         }
         palette.push(matrix);
+        palette.push(Mat4::from_translation(mag_shift) * matrix);
     }
 
     pub(super) fn palette(&self, index: usize) -> &[Mat4] {
@@ -675,8 +708,34 @@ mod tests {
         let parts = upload.parts.as_slice();
         assert!(!parts.is_empty());
         for (mesh, texture) in parts {
-            assert_eq!(mesh.bone_count as usize, bone_count + 1);
+            assert_eq!(mesh.bone_count as usize, bone_count + 2);
             assert!(!texture.data.is_empty());
         }
     }
+}
+
+// Keep the lip aligned with the well during extraction and insertion.
+// The middle of the action follows the animated support hand.
+fn magazine_shift(phase: f32, weight: f32, gun: Mat4, center: Vec3, palm: Vec3) -> Vec3 {
+    let edge = |lo: f32, hi: f32| {
+        let t = ((phase.min(1.0 - phase) - lo) / (hi - lo)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let to_hand = palm - gun.transform_point3(center);
+    if !to_hand.is_finite() || !(0.0..1.0).contains(&phase) {
+        return Vec3::ZERO;
+    }
+    let clear = gun.transform_vector3(-Vec3::Y) * 0.11;
+    clear.lerp(to_hand.clamp_length_max(0.65), edge(0.24, 0.35)) * edge(0.13, 0.24) * weight
+}
+
+#[test]
+fn magazine_shift_returns_to_well_and_never_uses_an_invalid_hand() {
+    let shift = |p, w, hand| magazine_shift(p, w, Mat4::IDENTITY, Vec3::ZERO, hand);
+    for p in [0., 0.1, 0.9, 1.] {
+        assert_eq!(shift(p, 1., Vec3::X), Vec3::ZERO);
+    }
+    assert_eq!(shift(0.5, 1., Vec3::X * 0.4), Vec3::X * 0.4);
+    assert_eq!(shift(0.5, 0., Vec3::X), Vec3::ZERO);
+    assert_eq!(shift(0.5, 1., Vec3::NAN), Vec3::ZERO);
 }
