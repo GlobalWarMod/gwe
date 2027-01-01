@@ -313,6 +313,16 @@ pub(crate) struct Weapon {
     pub hit_chance: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LaneStep {
+    tick: u64,
+    target: usize,
+    from: Vec3,
+    toward: Vec3,
+    side: i8,
+    speed: f32,
+}
+
 /// Life and combat state. Health and damage apply regardless of the AI mode.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AgentCombat {
@@ -349,8 +359,10 @@ pub(crate) struct AgentCombat {
     pub panic_until_tick: u64,
     /// Legacy cover side preserved for decoding Combat section version 3.
     pub cover_side: i8,
-    // Tick-local steering hint. Never read past this tick, never serialized.
-    lane_step: Option<(u64, i8)>,
+    // Transient fire-lane hints. A previous blocker must pass the fresh
+    // geometric test, and steering only consumes a step stamped this tick.
+    lane_blocker: Option<usize>,
+    lane_step: Option<LaneStep>,
     /// Tick until which an agent holds its verified cover.
     pub cover_until_tick: u64,
     /// Tick when the pending LOS candidate was first seen (plan 58, C2: age
@@ -389,6 +401,7 @@ impl AgentCombat {
             panic: false,
             panic_until_tick: 0,
             cover_side: 0,
+            lane_blocker: None,
             lane_step: None,
             cover_until_tick: 0,
             candidate_since_tick: 0,
@@ -1488,11 +1501,12 @@ impl WorldSim {
         if let Some(t32) = c.target {
             let t = t32 as usize;
             if t < n {
-                if let Some((stamp, side)) = c.lane_step {
-                    if stamp == tick && alive(t) && tick >= c.suppressed_until {
-                        let delta = position(t) - position(i);
-                        return Vec3::new(-delta.z, 0., delta.x).normalize_or_zero()
-                            * (side as f32 * WALK_SPEED);
+                if let Some(step) = c.lane_step {
+                    if step.tick == tick && step.target == t && step.side != 0
+                        && alive(t) && tick >= c.suppressed_until
+                    {
+                        return Vec3::new(-step.toward.z, 0., step.toward.x)
+                            * (step.side as f32 * step.speed);
                     }
                 }
                 if let Some(brain) = brain {
@@ -2737,50 +2751,70 @@ impl WorldSim {
         };
         let end = from + line * limit;
         let margin = if mutant { Vec3::splat(3.5) } else { Vec3::new(0.45, 1.2, 0.45) };
-        let mut blocked = None;
-        let mut behind = None;
-        self.combat.search.visit_box(
-            positions, &self.combat.scan_alive, from.min(end) - margin, from.max(end) + margin, |i| {
-                if i == shooter || i == target || agents[i].removed || !agents[i].combat.alive
-                    || Self::agents_hostile(agents, shooter, i)
-                {
-                    return;
+        let candidate = |i: usize| {
+            let ally = &agents[i];
+            if i == shooter || i == target || ally.removed || !ally.combat.alive
+                || Self::agents_hostile(agents, shooter, i)
+            {
+                return None;
+            }
+            let offset = positions[i] - from;
+            let t = offset.dot(line) / length_sq;
+            if t <= 0.0 || t > limit || (!mutant && t >= 1.) {
+                return None;
+            }
+            let d = offset - t * line;
+            if t >= 1. {
+                if self.life.dog_matches(i, ally.generation) || !Self::mutant_backstop(
+                    length, t * length, d.length_squared(), positions[i].y - to.y,
+                    self.combat.weapons[shooter].range,
+                ) {
+                    return None;
                 }
-                let offset = positions[i] - from;
-                let t = offset.dot(line) / length_sq;
-                if t <= 0.0 || t > limit || (!mutant && t >= 1.) {
-                    return;
-                }
-                let d = offset - t * line;
-                if t >= 1. {
-                    if self.life.dog_matches(i, agents[i].generation) || !Self::mutant_backstop(
-                        length, t * length, d.length_squared(), positions[i].y - to.y,
-                        self.combat.weapons[shooter].range,
-                    ) {
-                        return;
-                    }
-                } else if d.x * d.x + d.z * d.z > 0.45 * 0.45 || !(-1.2..=0.6).contains(&d.y) {
-                    return;
-                }
-                let cross = line.x * d.z - line.z * d.x;
-                let side = if cross > 0.0 { -1 } else if cross < 0.0 { 1 } else { 0 };
-                if t < 1.0 {
-                    blocked.get_or_insert(side);
-                } else if behind.is_none_or(|(nearest, _, _)| t < nearest) {
-                    behind = Some((t, side, positions[i]));
-                }
-            },
-        );
-        if blocked.is_none() {
-            if let Some((_, side, ally)) = behind {
-                // A solid surface behind the target can shield the ally.
-                if !combat_ray(&self.physics, from, ally).1 {
-                    self.combat.mutant_support_metrics.held_fire_behind += 1;
-                    blocked = Some(side);
-                }
+            } else if d.x * d.x + d.z * d.z > 0.45 * 0.45 || !(-1.2..=0.6).contains(&d.y) {
+                return None;
+            }
+            let cross = line.x * d.z - line.z * d.x;
+            let side = if cross > 0.0 { -1 } else if cross < 0.0 { 1 } else { 0 };
+            Some((t, side))
+        };
+        // A blocker from the previous attempt is only a witness. If it has
+        // moved, died or changed teams, scan the full current lane.
+        if let Some((t, side)) = agents[shooter].combat.lane_blocker
+            .filter(|&i| self.combat.scan_alive.get(i).is_some_and(|&alive| alive != 0))
+            .and_then(candidate)
+        {
+            if t < 1.0 {
+                return Some(side);
             }
         }
-        blocked
+        let mut direct = None;
+        let mut behind = None;
+        self.combat.search.visit_box_until(
+            positions, &self.combat.scan_alive, from.min(end) - margin, from.max(end) + margin, |i| {
+                let Some((t, side)) = candidate(i) else { return false };
+                if t < 1.0 {
+                    direct = Some((i, side));
+                    return true;
+                }
+                if behind.is_none_or(|(nearest, _, _)| t < nearest) {
+                    behind = Some((t, side, positions[i]));
+                }
+                false
+            },
+        );
+        self.agents[shooter].combat.lane_blocker = direct.map(|(i, _)| i);
+        if let Some((_, side)) = direct {
+            return Some(side);
+        }
+        if let Some((_, side, ally)) = behind {
+            // A solid surface behind the target can shield the ally.
+            if !combat_ray(&self.physics, from, ally).1 {
+                self.combat.mutant_support_metrics.held_fire_behind += 1;
+                return Some(side);
+            }
+        }
+        None
     }
 
     /// Attempts one queued ready shot (fire-confirmation queue, plan 58 C1/C2).
@@ -3757,6 +3791,7 @@ impl WorldSim {
                 panic,
                 panic_until_tick,
                 cover_side: side,
+                lane_blocker: None,
                 lane_step: None,
                 cover_until_tick,
                 candidate_since_tick,
@@ -5167,6 +5202,33 @@ mod tests {
                     assert_eq!(side, Some(-z.signum() as i8));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn zone_fire_rechecks_the_lane_and_resumes_on_the_first_clear_attempt() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(4, false);
+        let mut policy = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap();
+        policy.mode = Mode::Combat;
+        sim.combat.zone_policy = Some(policy);
+        sim.agents[0].squad = Some(7);
+        for i in [2, 3] {
+            sim.agents[i].combat.team = sim.agents[0].combat.team;
+        }
+        arm_fire_step(&mut sim, 0, 1, 3, test_weapon(45., 10., 0., 1));
+        let y = sim.nav_y_offset;
+        for (tick, z2, z3, shots) in [(1, 0., 2., 0), (2, 0., 2., 0), (3, 2., 0., 0), (4, 2., 2., 1)] {
+            place_agent(&mut sim, 2, 2., y, z2);
+            place_agent(&mut sim, 3, 6., y, z3);
+            begin_combat_tick(&mut sim, tick);
+            let mut counters = TickCounters::default();
+            sim.combat_fire(tick, &mut counters);
+            assert_eq!(counters.shots, shots);
+            assert_eq!(sim.agent_ammo(0), if shots == 0 { 3 } else { 2 });
         }
     }
 

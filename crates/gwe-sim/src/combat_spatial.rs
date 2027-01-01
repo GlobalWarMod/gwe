@@ -216,10 +216,26 @@ impl Search {
         max: Vec3,
         mut visit: impl FnMut(usize),
     ) {
+        self.visit_box_until(pos, alive, min, max, |i| {
+            visit(i);
+            false
+        });
+    }
+
+    pub(super) fn visit_box_until(
+        &mut self,
+        pos: &[Vec3],
+        alive: &[u8],
+        min: Vec3,
+        max: Vec3,
+        mut stop: impl FnMut(usize) -> bool,
+    ) {
         if !self.ensure_grid(pos, alive) {
             for (i, (&p, &live)) in pos.iter().zip(alive).enumerate() {
-                if live != 0 && p.x >= min.x && p.x <= max.x && p.z >= min.z && p.z <= max.z {
-                    visit(i);
+                if live != 0 && p.x >= min.x && p.x <= max.x && p.z >= min.z && p.z <= max.z
+                    && stop(i)
+                {
+                    return;
                 }
             }
             return;
@@ -233,7 +249,9 @@ impl Search {
             for x in x0.saturating_sub(ox).max(0)..=x1.saturating_sub(ox).min(grid.width as i32 - 1) {
                 let mut i = grid.heads[z as usize * grid.width + x as usize];
                 while i != EMPTY {
-                    visit(i as usize);
+                    if stop(i as usize) {
+                        return;
+                    }
                     i = grid.next[i as usize];
                 }
             }
