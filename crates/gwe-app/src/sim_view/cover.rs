@@ -36,6 +36,14 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Begin sampling an already active pose after a history discontinuity.
+    pub fn snap_to(&mut self, target: Target<'_>) {
+        self.key = Some(target.key());
+        self.time = target.time;
+        self.yaw = target.yaw;
+        self.elapsed = FADE_SECONDS;
+    }
+
     /// Update the cover override. Once an exit finishes, the caller displays
     /// the regular palette again and can discard this state.
     pub fn sample(
