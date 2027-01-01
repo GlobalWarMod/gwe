@@ -9,6 +9,8 @@ const MANEUVER_DEADLINE_FACTOR: u64 = 6;
 const SUPPRESSION_RADIUS: f32 = 1.0;
 const MAX_MANEUVER_ATTEMPTS: usize = 8;
 const MAX_MANEUVER_RESERVATIONS: usize = 16;
+// Body clearance used by the guarded NPC walk. Leave room for the stair nose.
+const FLANK_BODY_HALF_HEIGHT: f32 = 0.46;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Maneuver {
@@ -577,6 +579,7 @@ impl WorldSim {
         }
         let lateral = Vec3::new(-line.z, 0.0, line.x).normalize_or_zero();
         let policy = self.zone_combat();
+        let coordinated_flank = policy.is_some() && support.is_some();
         let weapon_range = self.combat.weapons[i].range;
         let flank_range = match (policy, self.zone_equipped_weapon(i)) {
             (Some(p), Some(weapon)) => p.equipped_fire_range(weapon, weapon_range),
@@ -719,7 +722,9 @@ impl WorldSim {
                                             &filter,
                                         )
                                         .is_some()
-                                    && self.combat_clear_leg(from, point, counters))
+                                    && self.combat_clear_leg(from, point, counters)
+                                    && (!coordinated_flank
+                                        || self.flank_leg_has_room(from, point, counters)))
                                 .then_some((index, point))
                             });
                         let Some((index, point)) = next else { break };
@@ -826,6 +831,28 @@ impl WorldSim {
         self.tactical_door_passage_clear(from, to)
             && record_los(los_ray_blocked(&self.physics, from, to), counters)
             && record_los(combat_ray(&self.physics, from, to), counters)
+    }
+
+    fn flank_leg_has_room(&self, from: Vec3, to: Vec3, counters: &mut TickCounters) -> bool {
+        // Check the route and landing pose at capsule scale. Centerline
+        // rays miss grazing walls, including those just beyond a nav node.
+        let radius = spawn_layout::CAPSULE_RADIUS;
+        let samples = (horizontal_distance(from, to) / radius).ceil().max(1.0) as u32;
+        (1..=samples).all(|step| {
+            let point = from + (to - from) * (step as f32 / samples as f32);
+            let ground = self.physics.cast_ray_world(point, -Vec3::Y, CAPSULE_CENTER + MAX_DROP);
+            counters.raycasts += 1;
+            counters.ray_hits += u64::from(ground.hit);
+            let center = if ground.hit {
+                if ground.normal.y < 0.7 {
+                    return false;
+                }
+                Vec3::new(point.x, ground.point.y + CAPSULE_CENTER, point.z)
+            } else {
+                point
+            };
+            !self.physics.capsule_blocked(center, FLANK_BODY_HALF_HEIGHT, radius)
+        })
     }
 }
 
