@@ -89,7 +89,6 @@ impl WorldSim {
         let victim_agent = &self.agents[victim];
         let radius = Vec3::splat(policy.monster_help_dist);
         let agents = &self.agents;
-        let weapons = &self.combat.weapons;
         let mut shortlist = [(f32::INFINITY, usize::MAX); MAX_RESPONSE_RAYS];
         self.combat.search.visit_box(
             positions,
@@ -123,7 +122,7 @@ impl WorldSim {
                 }
                 let position = positions[slot];
                 let distance = (position - origin).length_squared();
-                let range = policy.effective_fire_range(weapons[slot].range);
+                let range = self.zone_fire_range(slot, policy);
                 if distance > policy.monster_help_dist.powi(2)
                     || (position - threat).length_squared() > range.powi(2)
                     || (position.y - threat.y).abs() > policy.floor
