@@ -458,8 +458,12 @@ impl Weapons {
             let view = &mut views[i];
             if !std::ptr::eq(library, fallback) {
                 retime_reload(view, fallback, library);
+                if let Some(world) = world {
+                    let window = world.agent(slot).and_then(|a| a.reload_window);
+                    reconcile_flinch(view, window, world.header().tick, library);
+                }
                 if view.replace_weight == 0.0
-                    && view.additive == 0.0
+                    && (view.additive == 0.0 || view.additive_clip == AnimState::Hit)
                     && reload_pose_weight(view) == 0.0
                     && matches!(
                         view.base.clip,
@@ -576,6 +580,25 @@ impl Weapons {
 
     pub(super) fn palette(&self, index: usize) -> &[Mat4] {
         &self.palettes[index]
+    }
+}
+
+// A static hit FX replaces the upper state while the simulation keeps
+// reloading. Retain the timed hand motion under the flinch, even on first sight.
+fn reconcile_flinch(view: &mut LayeredPoseView, window: Option<(u64, u64)>, tick: u64, lib: &AnimLibrary) {
+    if view.additive_clip != AnimState::Hit || view.additive <= 0.0 {
+        return;
+    }
+    view.additive *= 0.18;
+    if let Some((start, end)) = window.filter(|&(start, end)| start <= tick && tick < end) {
+        let phase = (tick - start) as f32 / (end - start) as f32;
+        view.upper = LayerPoseView {
+            clip: AnimState::Reload,
+            time: phase * (lib.clip(AnimState::Reload).duration - 1.0 / SAMPLE_FPS).max(0.0),
+            holds: true,
+            ..Default::default()
+        };
+        view.replace_weight = 1.0;
     }
 }
 
