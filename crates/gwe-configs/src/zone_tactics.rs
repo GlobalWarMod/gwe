@@ -65,6 +65,12 @@ impl WeaponProfile {
 /// Validated stage-one settings. Missing file means disabled.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Policy {
+    /// Enable owner-scoped squad reports.
+    pub reports: bool,
+    /// Enable authored campfires.
+    pub campfires: bool,
+    /// Continuous quiet before ignition, in simulation ticks.
+    pub campfire_ticks: u64,
     /// Server mode.
     pub mode: Mode,
     /// Enable the opt-in rule modules while in Combat mode.
@@ -280,7 +286,15 @@ impl Policy {
                 .ok_or_else(|| format!("invalid wounds.{key}")),
         };
         let extra = |key| doc.get("gwe_zt_extra", key) != Some("false");
+        let campfire_delay = doc.get("gwe_zt_extra", "campfire_delay_s")
+            .and_then(|seconds| seconds.parse::<f64>().ok()).unwrap_or(25.0);
+        if campfire_delay <= 0.0 {
+            return Err("campfire_delay_s must be positive".into());
+        }
         Ok(Self {
+            reports: doc.get("gwe_zt_extra", "reports") == Some("true"),
+            campfires: doc.get("gwe_zt_extra", "campfires") == Some("true"),
+            campfire_ticks: (campfire_delay * f64::from(hz)).ceil() as u64,
             mode,
             extra_enabled: setting("extra_enabled") == Some("true"),
             wounds: extra("wounds"),

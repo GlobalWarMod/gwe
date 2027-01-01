@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<string_table>
+    <string id="gwe_zt_squad_status"><text>Squad {id}: {state} · {members} members · {wounded} wounded · {follow} follow / {watch} guard</text></string>
+    <string id="gwe_zt_squad_idle"><text>Awaiting orders</text></string>
+    <string id="gwe_zt_squad_moving"><text>On the move</text></string>
+    <string id="gwe_zt_squad_occupying"><text>Holding position</text></string>
+    <string id="gwe_zt_squad_update"><text>Radio: {status}</text></string>
+</string_table>

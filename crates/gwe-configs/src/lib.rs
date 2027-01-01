@@ -460,6 +460,9 @@ fn load_dir(dir: &Path, inspect: Option<&mut dyn FnMut(&str, ConfigEvent<'_>)>) 
                     }
                 }
                 // The optional gameplay profile is not included by legacy system.ltx.
+                if assets.exists("gwe/campfires.ltx") {
+                    load_file(&assets, &mut ctx, "gwe/campfires.ltx", 0);
+                }
                 if assets.exists("gwe/zone_tactics.ltx") {
                     load_file(&assets, &mut ctx, "gwe/zone_tactics.ltx", 0);
                 }
