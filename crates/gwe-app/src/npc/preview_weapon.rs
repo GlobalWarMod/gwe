@@ -20,7 +20,7 @@ pub(super) struct PreviewWeapon {
 #[derive(Clone, Copy)]
 pub(crate) struct Grip {
     joints: [usize; 3],
-    offset: Mat4,
+    pub(crate) offset: Mat4,
 }
 
 impl Grip {
@@ -118,6 +118,7 @@ impl PreviewWeapon {
 
 pub(crate) struct LiveWeapon {
     pub path: String,
+    pub magazine: Option<Vec3>,
     pub grip: Grip,
     pub parts: Vec<(SkinnedMesh, WorldTexture)>,
 }
@@ -147,6 +148,39 @@ impl LiveWeapon {
             &ogf.children
         };
         let count = skeleton.bone_count();
+        let mut detachable: Vec<_> = ogf
+            .bones
+            .iter()
+            .map(|b| {
+                matches!(
+                    b.name.to_ascii_lowercase().as_str(),
+                    "magazin"
+                        | "magazine"
+                        | "wpn_mag"
+                        | "wpn_magazine"
+                        | "mag"
+                        | "magaz"
+                        | "wpn_magazin"
+                )
+            })
+            .collect();
+        // Rounds visibly seated in the magazine must travel with it.
+        for _ in 0..3 {
+            for (i, bone) in ogf.bones.iter().enumerate() {
+                if !detachable[i]
+                    && !bone.parent.is_empty()
+                    && ogf
+                        .bones
+                        .iter()
+                        .enumerate()
+                        .any(|(j, b)| detachable[j] && b.name == bone.parent)
+                {
+                    detachable[i] = true;
+                }
+            }
+        }
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
         let mut parts = Vec::new();
         for node in children {
             // World models may include detachable addon surfaces as OGF siblings.
@@ -173,7 +207,29 @@ impl LiveWeapon {
                 &mut paths,
                 &mut notes,
             )?;
-            super::outfits::bind_gear(&mut mesh, count, Mat4::IDENTITY);
+            mesh.bone_count = (count + 2) as u32;
+            for v in &mut mesh.vertices {
+                let weight: f32 = v
+                    .bones
+                    .iter()
+                    .zip(v.weights)
+                    .filter_map(|(&b, w)| {
+                        detachable
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or(false)
+                            .then_some(w)
+                    })
+                    .sum();
+                let moving = weight > 0.5;
+                if moving {
+                    let pos = Vec3::from_array(v.position);
+                    lo = lo.min(pos);
+                    hi = hi.max(pos);
+                }
+                v.bones = [(count + usize::from(moving)) as u16, 0, 0, 0];
+                v.weights = [1., 0., 0., 0.];
+            }
             mesh.validate()?;
             if let Some((_, texture)) = load_ogf_texture(root, &paths, &mut notes) {
                 parts.push((mesh, texture));
@@ -182,7 +238,44 @@ impl LiveWeapon {
         if parts.is_empty() {
             return Err("no textured world weapon surfaces".into());
         }
-        Ok(Self { path, grip, parts })
+        let magazine = (lo.is_finite() && hi.is_finite() && (hi - lo).max_element() < 0.42)
+            .then(|| lo.lerp(hi, 0.5));
+        // A few world exports carry an extra root translation. Only trust
+        // the trigger when the configured grip is far in front of the hand
+        // and the mesh actually has a shoulder-length tail behind it.
+        let mut grip = grip;
+        if matches!(
+            read("kind"),
+            Some("w_rifle" | "w_sniper" | "w_smg" | "w_shotgun")
+        ) {
+            let rear = parts
+                .iter()
+                .flat_map(|(m, _)| &m.vertices)
+                .map(|v| grip.offset.transform_point3(Vec3::from_array(v.position)).z)
+                .fold(f32::INFINITY, f32::min);
+            if rear > -0.16 {
+                if let Ok(rig) = Skeleton::from_ogf(&ogf) {
+                    if let Some(trigger) = rig.find_bone("trigger") {
+                        let pivot = grip
+                            .offset
+                            .transform_point3(rig.bind_global(trigger).w_axis.truncate());
+                        let delta = Vec3::new(-0.026, 0.014, 0.025) - pivot;
+                        if pivot.z > 0.17
+                            && delta.length() < 0.4
+                            && (0.16..=0.46).contains(&(-rear - delta.z))
+                        {
+                            grip.offset = Mat4::from_translation(delta) * grip.offset;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            path,
+            grip,
+            magazine,
+            parts,
+        })
     }
 }
 

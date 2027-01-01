@@ -14,6 +14,7 @@ impl StockContact {
         config: &ConfigDb,
         section: &str,
         parts: &[(SkinnedMesh, WorldTexture)],
+        grip_offset: Mat4,
     ) -> Option<Self> {
         let value = |key| config.value(section, key);
         if matches!(value("single_handed"), Some("1" | "true" | "on"))
@@ -24,9 +25,6 @@ impl StockContact {
         {
             return None;
         }
-        let position = config_vector(value("position")?)?;
-        let [h, p, b] = config_vector(value("orientation")?)?.map(f32::to_radians);
-        let grip_offset = crate::statics::hpb_matrix(position, [p, h, b]);
         let positions = parts
             .iter()
             .flat_map(|(mesh, _)| &mesh.vertices)
@@ -66,16 +64,6 @@ impl StockContact {
         }
         Some(Self(butt))
     }
-}
-
-fn config_vector(value: &str) -> Option<[f32; 3]> {
-    let mut values = value.split(',').map(|value| value.trim().parse::<f32>());
-    let xyz = [
-        values.next()?.ok()?,
-        values.next()?.ok()?,
-        values.next()?.ok()?,
-    ];
-    (values.next().is_none() && xyz.iter().all(|value| value.is_finite())).then_some(xyz)
 }
 
 struct Arm {
@@ -266,6 +254,7 @@ mod tests {
         let config = ConfigDb::load(root.root_path());
         let mut loaded = std::collections::BTreeMap::new();
         let mut failed = 0;
+        let mut magazines = 0;
         let mut detected = 0;
         let mut correction = 0;
         for section in config.sections_with_value("visual").filter(|section| {
@@ -285,7 +274,9 @@ mod tests {
                     continue;
                 }
             };
-            let stock = StockContact::from_weapon(&config, section, &weapon.parts).is_some();
+            let stock =
+                StockContact::from_weapon(&config, section, &weapon.parts, weapon.grip.offset)
+                    .is_some();
             if !stock
                 && matches!(
                     config.value(section, "kind"),
@@ -294,6 +285,7 @@ mod tests {
             {
                 eprintln!("No stock match: {section}");
             }
+            magazines += usize::from(weapon.magazine.is_some());
             loaded.insert(section, stock);
             if stock {
                 detected += 1;
@@ -304,19 +296,22 @@ mod tests {
         }
         eprintln!(
             "Stock coverage: {detected}/{} loaded weapon sections have a contact, \
-             {correction} have native slots 1/2, {failed} failed to load",
+             {correction} have native slots 1/2, {failed} failed to load, {magazines} detachable magazines",
             loaded.len()
         );
         for section in [
             "wpn_ak74_isg",
             "wpn_svd_m1",
             "wpn_g28",
+            "wpn_krnk_rwap",
+            "wpn_am17_rwap",
+            "wpn_sr25_pmc",
             "wpn_bcm_rwap",
             "wpn_mp133_bas",
         ] {
             assert_eq!(loaded.get(section), Some(&true), "{section}");
         }
-        for section in ["wpn_glock17", "wpn_am17_rwap", "wpn_vz61_scorpion"] {
+        for section in ["wpn_glock17", "wpn_ks23", "wpn_vz61_scorpion"] {
             assert_eq!(loaded.get(section), Some(&false), "{section}");
         }
     }

@@ -1229,7 +1229,7 @@ impl SimNpcView {
         let layer_mask = layer_mask_for(&mut mask_cache, &model, layer_profile);
         let ragdoll_rig = crate::moving_prop::ragdolls::Rig::new(&model.skeleton);
         let weapons = if equipped {
-            check_skinned_batch_need(max_instances, model.skeleton.bone_count() + 1)?;
+            check_skinned_batch_need(max_instances, model.skeleton.bone_count() + 2)?;
             let root = gwe_assets::AssetRoot::open(root_path).map_err(|e| e.to_string())?;
             Some(weapons::Weapons::new(root, &model.skeleton)?)
         } else {
@@ -1411,7 +1411,7 @@ impl SimNpcView {
         let _z = gwe_profiler::zone!("sim/npc_attach");
         cancel.check()?;
         if let Some(weapons) = &mut self.weapons {
-            self.model.mesh.bone_count = (self.model.skeleton.bone_count() + 1) as u32;
+            self.model.mesh.bone_count = (self.model.skeleton.bone_count() + 2) as u32;
             let first_bit = self.model.outfits.set_palette_size(self.model.mesh.bone_count);
             weapons.attach(first_bit);
         }
