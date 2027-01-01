@@ -9399,6 +9399,7 @@ impl Renderer {
                         let field = world.runoff_field.get_or_insert_with(|| {
                             crate::rain_cover::RunoffField::layered(cover, previous, controls.puddle_layers)
                         });
+                        field.optimized = controls.puddle_async_update;
                         upload |= field.advance(
                             cover, rain, dt, controls.puddle_fill_time,
                             controls.puddle_evaporation_time / drying_rate,

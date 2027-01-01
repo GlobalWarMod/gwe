@@ -59,6 +59,8 @@ pub struct SkyControls {
     pub puddle_dynamic: bool,
     pub puddle_layers: bool,
     pub puddle_spill: bool,
+    /// Allow parallel routing and bounded texture updates.
+    pub puddle_async_update: bool,
     pub puddle_depth: f32,
     pub puddle_shelter: f32,
     pub rain_splashes: f32,
@@ -124,6 +126,7 @@ impl Default for SkyControls {
             puddle_dynamic: true,
             puddle_layers: false,
             puddle_spill: false,
+            puddle_async_update: true,
             puddle_depth: 0.0,
             puddle_shelter: 0.0,
             rain_splashes: 0.0,
