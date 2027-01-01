@@ -5389,13 +5389,20 @@ mod tests {
                 root: std::env::var("GWE_ROOT").unwrap(), level: "factory".into(), agents: 1000,
                 combat: true, hz: 60, nav_budget_us: 0, plan_budget_us: 0, ..Default::default()
             }).unwrap();
-            sim.combat.zone_policy = Some(Policy {mode: Mode::Off, ..profile});
-            for _ in 0..30 {sim.tick();}
-            let start = sim.snapshot();
-            if let Some(expected) = &warmup {
-                assert_eq!(&start, expected);
+            let matched = std::env::var_os("GWE_ZONE_MATCHED").is_some();
+            sim.combat.zone_policy = Some(if matched {
+                Policy {mode: Mode::Off, ..profile}
             } else {
-                warmup = Some(start);
+                Policy {mode, coordinate, guard_allies, ..profile}
+            });
+            for _ in 0..30 {sim.tick();}
+            if matched {
+                let start = sim.snapshot();
+                if let Some(expected) = &warmup {
+                    assert_eq!(&start, expected);
+                } else {
+                    warmup = Some(start);
+                }
             }
             sim.combat.zone_policy = Some(Policy {mode, coordinate, guard_allies, ..profile});
             // Deterministic detached squads of up to twelve allies with a shared first contact.

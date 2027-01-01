@@ -28,11 +28,12 @@ pub(super) fn assets(profile: CoverProfile, registry: gwe_items::ItemRegistry) -
     mesh.indices.extend(floor.faces.iter().flat_map(|face| face.v));
     let first_obstacle_index = mesh.indices.len() as u32;
     let (shape, center) = WorldSim::cover_capture_obstacle(profile);
+    let center = Vec3::from_array(center.to_array());
     match shape {
         ColliderShape::Box { half_extents } => {
             let source = scene::cube_mesh();
             for vertex in source.vertices.chunks_exact(8) {
-                let position = center + Vec3::from_slice(vertex) * (2. * half_extents);
+                let position = center + Vec3::from_slice(vertex) * (2. * Vec3::from_array(half_extents.to_array()));
                 mesh.vertices.extend(position.to_array());
                 mesh.vertices.extend_from_slice(&vertex[3..]);
                 mesh.vertices.extend([0., 0.]);

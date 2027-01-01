@@ -584,7 +584,13 @@ impl WorldSim {
         };
         let distances = policy.map_or([2.0, 4.0, 8.0, 12.0], |p| {
             let step = if support.is_some() { p.flank_step } else { p.cover_radius * 0.5 };
-            [step.min(2.), step, step * 1.5, step * 2.]
+            if support.is_some() {
+                // Check the shortest useful opening first. A full grid step
+                // can take longer than the covering burst in dense combat.
+                [step.min(1.65), step.min(3.0), step, step * 2.]
+            } else {
+                [step.min(2.), step, step * 1.5, step * 2.]
+            }
         });
         // Open the angle away from the gunner first. A route back towards
         // their firing lane is only a fallback when the outer side is blocked.
@@ -599,12 +605,21 @@ impl WorldSim {
         };
         // Different sample points can snap to the same node. Position, route
         // and ray checks use only that node and this immutable attempt.
-        let mut visited = [None; 8];
+        // A purely lateral search can miss the end of a wall or leave
+        // a shooter just outside weapon range. Try two short diagonal
+        // approaches only if all lateral destinations fail.
+        let mut visited = [None; 12];
         let mut visited_count = 0;
-        for distance in distances {
+        let diagonals = policy.filter(|_| support.is_some()).into_iter()
+            .flat_map(|p| [(p.flank_step.min(2.5), true), (p.flank_step, true)]);
+        let straight = distances.into_iter().map(|d| (d, false));
+        for (distance, diagonal) in straight.chain(diagonals) {
             if policy.is_some_and(|p| support.is_none() && distance > p.cover_radius) { continue; }
             for side in sides {
-                let point = own + lateral * (side * distance);
+                let mut point = own + lateral * (side * distance);
+                if diagonal {
+                    point += horizontal.normalize_or_zero() * distance.min(horizontal.length() * 0.25);
+                }
                 let Some(node) =
                     graph.nearest_node_filtered([point.x, floor, point.z], 0.75, &filter)
                 else {

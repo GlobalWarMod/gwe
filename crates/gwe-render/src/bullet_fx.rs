@@ -822,6 +822,64 @@ pub(crate) fn push_billboard(
     push_quad(out, p, uv, color, misc);
 }
 
+/// Animated tongues use the existing depth-tested additive soft sprite.
+/// Place them before translucent smoke without evicting combat effects.
+pub(crate) fn campfire_quads(
+    out: &mut Vec<f32>,
+    dust: u32,
+    lamps: &[[f32; 8]],
+    eye: [f32; 3],
+    time: f32,
+) -> u32 {
+    const STRIDE: usize = BULLET_FX_VERTEX_FLOATS * 4;
+    let start = out.len();
+    let mut budget = BULLET_FX_MAX_QUADS.saturating_sub(start / STRIDE).min(96);
+    for &[x, y, z, ..] in lamps {
+        let dx = eye[0] - x;
+        let dz = eye[2] - z;
+        let d2 = dx * dx + dz * dz;
+        let dist = d2 + (eye[1] - y).powi(2);
+        if dist > 55.0 * 55.0 || budget == 0 { continue; }
+        let count = if dist < 225.0 { 14 } else { 5 };
+        let inv = d2.max(0.001).sqrt().recip();
+        let right = if d2 < 0.001 { [1., 0., 0.] } else { [dz * inv, 0., -dx * inv] };
+        let seed = x * 1.7 + z * 0.73;
+        for i in 0..count.min(budget) {
+            let angle = seed + i as f32 * 2.4;
+            let (s, c) = angle.sin_cos();
+            let phase = time * (6.0 + 1.6 * s) + angle;
+            let radius = 0.055 * (i as f32).sqrt();
+            let base = [x + radius * c, y - 0.43, z + radius * s];
+            let h = (0.62 - radius * 1.6) * (1.0 + 0.25 * phase.sin());
+            let tip = add(base, [0.07 * (phase * 1.7).sin(), h, 0.065 * phase.cos()]);
+            let wide = scale3(right, 0.145);
+            let narrow = scale3(right, 0.022);
+            push_quad(out, [sub(base, wide), sub(tip, narrow), add(base, wide), add(tip, narrow)],
+                [[-1., -0.65], [-1., 1.], [1., -0.65], [1., 1.]],
+                [1.65, 0.27 + 0.12 * s, 0.018, 0.70], [KIND_TRACER, 1.]);
+            budget -= 1;
+        }
+    }
+    let added = out.len() - start;
+    if added > 0 && dust > 0 {
+        out[start - dust as usize * STRIDE..].rotate_right(added);
+    }
+    (added / STRIDE) as u32
+}
+
+#[test]
+fn campfire_quads_preserve_smoke_and_budget() {
+    let stride = BULLET_FX_VERTEX_FLOATS * 4;
+    let mut out = vec![7.; stride];
+    let lamps = [[0.; 8]; 64];
+    assert_eq!(campfire_quads(&mut out, 1, &lamps, [100.; 3], 0.), 0);
+    assert_eq!(campfire_quads(&mut out, 1, &lamps, [0.; 3], 1.), 96);
+    assert!(out.iter().all(|v| v.is_finite()));
+    assert!(out[out.len()-stride..].iter().all(|&v| v == 7.));
+    out.resize(stride * BULLET_FX_MAX_QUADS, 0.);
+    assert_eq!(campfire_quads(&mut out, 1, &lamps, [0.; 3], 2.), 0);
+}
+
 /// Builds one view's vertex list: additive tracers, flashes and sparks,
 /// then alpha-blended dust and smoke from far to near. `out` is cleared first and receives at most
 /// `BULLET_FX_MAX_QUADS * 4 * BULLET_FX_VERTEX_FLOATS` floats (reuses its

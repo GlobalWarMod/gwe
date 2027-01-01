@@ -3257,7 +3257,8 @@ fn print_summary(
 // ---------------------------------------------------------------------------
 
 fn use_demo_views(cfg: &Config) -> bool {
-    cfg.demo_views || !(cfg.play || cfg.net_host || cfg.net_connect.is_some())
+    cfg.demo_views || !(cfg.play || cfg.net_host || cfg.net_connect.is_some()
+        || std::env::var_os("GWE_COVER_CAPTURE_PROFILE").is_some())
 }
 
 /// Target plan of the current configuration at `width x height` (plan 94 D2).
@@ -8111,6 +8112,16 @@ fn run_windowed(
                     if let (Some(sv), Some(view)) = (st.sim_view.as_mut(), frame_world.as_deref()) {
                         sv.follow_live_weapon(view, &mut st.renderer);
                     }
+                    if inspect_camp {
+                        if let Some(fire) = inspection_fire {
+                            if let Some(camera) = fire_feedback::primary_mut(st.renderer.views_mut()) {
+                                let at = glam::Vec3::from_array(fire.position);
+                                *camera = gwe_render::Camera::look_at(
+                                    at + glam::Vec3::new(1.7, 1.6, 2.0), at, 55.0,
+                                );
+                            }
+                        }
+                    }
                     drop(camera_zone);
                     // 2b) per-view world culling (frustum + far distance).
                     if let Some(c) = st.cull.as_mut() {
@@ -8358,9 +8369,9 @@ fn run_windowed(
                         if let Some(fire) = inspection_fire {
                             let start = *camp_started.get_or_insert_with(|| {
                                 log::info!("living capture camp={} position={:?}", fire.id, fire.position);
-                                st.frames_done
+                                (st.frames_done, std::time::Instant::now())
                             });
-                            let age = st.frames_done.saturating_sub(start);
+                            let age = st.frames_done.saturating_sub(start.0);
                             if age == 8 {
                                 living_capture = Some("camp");
                             }
@@ -8386,7 +8397,7 @@ fn run_windowed(
                                     .map(|n| n.remote_squad_reports())
                                     .or_else(|| frame_world.as_deref().map(world_view::WorldView::squad_reports))
                                     .unwrap_or_default();
-                                if !reports.is_empty() && pda_started.is_none() && age >= 25 {
+                                if !reports.is_empty() && pda_started.is_none() && start.1.elapsed().as_secs() >= 2 {
                                     log::info!("living capture reports={reports:?}");
                                     living_capture = Some("pda");
                                     pda_started = Some(std::time::Instant::now());
@@ -8544,16 +8555,6 @@ fn run_windowed(
                         rendered_camera.zip(fire_feedback::primary_mut(st.renderer.views_mut()))
                     {
                         *primary = rendered;
-                    }
-                    if inspect_camp {
-                        if let Some(fire) = inspection_fire {
-                            if let Some(camera) = fire_feedback::primary_mut(st.renderer.views_mut()) {
-                                let at = glam::Vec3::from_array(fire.position);
-                                *camera = gwe_render::Camera::look_at(
-                                    at + glam::Vec3::new(1.7, 1.6, 2.0), at, 55.0,
-                                );
-                            }
-                        }
                     }
                     st.weather.climate.breath(
                         &mut st.renderer, st.ui_lua.as_ref(),

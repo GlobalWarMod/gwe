@@ -10252,7 +10252,7 @@ impl Renderer {
         let active = self.bullet_fx.settings().enabled && !self.bullet_fx.is_empty();
         self.bullet_fx_gpu.view_quads.fill(0);
         self.bullet_fx_gpu.dust_quads.fill(0);
-        if !active && !self.breath.active() {
+        if !active && !self.breath.active() && self.campfire_lamps.is_empty() {
             return;
         }
         let (wind, smoke_light) = crate::bullet_fx::smoke_weather(
@@ -10298,6 +10298,9 @@ impl Renderer {
                 0
             };
             let (quads, dust) = (quads + vapour, dust + vapour);
+            let quads = quads + crate::bullet_fx::campfire_quads(
+                &mut staging, dust, &self.campfire_lamps, cam_pos, self.anim_time,
+            );
             let marks = self.bullet_fx.insert_marks(&mut staging, cam_pos, dust);
             let (quads, dust) = (quads + marks, dust + marks);
             self.bullet_fx_gpu.view_quads[vi] = quads;

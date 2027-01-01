@@ -370,13 +370,15 @@ impl Weapons {
         };
         let center =
             capsule(agent.pair.prev.position).lerp(capsule(agent.pair.curr.position), alpha);
-        let height = if wound && agent.downed { 0.32 } else { 1.15 };
+        let cover = self.event.as_deref() == Some("cover");
+        let height = if wound && agent.downed { 0.32 } else if cover { 0.85 } else { 1.15 };
         let target = center + Vec3::Y * (height - CAPSULE_CENTER);
         let yaw = agent
             .cover_pose
             .map_or(agent.pair.curr.yaw, |pose| pose.yaw);
         let offset =
-            Mat4::from_rotation_y(yaw + self.angle).transform_vector3(Vec3::new(1.7, 0.30, 1.45));
+            Mat4::from_rotation_y(yaw + self.angle).transform_vector3(Vec3::new(1.7, 0.30, 1.45))
+                * if cover { 1.55 } else { 1.0 };
         primary.camera = Camera::look_at(target + offset, target, 40.0);
         let identity = Some((epoch, agent.identity));
         if let Some(kind) = &self.event {
