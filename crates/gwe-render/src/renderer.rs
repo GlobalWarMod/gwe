@@ -19719,6 +19719,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dynamic_runoff_starts_on_rain_and_releases_state_when_disabled() {
+        let _gpu = gpu_test_lock();
+        let Some((_, mut renderer)) = test_renderer() else { return };
+        let (mesh, textures, batches) = flat_world_quad(0.0, 0, WorldBlendMode::Opaque);
+        let cover = crate::rain_cover::RainCover::from_triangles(
+            [-1., 0., -1., 1., 1., 1.],
+            [[[-1., 0., -1.], [1., 0., -1.], [1., 0., 1.]]],
+        ).unwrap();
+        renderer.set_world_batches_with_rain_cover(&mesh, &textures, &batches, Some(&cover)).unwrap();
+        let controls = crate::celestial::SkyControls {
+            wet_patches: 1.0,
+            puddle_runoff: 1.0,
+            puddle_dynamic: true,
+            ..Default::default()
+        };
+        renderer.set_sky_controls(controls);
+        renderer.advance_rain_puddles(Some(0.0), 0.25);
+        assert!(renderer.world.as_ref().unwrap().runoff_field.is_none());
+        renderer.advance_rain_puddles(Some(1.0), 0.25);
+        assert!(renderer.runoff_film() > 0.0);
+
+        renderer.set_sky_controls(crate::celestial::SkyControls { puddle_dynamic: false, ..controls });
+        renderer.advance_rain_puddles(Some(1.0), 0.25);
+        let world = renderer.world.as_ref().unwrap();
+        assert!(world.runoff_field.is_none());
+        assert!(!world.runoff_upload_failed);
+    }
+
+    #[test]
     fn moving_rain_cover_follows_pose_and_clears_in_both_paths() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
