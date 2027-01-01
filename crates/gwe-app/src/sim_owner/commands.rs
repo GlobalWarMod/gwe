@@ -143,6 +143,7 @@ pub(crate) struct Command {
 #[derive(Default)]
 pub(crate) struct Commands {
     pub stop: bool,
+    pub(super) companion: Option<crate::live_dialog::CompanionRequest>,
     /// Latest held baseline: returned on ticks with no queued transition.
     pub held: Input,
     pub edges: VecDeque<Command>,

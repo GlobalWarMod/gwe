@@ -397,7 +397,7 @@ pub fn build_dialog_with_labels(tree: &mut UiTree, parent: NodeId, model: &Dialo
     );
 
     // ---- status line ----------------------------------------------------
-    let status_text = if text.is_some() { String::new() } else { model.status_text() };
+    let status_text = if text.is_some() { model.status.clone() } else { model.status_text() };
     let status = tree.text(
         panel,
         if status_text.is_empty() {
