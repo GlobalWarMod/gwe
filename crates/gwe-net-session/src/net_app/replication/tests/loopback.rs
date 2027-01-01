@@ -264,6 +264,7 @@ fn npc_cover_round_trip_tracks_life_and_pose_clock() {
         motion_epoch: 2,
         weapon: 0xb310_21fa_59c0_ae07,
         cover: Some(gwe_net::NpcCover { profile: 4, yaw: -0.75, since_tick: 1 }),
+        last_shot_tick: None,
         reload_window: Some((1, 60)),
         ammo: 3,
         aiming: true,
@@ -301,6 +302,7 @@ fn npc_cover_round_trip_tracks_life_and_pose_clock() {
     }));
     assert_eq!(npc.weapon, 0xb310_21fa_59c0_ae07);
     assert_eq!(npc.reload_window, Some((1, 60)));
+    assert_eq!(npc.last_shot_tick, None);
     wait_for(&mut host, &mut client, &mut tick, &object, |client| {
         client.remote_npcs().any(|current| current.tick > npc.tick)
     });
@@ -320,14 +322,30 @@ fn npc_cover_round_trip_tracks_life_and_pose_clock() {
         client.remote_npcs().any(|npc| npc.cover.is_none())
     });
 
+    let shot_tick = tick;
+    let npc = object.state.npc.as_mut().unwrap();
+    npc.last_shot_tick = Some(shot_tick);
+    npc.ammo = 2;
+    npc.reload_window = None;
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().any(|npc| npc.last_shot_tick == Some(shot_tick) && npc.ammo == 2)
+    });
+    object.state.npc.as_mut().unwrap().ammo = 3;
+    wait_for(&mut host, &mut client, &mut tick, &object, |client| {
+        client.remote_npcs().any(|npc| npc.last_shot_tick == Some(shot_tick) && npc.ammo == 3)
+    });
+
     object.state.flags &= !FLAG_ALIVE;
     wait_for(&mut host, &mut client, &mut tick, &object, |client| {
         client.remote_npcs().next().is_none()
     });
     object.key = npc_key((7, 2));
-    object.state.npc.as_mut().unwrap().generation = 2;
+    let npc = object.state.npc.as_mut().unwrap();
+    npc.generation = 2;
+    npc.last_shot_tick = None;
     object.state.flags |= FLAG_ALIVE;
     wait_for(&mut host, &mut client, &mut tick, &object, |client| {
-        client.remote_npcs().any(|npc| npc.generation == 2 && npc.cover.is_none())
+        client.remote_npcs().any(|npc| npc.generation == 2 && npc.cover.is_none()
+            && npc.last_shot_tick.is_none())
     });
 }

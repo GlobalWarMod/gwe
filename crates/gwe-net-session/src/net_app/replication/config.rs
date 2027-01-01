@@ -340,6 +340,7 @@ pub fn objects_from_sim(sim: &WorldSim) -> Vec<ReplicatedObject> {
                         .npc_weapon_section(index)
                         .map_or(0, |section| super::super::fnv1a64(section.as_bytes())),
                     cover,
+                    last_shot_tick: sim.agent_last_shot_tick(index),
                     reload_window: sim.agent_reload_window(index),
                     ammo: if sim.combat_enabled() { sim.agent_ammo(index) } else { 0 },
                     aiming: sim.agent_combat_target(index).is_some(),

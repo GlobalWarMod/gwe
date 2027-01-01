@@ -11,7 +11,8 @@ use gwe_net::{
 };
 
 use super::config::{
-    ReplicatedObject, FLAG_MOVING, KIND_NPC, MAX_HOST_RETRY_WINDOW_SNAPSHOTS, MAX_SEND_ATTEMPTS,
+    ReplicatedObject, FLAG_ALIVE, FLAG_MOVING, KIND_NPC, MAX_HOST_RETRY_WINDOW_SNAPSHOTS,
+    MAX_SEND_ATTEMPTS,
 };
 use super::policy::{
     delta_fingerprint, delta_fixed_overhead, distance_sq, is_moving, is_player_kind,
@@ -331,6 +332,7 @@ impl HostReplication {
         let idle_divisor = u64::from(config.idle_rate_divisor.max(1));
         let recent_window = u64::from(config.recent_snapshots.max(1));
         let resend_window = u64::from(config.coalesce_resend_snapshots.max(1));
+        let shot_window_ticks = (u64::from(self.world_hz) * 3).div_ceil(10);
         let far_epsilon = config.far_position_epsilon_m.max(0.0);
         let budget_bytes = config.snapshot_budget_bytes().min(max_payload);
 
@@ -693,6 +695,7 @@ impl HostReplication {
             let mut far_rate_entities = 0usize;
             let mut idle_rate_entities = 0usize;
             let mut active_cover = false;
+            let mut active_shot = false;
             let mut objects = published.iter().copied().peekable();
             let mut baseline = client.states.iter().map(|(&id, state)| (id, state)).peekable();
             let mut sent = client.last_sent.iter().map(|(&id, &seq)| (id, seq)).peekable();
@@ -743,6 +746,12 @@ impl HostReplication {
                     continue;
                 };
                 active_cover |= state.npc.is_some_and(|npc| npc.cover.is_some());
+                let shot_tick = state.npc.and_then(|npc| npc.last_shot_tick);
+                active_shot |= state.flags & FLAG_ALIVE != 0 && shot_tick.is_some_and(|shot| {
+                    // Send the first publication at or past the end of recoil,
+                    // and recover if that publication was lost.
+                    client.acked_tick.raw() < shot.saturating_add(shot_window_ticks)
+                });
                 let dist_sq = distance_sq(client.viewer, state.position);
                 let near = dist_sq <= near_sq;
                 let player_like = is_player_kind(kind);
@@ -795,14 +804,16 @@ impl HostReplication {
                 let pose_changed = base_state.npc.and_then(|npc| npc.cover)
                     != state.npc.and_then(|npc| npc.cover);
                 let settling = cover_motion && mask.intersects(NetFieldMask::POSITION.union(NetFieldMask::ROTATION));
-                let full_rate = pose_changed || settling || mask.intersects(NetFieldMask::HP.union(NetFieldMask::FLAGS));
+                let shot_changed = base_state.npc.and_then(|npc| npc.last_shot_tick) != shot_tick;
+                let hp_or_flags_changed = mask.intersects(NetFieldMask::HP.union(NetFieldMask::FLAGS));
+                let full_rate = pose_changed || settling || hp_or_flags_changed || shot_changed;
                 // Crossing the NPC speed threshold is a pose update. Keep its full
                 // cadence and High class, but rotate with older poses instead of
                 // taking the absolute priority of health, life and team changes.
                 let motion_only_flag = kind == KIND_NPC
                     && (base_state.flags ^ state.flags) == FLAG_MOVING;
                 let critical = pose_changed || settling
-                    || (full_rate && (!motion_only_flag || mask.intersects(NetFieldMask::HP)));
+                    || (hp_or_flags_changed && (!motion_only_flag || mask.intersects(NetFieldMask::HP)));
                 let priority = if full_rate || player_like || near || recent {
                     SendPriority::High
                 } else if moving {
@@ -830,6 +841,11 @@ impl HostReplication {
                 let (rank, rotation) = note_change(
                     id, tier, priority, critical, motion_only_flag, last_sent, divisor,
                 );
+                let (rank, rotation) = if shot_changed && !critical {
+                    (DeliveryRank::NpcShot, last_sent)
+                } else {
+                    (rank, rotation)
+                };
                 // Do not align a whole crowded tier on a single snapshot.
                 // Keep the phase stable across interest churn, and leave at
                 // least a divisor between regular sends when changing phase.
@@ -886,7 +902,7 @@ impl HostReplication {
                     && seq.saturating_sub(client.last_delta_seq) >= resend_window)
                     // Advance the animation clock while a visible pose is held
                     // even if its owner and the rest of the world stand still.
-                    || active_cover);
+                    || active_cover || active_shot);
             if pending.is_empty() && !probe {
                 stats.empty_skipped += 1;
                 continue;

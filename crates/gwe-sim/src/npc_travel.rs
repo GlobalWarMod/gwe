@@ -114,7 +114,9 @@ impl WorldSim {
         }
         for x in [
             a.rng,
-            self.tick.saturating_sub(a.combat.last_shot_tick),
+            // Preserve the absence of a shot even when the destination's
+            // clock is ahead. Older readers also rebase this sentinel to 0.
+            self.agent_last_shot_tick(index).map_or(u64::MAX, |tick| self.tick - tick),
             self.tick.saturating_sub(a.combat.last_damaged_tick),
         ] {
             b.extend_from_slice(&x.to_le_bytes());

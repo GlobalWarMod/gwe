@@ -109,6 +109,8 @@ pub struct RemoteNpc {
     pub motion_epoch: u32,
     pub weapon: u64,
     pub cover: Option<gwe_configs::cover_profiles::CoverPose>,
+    /// Server tick of this living NPC's most recent confirmed shot.
+    pub last_shot_tick: Option<u64>,
     pub reload_window: Option<(u64, u64)>,
     pub ammo: u32,
     pub aiming: bool,
@@ -3326,6 +3328,7 @@ impl NetSession {
                 motion_epoch: npc.motion_epoch,
                 weapon: npc.weapon,
                 cover,
+                last_shot_tick: npc.last_shot_tick,
                 reload_window: npc.reload_window,
                 ammo: npc.ammo,
                 aiming: npc.aiming,
