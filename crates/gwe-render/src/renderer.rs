@@ -327,15 +327,15 @@ impl Snowfall {
     }
 }
 
-fn pack_tree_wind(weather: RainSettings, time: f32, strength: f32) -> [f32; 4] {
+fn pack_tree_wind(weather: RainSettings, time: f32, strength: f32, branches: f32) -> [f32; 8] {
     if strength <= 0.0 || weather.wind_velocity <= 0.0
         || !weather.wind_velocity.is_finite() || !weather.wind_direction.is_finite()
     {
-        return [0.; 4];
+        return [0.; 8];
     }
     let (z, x) = weather.wind_direction.to_radians().sin_cos();
     let amplitude = 0.48 * strength * (weather.wind_velocity / 20.0).min(1.0);
-    [x, z, amplitude, time]
+    [x, z, amplitude, time, branches, 0.0, 0.0, 0.0]
 }
 
 fn append_snow_vertices(out: &mut Vec<f32>, quads: u32, eye: Vec3, time: f32, weather: &RainSettings) {
@@ -1799,7 +1799,8 @@ pub struct Renderer {
     tree_wind_uniform: Buffer,
     still_canopy_uniform: Buffer,
     tree_wind_strength: f32,
-    uploaded_tree_wind: [f32; 4],
+    branch_wind_strength: f32,
+    uploaded_tree_wind: [f32; 8],
     /// World geometry pipeline (opaque + alpha-test): same lighting as
     /// `scene_pipeline`, double sided (X-Ray level geometry is D3D9-compiled
     /// and its winding is not re-validated), per-material bind group in
@@ -3164,19 +3165,19 @@ impl Renderer {
             BufferUsage::UNIFORM | BufferUsage::COPY_DST,
         ))?;
         device.write_buffer(&cutaway_uniform, 0, &[0u8; CUTAWAY_UNIFORM_BYTES as usize]);
-        let leaf_uniform = |label| {
+        let leaf_uniform = |label, size: usize| {
             let buffer = device.create_buffer(&BufferDesc::new(
                 label,
-                16,
+                size as u64,
                 BufferUsage::UNIFORM | BufferUsage::COPY_DST,
             ))?;
-            device.write_buffer(&buffer, 0, &[0; 16]);
+            device.write_buffer(&buffer, 0, &[0; 32][..size]);
             Ok::<_, RhiError>(buffer)
         };
-        let seasonal_leaves_uniform = leaf_uniform("seasonal-leaves")?;
-        let unseasonal_leaves_uniform = leaf_uniform("unseasonal-leaves")?;
-        let tree_wind_uniform = leaf_uniform("tree-wind")?;
-        let still_canopy_uniform = leaf_uniform("still-canopy")?;
+        let seasonal_leaves_uniform = leaf_uniform("seasonal-leaves", 16)?;
+        let unseasonal_leaves_uniform = leaf_uniform("unseasonal-leaves", 16)?;
+        let tree_wind_uniform = leaf_uniform("tree-wind", 32)?;
+        let still_canopy_uniform = leaf_uniform("still-canopy", 32)?;
         // UI viewport uniform: physical pixel size of the Primary target.
         let ui_uniform = device.create_buffer(&BufferDesc::new(
             "ui-viewport",
@@ -5114,7 +5115,8 @@ impl Renderer {
             tree_wind_uniform,
             still_canopy_uniform,
             tree_wind_strength: 1.0,
-            uploaded_tree_wind: [0.; 4],
+            branch_wind_strength: 1.0,
+            uploaded_tree_wind: [0.; 8],
             world_pipeline,
             world_blend_pipeline,
             world_additive_pipeline,
@@ -5884,7 +5886,7 @@ impl Renderer {
                                         self.still_canopy_uniform.clone()
                                     },
                                     offset: 0,
-                                    size: 16,
+                                    size: 32,
                                 },
                             },
                         ],
@@ -8006,6 +8008,15 @@ impl Renderer {
         };
     }
 
+    /// Scale local branch and bush motion within the overall canopy sway.
+    pub fn set_branch_wind(&mut self, strength: f32) {
+        self.branch_wind_strength = if strength.is_finite() {
+            strength.clamp(0.0, 3.0)
+        } else {
+            0.0
+        };
+    }
+
     /// Change procedural cloud radiance without affecting opacity or shadows.
     pub fn set_cloud_brightness(&mut self, scale: f32) {
         self.cloud_brightness = if scale.is_finite() { scale.clamp(0.25, 2.0) } else { 1.0 };
@@ -9662,12 +9673,12 @@ impl Renderer {
         }
         if self.world.as_ref().is_some_and(|world| world.has_tree_wind) {
             let next = if self.underground {
-                [0.; 4]
+                [0.; 8]
             } else {
-                pack_tree_wind(self.rain, self.anim_time, self.tree_wind_strength)
+                pack_tree_wind(self.rain, self.anim_time, self.tree_wind_strength, self.branch_wind_strength)
             };
             if self.uploaded_tree_wind != next {
-                write_uniform_f32(&*self.device, &self.tree_wind_uniform, &next, &mut [0; 16]);
+                write_uniform_f32(&*self.device, &self.tree_wind_uniform, &next, &mut [0; 32]);
                 self.uploaded_tree_wind = next;
             }
         }
@@ -14330,6 +14341,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn branch_wind_packs_separately_and_respects_calm_weather() {
+        let wind = RainSettings { wind_velocity: 10.0, wind_direction: 90.0, ..Default::default() };
+        let base = pack_tree_wind(wind, 2.0, 1.0, 0.0);
+        let branches = pack_tree_wind(wind, 2.0, 1.0, 1.5);
+        assert_eq!(&base[..4], &branches[..4]);
+        assert_eq!(branches[4], 1.5);
+        assert_eq!(pack_tree_wind(wind, 2.0, 0.0, 1.5), [0.; 8]);
+        assert_eq!(pack_tree_wind(RainSettings::default(), 2.0, 1.0, 1.5), [0.; 8]);
+    }
+
+    #[test]
     fn tree_wind_moves_only_authored_canopies_in_both_world_passes() {
         if !crate::shader_files::canonical_shader_dir().join("tree_wind.wgsl").is_file() {
             return;
@@ -14371,6 +14393,14 @@ pub(crate) mod tests {
                 }
             }
             assert!(changed > 32, "tree wind absent, deferred={deferred}");
+            r.set_branch_wind(0.);
+            let bulk = render_bytes(&mut r, &device, 2);
+            assert_ne!(bulk, rest, "bulk wind must remain active");
+            let branch_pixels = bulk.chunks_exact(4).zip(second.chunks_exact(4))
+                .enumerate().filter(|(i, (a, b))| i % 128 < 64 && a != b).count();
+            assert!(branch_pixels > 8, "branch wind absent, deferred={deferred}");
+            r.set_branch_wind(1.);
+
             r.set_tree_wind(0.);
             let disabled = render_bytes(&mut r, &device, 2);
             assert_eq!(disabled, rest, "zero strength must restore the original silhouette");
