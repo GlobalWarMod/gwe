@@ -396,6 +396,8 @@ pub struct MaterialBatch {
     pub water: bool,
     /// A living deciduous cutout eligible for seasonal visual changes.
     pub seasonal_leaves: bool,
+    /// A canopy cutout authored with the X-Ray leaf-wave shader.
+    pub tree_wind: bool,
 }
 
 impl Default for MaterialBatch {
@@ -417,6 +419,7 @@ impl Default for MaterialBatch {
             gloss: 8.0,
             water: false,
             seasonal_leaves: false,
+            tree_wind: false,
         }
     }
 }
