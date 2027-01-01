@@ -7552,7 +7552,7 @@ impl Renderer {
             spring * strength,
             autumn * strength,
             winter * strength,
-            (0.25 * winter + 0.06 * autumn) * strength,
+            (0.78 * winter + 0.24 * autumn) * strength,
         ];
         if self.seasonal_leaves != next {
             self.seasonal_leaves = next;
@@ -9811,6 +9811,9 @@ impl Renderer {
             if let Some(history) = &self.ray_history {
                 layouts.push(history.layout.clone());
                 vars.push(("ray_temporal", "1"));
+                if history.reflections {
+                    vars.push(("rt_reflection_temporal", "1"));
+                }
             }
         }
         let gather = rays.is_some() && self.visual_flags & VISUAL_RT_GI != 0
@@ -12190,13 +12193,22 @@ impl Renderer {
             }
         }
         // Detail objects (X-Ray `level.details`): per-view `WorldUniform`
-        // with the wind time in `cam_pos.w`.
+        // with the wind time in `cam_pos.w` and a travelling gust phase.
+        let period = self.weather_visual.wind_gust_period;
+        let heading = self.rain.wind_direction.to_radians();
+        let gust = if heading.is_finite() && self.anim_time.is_finite() {
+            let (z, x) = heading.sin_cos();
+            [x, z, self.weather_visual.wind_gust_factor, self.anim_time.rem_euclid(period) / period]
+        } else {
+            [0.0; 4]
+        };
         self.details.write_view_uniform(
             &*self.device,
             view_index,
             &view_proj,
             view.camera.position,
             self.anim_time,
+            gust,
         );
         // Skinned mesh: per-view view_proj (the instance model matrix lives in
         // the per-instance group 1 uniform).
@@ -14005,10 +14017,16 @@ pub(crate) mod tests {
             batch.blend = WorldBlendMode::AlphaTest;
         }
         batches[0].seasonal_leaves = true;
-        r.set_world_batches(&mesh, &textures, &batches).unwrap();
-
         for deferred in [false, true] {
             r.set_deferred(deferred).unwrap();
+            // Keep the full mesh and both batch ranges. A single batch can
+            // use the whole-mesh fast path, which also draws the left quad.
+            let mut reference = batches.clone();
+            reference[0].texture = 1;
+            let transparent = [solid_texture([72, 152, 40, 255]), solid_texture([0, 0, 0, 0])];
+            r.set_world_batches(&mesh, &transparent, &reference).unwrap();
+            let bare = render_bytes(&mut r, &device, 2);
+            r.set_world_batches(&mesh, &textures, &batches).unwrap();
             r.set_seasonal_leaves([0., 0., 1., 0.], 1.);
             let summer = render_bytes(&mut r, &device, 2);
             r.set_seasonal_leaves([0., 0., 0., 1.], 1.);
@@ -14021,6 +14039,25 @@ pub(crate) mod tests {
                 }
             }
             assert!(changed > 32, "seasonal colour absent, deferred={deferred}");
+
+            r.set_seasonal_leaves([1., 0., 0., 0.], 1.);
+            let winter = render_bytes(&mut r, &device, 2);
+            let restored_background = |frame: &[u8]| {
+                summer.chunks_exact(4)
+                    .zip(bare.chunks_exact(4))
+                    .zip(frame.chunks_exact(4))
+                    .filter(|((summer, bare), seasonal)| summer != bare && bare == seasonal)
+                    .count()
+            };
+            let autumn_gaps = restored_background(&autumn);
+            let winter_gaps = restored_background(&winter);
+            // Measure the fraction of the actual leaf silhouette. Its pixel
+            // area depends on view layout and rasterization.
+            let coverage = restored_background(&bare);
+            assert!(autumn_gaps * 10 > coverage && autumn_gaps * 2 < coverage,
+                "unexpected autumn coverage {autumn_gaps}/{coverage}, deferred={deferred}");
+            assert!(winter_gaps * 2 > coverage, "winter should shed most leaves");
+            assert!(winter_gaps > autumn_gaps, "winter should reveal more background");
 
             r.set_seasonal_leaves([0., 0., 0., 1.], 0.);
             let disabled = render_bytes(&mut r, &device, 2);
@@ -18515,6 +18552,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn local_mist_changes_low_rays_only_in_both_paths() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        let (mesh, textures, batches) = test_world();
+        let mist = crate::celestial::SkyControls { fog_volume: 1.0, ..Default::default() };
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            for height in [0.0, 40.0] {
+                let mut elevated = mesh.clone();
+                for vertex in elevated.vertices.chunks_exact_mut(10) {
+                    vertex[1] += height;
+                }
+                r.set_world_batches(&elevated, &textures, &batches).unwrap();
+                r.views_mut()[0].camera = crate::Camera::look_at(
+                    Vec3::new(0.0, height + 1.0, 20.0),
+                    Vec3::new(0.0, height + 1.0, 0.0),
+                    16.0,
+                );
+                r.set_sky_controls(Default::default());
+                let clear = render_bytes(&mut r, &device, 2);
+                r.set_sky_controls(mist);
+                let fogged = render_bytes(&mut r, &device, 2);
+                if height == 0.0 {
+                    assert!(changed_pixels(&clear, &fogged) > 100, "low rays, deferred={deferred}");
+                } else {
+                    assert_eq!(changed_pixels(&clear, &fogged), 0, "rays entirely above the layer, deferred={deferred}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wave24_height_fog_changes_world_and_sky() {
         let _gpu = gpu_test_lock();
         let Some((device, mut r)) = test_renderer() else {
@@ -19078,6 +19153,44 @@ pub(crate) mod tests {
                 .filter(|((pixel, dry), wet)| dry != wet && pixel != dry && pixel != wet)
                 .count();
             assert!(mixed > 0, "missing partial wetness, deferred={deferred}");
+        }
+    }
+
+    #[test]
+    fn wet_patches_keep_damp_ground_between_puddles_in_both_paths() {
+        let _gpu = gpu_test_lock();
+        let Some(device) = test_device() else { return };
+        let mut r = Renderer::new_primary(device.clone(), RendererConfig {
+            width: 128,
+            height: 72,
+            surface_format: None,
+            hdr: true,
+        }).unwrap();
+        let (mesh, textures, batches) = flat_world_quad(0.0, 0, WorldBlendMode::Opaque);
+        r.set_world_batches(&mesh, &textures, &batches).unwrap();
+        r.views_mut()[0].camera =
+            crate::Camera::look_at(Vec3::new(0.0, 5.0, 5.0), Vec3::ZERO, 48.0);
+        for deferred in [false, true] {
+            r.set_deferred(deferred).unwrap();
+            r.set_sky_controls(Default::default());
+            r.set_weather_visual(WeatherVisualSettings { wetness: 1.0, ..Default::default() });
+            let wet = render_bytes(&mut r, &device, 2);
+            r.set_sky_controls(crate::celestial::SkyControls {
+                wet_patches: 1.0,
+                ..Default::default()
+            });
+            let patchy = render_bytes(&mut r, &device, 2);
+            assert!(changed_pixels(&wet, &patchy) > 100, "drained ground, deferred={deferred}");
+
+            r.set_weather_visual(Default::default());
+            let dry_with_patches = render_bytes(&mut r, &device, 2);
+            r.set_sky_controls(Default::default());
+            let dry = render_bytes(&mut r, &device, 2);
+            assert_eq!(dry_with_patches, dry, "dry ground, deferred={deferred}");
+            let pooled = patchy.chunks_exact(4).zip(wet.chunks_exact(4)).zip(dry.chunks_exact(4))
+                .filter(|((patch, wet), dry)| patch == wet && wet != dry)
+                .count();
+            assert!(pooled > 20, "pools retain full wetness, deferred={deferred}");
         }
     }
 

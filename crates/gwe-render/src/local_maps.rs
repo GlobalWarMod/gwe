@@ -85,19 +85,23 @@ impl Renderer {
         let maps = &self.gbuffer[PRIMARY_VIEW_INDEX].local;
         let cam = &self.views[PRIMARY_VIEW_INDEX].camera;
         let mut data = [0f32; PARAM_BYTES as usize / 4];
+        let opt = self.ray_options;
+        let (quality, bounces, dynamic) = super::ray_budget::effect_quality(
+            opt.budget_profile, self.ray_budget, self.indirect_quality,
+            opt.bounce_limit(), opt.gi_dynamic,
+        );
         // 9 flags + 2 quality + 7 GI + 6 reflection bits fit exactly in f32.
-        data[36] = ((self.visual_flags & 511) | (self.indirect_quality[0] << 9)
+        data[36] = ((self.visual_flags & 511) | (quality[0] << 9)
             | (self.ray_strength[0] << 11) | (self.ray_strength[1] << 18)) as f32;
         data[38] = self.history_weight;
-        data[39] = self.indirect_quality[1] as f32;
+        data[39] = quality[1] as f32;
         data[37] = u8::from(self.local_bounce) as f32;
-        let opt = self.ray_options;
         let flag = |value| if value { 1.0 } else { 0.0 };
-        data[40..44].copy_from_slice(&[flag(opt.gi_dynamic), opt.bounce_limit() as f32,
+        data[40..44].copy_from_slice(&[flag(dynamic), bounces as f32,
             opt.gi_second_strength.clamp(0.0, 2.0), opt.volume as f32]);
         data[44..48].copy_from_slice(&[opt.shadow_radius, flag(opt.shadow_isolation),
             opt.roughness, opt.density]);
-        if opt.gi_dynamic && self.bullet_fx.settings().enabled && self.visual_flags & VISUAL_RT_GI != 0 {
+        if dynamic && self.bullet_fx.settings().enabled && self.visual_flags & VISUAL_RT_GI != 0 {
             let distance = |pos| cam.position.distance_squared(Vec3::from_array(pos));
             if let Some(f) = self.bullet_fx.flashes().iter()
                 .filter(|f| f.age < f.life && distance(f.pos) < 400.0)

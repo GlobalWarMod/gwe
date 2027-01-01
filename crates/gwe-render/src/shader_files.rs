@@ -491,7 +491,7 @@ impl Preprocessor<'_> {
                             "gtao" | "material_pbr" | "rt_gi_extra" | "rt_disk"
                             | "rt_motion_vectors" | "rt_rough" | "rt_temporal_reactive"
                             | "rt_geometry_debug" | "rt_shadow_filter" | "rt_hybrid"
-                            | "rt_gi_surface" => self.vars.contains(&(rest, "1")),
+                            | "rt_gi_surface" | "rt_reflection_temporal" => self.vars.contains(&(rest, "1")),
                             "!rt_skip_volume" => !self.vars.contains(&("rt_skip_volume", "1")),
                             "reduced_gi" => self.vars.contains(&("reduced_gi", "1")),
                             "ray_temporal" => self.vars.contains(&("ray_temporal", "1")),
@@ -501,7 +501,7 @@ impl Preprocessor<'_> {
                             "water_rt_debug" => self.vars.contains(&("water_rt_debug", "1")),
                             other => {
                                 return Err(format!(
-                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `ray_query`, `ray_temporal`, `reduced_gi`, `rt_geometry_debug`, `rt_gi_extra`, `rt_gi_surface`, `rt_disk`, `rt_motion_vectors`, `rt_rough`, `!rt_skip_volume`, `local_bounce`, `water_ssr`, `water_rt_debug`, `rt_temporal_reactive`, `rt_shadow_filter`, `rt_hybrid`, `material_pbr`)"
+                                    "{display}:{line_no}: unknown `#if {other}` condition (expected `hdr`, `!hdr`, `optic`, `gtao`, `ray_query`, `ray_temporal`, `reduced_gi`, `rt_geometry_debug`, `rt_gi_extra`, `rt_gi_surface`, `rt_disk`, `rt_motion_vectors`, `rt_rough`, `!rt_skip_volume`, `local_bounce`, `water_ssr`, `water_rt_debug`, `rt_temporal_reactive`, `rt_reflection_temporal`, `rt_shadow_filter`, `rt_hybrid`, `material_pbr`)"
                                 ))
                             }
                         };
@@ -762,6 +762,15 @@ pub fn shader_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gi_reconstruction_rejects_empty_and_distant_samples() {
+        let resolver = ShaderResolver::new(None, &ShaderFileOptions::default()).unwrap();
+        let src = resolver.load("ray_gather.wgsl", false, &[]).unwrap();
+        assert!(src.contains("s.w > 0.0 && abs(s.w - depth)"));
+        assert!(src.contains("min(0.075,"));
+        assert!(src.contains("falloff * falloff"));
+    }
 
     #[test]
     fn both_water_paths_resolve_the_optional_ice_extension() {

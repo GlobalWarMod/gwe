@@ -747,6 +747,28 @@ mod tests {
     }
 
     #[test]
+    fn reflection_temporal_validates_with_hybrid_and_reactive_history() {
+        let mut vars = VARS_SHADOW_1.to_vec();
+        vars.extend([
+            ("ray_query", "1"), ("ray_temporal", "1"), ("rt_hybrid", "1"),
+            ("rt_rough", "1"), ("rt_temporal_reactive", "1"),
+        ]);
+        let ordinary = load_shader("lighting.wgsl", false, &vars);
+        assert!(!ordinary.contains("rt_reflection_record"));
+        vars.push(("rt_reflection_temporal", "1"));
+        for motion in [false, true] {
+            if motion {
+                vars.push(("rt_motion_vectors", "1"));
+            }
+            let src = load_shader("lighting.wgsl", true, &vars)
+                .replace("RT_RADIUS_METRES", "16.0");
+            assert!(src.contains("hit_gap < hit_limit"));
+            assert!(src.contains("rt_current[rt_index(pixel) + 1u] = rt_reflection_record"));
+            validate_with("reflection_temporal", &src, naga::valid::Capabilities::RAY_QUERY);
+        }
+    }
+
+    #[test]
     fn reflection_uses_one_primary_ray_and_only_static_primitive_radiance() {
         let mut vars = VARS_SHADOW_1.to_vec();
         vars.push(("ray_query", "1"));
