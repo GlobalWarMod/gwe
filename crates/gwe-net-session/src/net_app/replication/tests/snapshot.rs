@@ -333,6 +333,7 @@ fn quantization_errors_are_bounded_and_wire_roundtrip_is_bit_exact() {
             anim_phase: 0.371_23,
             hp: 123.47,
             flags: 0x00AB_CDEF,
+            npc: None,
         },
         sector: None,
     };

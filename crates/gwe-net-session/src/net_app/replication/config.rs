@@ -246,7 +246,8 @@ pub struct ReplicatedObject {
 // the wire, so replacing a life becomes a normal despawn + spawn delta.
 const NEW_LIFE: u64 = 1 << 63;
 const SLOT_BITS: u32 = 20;
-const _: () = assert!(gwe_sim::sim::MAX_SIM_AGENTS <= 1 << SLOT_BITS);
+const _: () = assert!(gwe_sim::sim::MAX_SIM_AGENTS <= gwe_net::MAX_NPC_SLOTS as usize);
+const _: () = assert!(gwe_net::MAX_NPC_SLOTS <= 1 << SLOT_BITS);
 
 pub(crate) fn npc_key((id, generation): (u32, u32)) -> u64 {
     if generation == 1 {
@@ -265,7 +266,7 @@ pub(crate) fn npc_slot(key: u64) -> Option<usize> {
 
 /// Builds the replicated object list of the simulation world ([`WorldSim`]): one
 /// [`KIND_NPC`] object per agent (`key` includes the spawn generation), position/velocity from ECS components,
-/// hp/alive/team from the combat state, yaw from the horizontal velocity, animation clip from
+/// hp/alive/team from the combat state, yaw from the simulation, animation clip from
 /// the horizontal speed (`0` idle, `1` walk, `2` run) and a position-derived phase.
 ///
 /// Keys are unique. The host sorts them for deterministic ID allocation.
@@ -285,16 +286,24 @@ pub fn objects_from_sim(sim: &WorldSim) -> Vec<ReplicatedObject> {
         let vz = sanitize_coord(vel.z);
         let speed = (vx * vx + vz * vz).sqrt();
         let moving = speed > 0.05;
-        let yaw = if moving {
-            let yaw = vx.atan2(vz);
-            if yaw.is_finite() {
-                yaw
-            } else {
-                0.0
+        let yaw = sanitize_coord(sim.agent_yaw(index).unwrap_or_default());
+        let (id, generation) = sim.agent_identity(index).expect("present slot");
+        let cover = sim.agent_cover_pose(index).map(|pose| {
+            use gwe_configs::cover_profiles::CoverProfile;
+            let profile = match pose.profile {
+                CoverProfile::LowWall => 0,
+                CoverProfile::LowBlock => 1,
+                CoverProfile::CornerLeft => 2,
+                CoverProfile::CornerRight => 3,
+                CoverProfile::TreeLeft => 4,
+                CoverProfile::TreeRight => 5,
+            };
+            gwe_net::NpcCover {
+                profile,
+                yaw: pose.yaw,
+                since_tick: pose.since_tick,
             }
-        } else {
-            0.0
-        };
+        });
         let anim_clip = if !moving {
             0
         } else if speed < 4.0 {
@@ -312,7 +321,7 @@ pub fn objects_from_sim(sim: &WorldSim) -> Vec<ReplicatedObject> {
             flags |= FLAG_MOVING;
         }
         out.push(ReplicatedObject {
-            key: npc_key(sim.agent_identity(index).expect("present slot")),
+            key: npc_key((id, generation)),
             kind: KIND_NPC,
             state: ObjectState {
                 position: [x, y, z],
@@ -323,6 +332,18 @@ pub fn objects_from_sim(sim: &WorldSim) -> Vec<ReplicatedObject> {
                 anim_phase,
                 hp: if hp.is_finite() { hp } else { 0.0 },
                 flags,
+                npc: Some(gwe_net::NpcPresentation {
+                    slot: id,
+                    generation,
+                    motion_epoch: sim.agent_motion_epoch(index).unwrap_or_default(),
+                    weapon: sim
+                        .npc_weapon_section(index)
+                        .map_or(0, |section| super::super::fnv1a64(section.as_bytes())),
+                    cover,
+                    reload_window: sim.agent_reload_window(index),
+                    ammo: if sim.combat_enabled() { sim.agent_ammo(index) } else { 0 },
+                    aiming: sim.agent_combat_target(index).is_some(),
+                }),
             },
             sector: None,
         });

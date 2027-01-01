@@ -294,10 +294,11 @@ pub(super) fn delta_fixed_overhead(tick: Tick, header: &DeltaHeader) -> usize {
 /// `SpawnRecord::encode` length in bytes using a reusable scratch writer.
 pub(super) fn spawn_record_cost_with(scratch: &mut DeltaWriter, record: &SpawnRecord) -> usize {
     scratch.clear();
-    scratch.write(&record.state, NetFieldMask::ALL);
+    let mask = record.field_mask();
+    scratch.write(&record.state, mask);
     varint_len_u32(record.object_id)
         + 2
-        + varint_len_u32(u32::from(NetFieldMask::ALL.bits()))
+        + varint_len_u32(u32::from(mask.bits()))
         + scratch.len()
 }
 

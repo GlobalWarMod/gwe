@@ -77,6 +77,12 @@ pub(crate) fn equipment_enabled(alife: bool) -> bool {
     }
 }
 
+fn inspection_weapon() -> Option<String> {
+    std::env::var("GWE_LIVE_NPC_FIXTURE_WEAPON")
+        .ok()
+        .filter(|id| live_npc_grip_enabled() && id.starts_with("wpn_"))
+}
+
 pub(crate) fn live_npc_grip_enabled() -> bool {
     std::env::var("GWE_LIVE_NPC_GRIP").as_deref() == Ok("1")
 }
@@ -512,6 +518,141 @@ impl WorldView {
     }
 }
 
+/// Render-side projection of the network replica. It has no local simulation
+/// owner and is only supplied to NPC presentation and its diagnostics.
+#[derive(Default)]
+pub(crate) struct RemoteNpcWorld {
+    view: WorldView,
+    previous: Vec<AgentView>,
+    weapon_sections: HashMap<u64, u32>,
+    fixture_weapon: u32,
+    initialized: bool,
+}
+
+impl RemoteNpcWorld {
+    pub(crate) fn new(root: &str, equipped: bool) -> Self {
+        let mut world = Self::default();
+        // Build the dictionary during startup, never on a snapshot's render frame.
+        if equipped {
+            world.load_weapon_sections(std::path::Path::new(root));
+        }
+        world
+    }
+
+    fn load_weapon_sections(&mut self, root: &std::path::Path) {
+        use gwe_net_session::net_app::fnv1a64;
+        let configs = gwe_configs::ConfigDb::load(&root);
+        let mut names = Vec::new();
+        for section in configs.section_names().into_iter().filter(|name| name.starts_with("wpn_")) {
+            names.push(Arc::from(section));
+            self.weapon_sections.insert(fnv1a64(section.as_bytes()), names.len() as u32);
+        }
+        if let Some(section) = inspection_weapon() {
+            names.push(Arc::from(section));
+            self.fixture_weapon = names.len() as u32;
+        }
+        self.view.weapon_names = Arc::new(names);
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        session: Option<&gwe_net_session::net_app::NetSession>,
+    ) -> Option<&WorldView> {
+        use gwe_net_session::net_app::NetRole;
+        let session = session.filter(|session| session.role() == NetRole::Client)?;
+        if !session.is_connected() || session.travel_target().is_some() {
+            self.initialized = false;
+            self.view.agents.clear();
+            self.view.weapon_ids.clear();
+            self.view.header = WorldHeader::default();
+            return Some(&self.view);
+        }
+        let epoch = session.remote_npc_epoch();
+        let tick = session.replicated_tick().raw();
+        if self.initialized && self.view.header.epoch == epoch && self.view.header.tick == tick {
+            return Some(&self.view);
+        }
+        let reset = !self.initialized || self.view.header.epoch != epoch
+            || tick < self.view.header.tick;
+        self.initialized = true;
+        std::mem::swap(&mut self.view.agents, &mut self.previous);
+        self.view.agents.clear();
+        self.view.weapon_ids.clear();
+        for npc in session.remote_npcs() {
+            let weapon = if npc.weapon == 0 {
+                self.fixture_weapon
+            } else {
+                self.weapon_sections.get(&npc.weapon).copied().unwrap_or(0)
+            };
+            if weapon != 0 {
+                let index = npc.slot as usize;
+                if self.view.weapon_ids.len() <= index {
+                    self.view.weapon_ids.resize(index + 1, 0);
+                }
+                self.view.weapon_ids[index] = weapon;
+            }
+            let position = gwe_physics::Vec3::new(npc.position[0], npc.position[1], npc.position[2]);
+            let speed = npc.velocity[0].hypot(npc.velocity[2]);
+            let identity = (npc.slot, npc.generation);
+            let previous = if reset {
+                None
+            } else {
+                self.previous.binary_search_by_key(&npc.slot, |agent| agent.index).ok()
+                    .map(|i| &self.previous[i])
+                    .filter(|agent| agent.identity == identity && agent.pair.epoch == npc.motion_epoch)
+            };
+            let path = previous.map_or(0.0, |agent| {
+                let old = agent.pair.curr;
+                let distance = (position.x - old.position.x).hypot(position.z - old.position.z);
+                old.path + distance
+            });
+            let curr = gwe_headless::sim::AgentTickSnapshot {
+                position,
+                yaw: npc.yaw,
+                tick: npc.tick,
+                path,
+            };
+            self.view.agents.push(AgentView {
+                index: npc.slot,
+                identity,
+                pair: AgentSnapshotPair {
+                    prev: previous.map_or(curr, |agent| agent.pair.curr),
+                    curr,
+                    actual_speed: speed,
+                    intent_speed: speed,
+                    intent: speed > 0.05,
+                    epoch: npc.motion_epoch,
+                    ..Default::default()
+                },
+                capsule: Some(position),
+                alive: true,
+                grounded: true,
+                aiming: npc.aiming,
+                ammo: npc.ammo,
+                hp: npc.hp,
+                reload_window: npc.reload_window,
+                cover_pose: npc.cover,
+                history_reset: previous.is_none(),
+                ..Default::default()
+            });
+        }
+        self.view.agents.sort_unstable_by_key(|agent| agent.index);
+        let slots = self.view.agents.last().map_or(0, |agent| agent.index as usize + 1);
+        self.view.header = WorldHeader {
+            epoch,
+            tick,
+            seq: self.view.header.seq + 1,
+            alpha: 1.0,
+            dt: 1.0 / 60.0,
+            combat: true,
+            slots,
+            discontinuity: reset,
+        };
+        self.view.captured_at = Some(Instant::now());
+        Some(&self.view)
+    }
+}
+
 /// The lock protects only the published pointer. Readers can keep a version
 /// across threads without holding a lock during rendering or interpolation.
 #[derive(Clone, Debug, Default)]
@@ -580,9 +721,7 @@ impl WorldViewStore {
             weapon_ids: HashMap::new(),
             weapon_names: Arc::default(),
             publish_weapons: live_npc_grip_enabled(),
-            inspection_weapon: std::env::var("GWE_LIVE_NPC_FIXTURE_WEAPON")
-                .ok()
-                .filter(|id| live_npc_grip_enabled() && id.starts_with("wpn_")),
+            inspection_weapon: inspection_weapon(),
             skipped: 0,
             history_break: true,
         }

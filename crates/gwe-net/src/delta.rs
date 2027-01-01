@@ -38,10 +38,11 @@ pub const OBJECT_ID_RESERVED: u32 = 0xFFFF_FFFF;
 
 /// Maximum number of object records inside one [`SnapshotDelta`].
 pub const MAX_DELTA_OBJECTS: usize = 4096;
+/// Exclusive limit of the NPC slot transmitted by a snapshot.
+pub const MAX_NPC_SLOTS: u32 = 1_000_000;
 /// Maximum encoded size of one object record (mask + fields), in bytes.
 ///
-/// A full [`NetFieldMask::ALL`] record is at most 1 (mask) + 9 (position) + 4 (rotation) + 12
-/// (velocity) + 4 (animation) + 3 (hp) + 5 (flags) = 38 bytes; the cap leaves headroom.
+/// The cap includes headroom for optional NPC presentation fields.
 pub const MAX_OBJECT_RECORD_BYTES: usize = 512;
 
 /// HP quantizer scale: 1 unit = 0.1 HP (`u16` range `0..=6553.5` HP).
@@ -156,8 +157,12 @@ impl NetFieldMask {
     pub const HP: Self = Self(1 << 4);
     /// Game flags: varint `u32` (1–5 bytes).
     pub const FLAGS: Self = Self(1 << 5);
-    /// Every defined field (`0x003F`).
-    pub const ALL: Self = Self(0x003F);
+    /// NPC identity and combat presentation.
+    pub const NPC: Self = Self(1 << 6);
+    /// The common fields carried by every spawn.
+    pub const COMMON: Self = Self(0x003F);
+    /// Every defined field.
+    pub const ALL: Self = Self(0x007F);
 
     /// Raw bits.
     pub const fn bits(self) -> u16 {
@@ -190,6 +195,27 @@ impl NetFieldMask {
     }
 }
 
+/// NPC presentation data carried with the corresponding position and life.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NpcPresentation {
+    pub slot: u32,
+    pub generation: u32,
+    pub motion_epoch: u32,
+    pub weapon: u64,
+    pub cover: Option<NpcCover>,
+    pub reload_window: Option<(u64, u64)>,
+    pub ammo: u32,
+    pub aiming: bool,
+}
+
+/// A held SmartCover pose. Profile ids 0 through 5 are assigned by the session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NpcCover {
+    pub profile: u8,
+    pub yaw: f32,
+    pub since_tick: u64,
+}
+
 /// Replicated state of one object: exactly the fields [`NetFieldMask`] can carry.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ObjectState {
@@ -209,10 +235,12 @@ pub struct ObjectState {
     pub hp: f32,
     /// Game-defined flags bitmask.
     pub flags: u32,
+    /// Presentation fields of NPCs only.
+    pub npc: Option<NpcPresentation>,
 }
 
 /// Writes the fields of `state` selected by `mask` into `w`, in canonical order (position,
-/// rotation, velocity, animation, HP, flags).
+/// rotation, velocity, animation, HP, flags, NPC presentation).
 ///
 /// Returns the mask actually written (`mask` truncated to [`NetFieldMask::ALL`]).
 pub fn write_object_fields(
@@ -242,6 +270,28 @@ pub fn write_object_fields(
     }
     if mask.contains(NetFieldMask::FLAGS) {
         w.write_varint_u32(state.flags);
+    }
+    if mask.contains(NetFieldMask::NPC) {
+        w.write_bool(state.npc.is_some());
+        if let Some(npc) = state.npc {
+            w.write_varint_u32(npc.slot);
+            w.write_varint_u32(npc.generation);
+            w.write_varint_u32(npc.motion_epoch);
+            w.write_u64_le(npc.weapon);
+            w.write_varint_u32(npc.ammo);
+            w.write_bool(npc.aiming);
+            w.write_bool(npc.cover.is_some());
+            if let Some(cover) = npc.cover {
+                w.write_u8(cover.profile);
+                w.write_f32(cover.yaw);
+                w.write_varint_u64(cover.since_tick);
+            }
+            w.write_bool(npc.reload_window.is_some());
+            if let Some((start, end)) = npc.reload_window {
+                w.write_varint_u64(start);
+                w.write_varint_u64(end);
+            }
+        }
     }
     mask
 }
@@ -274,7 +324,61 @@ pub fn read_object_fields(
     if mask.contains(NetFieldMask::FLAGS) {
         state.flags = r.read_varint_u32()?;
     }
+    if mask.contains(NetFieldMask::NPC) {
+        state.npc = if r.read_bool()? {
+            Some(read_npc(r)?)
+        } else {
+            None
+        };
+    }
     Ok(())
+}
+
+fn read_npc(r: &mut NetReader<'_>) -> Result<NpcPresentation, NetError> {
+    let slot = r.read_varint_u32()?;
+    let generation = r.read_varint_u32()?;
+    if slot >= MAX_NPC_SLOTS || generation == 0 {
+        return Err(NetError::InvalidNpcPresentation);
+    }
+    let motion_epoch = r.read_varint_u32()?;
+    let weapon = r.read_u64_le()?;
+    let ammo = r.read_varint_u32()?;
+    let aiming = r.read_bool()?;
+    let cover = if r.read_bool()? {
+        let profile = r.read_u8()?;
+        let yaw = r.read_f32()?;
+        let since_tick = r.read_varint_u64()?;
+        if profile >= 6 || !yaw.is_finite() {
+            return Err(NetError::InvalidNpcPresentation);
+        }
+        Some(NpcCover {
+            profile,
+            yaw,
+            since_tick,
+        })
+    } else {
+        None
+    };
+    let reload_window = if r.read_bool()? {
+        let start = r.read_varint_u64()?;
+        let end = r.read_varint_u64()?;
+        if start >= end {
+            return Err(NetError::InvalidNpcPresentation);
+        }
+        Some((start, end))
+    } else {
+        None
+    };
+    Ok(NpcPresentation {
+        slot,
+        generation,
+        motion_epoch,
+        weapon,
+        cover,
+        reload_window,
+        ammo,
+        aiming,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -676,6 +780,7 @@ mod tests {
             anim_phase: 0.5,
             hp: 123.4,
             flags: 0x00AB_CDEF,
+            npc: None,
         }
     }
 
@@ -713,8 +818,43 @@ mod tests {
             NetFieldMask(NetFieldMask::POSITION.0 | NetFieldMask::HP.0)
         );
         assert_eq!(NetFieldMask::from_bits_truncate(0xFFFF), NetFieldMask::ALL);
-        assert_eq!(NetFieldMask::ALL.bits(), 0x3F);
+        assert_eq!(NetFieldMask::ALL.bits(), 0x7F);
         assert_eq!(NetFieldMask::default(), NetFieldMask::NONE);
+    }
+
+    #[test]
+    fn npc_record_rejects_out_of_range_slot_and_invalid_pose() {
+        let case = |slot, generation, profile, yaw| NpcPresentation {
+            slot,
+            generation,
+            cover: Some(NpcCover {
+                profile,
+                yaw,
+                since_tick: 10,
+            }),
+            ..NpcPresentation::default()
+        };
+        let mut state = full_state();
+        let mut decoded = ObjectState::default();
+        for npc in [
+            case(MAX_NPC_SLOTS, 1, 0, 0.0),
+            case(u32::MAX, 1, 0, 0.0),
+            case(0, 0, 0, 0.0),
+            case(0, 1, 6, 0.0),
+            case(0, 1, 0, f32::NAN),
+        ] {
+            state.npc = Some(npc);
+            let bytes = encode_record(&state, NetFieldMask::NPC);
+            assert_eq!(
+                DeltaReader::new(&bytes).unwrap().apply(&mut decoded),
+                Err(NetError::InvalidNpcPresentation)
+            );
+        }
+        let npc = case(MAX_NPC_SLOTS - 1, 1, 5, 0.0);
+        state.npc = Some(npc);
+        let bytes = encode_record(&state, NetFieldMask::NPC);
+        DeltaReader::new(&bytes).unwrap().apply(&mut decoded).unwrap();
+        assert_eq!(decoded.npc, Some(npc));
     }
 
     #[test]
@@ -722,8 +862,8 @@ mod tests {
         let state = full_state();
         let bytes = encode_record(&state, NetFieldMask::ALL);
         assert!(
-            bytes.len() <= 38,
-            "full record should stay tiny, got {} bytes",
+            bytes.len() <= 39,
+            "full record without NPC data should stay tiny, got {} bytes",
             bytes.len()
         );
         let mut decoded = ObjectState::default();
@@ -1044,8 +1184,8 @@ mod tests {
     fn malformed_records_are_rejected() {
         // Mask with bits outside ALL.
         assert_eq!(
-            DeltaReader::new(&[0x40]).unwrap_err(),
-            NetError::InvalidFieldMask(0x40)
+            DeltaReader::new(&[0x80, 0x01]).unwrap_err(),
+            NetError::InvalidFieldMask(0x80)
         );
         // Truncated record: mask says POSITION but no bytes follow; the reader is constructed
         // fine and fails when the fields are read.

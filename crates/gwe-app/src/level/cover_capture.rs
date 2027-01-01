@@ -75,7 +75,7 @@ pub(super) fn assets(profile: CoverProfile, registry: gwe_items::ItemRegistry) -
         static_visuals: Vec::new(),
         water: Default::default(),
         rain_cover: None,
-        focus: ViewFocus { center: Vec3::new(0.3, 0.8, 0.4), radius: 4. },
+        focus: ViewFocus { center: Vec3::new(-6., 0.9, -4.), radius: 4. },
         report: vec![format!("cover capture arena: {profile:?}")],
     }
 }
@@ -107,4 +107,26 @@ fn append_capsule(mesh: &mut WorldMesh, center: Vec3, half_height: f32, radius: 
             mesh.indices.extend([lower, next, next + SIDES, lower, next + SIDES, lower + SIDES]);
         }
     }
+}
+
+/// The real lab's CFORM and underground spawn lie outside the test arena.
+pub(crate) fn server(
+    profile: CoverProfile,
+    config: crate::player::PlayerConfig,
+    assets: &LevelAssets,
+) -> Result<crate::net_app::players::ServerPlayers, String> {
+    use gwe_physics::{BodyDesc, PhysicsWorld};
+    let mut world = gwe_physics_rapier::RapierPhysicsWorld::new();
+    let floor = WorldSim::cover_capture_floor();
+    let [x, _, z, max_x, _, max_z] = floor.aabb;
+    let slab = ColliderShape::cuboid((max_x - x) * 0.5, 0.5, (max_z - z) * 0.5);
+    let center = gwe_physics::Vec3::new((x + max_x) * 0.5, -0.5, (z + max_z) * 0.5);
+    for (shape, at) in [(slab, center), WorldSim::cover_capture_obstacle(profile)] {
+        world.add_body(&BodyDesc::static_body(shape).at(at))
+            .map_err(|e| format!("cover arena physics: {e:?}"))?;
+    }
+    world.step(1.0 / 60.0);
+    Ok(crate::net_app::players::ServerPlayers::from_world(
+        world, config, assets.focus, gwe_assets_xray::FoliageField::empty(), assets.water.clone(),
+    ))
 }
