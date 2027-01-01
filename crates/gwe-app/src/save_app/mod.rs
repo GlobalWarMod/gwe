@@ -90,6 +90,7 @@ mod meta;
 pub(crate) use meta::MenuScan;
 mod preview;
 mod sections;
+mod runoff;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -272,6 +273,7 @@ pub type SaveState = SaveFile;
 /// Live state sources for building a save.
 pub struct SaveInputs<'a> {
     pub(crate) props: Option<&'a crate::moving_prop::Props>,
+    pub(crate) renderer: Option<&'a gwe_render::Renderer>,
     /// World simulation (`--sim`).
     pub sim: Option<&'a SimRuntime>,
     /// First-person player (`--play`).
@@ -364,6 +366,12 @@ pub(super) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn runoff_enabled(cvars: &SharedCVars) -> bool {
+    let reg = crate::cvars_app::lock(cvars);
+    reg.get_bool("r_puddle_save").unwrap_or(false)
+        && reg.get_f32("r_puddle_dynamic").unwrap_or(0.0) >= 0.5
+}
+
 // ---------------------------------------------------------------------------
 // Save
 // ---------------------------------------------------------------------------
@@ -398,6 +406,22 @@ pub fn build_save_file(
         engine_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
     let mut file = SaveFile::new(metadata);
+
+    if runoff_enabled(inputs.cvars) {
+        // A console load followed immediately by a save may precede the
+        // first rendered frame, including startup execution without a renderer.
+        let live;
+        let snapshot = match &store.runoff_restore {
+            Some(pending) => pending.as_ref(),
+            None => {
+                live = inputs.renderer.and_then(gwe_render::Renderer::puddle_runoff_snapshot);
+                live.as_ref()
+            }
+        };
+        if let Some(snapshot) = snapshot {
+            put_section(&mut file, Section::new(runoff::SECTION, runoff::VERSION, runoff::encode(snapshot)?))?;
+        }
+    }
 
     // ---- World/Sim --------------------------------------------------------
     if let Some(rt) = inputs.sim {
@@ -669,10 +693,12 @@ pub fn console_save(
     player: Option<&PlayerSystem>,
     items: Option<&ItemsApp>,
     ui_lua: Option<&LuaUiApp>,
+    renderer: Option<&gwe_render::Renderer>,
     cvars: &SharedCVars,
 ) -> Result<String, String> {
     let slot = slot.unwrap_or(QUICK_SLOT);
     let inputs = SaveInputs {
+        renderer,
         props,
         sim,
         player,

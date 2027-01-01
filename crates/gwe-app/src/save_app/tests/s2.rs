@@ -19,6 +19,7 @@ use gwe_save::{SaveFile, SaveKind, SlotManager, SlotSource};
 
 fn inputs<'a>(cvars: &'a gwe_core::SharedCVars) -> SaveInputs<'a> {
     SaveInputs {
+        renderer: None,
         props: None,
         sim: None,
         player: None,

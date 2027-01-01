@@ -1,6 +1,6 @@
 //! Static level cover and a bounded snapshot of nearby moving rain blockers.
 
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec3, Vec4};
 
 const MAX_BOXES: usize = 8;
 pub(crate) const DYNAMIC_FLOATS: usize = 4 + 16 * MAX_BOXES;
@@ -109,6 +109,9 @@ const CANOPY: u8 = 8;
 pub(crate) struct RunoffField {
     links: Vec<u8>,
     depth: Vec<f32>,
+    exposure: Vec<f32>,
+    east: Vec<f32>,
+    south: Vec<f32>,
     next: Vec<f32>,
     elapsed: f32,
     peak: f32,
@@ -124,16 +127,29 @@ impl RunoffField {
         let connected = |i: usize, j: usize| active(j) && (floors[i] - floors[j]).abs() <= max_step;
         let mut links = vec![0; floors.len()];
         let mut depth = vec![0.0; floors.len()];
+        let mut exposure = vec![0.0; floors.len()];
+        // Disconnected edges carry a sentinel outside the range of valid rises.
+        let mut east = vec![f32::INFINITY; floors.len()];
+        let mut south = vec![f32::INFINITY; floors.len()];
         let peak = RAIN_DEPTH * level;
         for (i, flag) in links.iter_mut().enumerate() {
             if !active(i) { continue; }
             *flag = LIVE;
-            if i % width + 1 < width && connected(i, i + 1) { *flag |= EAST; }
-            if i + width < floors.len() && connected(i, i + width) { *flag |= SOUTH; }
+            if i % width + 1 < width && connected(i, i + 1) {
+                *flag |= EAST;
+                east[i] = floors[i] - floors[i + 1];
+            }
+            if i + width < floors.len() && connected(i, i + width) {
+                *flag |= SOUTH;
+                south[i] = floors[i] - floors[i + width];
+            }
             if cover.heights[i] - floors[i] > cover.grid[3] { *flag |= CANOPY; }
+            exposure[i] = if *flag & CANOPY != 0 { 0.68 } else { 1.0 };
             depth[i] = peak;
         }
-        Self { links, depth, next: vec![0.0; floors.len()], elapsed: 0.0, peak }
+        Self {
+            links, depth, exposure, east, south, next: vec![0.0; floors.len()], elapsed: 0.0, peak,
+        }
     }
 
     pub fn advance(&mut self, cover: &RainCover, rain: f32, dt: f32, fill: f32, dry: f32) -> bool {
@@ -145,48 +161,101 @@ impl RunoffField {
         if self.elapsed < RUNOFF_STEP { return false; }
         self.elapsed -= RUNOFF_STEP;
 
-        let supply = 1.0 - (-RUNOFF_STEP / fill.max(0.05)).exp();
-        let evaporation = 1.0 - (-RUNOFF_STEP / dry.max(0.05)).exp();
-        let rain = RAIN_DEPTH * rain.clamp(0.0, 1.0);
-        for (&flags, depth) in self.links.iter().zip(&mut self.depth) {
-            if flags & LIVE == 0 { continue; }
-            let target = if flags & CANOPY != 0 { 0.68 * rain } else { rain };
-            let rate = if *depth < target { supply } else { evaporation };
-            *depth += (target - *depth) * rate;
+        let supply = Vec4::splat(1.0 - (-RUNOFF_STEP / fill.max(0.05)).exp());
+        let evaporation = Vec4::splat(1.0 - (-RUNOFF_STEP / dry.max(0.05)).exp());
+        let rain = Vec4::splat(RAIN_DEPTH * rain.clamp(0.0, 1.0));
+        let (depth, last_depth) = self.depth.as_chunks_mut::<4>();
+        let (exposure, last_exposure) = self.exposure.as_chunks::<4>();
+        for (depth, &exposure) in depth.iter_mut().zip(exposure) {
+            *depth = replenish(Vec4::from_array(*depth), Vec4::from_array(exposure), rain,
+                               supply, evaporation).to_array();
         }
-
-        self.route(cover.runoff_floors(), cover.size[0] as usize);
-        self.peak = 0.0;
-        for depth in &mut self.depth {
-            // Remove sub-visible water so a dry map stops updating entirely.
-            if *depth < 0.0 || (rain == 0.0 && *depth < 0.00005) { *depth = 0.0; }
-            self.peak = self.peak.max(*depth);
+        for (depth, &exposure) in last_depth.iter_mut().zip(last_exposure) {
+            *depth = replenish(Vec4::splat(*depth), Vec4::splat(exposure), rain,
+                               supply, evaporation).x;
         }
+        self.route(cover.size[0] as usize, if rain.x == 0.0 { 0.00005 } else { 0.0 });
         true
     }
 
-    fn route(&mut self, floors: &[f32], width: usize) {
-        self.next.copy_from_slice(&self.depth);
-        for (i, &flags) in self.links.iter().enumerate() {
-            let from = self.depth[i];
-            let mut exchange = |j: usize| {
-                let to = self.depth[j];
-                let head = floors[i] - floors[j] + from - to;
-                let flow = (0.25 * head).clamp(-0.25 * to, 0.25 * from);
-                self.next[i] -= flow;
-                self.next[j] += flow;
-            };
-            if flags & EAST != 0 { exchange(i + 1); }
-            if flags & SOUTH != 0 { exchange(i + width); }
+    fn route(&mut self, width: usize, cutoff: f32) {
+        // Exchange from the previous depth plane, retaining only two rows of
+        // vertical flows and one row of horizontal flows.
+        let mut east_flow = [0.0; MAX_EDGE as usize + 1];
+        let mut north_buffer = [0.0; MAX_EDGE as usize];
+        let mut south_buffer = [0.0; MAX_EDGE as usize];
+        let mut north_flow = &mut north_buffer[..width];
+        let mut south_flow = &mut south_buffer[..width];
+        let mut peak = Vec4::ZERO;
+        let cutoff = Vec4::splat(cutoff);
+        let zero_row = [0.0; MAX_EDGE as usize];
+        let rows = self.depth.chunks_exact(width);
+        let south_rows = rows.clone().skip(1).chain(std::iter::once(&zero_row[..width]));
+        for ((((row, below), dst), east), south) in rows.zip(south_rows)
+            .zip(self.next.chunks_exact_mut(width))
+            .zip(self.east.chunks_exact(width))
+            .zip(self.south.chunks_exact(width))
+        {
+            // Store east flows one cell to the right for the west input.
+            let east_edges = width - 1;
+            runoff_flows(&mut east_flow[1..width], &row[..east_edges], &row[1..],
+                         &east[..east_edges]);
+            runoff_flows(&mut south_flow[..width], row, below, south);
+            let vector_end = width / 4 * 4;
+            let (dst, tail) = dst.as_chunks_mut::<4>();
+            for (i, dst) in dst.iter_mut().enumerate() {
+                let x = i * 4;
+                // Match the original accumulation order for each cell.
+                let depth = Vec4::from_slice(&row[x..]) + Vec4::from_slice(&north_flow[x..])
+                    + Vec4::from_slice(&east_flow[x..]) - Vec4::from_slice(&east_flow[x + 1..])
+                    - Vec4::from_slice(&south_flow[x..]);
+                let depth = Vec4::select(depth.cmplt(cutoff), Vec4::ZERO, depth);
+                *dst = depth.to_array();
+                peak = peak.max(depth);
+            }
+            for (x, dst) in (vector_end..width).zip(tail) {
+                let depth = row[x] + north_flow[x] + east_flow[x] - east_flow[x + 1] - south_flow[x];
+                *dst = if depth < cutoff.x { 0.0 } else { depth };
+                peak = peak.max(Vec4::splat(*dst));
+            }
+            std::mem::swap(&mut north_flow, &mut south_flow);
         }
+        self.peak = peak.max_element();
         std::mem::swap(&mut self.depth, &mut self.next);
     }
-
     pub fn film(&self) -> f32 {
         0.08 * (self.peak / RAIN_DEPTH).clamp(0.0, 1.0)
     }
 }
 
+#[inline]
+fn replenish(depth: Vec4, exposure: Vec4, rain: Vec4, supply: Vec4, evaporation: Vec4) -> Vec4 {
+    let target = exposure * rain;
+    let rate = Vec4::select(depth.cmplt(target), supply, evaporation);
+    Vec4::select(exposure.cmpgt(Vec4::ZERO), depth + (target - depth) * rate, depth)
+}
+
+#[inline]
+fn runoff_flows(dst: &mut [f32], from: &[f32], to: &[f32], rise: &[f32]) {
+    let (dst, dst_tail) = dst.as_chunks_mut::<4>();
+    let (from, from_tail) = from.as_chunks::<4>();
+    let (to, to_tail) = to.as_chunks::<4>();
+    let (rise, rise_tail) = rise.as_chunks::<4>();
+    for (((dst, &from), &to), &rise) in dst.iter_mut().zip(from).zip(to).zip(rise) {
+        *dst = runoff_flow(Vec4::from_array(from), Vec4::from_array(to), Vec4::from_array(rise))
+            .to_array();
+    }
+    for (((dst, &from), &to), &rise) in dst_tail.iter_mut().zip(from_tail).zip(to_tail).zip(rise_tail) {
+        *dst = runoff_flow(Vec4::splat(from), Vec4::splat(to), Vec4::splat(rise)).x;
+    }
+}
+
+#[inline]
+fn runoff_flow(from: Vec4, to: Vec4, rise: Vec4) -> Vec4 {
+    let head = (rise + from - to) * 0.25;
+    let flow = head.max(to * -0.25).min(from * 0.25);
+    Vec4::select(rise.cmplt(Vec4::splat(f32::INFINITY)), flow, Vec4::ZERO)
+}
 /// The highest static obstruction over each column of the map. This models
 /// vertical rain on static materials. It remains valid without camera data.
 #[derive(Clone)]
@@ -498,9 +567,97 @@ fn shore_distance(field: &mut [u8], width: usize) {
     }
 }
 
+/// Per-cell water and fixed-step phase for a local slot.
+#[derive(Debug)]
+pub struct RunoffSnapshot {
+    pub size: [u32; 2],
+    pub grid: [f32; 4],
+    pub geometry: u64,
+    pub elapsed: f32,
+    pub depth: Vec<f32>,
+}
+
+impl RunoffField {
+    pub(crate) fn snapshot(&self, cover: &RainCover) -> RunoffSnapshot {
+        RunoffSnapshot {
+            size: cover.size,
+            grid: cover.grid,
+            geometry: cover.runoff_geometry(),
+            elapsed: self.elapsed,
+            depth: self.depth.clone(),
+        }
+    }
+
+    pub(crate) fn from_snapshot(cover: &RainCover, snapshot: RunoffSnapshot) -> Result<Self, &'static str> {
+        if snapshot.size != cover.size
+            || snapshot.grid.map(f32::to_bits) != cover.grid.map(f32::to_bits)
+            || snapshot.geometry != cover.runoff_geometry()
+            || snapshot.depth.len() != cover.runoff_floors().len()
+        {
+            return Err("saved runoff grid does not match the level");
+        }
+        let mut field = Self::new(cover, 0.0);
+        if !(0.0..=RUNOFF_STEP).contains(&snapshot.elapsed)
+            || snapshot.depth.iter().zip(&field.links).any(|(&depth, &flags)| {
+                !depth.is_finite() || depth < 0.0 || (depth > 0.0 && flags & LIVE == 0)
+            })
+        {
+            return Err("saved runoff cells or step phase are invalid");
+        }
+        field.elapsed = snapshot.elapsed;
+        field.peak = snapshot.depth.iter().copied().fold(0.0_f32, f32::max);
+        field.depth = snapshot.depth;
+        Ok(field)
+    }
+}
+
+impl RainCover {
+    fn runoff_geometry(&self) -> u64 {
+        // FNV-1a over the two height planes and whether each cell contains
+        // authored water. Hash the stable input geometry, not solver flags.
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for plane in [self.runoff_floors(), self.heights.as_slice()] {
+            for value in plane {
+                for byte in value.to_le_bytes() {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        for i in 0..self.heights.len() {
+            let wet = self.shore.as_ref().is_some_and(|shore| shore[i] != 0);
+            hash = (hash ^ wet as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runoff_snapshot_restores_cell_depths_and_phase_for_matching_geometry() {
+        let mut cover = RainCover::from_triangles(
+            [0., 0., 0., 1.5, 1., 0.5],
+            [[[0., 0., 0.], [1.5, 0., 0.], [1.5, 0., 0.5]]],
+        ).unwrap();
+        cover.heights = vec![0.06, 0.0, NO_ROOF].into();
+        let mut field = RunoffField::new(&cover, 1.0);
+        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 1.0, f32::INFINITY));
+        assert!(!field.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY));
+        assert_ne!(field.depth[0], field.depth[1]);
+        let restored = RunoffField::from_snapshot(&cover, field.snapshot(&cover)).ok().unwrap();
+        assert_eq!(restored.depth, field.depth);
+        assert_eq!(restored.film(), field.film());
+        assert_eq!(restored.elapsed, RUNOFF_STEP / 2.0);
+
+        let mut bad = field.snapshot(&cover);
+        bad.depth[2] = 0.01;
+        assert!(RunoffField::from_snapshot(&cover, bad).is_err());
+        let snapshot = field.snapshot(&cover);
+        cover.heights = vec![0.05, 0.0, NO_ROOF].into();
+        assert!(RunoffField::from_snapshot(&cover, snapshot).is_err());
+    }
 
     #[test]
     fn runoff_drains_high_ground_and_conserves_water_across_a_sill() {
@@ -523,6 +680,39 @@ mod tests {
     }
 
     #[test]
+    fn runoff_simd_matches_scalar_exchange_across_row_boundaries() {
+        for width in 1usize..=17 {
+            let mut cover = RainCover::from_triangles(
+                [0., 0., 0., 2., 1., 2.],
+                [[[0., 0., 0.], [2., 0., 0.], [2., 0., 2.]]],
+            ).unwrap();
+            cover.size = [width as u32, 7];
+            let floors: Vec<_> = (0..width * 7).map(|i| {
+                if i % 13 == 4 { NO_ROOF } else { (i * 17 % 23) as f32 * 0.003 }
+            }).collect();
+            cover.heights = floors.clone().into();
+            let mut field = RunoffField::new(&cover, 0.75);
+            for _ in 0..8 {
+                let mut expected = field.depth.clone();
+                for (i, &links) in field.links.iter().enumerate() {
+                    let mut transfer = |j: usize| {
+                        let head = floors[i] - floors[j] + field.depth[i] - field.depth[j];
+                        let flow = (0.25 * head).clamp(-0.25 * field.depth[j], 0.25 * field.depth[i]);
+                        expected[i] -= flow;
+                        expected[j] += flow;
+                    };
+                    if links & EAST != 0 { transfer(i + 1); }
+                    if links & SOUTH != 0 { transfer(i + width); }
+                }
+                field.route(width, 0.0);
+                for depth in &mut expected { *depth = depth.max(0.0); }
+                assert_eq!(field.depth, expected, "width {width}");
+                assert_eq!(field.peak, expected.into_iter().fold(0., f32::max));
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_runoff_transfers_water_over_successive_fixed_steps() {
         let floors = [0.09, 0.01, 0.019, 0.0, 0.04];
         let mut cover = RainCover::from_triangles(
@@ -538,7 +728,7 @@ mod tests {
         assert!(first[0] < RAIN_DEPTH && first[3] > RAIN_DEPTH);
         assert!((first.iter().sum::<f32>() - 5.0 * RAIN_DEPTH).abs() < 1e-6);
         for _ in 0..16 {
-            runoff.route(&floors, floors.len());
+            runoff.route(floors.len(), 0.0);
         }
         assert!(runoff.depth[3] > first[3]);
         assert!(runoff.depth.iter().all(|&d| d >= 0.0));

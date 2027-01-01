@@ -8,6 +8,62 @@ use crate::cvars_app;
 use crate::player::{PlayerConfig, PlayerController};
 
 #[test]
+fn runoff_slot_load_and_resave_before_rendering() {
+    let root = fake_level_root("puddle_runoff");
+    let mut store = SaveStore::new(&root.to_string_lossy(), Some("testlevel"));
+    let cvars = cvars_app::new_registry();
+    cvars_app::lock(&cvars).set("r_puddle_dynamic", "1").unwrap();
+    let inputs = SaveInputs {
+        renderer: None,
+        props: None,
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cvars: &cvars,
+    };
+    save_to_slot(&mut store, "old", &inputs).unwrap();
+    store.runoff_restore = Some(Some(gwe_render::rain_cover::RunoffSnapshot {
+        size: [2, 1],
+        grid: [0.0, 0.0, 2.0, 0.325],
+        geometry: 17,
+        elapsed: 0.125,
+        depth: vec![0.0, 0.04],
+    }));
+    save_to_slot(&mut store, "wet", &inputs).unwrap();
+    let mut targets = LoadTargets {
+        props: None,
+        sim: None,
+        player: None,
+        items: None,
+        ui_lua: None,
+        cull: None,
+        cvars: &cvars,
+    };
+    for _ in 0..2 {
+        load_slot(&mut store, "old", &mut targets).unwrap();
+        assert!(matches!(store.runoff_restore, Some(None)));
+        load_slot(&mut store, "wet", &mut targets).unwrap();
+        let snapshot = store.runoff_restore.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(snapshot.depth, [0.0, 0.04]);
+        assert_eq!(snapshot.elapsed, 0.125);
+    }
+
+    let mut invalid = store.slot_manager().load("wet").unwrap();
+    invalid.section_mut(runoff::SECTION).unwrap().bytes.pop();
+    store.slot_manager().save("broken", &invalid).unwrap();
+    assert!(load_slot(&mut store, "broken", &mut targets).unwrap_err().contains(runoff::SECTION));
+    assert!(matches!(store.runoff_restore, Some(Some(_))));
+
+    cvars_app::lock(&cvars).set("r_puddle_save", "0").unwrap();
+    let (file, _) = build_save_file(&mut store, "disabled", &inputs).unwrap();
+    assert!(file.section(runoff::SECTION).is_none());
+    load_slot(&mut store, "wet", &mut targets).unwrap();
+    assert!(matches!(store.runoff_restore, Some(None)));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn leaf_litter_local_slot_restores_and_old_slot_clears_coverage() {
     use crate::climate::{LEAF_LITTER_SAVE, LEAF_LITTER_STATE};
     use crate::weather_app::WeatherRuntime;
@@ -18,6 +74,7 @@ fn leaf_litter_local_slot_restores_and_old_slot_clears_coverage() {
     let state = "v1:3fd8000000000000"; // 0.375
     cvars_app::lock(&cvars).set("g_seasons", "1").unwrap();
     let inputs = SaveInputs {
+        renderer: None,
         props: None,
         sim: None,
         player: None,
@@ -270,6 +327,7 @@ fn container_save_roundtrip_unknown_sections_and_clear_rejections() {
         .set("r_weather_hour", "22")
         .unwrap();
     let inputs = SaveInputs {
+        renderer: None,
         props: None,
         sim: None,
         player: None,
@@ -454,6 +512,7 @@ fn preview_section_is_optional_and_44a_saves_still_load() {
     let root = fake_level_root("preview");
     let cvars = cvars_app::new_registry();
     let inputs = SaveInputs {
+        renderer: None,
         props: None,
         sim: None,
         player: None,
@@ -512,6 +571,7 @@ fn autosave_timer_queues_the_autosave_slot_and_skips_busy_or_level_less() {
     let root = fake_level_root("autosave");
     let cvars = cvars_app::new_registry();
     let inputs = SaveInputs {
+        renderer: None,
         props: None,
         sim: None,
         player: None,
@@ -599,6 +659,7 @@ fn console_saves_lists_previews_and_deletes_slots() {
     let root = fake_level_root("saves-cmd");
     let cvars = cvars_app::new_registry();
     let inputs = SaveInputs {
+        renderer: None,
         props: None,
         sim: None,
         player: None,
@@ -723,6 +784,7 @@ fn weather_integration_fields_roundtrip_and_old_slots_load() {
 
 fn simple_inputs<'a>(cvars: &'a gwe_core::SharedCVars) -> SaveInputs<'a> {
     SaveInputs {
+        renderer: None,
         props: None,
         sim: None,
         player: None,

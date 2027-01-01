@@ -57,6 +57,7 @@ fn shared_world_preserves_a_zero_step_jump_across_slot_load() {
         &mut store,
         slot,
         &SaveInputs {
+            renderer: None,
             props: None,
             sim: Some(&rt),
             player: Some(&pl),

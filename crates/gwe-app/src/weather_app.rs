@@ -441,9 +441,6 @@ impl WeatherRuntime {
         let liquid = self.climate.finish(renderer);
         if opts.enabled && opts.wet < 0.0 {
             visual.wetness *= liquid;
-            if self.surface_wetness.is_none() {
-                renderer.advance_rain_puddles(None, 0.0);
-            }
             let puddles = renderer.advance_rain_puddles(Some(visual.wetness), dt);
             let previous = self.surface_wetness.unwrap_or(visual.wetness);
             let elapsed = if visual.wetness < previous {
