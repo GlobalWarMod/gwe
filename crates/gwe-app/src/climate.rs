@@ -117,6 +117,7 @@ pub(crate) fn register(registry: &mut CVars) {
             Bool,
             "Simulate seasonal cooling and freezing of surface water",
         ),
+        ("g_ice_snow_load", "0", Bool, "Track snow on ice and weaken the sheet under its load"),
         (
             "g_ice_support",
             "0",
@@ -449,6 +450,7 @@ pub(crate) struct ClimateSettings {
     initial: f32,
     freeze: bool,
     ice_support: bool,
+    ice_snow_load: bool,
     water_motion: gwe_render::snow_tracks::WaterMotion,
     ice_min_cm: f32,
     ice_load_kg: f32,
@@ -501,6 +503,7 @@ impl ClimateSettings {
             melt: f("g_snow_melt", 0.3),
             initial: f("g_snow_initial", 0.),
             freeze: reg.get_bool("g_water_freeze").unwrap_or(false),
+            ice_snow_load: reg.get_bool("g_ice_snow_load").unwrap_or(false),
             ice_support: reg.get_bool("g_ice_support").unwrap_or(false),
             water_motion: gwe_render::snow_tracks::WaterMotion {
                 swim: reg.get_bool("g_swim").unwrap_or(false).then(|| [
@@ -831,11 +834,19 @@ impl ClimateRuntime {
         if !cfg.enabled || !cfg.freeze || !cfg.ice_support || underground {
             return;
         }
-        let cm = self.pending.as_ref().and_then(|saved| saved.ice.as_ref())
+        let heat = self.pending.as_ref().and_then(|saved| saved.ice.as_ref())
             .or(self.water_heat.as_ref())
-            .filter(|heat| heat.initial_c == cfg.water_initial_c)
-            .map_or([0.; 3], |heat| heat.ice.thickness_cm());
-        self.tracks.configure_ice(cm, 0., 0., cfg.ice_min_cm, cfg.ice_load_kg, cfg.ice_break_radius);
+            .filter(|heat| heat.initial_c == cfg.water_initial_c);
+        let (cm, load) = heat.map_or(([0.; 3], 0.), |heat| {
+            if cfg.ice_snow_load {
+                (heat.ice.bearing_thickness_cm(), heat.ice.snow_cm())
+            } else {
+                (heat.ice.thickness_cm(), 0.)
+            }
+        });
+        self.tracks.configure_ice_with_snow(
+            cm, 0., 0., cfg.ice_min_cm, cfg.ice_load_kg, cfg.ice_break_radius, load,
+        );
     }
 
     pub fn sync(&self, cvars: &gwe_core::SharedCVars) {
@@ -1024,21 +1035,27 @@ impl ClimateRuntime {
             self.tracks.restore(&saved.marks);
             self.water_heat = saved.ice;
         }
-        self.update_water_heat(cfg, ice_elapsed, thermal.air);
+        self.update_water_heat(cfg, ice_elapsed, thermal.air, self.flux * solid);
         // Graphics settings never change the player's footing. Keep the
         // low-cost film visible if an otherwise invisible floor is enabled.
         let quality = cfg.ice_quality.max(u8::from(cfg.ice_support));
         let (ice_cm, ice_quality) = self.visible_ice(underground, quality);
-        self.tracks.configure_ice(
+        let (snow, stress) = if cfg.ice_snow_load {
+            self.water_heat.as_ref().map_or((0., 0.), |heat| (heat.ice.snow_cm(), heat.ice.fatigue()))
+        } else {
+            (self.snow.water_mm as f32, 0.)
+        };
+        self.tracks.configure_ice_with_snow(
             ice_cm, thermal.air, ice_elapsed * cfg.heat_exchange,
             if cfg.ice_support && cfg.freeze && !underground { cfg.ice_min_cm } else { 0. },
             cfg.ice_load_kg, cfg.ice_break_radius,
+            if cfg.ice_snow_load { snow } else { 0. },
         );
         renderer.set_water_ice(ice_cm, ice_quality);
         if ice_quality > 0 && ice_cm.iter().any(|&v| v > 0.) {
-            let snow = if cfg.quality > 0 { self.snow.water_mm as f32 * cfg.ice_snow } else { 0. };
+            let snow = if cfg.quality > 0 { snow * cfg.ice_snow } else { 0. };
             let marks = self.tracks.ice_damage();
-            renderer.set_ice_surface(snow, &marks);
+            renderer.set_loaded_ice_surface(snow, &marks, stress);
         }
         renderer.set_snowfall(solid, cfg.particles);
         renderer.set_snow_drift(if underground || cfg.quality == 0 {
@@ -1067,7 +1084,7 @@ impl ClimateRuntime {
         }
     }
 
-    fn update_water_heat(&mut self, cfg: ClimateSettings, elapsed: f32, air: f32) {
+    fn update_water_heat(&mut self, cfg: ClimateSettings, elapsed: f32, air: f32, solid_flux: f32) {
         if !cfg.freeze {
             if self.water_heat.take().is_some() {
                 self.tracks.reset_ice();
@@ -1077,12 +1094,17 @@ impl ClimateRuntime {
             .as_mut()
             .filter(|heat| heat.initial_c == cfg.water_initial_c)
         {
-            if elapsed > 0. {
-                let thawing = air > 0. && heat.ice.thickness_cm().iter().any(|&v| v > 0.);
-                heat.ice.advance(elapsed, air, cfg.heat_exchange, self.snow.water_mm as f32);
-                if thawing && heat.ice.thickness_cm() == [0.; 3] {
-                    self.tracks.reset_ice();
+            let thawing = elapsed > 0. && air > 0. && heat.ice.thickness_cm().iter().any(|&v| v > 0.);
+            if cfg.ice_snow_load {
+                if elapsed > 0. {
+                    heat.ice.advance_snow_load(elapsed, air, cfg.heat_exchange, solid_flux * cfg.rate, cfg.melt);
                 }
+            } else {
+                heat.ice.clear_snow_load();
+                heat.ice.advance(elapsed, air, cfg.heat_exchange, self.snow.water_mm as f32);
+            }
+            if thawing && heat.ice.thickness_cm() == [0.; 3] {
+                self.tracks.reset_ice();
             }
         } else {
             self.tracks.reset_ice();
@@ -1095,7 +1117,14 @@ impl ClimateRuntime {
 
     fn visible_ice(&self, underground: bool, quality: u8) -> ([f32; 3], u8) {
         match &self.water_heat {
-            Some(heat) if !underground && quality > 0 => (heat.ice.thickness_cm(), quality),
+            Some(heat) if !underground && quality > 0 => {
+                let cm = if self.settings.is_some_and(|cfg| cfg.ice_snow_load) {
+                    heat.ice.bearing_thickness_cm()
+                } else {
+                    heat.ice.thickness_cm()
+                };
+                (cm, quality)
+            }
             _ => ([0.; 3], 0),
         }
     }
@@ -1435,22 +1464,22 @@ mod tests {
         let mut cfg = settings();
         cfg.freeze = true;
         let mut rt = ClimateRuntime::default();
-        rt.update_water_heat(cfg, 0., -30.);
-        rt.update_water_heat(cfg, 86_400., -30.);
+        rt.update_water_heat(cfg, 0., -30., 0.);
+        rt.update_water_heat(cfg, 86_400., -30., 0.);
         let (thickness, _) = rt.visible_ice(false, cfg.ice_quality);
         assert!(thickness[0] > 0.);
         assert_eq!(rt.visible_ice(true, cfg.ice_quality), ([0.; 3], 0));
         assert_eq!(rt.visible_ice(false, 0), ([0.; 3], 0));
         cfg.ice_quality = 1;
         cfg.heat_exchange = 0.;
-        rt.update_water_heat(cfg, 86_400., 20.);
+        rt.update_water_heat(cfg, 86_400., 20., 0.);
         assert_eq!(rt.visible_ice(false, cfg.ice_quality), (thickness, 1));
         cfg.water_initial_c = 8.;
-        rt.update_water_heat(cfg, 86_400., -30.);
+        rt.update_water_heat(cfg, 86_400., -30., 0.);
         assert_eq!(rt.visible_ice(false, cfg.ice_quality).0, [0.; 3]);
         assert_eq!(rt.water_heat.as_ref().unwrap().ice.temperature_c(), [8.; 3]);
         cfg.freeze = false;
-        rt.update_water_heat(cfg, 0., -30.);
+        rt.update_water_heat(cfg, 0., -30., 0.);
         assert!(rt.water_heat.is_none());
     }
 

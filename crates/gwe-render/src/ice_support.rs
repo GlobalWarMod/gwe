@@ -27,6 +27,7 @@ struct State {
     cm: [f32; 3],
     min_cm: f32,
     load_kg: f32,
+    snow_kg_m2: f32,
     radius: f32,
     marks: Vec<Mark>,
 }
@@ -96,6 +97,7 @@ impl IceSupport {
         min_cm: f32,
         load_kg: f32,
         radius: f32,
+        snow_kg_m2: f32,
     ) {
         let enabled =
             min_cm.is_finite() && min_cm > 0. && load_kg.is_finite() && radius.is_finite();
@@ -114,6 +116,7 @@ impl IceSupport {
         state.cm = cm.map(|v| if v.is_finite() { v.clamp(0., 300.) } else { 0. });
         state.min_cm = min_cm.clamp(1., 40.);
         state.load_kg = load_kg.clamp(10., 300.);
+        state.snow_kg_m2 = if snow_kg_m2.is_finite() { snow_kg_m2.clamp(0., 100.) } else { 0. };
         state.radius = radius.clamp(0.4, 3.);
         let frozen = state.cm.iter().any(|&v| v > 0.);
         if frozen && air_c.is_finite() && elapsed_game_s.is_finite() && elapsed_game_s > 0. {
@@ -166,7 +169,8 @@ impl IceSupport {
         if !self.active() {
             return None;
         }
-        let (surface, shore_m) = state.cover.as_ref()?.water_surface(x, z)?;
+        let cover = state.cover.as_ref()?;
+        let (surface, shore_m) = cover.water_surface(x, z)?;
         if (surface - y).abs() > CONTACT_TOLERANCE_M {
             return None;
         }
@@ -178,7 +182,14 @@ impl IceSupport {
         if !kg.is_finite() || kg <= 0. {
             return None;
         }
-        let capacity = (cm / state.min_cm).powi(2) * (80. / kg);
+        // The local contact bends a patch of ice roughly the size of the
+        // fracture footprint. Shelter and thin fringe ice carry less snow.
+        let snow_kg = if state.snow_kg_m2 > 0. {
+            1.5 * state.snow_kg_m2 * cover.snow_exposure([x, surface, z])
+        } else {
+            0.
+        };
+        let capacity = (cm / state.min_cm).powi(2) * (80. / (kg + snow_kg));
         state
             .bear([x, z], capacity, down_speed, dt.min(0.25))
             .then_some(surface)
@@ -480,6 +491,19 @@ mod tests {
         assert_eq!(t.ice_contact(FEET, 0., dt), None);
         assert_eq!(t.ice_contact([2., 2., 0.], 0., dt), Some(2.));
         assert_eq!(t.ice_damage().len(), 1);
+    }
+
+    #[test]
+    fn snow_load_stresses_marginal_ice() {
+        let baseline = field(6.5);
+        let loaded = field(6.5);
+        loaded.configure_ice_with_snow([6.5; 3], -10., 0., 5., 80., 1.15, 20.);
+        for _ in 0..10 {
+            assert!(baseline.ice_contact(FEET, 0., 0.02).is_some());
+            assert!(loaded.ice_contact(FEET, 0., 0.02).is_some());
+        }
+        assert!(baseline.ice_damage().is_empty());
+        assert_eq!(loaded.ice_damage().len(), 1);
     }
 
     #[test]

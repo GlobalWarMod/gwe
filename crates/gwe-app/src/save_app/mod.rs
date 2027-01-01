@@ -250,7 +250,7 @@ pub const WEATHER_CVARS: &[&str] = &[
     "g_ice_npc_budget",
     "g_ice_props",
     "g_ice_prop_scale",
-    "g_ice_support", "g_ice_min_cm", "g_ice_load_kg", "g_ice_break_radius",
+    "g_ice_support", "g_ice_snow_load", "g_ice_min_cm", "g_ice_load_kg", "g_ice_break_radius",
     crate::climate::SNOW_STATE,
 ];
 

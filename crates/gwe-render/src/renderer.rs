@@ -9710,6 +9710,10 @@ impl Renderer {
 
     /// Only upload changed controls and local contacts. No per-hole bindings.
     pub fn set_ice_surface(&mut self, snow_cm: f32, marks: &[[f32; 4]]) {
+        self.set_loaded_ice_surface(snow_cm, marks, 0.);
+    }
+
+    pub fn set_loaded_ice_surface(&mut self, snow_cm: f32, marks: &[[f32; 4]], fatigue: f32) {
         let surface = &mut self.ice_surface;
         surface.fill(0.);
         if snow_cm.is_finite() {
@@ -9725,6 +9729,7 @@ impl Renderer {
             }
         }
         surface[1] = count as f32;
+        surface[3] = if fatigue.is_finite() { fatigue.clamp(0., 1.) } else { 0. };
     }
 
     pub fn water_ice_summary(&self) -> String {

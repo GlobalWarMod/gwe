@@ -16,6 +16,8 @@ pub(crate) struct Ice {
     // Enthalpy per unit area relative to liquid water at 0 °C. Above zero it
     // stores sensible heat in the mixed layer, below zero it stores ice mass.
     enthalpy: [f64; 3],
+    snow_cm: f64,
+    fatigue: [f64; 3],
 }
 
 impl Default for Ice {
@@ -33,6 +35,8 @@ impl Ice {
         };
         Self {
             enthalpy: MIXED_DEPTH_M.map(|depth| depth * WATER_HEAT_CAPACITY * f64::from(initial_c)),
+            snow_cm: 0.,
+            fatigue: [0.; 3],
         }
     }
 
@@ -60,13 +64,59 @@ impl Ice {
         }
     }
 
+    pub(crate) fn advance_snow_load(
+        &mut self, seconds: f32, air: f32, exchange: f32, snowfall_cm_h: f32, melt_cm_h_per_c: f32,
+    ) {
+        let cover = self.bearing_thickness_cm().map(reference_fraction).into_iter().fold(0., f32::max);
+        let hours = f64::from(seconds.max(0.)) / 3600.;
+        let gain = f64::from(snowfall_cm_h * cover);
+        let melt = f64::from(melt_cm_h_per_c * air.max(0.));
+        if cover > 0. {
+            self.snow_cm = (self.snow_cm + (gain - melt) * hours).clamp(0., 100.);
+        } else {
+            self.snow_cm = 0.;
+        }
+        let load_kg_m2 = self.snow_cm; // 1 cm of fresh snow at 100 kg/m³.
+        for (thickness, fatigue) in self.thickness_cm().into_iter().zip(&mut self.fatigue) {
+            if thickness <= 0. {
+                *fatigue = 0.;
+                continue;
+            }
+            // Distributed load capacity rises with the square of the sheet thickness.
+            let capacity = 3. * f64::from(thickness).powi(2);
+            let ratio = load_kg_m2 / capacity.max(0.25);
+            let damage = ((ratio - 0.80) * 0.7).clamp(0., 1.);
+            let repair = (1. - ratio).clamp(0., 1.) * f64::from((-air / 10.).clamp(0., 1.)) * 0.22;
+            *fatigue = (*fatigue + (damage - repair) * hours).clamp(0., 1.);
+        }
+        self.advance(seconds, air, exchange, self.snow_cm());
+        if self.thickness_cm() == [0.; 3] {
+            self.clear_snow_load();
+        }
+    }
+
+    pub(crate) fn clear_snow_load(&mut self) {
+        self.snow_cm = 0.;
+        self.fatigue = [0.; 3];
+    }
+
+    pub(crate) fn snow_cm(&self) -> f32 {
+        self.snow_cm as f32
+    }
+
+    pub(crate) fn fatigue(&self) -> f32 {
+        self.fatigue.into_iter().fold(0., f64::max) as f32
+    }
+
+    pub(crate) fn bearing_thickness_cm(&self) -> [f32; 3] {
+        let cm = self.thickness_cm();
+        std::array::from_fn(|i| cm[i] * (1. - self.fatigue[i] as f32))
+    }
+
     /// Reference fraction at median nucleation noise in each thermal band.
     /// This is a point diagnostic, never an estimate of lake area.
     pub(crate) fn reference_cover(&self) -> [f32; 3] {
-        self.thickness_cm().map(|cm| {
-            let t = ((cm - 0.136) / 0.22).clamp(0., 1.);
-            t * t * (3. - 2. * t)
-        })
+        self.thickness_cm().map(reference_fraction)
     }
 
     pub(crate) fn thickness_cm(&self) -> [f32; 3] {
@@ -82,14 +132,22 @@ impl Ice {
 
     pub(crate) fn snapshot(&self) -> String {
         let [shallow, middle, deep] = self.enthalpy;
-        format!("v1,{shallow:e},{middle:e},{deep:e}")
+        if self.snow_cm == 0. && self.fatigue == [0.; 3] {
+            format!("v1,{shallow:e},{middle:e},{deep:e}")
+        } else {
+            let [a, b, c] = self.fatigue;
+            let snow = self.snow_cm;
+            format!("v2,{shallow:e},{middle:e},{deep:e},{snow:e},{a:e},{b:e},{c:e}")
+        }
     }
 
     pub(crate) fn restore(src: &str) -> Option<Self> {
         let mut fields = src.split(',');
-        if fields.next()? != "v1" {
-            return None;
-        }
+        let loaded = match fields.next()? {
+            "v1" => false,
+            "v2" => true,
+            _ => return None,
+        };
         let mut enthalpy = [0.0; 3];
         for (heat, depth) in enthalpy.iter_mut().zip(MIXED_DEPTH_M) {
             let value: f64 = fields.next()?.parse().ok()?;
@@ -100,11 +158,30 @@ impl Ice {
             }
             *heat = value;
         }
+        let mut snow_cm = 0.;
+        let mut fatigue = [0.; 3];
+        if loaded {
+            snow_cm = fields.next()?.parse().ok()?;
+            if !(0. ..=100.).contains(&snow_cm) {
+                return None;
+            }
+            for value in &mut fatigue {
+                *value = fields.next()?.parse().ok()?;
+                if !(0. ..=1.).contains(value) {
+                    return None;
+                }
+            }
+        }
         if fields.next().is_some() {
             return None;
         }
-        Some(Self { enthalpy })
+        Some(Self { enthalpy, snow_cm, fatigue })
     }
+}
+
+fn reference_fraction(cm: f32) -> f32 {
+    let t = ((cm - 0.136) / 0.22).clamp(0., 1.);
+    t * t * (3. - 2. * t)
 }
 
 fn advance_layer(heat: f64, capacity: f64, mut seconds: f64, air: f64, snow_m: f64) -> f64 {
@@ -163,6 +240,27 @@ mod tests {
     use super::*;
 
     const HOUR: f32 = 3600.0;
+
+    #[test]
+    fn snow_only_collects_on_ice_and_weakens_it_in_steps() {
+        let mut ice = Ice::new(4.);
+        ice.advance_snow_load(HOUR, 1., 1., 40., 1.);
+        assert_eq!(ice.snow_cm(), 0.);
+        ice.advance(3. * HOUR, -10., 1., 0.);
+        ice.advance_snow_load(HOUR * 0.25, 0., 1., 400., 1.);
+        assert!(ice.snow_cm() > 0.);
+        assert!(ice.fatigue() > 0. && ice.fatigue() < 1.);
+        let first = ice.bearing_thickness_cm();
+        ice.advance_snow_load(HOUR, 0., 1., 0., 1.);
+        let second = ice.bearing_thickness_cm();
+        assert!(first.iter().zip(second).any(|(&before, after)| before > after));
+        let restored = Ice::restore(&ice.snapshot()).unwrap();
+        assert_eq!(restored.snow_cm(), ice.snow_cm());
+        assert_eq!(restored.bearing_thickness_cm(), second);
+        ice.advance_snow_load(360. * HOUR, 20., 1., 0., 1.);
+        assert_eq!(ice.snow_cm(), 0.);
+        assert_eq!(ice.fatigue(), 0.);
+    }
 
     #[test]
     fn coverage_does_not_jump_when_the_first_ice_forms() {
