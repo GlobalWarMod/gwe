@@ -396,6 +396,8 @@ pub struct MaterialBatch {
     pub water: bool,
     /// A living deciduous cutout eligible for seasonal visual changes.
     pub seasonal_leaves: bool,
+    /// Additional deciduous material response when winter branches are enabled.
+    pub winter_leaves: WinterLeaves,
     /// A canopy cutout authored with the X-Ray leaf-wave shader.
     pub tree_wind: bool,
 }
@@ -419,9 +421,21 @@ impl Default for MaterialBatch {
             gloss: 8.0,
             water: false,
             seasonal_leaves: false,
+            winter_leaves: WinterLeaves::None,
             tree_wind: false,
         }
     }
+}
+
+/// Profile of an alpha-tested deciduous material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(usize)]
+pub enum WinterLeaves {
+    #[default]
+    None,
+    Tree,
+    Shrub,
+    Distant,
 }
 
 impl MaterialBatch {

@@ -84,12 +84,14 @@ pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
     ("r_rt_motion_vectors", "0", CVarKind::Bool, "Reproject nearby skinned receivers using bone motion"),
     ("r_rt_resolution_scale", "1", CVarKind::Float { min: 0.5, max: 1.0 }, "Diffuse ray buffer linear resolution"),
     ("r_rt_checkerboard", "0", CVarKind::Bool, "Interleave diffuse ray samples across alternate rows"),
+    ("r_rt_history_guard", "0", CVarKind::Float { min: 0.0, max: 1.0 }, "Reject stale GI and reflection history on moving or relit surfaces"),
     ("r_rt_gi_fast_half", "0", CVarKind::Bool, "Skip zero-weight GI samples at exact half resolution"),
     ("r_rt_denoiser", "0", CVarKind::Bool, "Depth-guided reconstruction of diffuse rays"),
     ("r_rt_budget_guard", "0", CVarKind::Bool, "React to sustained RT overload and back off failed quality increases"),
     ("r_rt_budget_profile", "0", CVarKind::Int { min: 0, max: 3 }, "Adaptive RT quality: range only, balanced, preserve reflections, preserve diffuse GI"),
     ("r_rt_budget_ms", "0", CVarKind::Float { min: 0.0, max: 16.0 }, "Primary Lighting GPU budget in ms, zero disables this limit"),
     ("r_volumetric_lights", "0", CVarKind::Int { min: 0, max: 3 }, "Volumetric lights: off, low, high or high with shadowed sunlight"),
+    ("r_volumetric_ground_mist", "0", CVarKind::Float { min: 0.0, max: 1.0 }, "Height-dependent scattering around lamps and the flashlight"),
     ("r_volumetric_density", "1", CVarKind::Float { min: 0.0, max: 2.0 }, "Volumetric scattering density multiplier"),
 ];
 
@@ -142,12 +144,14 @@ impl VisualOptions {
                 motion_vectors: reg.get_bool("r_rt_motion_vectors").unwrap_or(false),
                 resolution_scale: reg.get_f32("r_rt_resolution_scale").unwrap_or(1.0),
                 checkerboard: reg.get_bool("r_rt_checkerboard").unwrap_or(false),
+                history_guard: reg.get_f32("r_rt_history_guard").unwrap_or(0.0),
                 gi_fast_half: reg.get_bool("r_rt_gi_fast_half").unwrap_or(false),
                 denoiser: reg.get_bool("r_rt_denoiser").unwrap_or(false),
                 budget_guard: reg.get_bool("r_rt_budget_guard").unwrap_or(false),
                 budget_profile: reg.get_i32("r_rt_budget_profile").unwrap_or(0) as u32,
                 budget_ms: reg.get_f32("r_rt_budget_ms").unwrap_or(0.0),
                 volume: reg.get_i32("r_volumetric_lights").unwrap_or(0) as u32,
+                ground_mist: reg.get_f32("r_volumetric_ground_mist").unwrap_or(0.0),
                 density: reg.get_f32("r_volumetric_density").unwrap_or(1.0),
             },
             sky: gwe_render::celestial::SkyControls {
@@ -202,6 +206,8 @@ impl VisualOptions {
                 wet_patches: reg.get_f32("r_wet_patches").unwrap_or(1.0),
                 puddle_runoff: reg.get_f32("r_puddle_runoff").unwrap_or(1.0),
                 puddle_dynamic: reg.get_f32("r_puddle_dynamic").unwrap_or(1.0) >= 0.5,
+                puddle_depth: reg.get_f32("r_puddle_depth").unwrap_or(0.0),
+                puddle_shelter: reg.get_f32("r_puddle_shelter").unwrap_or(0.0),
                 rain_splashes: reg.get_f32("r_rain_splashes").unwrap_or(0.0),
                 rain_slant: reg.get_f32("r_rain_slant").unwrap_or(0.0),
                 wet_drying: reg.get_f32("r_wet_drying").unwrap_or(0.0),
@@ -314,6 +320,8 @@ fn register_visual_cvars(reg: &mut CVars) {
         ("r_wet_patches", "1", 0.0, 1.0, "World-space puddles on level surfaces and a drained wet film on slopes"),
         ("r_puddle_runoff", "1", 0.0, 1.0, "Blend puddles towards runoff and pooling in terrain depressions (requires r_wet_patches)"),
         ("r_puddle_dynamic", "1", 0.0, 1.0, "Simulate downhill puddle flow, rainfall and evaporation (requires r_puddle_runoff and r_wet_patches)"),
+        ("r_puddle_depth", "0", 0.0, 1.0, "Show dynamic puddle depth, receding edges and reflections"),
+        ("r_puddle_shelter", "0", 0.0, 1.0, "Retain runoff at shelter edges and limit puddle filling beneath moving cover"),
         ("r_rain_splashes", "0", 0.0, 1.0, "Close raindrop splashes on exposed ground"),
         ("r_rain_slant", "0", 0.0, 1.0, "Wind exposure of wet surfaces"),
         ("r_wet_drying", "0", 0.0, 1.0, "Sun and wind dependent evaporation"),
@@ -1395,6 +1403,12 @@ mod tests {
         let sky = VisualOptions::read(&reg).sky;
         assert_eq!((sky.wet_patches, sky.puddle_runoff), (1.0, 1.0));
         assert!(sky.puddle_dynamic);
+        assert_eq!(sky.puddle_depth, 0.0);
+        assert_eq!(sky.puddle_shelter, 0.0);
+        reg.set("r_puddle_shelter", "0.5").unwrap();
+        assert_eq!(VisualOptions::read(&reg).sky.puddle_shelter, 0.5);
+        reg.set("r_puddle_depth", "0.75").unwrap();
+        assert_eq!(VisualOptions::read(&reg).sky.puddle_depth, 0.75);
         reg.set("r_puddle_dynamic", "0").unwrap();
         assert!(!VisualOptions::read(&reg).sky.puddle_dynamic);
         reg.set("r_weather_visual", "0").unwrap();

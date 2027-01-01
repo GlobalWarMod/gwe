@@ -910,6 +910,32 @@ fn is_seasonal_leaf_texture(texture: &str) -> bool {
     )
 }
 
+/// Explicit living cutouts. Bark, conifers and pre-painted dead foliage stay unchanged.
+fn winter_leaf_profile(texture: &str) -> gwe_render::WinterLeaves {
+    use gwe_render::WinterLeaves::*;
+    let path = texture.replace('\\', "/").to_ascii_lowercase();
+    let path = path.strip_prefix("textures/").unwrap_or(&path);
+    let path = path.strip_suffix(".dds").unwrap_or(path);
+    match path {
+        "trees/trees_dub" | "trees/trees_dub_green" | "trees/trees_atp_birch_branch"
+        | "trees/trees_atp_birch_branch_green" | "trees/trees_atp_birch_frond"
+        | "trees/trees_atp_oak_branch_sm1" | "trees/trees_atp_oak_branch_sm1_green"
+        | "trees/trees_atp_oak_branch_sm2" | "trees/trees_atp_oak_branch_sm2_green"
+        | "trees/trees_atp_oak_frond3" | "trees/trees_atp_willow_branch1"
+        | "trees/trees_atp_willow_branch1_green" | "trees/trees_vetka_green_bereza"
+        | "trees/trees_vetkatopol" => Tree,
+        "trees/trees_a_bush" | "trees/trees_orex" | "trees/trees_orex_green"
+        | "trees/trees_vetkagreen" | "trees/trees_vetkagreen1" | "trees/trees_vetkagreen2"
+        | "trees/trees_vetkagreen3" | "trees/trees_vetkagreen4" | "trees/trees_vetkagreen5"
+        | "trees/trees_vetkagreen6" | "trees/trees_vetkagreen7" | "trees/trees_vetkagreen8"
+        | "trees/trees_vetkagreen9" | "trees/trees_vetkagreenv" => Shrub,
+        "lod/lod_trees_trees_dub" | "lod/lod_trees_trees_orex"
+        | "lod/lod_trees_trees_atp_birch" | "lod/lod_trees_trees_atp_oak"
+        | "lod/lod_trees_trees_atp_willow" => Distant,
+        _ => None,
+    }
+}
+
 /// Material spec of one visual: the base texture, optional static lightmap
 /// (`lmap#<sector>_1`; the trailing `_2` entry is the hemi map and is not
 /// bound) and blend mode of its `level` shader table entry. `None` for
@@ -2561,6 +2587,7 @@ fn load_inner(
                 gloss,
                 water,
                 seasonal_leaves,
+                winter_leaves,
                 tree_wind,
             ) = if identity.is_empty() {
                 (
@@ -2578,6 +2605,7 @@ fn load_inner(
                     8.0,
                     false,
                     false,
+                    Default::default(),
                     false,
                 )
             } else {
@@ -2637,6 +2665,7 @@ fn load_inner(
                     m.gloss,
                     m.water,
                     m.foliage && is_seasonal_leaf_texture(&m.base),
+                    winter_leaf_profile(&m.base),
                     m.foliage,
                 )
             };
@@ -2663,6 +2692,7 @@ fn load_inner(
                 gloss,
                 water,
                 seasonal_leaves,
+                winter_leaves,
                 tree_wind,
             });
             if water {
@@ -4135,6 +4165,17 @@ mod tests {
         ] {
             assert!(!is_seasonal_leaf_texture(name), "{name}");
         }
+    }
+
+    #[test]
+    fn winter_leaf_profiles_distinguish_trees_shrubs_and_lods() {
+        use gwe_render::WinterLeaves::*;
+        assert_eq!(winter_leaf_profile(r"Textures\Trees\trees_atp_birch_branch_green.DDS"), Tree);
+        assert_eq!(winter_leaf_profile("trees/trees_a_bush"), Shrub);
+        assert_eq!(winter_leaf_profile("lod/lod_trees_trees_dub"), Distant);
+        assert_eq!(winter_leaf_profile("trees/trees_atp_birch_bark2"), None);
+        assert_eq!(winter_leaf_profile("trees/trees_atp_birch_branch_dead"), None);
+        assert_eq!(winter_leaf_profile("lod/lod_trees_trees_kamysh1"), None);
     }
 
     #[test]

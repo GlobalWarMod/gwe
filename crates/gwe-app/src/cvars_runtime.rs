@@ -155,6 +155,8 @@ const TRACKED_CVARS: &[&str] = &[
     "r_wet_drying",
     "r_puddle_runoff",
     "r_puddle_dynamic",
+    "r_puddle_depth",
+    "r_puddle_shelter",
     "r_puddle_fill_time",
     "r_puddle_evaporation_time",
     "r_sky_stars",
@@ -204,6 +206,7 @@ const TRACKED_CVARS: &[&str] = &[
     "g_water_freeze",
     "g_ice_heat_exchange",
     "g_ice_support",
+    "g_ice_snow_load",
     "g_swim",
     "g_swim_depth",
     "g_swim_speed",
@@ -255,13 +258,16 @@ const TRACKED_CVARS: &[&str] = &[
     "r_snow_foliage",
     "r_season_foliage",
     "r_season_foliage_strength",
+    "r_winter_branches",
     "r_tree_wind",
     "r_branch_wind",
     "r_branch_spring",
     "r_autumn_leaves",
     "r_autumn_leaf_canopy",
     "r_leaf_litter",
+    "r_leaf_drift",
     "r_snow_quality",
+    "r_snow_drift",
     "r_snow_mesh",
     "r_snow_mesh_height",
     "r_snow_mesh_tracks",
@@ -345,12 +351,12 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_temperature_override"
         | "g_ground_tau" | "g_rain_temperature"
         | "g_snow_rate" | "g_snow_melt"
-        | "r_snow_canopy" | "r_snow_foliage" | "r_season_foliage" | "r_season_foliage_strength" | "r_autumn_leaves" | "r_autumn_leaf_canopy"
-        | "r_leaf_litter"
+        | "r_snow_canopy" | "r_snow_foliage" | "r_season_foliage" | "r_season_foliage_strength" | "r_winter_branches" | "r_autumn_leaves" | "r_autumn_leaf_canopy"
+        | "r_leaf_litter" | "r_leaf_drift"
         | "g_snow_history" | "g_snow_npc_radius" | "g_snow_npc_budget"
         | "g_snow_compaction" | "g_snow_slowdown" | "r_snow_tracks" | "snd_snow_steps"
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
-        | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
+        | "r_snow_drift" | "r_snow_mesh" | "r_snow_mesh_height" | "r_snow_mesh_tracks"
         | "r_snow_mesh_budget_kib" | "g_water_freeze" | "g_ice_heat_exchange"
         | "g_swim"
         | "g_swim_depth"
@@ -378,7 +384,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_ice_props"
         | "g_ice_prop_scale"
         | "g_water_fast"
-        | "g_ice_support" | "g_ice_min_cm" | "g_ice_load_kg" | "g_ice_break_radius" | "r_ice_snow"
+        | "g_ice_support" | "g_ice_snow_load" | "g_ice_min_cm" | "g_ice_load_kg" | "g_ice_break_radius" | "r_ice_snow"
         | "g_water_initial_c" | "r_ice_quality" | "r_cold_breath"
         | "r_weather_effect" | "r_weather_visual" | "r_weather_fog" | "r_weather_fog_density"
         | "r_weather_fog_falloff" | "r_weather_fog_base" | "r_weather_fog_top"
@@ -417,7 +423,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "r_sky_multiscatter" | "r_aerial_perspective" | "r_fog_volume"
         | "r_terrain_stochastic" | "r_terrain_relief" | "r_wet_patches"
         | "r_rain_splashes" | "r_rain_slant" | "r_wet_drying"
-        | "r_puddle_runoff" | "r_puddle_dynamic" | "r_puddle_fill_time" | "r_puddle_evaporation_time"
+        | "r_puddle_runoff" | "r_puddle_dynamic" | "r_puddle_depth" | "r_puddle_shelter" | "r_puddle_fill_time" | "r_puddle_evaporation_time"
         | "r_sky_stars" | "r_sky_moon" | "r_moon_phase" | "r_sky_twilight" | "r_sky_palette"
         | "r_surge_light" | "r_cloud_physics" | "r_cloud_humidity" | "r_cloud_updraft" => ChangeKind::VisualOptions,
         "r_rt_npc_detail" | "r_rt_gi_quality" | "r_rt_reflection_quality" | "r_rt_gi_strength" | "r_rt_reflection_strength" | "r_rt_history_weight" | "r_rt_target_fps" | "r_cloud_brightness" | "r_tree_wind" | "r_branch_wind" | "r_branch_spring" => ChangeKind::VisualOptions,
@@ -921,6 +927,7 @@ mod tests {
         cvars_app::lock(&registry).set("g_swim_npc", "1").unwrap();
         let mut runtime = RuntimeCvars::new(&registry);
         for (name, value) in [
+            ("r_snow_drift", "0.75"),
             ("r_snow_mesh", "2"),
             ("r_snow_mesh_height", "1.5"),
             ("r_snow_mesh_tracks", "0.5"),
@@ -928,6 +935,7 @@ mod tests {
             ("g_water_freeze", "1"),
             ("g_ice_heat_exchange", "20"),
             ("g_ice_support", "1"),
+            ("g_ice_snow_load", "1"),
             ("g_ice_min_cm", "8"),
             ("g_ice_load_kg", "120"),
             ("g_ice_npc_exit_time", "1.5"),
@@ -942,7 +950,9 @@ mod tests {
             ("r_cold_breath", "0.5"),
             ("r_season_foliage", "0"),
             ("r_season_foliage_strength", "0.5"),
+            ("r_winter_branches", "0.5"),
             ("r_leaf_litter", "0.5"),
+            ("r_leaf_drift", "0.5"),
         ] {
             assert_eq!(classify_change(name), ChangeKind::WeatherVisual);
             cvars_app::lock(&registry).set(name, value).unwrap();
@@ -1045,6 +1055,8 @@ mod tests {
             "r_wet_drying",
             "r_puddle_runoff",
             "r_puddle_dynamic",
+            "r_puddle_depth",
+            "r_puddle_shelter",
             "r_puddle_fill_time",
             "r_puddle_evaporation_time",
         ] {

@@ -455,6 +455,15 @@ fn append_snow_vertices(out: &mut Vec<f32>, quads: u32, eye: Vec3, time: f32, we
     }
 }
 
+fn leaf_drift_wind(rain: RainSettings) -> [f32; 2] {
+    if !rain.wind_direction.is_finite() || !rain.wind_velocity.is_finite() {
+        return [0.; 2];
+    }
+    let speed = (rain.wind_velocity / 20.).clamp(0., 1.);
+    let (z, x) = rain.wind_direction.to_radians().sin_cos();
+    [x * speed, z * speed]
+}
+
 const LEAF_CELL_METRES: f32 = 4.0;
 const LEAF_VIEW_RADIUS: f32 = 19.0;
 const LEAF_ANCHORS_PER_CELL: usize = 16;
@@ -1165,7 +1174,8 @@ struct WorldGpu {
     vb: Buffer,
     ib: Buffer,
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
-    _rain_cover_grid: Buffer,
+    rain_cover_grid: Buffer,
+    rain_cover_texture: TextureResource,
     // Keep queued uniform writes alive until the first submitted frame.
     _shore: Option<(gwe_rhi::TextureResource, Buffer)>,
     rain_cover_group: BindGroup,
@@ -1866,6 +1876,8 @@ pub struct Renderer {
     /// detail), samplers and the material uniform.
     world_texture_layout: BindGroupLayout,
     seasonal_leaves_uniform: Buffer,
+    winter_leaf_uniforms: [Buffer; 6],
+    winter_leaf_values: [[f32; 8]; 6],
     unseasonal_leaves_uniform: Buffer,
     seasonal_leaves: [f32; 4],
     tree_wind_uniform: Buffer,
@@ -2034,7 +2046,9 @@ pub struct Renderer {
     sky_clock: crate::celestial::SkyClock,
     original_sky_day: Option<f32>,
     leaf_litter: f32,
+    leaf_drift: f32,
     snow_cover: [f32; 2],
+    snow_drift_half_cm: u8,
     snow_mesh: snow_mesh::Layer,
     snow_tracks: crate::snow_tracks::SnowTracks,
     snow_track_buffer: Buffer,
@@ -3249,6 +3263,14 @@ impl Renderer {
             Ok::<_, RhiError>(buffer)
         };
         let seasonal_leaves_uniform = leaf_uniform("seasonal-leaves", 32)?;
+        let winter_leaf_uniforms = [
+            leaf_uniform("winter-tree", 32)?,
+            leaf_uniform("winter-shrub", 32)?,
+            leaf_uniform("winter-lod", 32)?,
+            leaf_uniform("winter-tree-seasonal", 32)?,
+            leaf_uniform("winter-shrub-seasonal", 32)?,
+            leaf_uniform("winter-lod-seasonal", 32)?,
+        ];
         let unseasonal_leaves_uniform = leaf_uniform("unseasonal-leaves", 32)?;
         let tree_wind_uniform = leaf_uniform("tree-wind", 32)?;
         let still_canopy_uniform = leaf_uniform("still-canopy", 32)?;
@@ -5184,6 +5206,8 @@ impl Renderer {
             world_layout,
             world_texture_layout,
             seasonal_leaves_uniform,
+            winter_leaf_uniforms,
+            winter_leaf_values: [[0.; 8]; 6],
             unseasonal_leaves_uniform,
             seasonal_leaves: [0.; 4],
             tree_wind_uniform,
@@ -5302,7 +5326,9 @@ impl Renderer {
         sky_clock: Default::default(),
         original_sky_day: None,
         leaf_litter: 0.,
+        leaf_drift: 0.,
         snow_cover: [0.; 2],
+        snow_drift_half_cm: 0,
         snow_mesh: Default::default(),
         snow_tracks: Default::default(),
         snow_track_buffer,
@@ -5800,10 +5826,15 @@ impl Renderer {
             // Every render-relevant material field, `water` (wave 20B) included.
             let foliage = rain_cover.is_some_and(|c| c.is_foliage(b.index_start));
             let seasonal = b.seasonal_leaves && b.blend == WorldBlendMode::AlphaTest;
+            let winter = if b.blend == WorldBlendMode::AlphaTest {
+                b.winter_leaves as usize
+            } else {
+                0
+            };
             let tree_wind = b.tree_wind && b.blend == WorldBlendMode::AlphaTest;
             let key: [u32; 16] = [
                 tree_wind as u32,
-                seasonal as u32,
+                (winter * 2 + usize::from(seasonal)) as u32,
                 foliage as u32,
                 b.texture,
                 b.lightmap,
@@ -5944,7 +5975,9 @@ impl Renderer {
                             BindGroupEntry {
                                 binding: 12,
                                 resource: BindingResource::UniformBuffer {
-                                    buffer: if seasonal {
+                                    buffer: if winter != 0 {
+                                        self.winter_leaf_uniforms[winter - 1 + 3 * usize::from(seasonal)].clone()
+                                    } else if seasonal {
                                         self.seasonal_leaves_uniform.clone()
                                     } else {
                                         self.unseasonal_leaves_uniform.clone()
@@ -6160,7 +6193,8 @@ impl Renderer {
             },
             vb,
             ib,
-            _rain_cover_grid: rain_cover_grid,
+            rain_cover_grid,
+            rain_cover_texture: rain_cover_texture.clone(),
             _shore: shore,
             rain_cover_group,
             runoff_cover: rain_cover.filter(|_| !self.underground)
@@ -6514,6 +6548,8 @@ impl Renderer {
         std::mem::swap(&mut self.seasonal_leaves_uniform, &mut staged.seasonal_leaves_uniform);
         std::mem::swap(&mut self.unseasonal_leaves_uniform, &mut staged.unseasonal_leaves_uniform);
         std::mem::swap(&mut self.seasonal_leaves, &mut staged.seasonal_leaves);
+        std::mem::swap(&mut self.winter_leaf_uniforms, &mut staged.winter_leaf_uniforms);
+        std::mem::swap(&mut self.winter_leaf_values, &mut staged.winter_leaf_values);
         std::mem::swap(&mut self.tree_wind_uniform, &mut staged.tree_wind_uniform);
         std::mem::swap(&mut self.still_canopy_uniform, &mut staged.still_canopy_uniform);
         std::mem::swap(&mut self.uploaded_tree_wind, &mut staged.uploaded_tree_wind);
@@ -7847,6 +7883,11 @@ impl Renderer {
 
     /// Apply visual weights from the calendar's winter, spring, summer and autumn.
     pub fn set_seasonal_leaves(&mut self, season: [f32; 4], strength: f32) {
+        self.set_winter_leaves(season, strength, 0.);
+    }
+
+    /// The winter cutout profiles share the calendar and foliage strength.
+    pub fn set_winter_leaves(&mut self, season: [f32; 4], strength: f32, branches: f32) {
         let [winter, spring, _, autumn] = season;
         let next = [
             spring * strength,
@@ -7858,12 +7899,40 @@ impl Renderer {
             self.seasonal_leaves = next;
             write_uniform_f32(&*self.device, &self.seasonal_leaves_uniform, &next, &mut [0; 16]);
         }
+        let branches = if branches.is_finite() { branches.clamp(0., 1.) } else { 0. };
+        for (i, previous) in self.winter_leaf_values.iter_mut().enumerate() {
+            let mut profile = [0.; 8];
+            if i >= 3 || branches > 0. {
+                for (value, seasonal) in profile[..4].iter_mut().zip(next) {
+                    *value = seasonal * if i >= 3 { 1. } else { branches };
+                }
+            }
+            profile[4] = winter * strength * branches;
+            if profile[4] > 0. {
+                // Tree, shrub, and a coarse mask for filtered distant cards.
+                profile[5] = [1., 0.90, 0.98][i % 3];
+                profile[6] = [0.62, 0.54, 0.43][i % 3];
+            }
+            if *previous != profile {
+                *previous = profile;
+                write_uniform_f32(&*self.device, &self.winter_leaf_uniforms[i], &profile, &mut [0; 32]);
+            }
+        }
     }
 
     pub fn set_leaf_litter(&mut self, coverage: f32) {
         let next = if coverage.is_finite() { coverage.clamp(0., 1.) } else { 0. };
         if self.leaf_litter != next {
             self.leaf_litter = next;
+            self.env_visual_dirty = true;
+        }
+    }
+
+    /// Blend the calendar layer into local deposition on the static cover map.
+    pub fn set_leaf_drift(&mut self, strength: f32) {
+        let next = if strength.is_finite() { strength.clamp(0., 1.) } else { 0. };
+        if self.leaf_drift != next {
+            self.leaf_drift = next;
             self.env_visual_dirty = true;
         }
     }
@@ -7882,6 +7951,16 @@ impl Renderer {
         };
         if self.snow_cover != next {
             self.snow_cover = next;
+            self.env_visual_dirty = true;
+        }
+    }
+
+    /// Extra depth in centimetres beside obstacles. The static cover grid
+    /// provides their distance and height in both snow rendering paths.
+    pub fn set_snow_drift(&mut self, cm: f32) {
+        let next = if cm.is_finite() { (cm.clamp(0., 15.5) * 2.).round() as u8 } else { 0 };
+        if self.snow_drift_half_cm != next {
+            self.snow_drift_half_cm = next;
             self.env_visual_dirty = true;
         }
     }
@@ -9082,7 +9161,9 @@ impl Renderer {
     /// and the frame stays identical to a dry weather.
     pub fn set_rain(&mut self, settings: RainSettings) {
         if self.rain != settings
-            && (self.sky_clock.controls.rain_dynamic_cover > 0. || self.snowfall.fraction > 0.)
+            && (self.sky_clock.controls.rain_dynamic_cover > 0.
+                || self.snowfall.fraction > 0.
+                || (self.leaf_drift > 0. && self.leaf_litter > 0.))
         {
             self.env_visual_dirty = true;
         }
@@ -9302,6 +9383,9 @@ impl Renderer {
                         upload = field.advance(
                             cover, rain, dt, controls.puddle_fill_time,
                             controls.puddle_evaporation_time / drying_rate,
+                            (controls.puddle_shelter > 0.0).then_some((
+                                &world.dynamic_cover, self.views[0].camera.position, controls.puddle_shelter,
+                            )),
                         ) || !was_dynamic;
                     }
                 } else if was_dynamic {
@@ -9413,7 +9497,9 @@ impl Renderer {
         if !self.underground {
             let slot = crate::weather_visual::DYNAMIC_COVER_START + 2;
             packed[slot..slot + 2].copy_from_slice(&self.snow_cover);
-            if self.snow_visible { packed[slot + 1] += 262144.; }
+            let tracks = u32::from(self.snow_visible) << 18;
+            let drift = u32::from(self.snow_drift_half_cm) << 19;
+            packed[slot + 1] += (tracks | drift) as f32;
         }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();
@@ -9434,7 +9520,19 @@ impl Renderer {
         }
         if !self.underground {
             // The fourth sky LUT alpha lane is free after the three mist colour lanes.
-            packed[crate::weather_visual::ATMOSPHERE_START + 15] = self.leaf_litter;
+            let atmosphere = crate::weather_visual::ATMOSPHERE_START;
+            packed[atmosphere + 15] = self.leaf_litter;
+            if self.leaf_drift > 0. && self.leaf_litter > 0. {
+                // Three unused alpha lanes after the ground coverage.
+                let [x, z] = leaf_drift_wind(self.rain);
+                packed[atmosphere + 19] = self.leaf_drift;
+                packed[atmosphere + 23] = x;
+                packed[atmosphere + 27] = z;
+            }
+            packed[atmosphere + 31] = controls.puddle_depth.clamp(0.0, 1.0);
+            if self.world.as_ref().is_some_and(|world| world.runoff_field.is_some()) {
+                packed[atmosphere + 35] = controls.puddle_shelter.clamp(0.0, 1.0);
+            }
         }
         // Mask every weather update, including interpolated cycles and flashes.
         if self.underground {
@@ -9709,6 +9807,10 @@ impl Renderer {
 
     /// Only upload changed controls and local contacts. No per-hole bindings.
     pub fn set_ice_surface(&mut self, snow_cm: f32, marks: &[[f32; 4]]) {
+        self.set_loaded_ice_surface(snow_cm, marks, 0.);
+    }
+
+    pub fn set_loaded_ice_surface(&mut self, snow_cm: f32, marks: &[[f32; 4]], fatigue: f32) {
         let surface = &mut self.ice_surface;
         surface.fill(0.);
         if snow_cm.is_finite() {
@@ -9724,6 +9826,7 @@ impl Renderer {
             }
         }
         surface[1] = count as f32;
+        surface[3] = if fatigue.is_finite() { fatigue.clamp(0., 1.) } else { 0. };
     }
 
     pub fn water_ice_summary(&self) -> String {
@@ -14507,6 +14610,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn litter_drift_uses_weather_wind_without_requiring_rain() {
+        let breeze = RainSettings { wind_velocity: 10., wind_direction: 90., ..Default::default() };
+        let [x, z] = leaf_drift_wind(breeze);
+        assert!(x.abs() < 1e-5);
+        assert_eq!(z, 0.5);
+        assert_eq!(leaf_drift_wind(RainSettings::default()), [0.; 2]);
+        assert_eq!(leaf_drift_wind(RainSettings { wind_direction: f32::NAN, ..breeze }), [0.; 2]);
+    }
+
+    #[test]
     fn branch_wind_packs_separately_and_respects_calm_weather() {
         let wind = RainSettings { wind_velocity: 10.0, wind_direction: 90.0, ..Default::default() };
         let base = pack_tree_wind(wind, 2.0, 1.0, 0.0);
@@ -14637,6 +14750,7 @@ pub(crate) mod tests {
             batch.blend = WorldBlendMode::AlphaTest;
         }
         batches[0].seasonal_leaves = true;
+        batches[0].winter_leaves = crate::WinterLeaves::Tree;
         for deferred in [false, true] {
             r.set_deferred(deferred).unwrap();
             // Keep the full mesh and both batch ranges. A single batch can
@@ -14678,6 +14792,13 @@ pub(crate) mod tests {
                 "unexpected autumn coverage {autumn_gaps}/{coverage}, deferred={deferred}");
             assert!(winter_gaps * 2 > coverage, "winter should shed most leaves");
             assert!(winter_gaps > autumn_gaps, "winter should reveal more background");
+            r.set_winter_leaves([1., 0., 0., 0.], 1., 1.);
+            let bare_branches = render_bytes(&mut r, &device, 2);
+            assert!(restored_background(&bare_branches) > winter_gaps);
+            r.set_winter_leaves([1., 0., 0., 0.], 1., 0.);
+            let legacy_winter = render_bytes(&mut r, &device, 2);
+            assert!(legacy_winter == winter, "turning branches off must restore winter");
+
 
             r.set_seasonal_leaves([0., 0., 0., 1.], 0.);
             let disabled = render_bytes(&mut r, &device, 2);

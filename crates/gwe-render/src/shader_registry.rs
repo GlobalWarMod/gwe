@@ -82,6 +82,7 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("sky_sampling", false),
     ("sky_stars", false),
     ("sky_twilight", false),
+    ("snow_drift", false),
     ("snow_mesh", true),
     ("snow_mesh_gbuffer", false),
     ("snow_mesh_surface", false),
@@ -156,7 +157,7 @@ impl ShaderSourceRegistry {
                 "cloud_sky_functions" | "local_volume" | "ray_gather" | "ray_indirect"
                 | "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover"
                 | "models_lense_scope" | "models_scope_glass" | "scope_material" | "seasonal_leaves"
-                | "snow_mesh" | "snow_mesh_gbuffer" | "snow_mesh_surface"
+                | "snow_mesh" | "snow_mesh_gbuffer" | "snow_mesh_surface" | "snow_drift"
                 | "terrain_detail" | "water_ice_contact" | "water_ice" | "water_sky" | "sky_moon" | "sky_stars" | "sky_twilight"
             ) {
                 priority += 1;

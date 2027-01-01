@@ -42,6 +42,8 @@ pub struct RayOptions {
     /// Depth-guided reconstruction of diffuse rays.
     pub denoiser: bool,
     pub gi_fast_half: bool,
+    /// Suppress high-contrast temporal outliers during relighting and camera motion.
+    pub history_guard: f32,
     /// Respond to sustained overload and delay failed quality retries.
     pub budget_guard: bool,
     /// Effect priorities while the GPU budget is below full quality.
@@ -52,6 +54,8 @@ pub struct RayOptions {
     pub volume: u32,
     /// Volumetric scattering density multiplier.
     pub density: f32,
+    /// Low mist in the shadowed local-light volume.
+    pub ground_mist: f32,
 }
 
 impl Default for RayOptions {
@@ -77,11 +81,13 @@ impl Default for RayOptions {
             checkerboard: false,
             denoiser: false,
             gi_fast_half: false,
+            history_guard: 0.0,
             budget_guard: false,
             budget_profile: 0,
             budget_ms: 0.0,
             volume: 0,
             density: 1.0,
+            ground_mist: 0.0,
         }
     }
 }

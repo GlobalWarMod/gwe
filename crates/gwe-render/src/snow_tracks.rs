@@ -364,7 +364,21 @@ impl SnowTracks {
         load_kg: f32,
         radius: f32,
     ) {
-        self.0.ice.configure(cm, air_c, elapsed_game_s, min_cm, load_kg, radius);
+        self.configure_ice_with_snow(cm, air_c, elapsed_game_s, min_cm, load_kg, radius, 0.);
+    }
+
+    /// Apply a distributed snow load in kilograms per square metre.
+    pub fn configure_ice_with_snow(
+        &self,
+        cm: [f32; 3],
+        air_c: f32,
+        elapsed_game_s: f32,
+        min_cm: f32,
+        load_kg: f32,
+        radius: f32,
+        snow_kg_m2: f32,
+    ) {
+        self.0.ice.configure(cm, air_c, elapsed_game_s, min_cm, load_kg, radius, snow_kg_m2);
     }
 
     pub fn ice_active(&self) -> bool {

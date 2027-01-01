@@ -110,6 +110,7 @@ pub(crate) struct RunoffField {
     links: Vec<u8>,
     depth: Vec<f32>,
     exposure: Vec<f32>,
+    sheltered: Vec<usize>,
     east: Vec<f32>,
     south: Vec<f32>,
     elapsed: f32,
@@ -147,11 +148,19 @@ impl RunoffField {
             depth[i] = peak;
         }
         Self {
-            links, depth, exposure, east, south, elapsed: 0.0, peak,
+            links, depth, exposure, sheltered: Vec::new(), east, south, elapsed: 0.0, peak,
         }
     }
 
-    pub fn advance(&mut self, cover: &RainCover, rain: f32, dt: f32, fill: f32, dry: f32) -> bool {
+    pub fn advance(
+        &mut self,
+        cover: &RainCover,
+        rain: f32,
+        dt: f32,
+        fill: f32,
+        dry: f32,
+        shelter: Option<(&DynamicCover, Vec3, f32)>,
+    ) -> bool {
         if dt <= 0.0 || !dt.is_finite() || (rain <= 0.0 && self.peak <= 0.0) {
             return false;
         }
@@ -159,12 +168,64 @@ impl RunoffField {
         self.elapsed += dt.min(RUNOFF_STEP);
         if self.elapsed < RUNOFF_STEP { return false; }
         self.elapsed -= RUNOFF_STEP;
+        for i in self.sheltered.drain(..) {
+            self.exposure[i] = if self.links[i] & CANOPY != 0 { 0.68 } else { 1.0 };
+        }
+        if let Some((moving, eye, gain)) = shelter {
+            self.shade_moving(cover, moving, eye, gain);
+        }
 
         let supply = Vec4::splat(1.0 - (-RUNOFF_STEP / fill.max(0.05)).exp());
         let evaporation = Vec4::splat(1.0 - (-RUNOFF_STEP / dry.max(0.05)).exp());
         let rain = Vec4::splat(RAIN_DEPTH * rain.clamp(0.0, 1.0));
         self.route(cover.size[0] as usize, rain, supply, evaporation);
         true
+    }
+
+    fn shade_moving(&mut self, cover: &RainCover, moving: &DynamicCover, eye: Vec3, gain: f32) {
+        let floors = cover.runoff_floors();
+        let [ox, oz, inv_cell, bias] = cover.grid;
+        let width = cover.size[0] as usize;
+        let to_cell = |p: Vec3| [(p.x - ox) * inv_cell, (p.z - oz) * inv_cell];
+        for &(center, half, rotation) in &moving.boxes[..moving.count] {
+            let extent = (rotation * Vec3::X).abs() * half.x
+                + (rotation * Vec3::Y).abs() * half.y
+                + (rotation * Vec3::Z).abs() * half.z;
+            // Keep the 4 Hz update local even when a collider spans the map.
+            let min = to_cell((center - extent).max(eye - Vec3::splat(24.0)));
+            let max = to_cell((center + extent).min(eye + Vec3::splat(24.0)));
+            let start = min.map(|v| (v - 0.5).ceil() as usize);
+            let stop = [
+                ((max[0] + 0.5).floor() as usize).min(width),
+                ((max[1] + 0.5).floor() as usize).min(cover.size[1] as usize),
+            ];
+            let inverse = rotation.conjugate();
+            let ray = inverse * Vec3::Y;
+            let inv_ray = ray.abs().max(Vec3::splat(1e-8)).recip() * ray.signum();
+            for z in start[1]..stop[1] {
+                let pz = oz + (z as f32 + 0.5) / inv_cell;
+                for x in start[0]..stop[0] {
+                    let i = z * width + x;
+                    let open = if self.links[i] & CANOPY != 0 { 0.68 } else { 1.0 };
+                    if self.links[i] & LIVE == 0 || self.exposure[i] < open
+                        || floors[i] + bias >= center.y + extent.y
+                    {
+                        continue;
+                    }
+                    let px = ox + (x as f32 + 0.5) / inv_cell;
+                    let local = inverse * (Vec3::new(px, floors[i], pz) - center);
+                    let a = (-half - local) * inv_ray;
+                    let b = (half - local) * inv_ray;
+                    let enter = a.min(b).max_element();
+                    let leave = a.max(b).min_element();
+                    if enter > 0.005 && leave > enter {
+                        // Positive exposure keeps an active cell drying in the SIMD pass.
+                        self.exposure[i] = open * (1.0 - gain).max(f32::EPSILON);
+                        self.sheltered.push(i);
+                    }
+                }
+            }
+        }
     }
 
     fn route(&mut self, width: usize, rain: Vec4, supply: Vec4, evaporation: Vec4) {
@@ -654,8 +715,8 @@ mod tests {
         ).unwrap();
         cover.heights = vec![0.06, 0.0, NO_ROOF].into();
         let mut field = RunoffField::new(&cover, 1.0);
-        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 1.0, f32::INFINITY));
-        assert!(!field.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY));
+        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 1.0, f32::INFINITY, None));
+        assert!(!field.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY, None));
         assert_ne!(field.depth[0], field.depth[1]);
         let restored = RunoffField::from_snapshot(&cover, field.snapshot(&cover)).ok().unwrap();
         assert_eq!(restored.depth, field.depth);
@@ -731,7 +792,7 @@ mod tests {
                     if links & EAST != 0 { transfer(i + 1); }
                     if links & SOUTH != 0 { transfer(i + width); }
                 }
-                assert!(field.advance(&cover, rain, RUNOFF_STEP, fill, dry));
+                assert!(field.advance(&cover, rain, RUNOFF_STEP, fill, dry, None));
                 let cutoff = if rain == 0.0 { 0.00005 } else { 0.0 };
                 for depth in &mut expected {
                     if *depth < cutoff { *depth = 0.0; }
@@ -751,18 +812,39 @@ mod tests {
         ).unwrap();
         cover.heights = floors.to_vec().into();
         let mut runoff = RunoffField::new(&cover, 1.0);
-        assert!(!runoff.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY));
+        assert!(!runoff.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY, None));
         assert_eq!(runoff.depth, [RAIN_DEPTH; 5]);
-        assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY));
+        assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY, None));
         let first = runoff.depth.clone();
         assert!(first[0] < RAIN_DEPTH && first[3] > RAIN_DEPTH);
         assert!((first.iter().sum::<f32>() - 5.0 * RAIN_DEPTH).abs() < 1e-6);
         for _ in 0..16 {
-            assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP, f32::INFINITY, f32::INFINITY));
+            assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP, f32::INFINITY, f32::INFINITY, None));
         }
         assert!(runoff.depth[3] > first[3]);
         assert!(runoff.depth.iter().all(|&d| d >= 0.0));
         assert!((runoff.depth.iter().sum::<f32>() - 5.0 * RAIN_DEPTH).abs() < 1e-6);
+    }
+
+    #[test]
+    fn moving_shelter_blocks_fill_and_clears_after_relocation() {
+        let cover = RainCover::from_triangles(
+            [0.0, 0.0, 0.0, 3.0, 4.0, 0.5],
+            [[[0.0, 0.0, -1.0], [3.0, 0.0, -1.0], [1.5, 0.0, 3.0]]],
+        ).unwrap();
+        // Keep this test focused on local supply, without transfer from neighbours.
+        let mut field = RunoffField::new(&cover, 0.0);
+        field.east.fill(f32::INFINITY);
+        field.south.fill(f32::INFINITY);
+        let eye = Vec3::new(1.25, 0.0, 0.25);
+        let mut moving = DynamicCover::default();
+        moving.replace(eye, [(eye + Vec3::Y, Vec3::new(0.2, 0.1, 0.2), Quat::IDENTITY)].into_iter());
+        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 0.1, 1.0, Some((&moving, eye, 1.0))));
+        assert!(field.depth[2] < 0.00001);
+        assert!(field.depth[3] > 0.01);
+        moving.replace(eye, [(eye + Vec3::new(0.5, 1.0, 0.0), Vec3::new(0.2, 0.1, 0.2), Quat::IDENTITY)].into_iter());
+        assert!(field.advance(&cover, 1.0, RUNOFF_STEP, 0.1, 1.0, Some((&moving, eye, 1.0))));
+        assert!(field.depth[2] > 0.01);
     }
 
     #[test]
@@ -775,18 +857,18 @@ mod tests {
         cover.heights = vec![0., 0.75, 0.].into();
         cover.shore = Some(vec![0, 0, 16].into());
         let mut runoff = RunoffField::new(&cover, 0.0);
-        assert!(!runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1));
-        assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP, 1.0, 0.1));
+        assert!(!runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, None));
+        assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP, 1.0, 0.1, None));
         assert!(runoff.depth[0] > runoff.depth[1] && runoff.depth[1] > 0.0);
         assert_eq!(runoff.depth[2], 0.0);
         let wet_film = runoff.film();
-        assert!(runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1));
+        assert!(runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, None));
         assert!(runoff.film() < wet_film);
         for _ in 0..4 {
-            runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1);
+            runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, None);
         }
         assert_eq!(runoff.film(), 0.0);
-        assert!(!runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1));
+        assert!(!runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1, None));
     }
 
     #[test]
