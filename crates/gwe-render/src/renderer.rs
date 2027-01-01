@@ -112,9 +112,13 @@ pub fn prop_lighting(mesh: &WorldMesh, textures: &[WorldTexture], batches: &[Mat
         let light = probes.as_ref().map_or(glam::Vec3::ZERO, |p| {
             p.sample(glam::Vec3::from_array(position), glam::Vec3::ZERO)
         });
-        let [r, g, b] = light.to_array().map(|x| (x.clamp(0.075, 2.) * 127.5).round() as u32);
-        [(r | (g << 8) | (b << 16)) as f32, -65536.]
+        pack_prop_light(light)
     }
+}
+
+fn pack_prop_light(light: Vec3) -> [f32; 2] {
+    let [r, g, b] = light.to_array().map(|x| (x.clamp(0.075, 2.) * 127.5).round() as u32);
+    [(r | (g << 8) | (b << 16)) as f32, -65536.]
 }
 
 fn skin_tint(
@@ -122,9 +126,15 @@ fn skin_tint(
     env: &Environment,
     inst: &SkinnedInstance<'_>,
     underground: bool,
+    local_model_light: bool,
 ) -> [f32; 4] {
     if let Some(probes) = world.and_then(|w| w.floor_probes.as_ref()) {
-        return probes.tint(inst.model.w_axis.truncate(), inst.tint, env, underground);
+        let base = inst.model.w_axis.truncate();
+        return if local_model_light {
+            probes.model_tint(base, inst.tint, None)
+        } else {
+            probes.tint(base, inst.tint, env, underground)
+        };
     }
     let mut tint = inst.tint;
     tint[3] = tint[3].max(0.0);
@@ -1162,6 +1172,7 @@ struct WorldGpu {
     blockers: lamp_blockers::Blockers,
     floor_probes: Option<FloorProbes>,
     probe_cache: floor_probes::ProbeCache,
+    model_probe_cache: floor_probes::ProbeCache,
     vb: Buffer,
     ib: Buffer,
     // Keep the RHI buffer alive so its staged initialization reaches the GPU.
@@ -1848,6 +1859,7 @@ pub struct Renderer {
     history_weight: f32,
     visual_flags: u32,
     floor_probes: bool,
+    dynamic_model_light: bool,
     device: Arc<dyn Device>,
     views: Vec<RenderView>,
     primary_size: (u32, u32),
@@ -2003,6 +2015,7 @@ pub struct Renderer {
     shadow_pass_layout: BindGroupLayout,
     /// Depth-only pipeline for world batches (world vertex stride).
     shadow_world_pipeline: Pipeline,
+    shadow_world_cutaway_pipeline: Pipeline,
     /// Alpha-tested world shadow pipeline (`flora\leaf_wave`, `def_aref[_v]`):
     /// same light transform, fragment samples the material base texture
     /// (group 1 = `world_texture_layout`) and discards cut-out texels.
@@ -2175,6 +2188,8 @@ pub struct Renderer {
     /// Default = empty pools: nothing built, no draw call, frame unchanged.
     breath: breath::Breath,
     bullet_fx: BulletFx,
+    impact_profiles: bool,
+    smoke_flash: bool,
     /// Additive bullet FX pipeline (`bullet_fx.wgsl`): tracer ribbons,
     /// muzzle flares, impact sparks (depth-tested, no depth write).
     bullet_fx_pipeline: Pipeline,
@@ -2642,6 +2657,25 @@ impl Renderer {
         self.local_bounce = enabled;
     }
 
+    /// Use footprint probes for underground models in the deferred pass.
+    pub fn set_dynamic_model_light(&mut self, enabled: bool) {
+        self.dynamic_model_light = enabled;
+    }
+
+    pub fn dynamic_model_light(&self) -> bool {
+        self.dynamic_model_light && self.underground && self.deferred
+            && self.world.as_ref().is_some_and(|world| world.floor_probes.is_some())
+    }
+
+    /// Refresh the packed baked light on rigid meshes that own this UV channel.
+    pub fn moving_model_light(&self, base: Vec3) -> Option<[f32; 2]> {
+        if !self.dynamic_model_light || !self.underground || !self.deferred {
+            return None;
+        }
+        let probes = self.world.as_ref()?.floor_probes.as_ref()?;
+        Some(pack_prop_light(probes.sample_model(base)))
+    }
+
     /// Build floor probes on the next world upload for deferred skin lighting.
     pub fn set_floor_probes(&mut self, enabled: bool) {
         self.floor_probes = enabled;
@@ -3058,11 +3092,18 @@ impl Renderer {
         // with its 80-byte `{ view_proj, bones }` uniform.
         let shadow_pass_layout = device.create_bind_group_layout(&BindGroupLayoutDesc {
             label: "shadow-pass-layout".to_string(),
-            entries: vec![BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::VERTEX,
-                ty: BindingType::UniformBuffer,
-            }],
+            entries: vec![
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX,
+                    ty: BindingType::UniformBuffer,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::UniformBuffer,
+                },
+            ],
         })?;
 
         // Sky pass group 0: `SkyUniform` (binding 0, 208 bytes), the shared
@@ -3747,6 +3788,51 @@ impl Renderer {
             },
             fragment: Some(FragmentState {
                 shader: shadow_alpha_shader.clone(),
+                entry_point: "fs_main".to_string(),
+                targets: Vec::new(),
+            }),
+            primitive: PrimitiveDesc {
+                topology: rhi::PrimitiveTopology::TriangleList,
+                cull: CullMode::None,
+                front_face: rhi::FrontFace::Ccw,
+            },
+            depth: Some(DepthStencilDesc {
+                format: DEPTH_FORMAT,
+                depth_write: true,
+                depth_compare: CompareFunction::Less,
+            }),
+        })?;
+        let shadow_world_cutaway = device.create_shader(&ShaderDesc {
+            label: "shadow-world-cutaway".to_string(),
+            source: rhi::ShaderSource::Wgsl(
+                crate::cutaway::shadow_shader().map_err(RhiError::Backend)?,
+            ),
+        })?;
+        let shadow_world_cutaway_pipeline = device.create_pipeline(&PipelineDesc {
+            label: "shadow-world-cutaway-pipeline".to_string(),
+            layout: vec![shadow_pass_layout.clone()],
+            vertex: VertexState {
+                shader: shadow_world_cutaway.clone(),
+                entry_point: "vs_main".to_string(),
+                buffers: vec![VertexBufferLayout {
+                    stride: WORLD_VERTEX_STRIDE,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: vec![
+                        VertexAttribute {
+                            location: 0,
+                            offset: 0,
+                            format: VertexFormat::Float32x3,
+                        },
+                        VertexAttribute {
+                            location: 1,
+                            offset: 20,
+                            format: VertexFormat::Float32x3,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(FragmentState {
+                shader: shadow_world_cutaway,
                 entry_point: "fs_main".to_string(),
                 targets: Vec::new(),
             }),
@@ -4598,14 +4684,24 @@ impl Renderer {
             device.create_bind_group(&BindGroupDesc {
                 label: label.to_string(),
                 layout: shadow_pass_layout.clone(),
-                entries: vec![BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::UniformBuffer {
-                        buffer: buf.clone(),
-                        offset: 0,
-                        size,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: buf.clone(),
+                            offset: 0,
+                            size,
+                        },
                     },
-                }],
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: cutaway_uniform.clone(),
+                            offset: 0,
+                            size: CUTAWAY_UNIFORM_BYTES,
+                        },
+                    },
+                ],
             })
         };
         let n_views = views.len();
@@ -5289,6 +5385,7 @@ impl Renderer {
             shadow_pass_layout,
             shadow_pipeline,
             shadow_world_pipeline,
+            shadow_world_cutaway_pipeline,
             shadow_world_alpha_pipeline,
             shadow_skin_pipeline,
             shadow_skin_batch_pipeline,
@@ -5312,6 +5409,7 @@ impl Renderer {
             history_weight: 0.65,
             visual_flags: DEFAULT_VISUAL_FLAGS,
             floor_probes: false,
+            dynamic_model_light: false,
             deferred: false,
             gbuffer_pipelines: None,
             gbuffer: Vec::new(),
@@ -5389,6 +5487,8 @@ impl Renderer {
         fx_env_flashed: false,
         breath: Default::default(),
         bullet_fx: BulletFx::new(),
+        impact_profiles: false,
+        smoke_flash: false,
         bullet_fx_pipeline,
         bullet_dust_pipeline,
         dust_depth_layout,
@@ -6180,14 +6280,14 @@ impl Renderer {
             }),
             dynamic_cover: Default::default(),
             blockers: lamp_blockers::Blockers::build(mesh, batches, &self.indoor_lamps, &dynamic),
+            floor_probes: self.floor_probes
+                .then(|| FloorProbes::build_filtered(
+                    mesh, textures, batches, |tri| !dynamic.moving_triangle(tri),
+                )).flatten(),
             dynamic,
             rays,
             probe_cache: Default::default(),
-            floor_probes: if self.floor_probes {
-                FloorProbes::build(mesh, textures, batches)
-            } else {
-                None
-            },
+            model_probe_cache: Default::default(),
             vb,
             ib,
             rain_cover_grid,
@@ -6965,7 +7065,10 @@ impl Renderer {
             for c in 0..16 {
                 uniform[c * 4..c * 4 + 4].copy_from_slice(&model[c].to_le_bytes());
             }
-            let tint = skin_tint(self.world.as_ref(), &self.environment, inst, self.underground);
+            let tint = skin_tint(
+                self.world.as_ref(), &self.environment, inst, self.underground,
+                self.dynamic_model_light && self.underground && self.deferred,
+            );
             for c in 0..4 {
                 uniform[64 + c * 4..64 + c * 4 + 4].copy_from_slice(&tint[c].to_le_bytes());
             }
@@ -7153,7 +7256,16 @@ impl Renderer {
         instance: &SkinnedInstance<'_>,
     ) -> Result<(), RhiError> {
         let _z = gwe_profiler::zone!("render/hud_skinned_update");
-        self.hud_skinned.set_instance(layer, instance, &*self.device)?;
+        let mut tint = instance.tint;
+        if self.dynamic_model_light() && tint[3].is_finite() {
+            if let Some(WorldGpu { floor_probes: Some(probes), model_probe_cache, .. }) = &mut self.world {
+                // All first-person attachments share the actor's floor sample.
+                let base = self.views[PRIMARY_VIEW_INDEX].camera.position - Vec3::Y * 1.45;
+                tint = probes.model_tint(base, tint, Some(model_probe_cache));
+            }
+        }
+        let lit = SkinnedInstance { model: instance.model, skin: instance.skin, tint };
+        self.hud_skinned.set_instance(layer, &lit, &*self.device)?;
         if layer == HudLayer::Weapon && self.scope_materials.is_some() {
             self.set_lens_pose(Some(instance.model));
         }
@@ -7588,16 +7700,20 @@ impl Renderer {
             inst_stage.reserve(n * SKIN_INSTANCE_FLOATS);
             pal_stage.reserve(n * bones * SKIN_MATRIX_FLOATS);
             let cache_enabled = self.visual_flags & VISUAL_PROBE_CACHE != 0;
+            let local_light = self.dynamic_model_light && self.underground && self.deferred;
             for inst in instances {
                 let model: &[f32; 16] = inst.model.as_ref();
                 inst_stage.extend_from_slice(model);
                 let tint = match self.world.as_mut() {
+                    Some(WorldGpu { floor_probes: Some(probes), model_probe_cache, .. }) if local_light =>
+                        probes.model_tint(inst.model.w_axis.truncate(), inst.tint,
+                            cache_enabled.then_some(model_probe_cache)),
                     Some(WorldGpu { floor_probes: Some(probes), probe_cache, .. }) =>
                         probes.tint_with_cache(
                             inst.model.w_axis.truncate(), inst.tint, &self.environment,
                             self.underground, cache_enabled.then_some(probe_cache),
                         ),
-                    _ => skin_tint(None, &self.environment, inst, self.underground),
+                    _ => skin_tint(None, &self.environment, inst, self.underground, false),
                 };
                 inst_stage.extend_from_slice(&tint);
                 let skin = inst.skin;
@@ -9642,6 +9758,12 @@ impl Renderer {
         self.fx_gpu.view_quads.iter().copied().max().unwrap_or(0)
     }
 
+    /// Enable material profiles and local muzzle flash scattering independently.
+    pub fn set_combat_fx_profiles(&mut self, impact_profiles: bool, smoke_flash: bool) {
+        self.impact_profiles = impact_profiles;
+        self.smoke_flash = smoke_flash;
+    }
+
     /// Applies the bullet visual FX settings (`bullet_fx.rs`): master switch,
     /// width / lifetime / size scales and per-pool caps (sanitized). The
     /// default settings with empty pools build nothing and record no draw
@@ -10277,9 +10399,11 @@ impl Renderer {
                 cam_pos,
                 Some((view.camera.target - view.camera.position).to_array()),
                 wind,
+                self.impact_profiles,
             );
-            if self.underground && dust > 0 && (self.flashlight || !self.indoor_lamps.is_empty()) {
-                let torch = self.flashlight.then(|| {
+            let local_light = self.underground && (self.flashlight || !self.indoor_lamps.is_empty());
+            if dust > 0 && (local_light || self.smoke_flash) {
+                let torch = (local_light && self.flashlight).then(|| {
                     let eye = &self.views[0].camera;
                     (eye.position, (eye.target - eye.position).normalize_or_zero())
                 });
@@ -10288,9 +10412,10 @@ impl Renderer {
                     .filter(|b| b.table(&self.indoor_lamps).is_some());
                 crate::bullet_fx::light_smoke(
                     &mut staging[start..],
-                    &self.indoor_lamps,
+                    if local_light { &self.indoor_lamps } else { &[] },
                     |i, center| blockers.is_some_and(|b| b.blocked(i, center)),
                     torch,
+                    if self.smoke_flash { self.bullet_fx.flashes() } else { &[] },
                 );
             }
             let vapour = if vi == PRIMARY_VIEW_INDEX && self.breath.active() {
@@ -14278,6 +14403,7 @@ impl Renderer {
         index_start: u32,
         index_count: u32,
         material: u32,
+        cutaway: bool,
         alpha_bound: &mut Option<bool>,
         material_bound: &mut u32,
     ) {
@@ -14290,6 +14416,8 @@ impl Renderer {
         if *alpha_bound != Some(alpha) {
             let pipeline = if alpha {
                 &self.shadow_world_alpha_pipeline
+            } else if cutaway {
+                &self.shadow_world_cutaway_pipeline
             } else {
                 &self.shadow_world_pipeline
             };
@@ -14346,6 +14474,10 @@ impl Renderer {
                     pe.set_vertex_buffer(0, &world.vb, 0);
                     pe.set_index_buffer(&world.ib, IndexFormat::Uint32, 0);
                     pe.set_bind_group(0, pass_bg, &[]);
+                    let cutaway = view_index == PRIMARY_VIEW_INDEX
+                        && self.cutaway.cut_shadows
+                        && self.cutaway.mode == crate::cutaway::CutawayMode::Hide
+                        && self.cutaway_uploaded[0] > 0.0;
                     let mut alpha_bound = None;
                     let mut material_bound = u32::MAX;
                     match self.world_shadow_ranges(view_index, cascade) {
@@ -14358,6 +14490,7 @@ impl Renderer {
                                     r.index_start,
                                     r.index_count,
                                     r.material,
+                                    cutaway,
                                     &mut alpha_bound,
                                     &mut material_bound,
                                 );
@@ -14371,6 +14504,7 @@ impl Renderer {
                                     batch.index_start,
                                     batch.index_count,
                                     batch.material,
+                                    cutaway,
                                     &mut alpha_bound,
                                     &mut material_bound,
                                 );

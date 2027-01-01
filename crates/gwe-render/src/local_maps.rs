@@ -41,14 +41,24 @@ impl Maps {
             let bg = d.create_bind_group(&BindGroupDesc {
                 label: "local-depth".into(),
                 layout: r.shadow_pass_layout.clone(),
-                entries: vec![BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::UniformBuffer {
-                        buffer: buffer.clone(),
-                        offset: 0,
-                        size,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: buffer.clone(),
+                            offset: 0,
+                            size,
+                        },
                     },
-                }],
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: r.cutaway_uniform.clone(),
+                            offset: 0,
+                            size: CUTAWAY_UNIFORM_BYTES,
+                        },
+                    },
+                ],
             })?;
             Ok((buffer, bg))
         };
@@ -133,7 +143,9 @@ impl Renderer {
             }
         }
         data[52..56].copy_from_slice(&[opt.resolution_scale, flag(opt.checkerboard),
-            flag(opt.denoiser) * (1.0 + flag(opt.gi_fast_half)), opt.geometry_debug as f32]);
+            flag(opt.denoiser) * (1.0 + flag(opt.gi_fast_half))
+                + 0.125 * flag(opt.contact_fine) + 0.25 * flag(opt.gi_edge_guard),
+            opt.geometry_debug as f32]);
         // Preserve the original full-budget flags (0 soft, 1 hard).
         let reduction = 1.0 - self.ray_budget;
         data[35] = if maps.hard_edges {
@@ -206,6 +218,7 @@ impl Renderer {
                                 b.index_start,
                                 b.index_count,
                                 b.material,
+                                false, // Cutaway only affects the primary cascades.
                                 &mut alpha,
                                 &mut material,
                             );

@@ -312,6 +312,8 @@ pub fn options_from_cvars(reg: &CVars) -> CutawayOptions {
             .get_i32("cutaway_max_points")
             .unwrap_or(d.max_points as i32)
             .max(0) as u32,
+        extra_probes: b("cutaway_extra_probes"),
+        cut_shadows: b("cutaway_cut_shadows"),
         max_height: reg.get_f32("cutaway_max_height").unwrap_or(d.max_height),
     }
     .sanitized();
@@ -328,6 +330,15 @@ pub trait CutawayWorld {
     /// Casts a ray against the world geometry only and returns the first hit
     /// point and whether the surface is wall-like, or `None` on a miss / non-finite input.
     fn cast_cutaway_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<(Vec3, bool)>;
+
+    /// Contact plane normal, when available, for local support protection.
+    fn cast_cutaway_contact(
+        &self, origin: Vec3, direction: Vec3, max_distance: f32,
+    ) -> Option<(Vec3, bool, Option<Vec3>)> {
+        self.cast_cutaway_ray(origin, direction, max_distance)
+            .map(|(point, wall)| (point, wall, None))
+    }
+
 }
 
 // Match cutaway_fade in cutaway.wgsl even for unnormalized ramp normals.
@@ -339,6 +350,13 @@ fn wall_contact(normal: Vec3) -> Option<bool> {
 
 impl<T: PhysicsWorld + ?Sized> CutawayWorld for T {
     fn cast_cutaway_ray(&self, origin: Vec3, direction: Vec3, max_distance: f32) -> Option<(Vec3, bool)> {
+        self.cast_cutaway_contact(origin, direction, max_distance)
+            .map(|(point, wall, _)| (point, wall))
+    }
+
+    fn cast_cutaway_contact(
+        &self, origin: Vec3, direction: Vec3, max_distance: f32,
+    ) -> Option<(Vec3, bool, Option<Vec3>)> {
         if !origin.is_finite()
             || !direction.is_finite()
             || !max_distance.is_finite()
@@ -356,7 +374,7 @@ impl<T: PhysicsWorld + ?Sized> CutawayWorld for T {
         }
         let point = Vec3::new(hit.point.x, hit.point.y, hit.point.z);
         let normal = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
-        point.is_finite().then_some((point, wall_contact(normal)?))
+        point.is_finite().then_some((point, wall_contact(normal)?, normal.try_normalize()))
     }
 }
 
@@ -398,12 +416,21 @@ fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
     // Reject before consuming a point or merging contacts. A protected slab
     // must not spend the last slot of a different target's wall.
     let min_slab_y = camera_pos.y - EYE_HEIGHT + FLOOR_CLEARANCE;
-    let mut allowed = |index: usize, hit: Vec3, wall: bool| {
+    let mut allowed = |index: usize, hit: Vec3, wall: bool, normal: Option<Vec3>| {
         let Some(mask) = walls_only else { return true };
         if wall {
             return true;
         }
         if mask & (1 << index) != 0 {
+            return false;
+        }
+        if settings.extra_probes && normal.is_some_and(|normal| {
+            let from_hit = camera_pos - Vec3::Y * EYE_HEIGHT - hit;
+            // Keep a sloping support surface at the camera's feet even
+            // when the ray touched its upslope portion above that height.
+            from_hit.with_y(0.0).length() <= settings.radius
+                && from_hit.dot(normal).abs() <= FLOOR_CLEARANCE
+        }) {
             return false;
         }
         if hit.y < min_slab_y {
@@ -460,7 +487,7 @@ fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
                 (Vec3::Y, settings.max_height)
             };
             casts += 1;
-            if let Some((hit, wall)) = world.cast_cutaway_ray(origin, direction, length) {
+            if let Some((hit, wall, normal)) = world.cast_cutaway_contact(origin, direction, length) {
                 if !hit.is_finite() || hit == origin {
                     continue;
                 }
@@ -471,7 +498,7 @@ fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
                         blocked[index] = Some((end, direction, remaining));
                     }
                 }
-                if allowed(index, hit, wall) && !covered(out, hit, wall, merge) {
+                if allowed(index, hit, wall, normal) && !covered(out, hit, wall, merge) {
                     out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
                 }
             }
@@ -485,7 +512,7 @@ fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
                     return casts;
                 }
                 casts += 1;
-                if let Some((hit, wall)) = world.cast_cutaway_ray(end, -direction, remaining) {
+                if let Some((hit, wall, normal)) = world.cast_cutaway_contact(end, -direction, remaining) {
                     // A solid query starting inside returns distance zero,
                     // which does not identify a surface. Merge opposing
                     // faces already covered by the first cut.
@@ -499,7 +526,7 @@ fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
                         if gap > merge {
                             gaps[index] = Some((end - direction * (remaining - inset), direction, gap));
                         }
-                        if allowed(index, hit, wall) && !covered(out, hit, wall, inset) {
+                        if allowed(index, hit, wall, normal) && !covered(out, hit, wall, inset) {
                             out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
                         }
                     }
@@ -524,7 +551,7 @@ fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
                     if spare && gap > 1.0 {
                         *probe = Some((start + direction * gap, -direction, gap));
                     }
-                    if let Some((hit, wall)) = world.cast_cutaway_ray(start, direction, gap) {
+                    if let Some((hit, wall, normal)) = world.cast_cutaway_contact(start, direction, gap) {
                         let depth = (hit - start).dot(direction);
                         // Camera has no upward query. Spend that fourth ray from
                         // the opposite end, stopping short of the third contact.
@@ -534,11 +561,50 @@ fn cast_tracking_slabs<W: CutawayWorld + ?Sized>(
                                 .then_some((start + direction * gap, -direction, remaining));
                         }
                         if depth > 0.0 && depth <= gap
-                            && allowed(index, hit, wall)
+                            && allowed(index, hit, wall, normal)
                             && !covered(out, hit, wall, inset)
                         {
                             out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
                         }
+                    }
+                }
+            }
+        }
+    }
+    // Spend the optional rays only after the central probes have had a chance.
+    // Test both shoulders independently around beams, railings and roof seams.
+    if settings.extra_probes {
+        for (index, &feet) in targets.iter().take(MAX_TARGETS).enumerate() {
+            if !feet.is_finite() {
+                continue;
+            }
+            let center = feet + Vec3::Y * TARGET_ORIGIN_HEIGHT;
+            let lateral = Vec3::Y.cross(camera_pos - center).try_normalize().unwrap_or(Vec3::X);
+            let offset = lateral * (settings.radius * 0.3).clamp(0.12, 0.35);
+            for origin in [center - offset, center + offset] {
+                if out.len() >= cap {
+                    return casts;
+                }
+                let (direction, length) = if settings.casts.uses_camera() {
+                    let segment = camera_pos - origin;
+                    let Some(direction) = segment.try_normalize() else { continue };
+                    let mut length = segment.length() - CAMERA_RAY_MARGIN;
+                    if direction.y < 0.0 {
+                        length = length.min((TARGET_ORIGIN_HEIGHT - FLOOR_CLEARANCE) / -direction.y);
+                    }
+                    (direction, length)
+                } else {
+                    (Vec3::Y, settings.max_height)
+                };
+                if length <= 0.0 {
+                    continue;
+                }
+                casts += 1;
+                if let Some((hit, wall, normal)) = world.cast_cutaway_contact(origin, direction, length) {
+                    if hit.is_finite() && (hit - origin).dot(direction) > 0.0
+                        && allowed(index, hit, wall, normal) && !covered(out, hit, wall, inset)
+                    {
+                        out.push(CutPoint::new(hit, settings.radius).with_wall(wall));
                     }
                 }
             }
@@ -635,6 +701,7 @@ pub struct RecastKey {
     walls_only: Option<u8>,
     radius: u32,
     casts: u8,
+    extra_probes: bool,
     max_height: u32,
     max_targets: u32,
     max_points: u32,
@@ -659,6 +726,7 @@ impl RecastKey {
             walls_only: Some(0),
             radius: settings.radius.to_bits(),
             casts: u8::from(settings.casts.uses_up()) | (u8::from(settings.casts.uses_camera()) << 1),
+            extra_probes: settings.extra_probes,
             max_height: settings.max_height.to_bits(),
             max_targets: settings.max_targets,
             max_points: settings.max_points,
@@ -681,6 +749,7 @@ impl RecastKey {
             || self.walls_only != next.walls_only
             || self.radius != next.radius
             || self.casts != next.casts
+            || self.extra_probes != next.extra_probes
             || self.max_height != next.max_height
             || self.max_targets != next.max_targets
             || self.max_points != next.max_points
@@ -1648,6 +1717,46 @@ mod tests {
             radius: 1.5,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn shoulder_probes_cover_a_side_obstruction_without_cutting_the_support_ramp() {
+        struct Scene(Vec3);
+        impl CutawayWorld for Scene {
+            fn cast_cutaway_ray(&self, origin: Vec3, direction: Vec3, distance: f32) -> Option<(Vec3, bool)> {
+                self.cast_cutaway_contact(origin, direction, distance)
+                    .map(|(point, wall, _)| (point, wall))
+            }
+
+            fn cast_cutaway_contact(
+                &self, origin: Vec3, direction: Vec3, _: f32,
+            ) -> Option<(Vec3, bool, Option<Vec3>)> {
+                if direction.y < 0.99 {
+                    return None;
+                }
+                if origin.x > 0.2 {
+                    Some((origin.with_y(2.0), false, Some(Vec3::Y)))
+                } else if origin.x < -0.2 {
+                    Some((self.0, false, Some(Vec3::new(0.0, 0.8, 0.6))))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let camera = Vec3::new(0.0, EYE_HEIGHT, 1.0);
+        let ramp = Vec3::new(-0.35, 0.6, 0.2);
+        let world = Scene(ramp);
+        let targets = [Vec3::new(0.0, -0.5, 0.2)];
+        let mut settings = settings_enabled(CutawayCasts::Up);
+        let mut points = Vec::new();
+        assert_eq!(cast_cuts(&world, &targets, camera, &settings, &mut points, Some(0)), 1);
+        assert!(points.is_empty());
+
+        settings.extra_probes = true;
+        assert_eq!(cast_cuts(&world, &targets, camera, &settings, &mut points, Some(0)), 3);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].center, Vec3::new(0.35, 2.0, 0.2));
     }
 
     fn options(casts: CutawayCasts, all_npcs: bool) -> CutawayOptions {

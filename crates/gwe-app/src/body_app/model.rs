@@ -57,6 +57,7 @@ pub struct BodyModel {
     pub texture_note: String,
     /// What the visibility mask did to the mesh (load report, tests).
     pub mask_stats: MaskStats,
+    pub cut_caps: bool,
     /// Gait bone handles of the skeleton.
     pub rig: GaitRig,
     /// Load report lines (printed once by the app at start-up).
@@ -80,6 +81,15 @@ impl BodyModel {
 
     /// Like [`BodyModel::load`] with an already opened asset root.
     pub fn load_in(root: &AssetRoot, rel_path: &str, mask: &BodyMask) -> Result<Self, String> {
+        Self::load_in_with_caps(root, rel_path, mask, false)
+    }
+
+    pub fn load_in_with_caps(
+        root: &AssetRoot,
+        rel_path: &str,
+        mask: &BodyMask,
+        cut_caps: bool,
+    ) -> Result<Self, String> {
         let rel = crate::body_app::cli::validate_body_model_path(rel_path)?;
         let vpath = crate::viewmodel_app::cli::model_virtual_path(&rel);
         let t_all = Instant::now();
@@ -154,6 +164,10 @@ impl BodyModel {
         let bone_names: Vec<&str> = skeleton.bones().iter().map(|b| b.name.as_str()).collect();
         let (mut mesh, mask_stats) = filter_mesh(&full, &bone_names, mask);
         if mask == &BodyMask::lower_body() {
+            if cut_caps {
+                let caps = super::cut_caps::close_cuts(&full, &mut mesh);
+                report.push(format!("  body cut caps: {caps} triangles"));
+            }
             // The camera is directly above the capsule origin. Set the hips
             // behind the eyes (+Z is forward), leaving boots and knees fixed.
             // Keep the original belt triangles and atlas coordinates intact.
@@ -249,6 +263,7 @@ impl BodyModel {
             texture,
             texture_note,
             mask_stats,
+            cut_caps,
             rig,
             report,
         })

@@ -894,7 +894,7 @@ pub fn build_bullet_fx_vertices(
     enabled: bool,
     cam_pos: [f32; 3],
 ) -> u32 {
-    build_batches(out, tracers, flashes, impacts, enabled, cam_pos, None, [0.0; 3]).0
+    build_batches(out, tracers, flashes, impacts, enabled, cam_pos, None, [0.0; 3], false).0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -915,6 +915,7 @@ pub(crate) fn build_batches(
     cam_pos: [f32; 3],
     forward: Option<[f32; 3]>,
     wind: [f32; 3],
+    material_profiles: bool,
 ) -> (u32, u32) {
     out.clear();
     if !enabled || !finite3(cam_pos) {
@@ -1051,18 +1052,20 @@ pub(crate) fn build_batches(
         match i.kind {
             ImpactKind::Sparks => {
                 let n = normalize_or(i.normal, [0.0, 1.0, 0.0]);
-                let center = add(i.pos, scale3(n, i.size * 0.12));
+                let phase = i.age / i.life;
+                let profile = impact_profile(i, material_profiles);
+                let center = add(i.pos, scale3(n, i.size * (0.12 + profile.travel * phase)));
                 push_billboard(
                     out,
                     center,
-                    billboard_axes(center, cam_pos, seed_roll(i.seed)),
-                    i.size * 0.5,
+                    impact_axes(i, center, cam_pos, profile.aspect, phase * profile.spin),
+                    i.size * (0.5 + phase * profile.growth),
                     [i.color[0], i.color[1], i.color[2], alpha],
                     [KIND_IMPACT, 1.0],
                 );
             }
             ImpactKind::Dust => {
-                let delta = sub(dust_center(i), cam_pos);
+                let delta = sub(dust_center(i, impact_profile(i, material_profiles).travel), cam_pos);
                 order[dust] = (view_depth(delta, forward), CloudIndex::Dust(index));
                 dust += 1;
             }
@@ -1097,10 +1100,11 @@ pub(crate) fn build_batches(
             }
         };
         let i = &impacts[index];
-        let center = dust_center(i);
+        let center = dust_center(i, impact_profile(i, material_profiles).travel);
         let phase = i.age / i.life;
         let expansion = phase * (2.0 - phase);
-        let width = i.size * (0.65 + 0.95 * expansion);
+        let profile = impact_profile(i, material_profiles);
+        let width = i.size * (0.65 + (0.95 + profile.growth) * expansion);
         // Fade when the eye enters the cloud to avoid a full-screen veil.
         let near = (length(sub(center, cam_pos)) / width.max(IMPACT_SIZE_MIN) - 0.25).clamp(0.0, 1.0);
         let opacity = (1.0 - phase) * near;
@@ -1111,7 +1115,7 @@ pub(crate) fn build_batches(
         push_billboard(
             out,
             center,
-            billboard_axes(center, cam_pos, seed_roll(i.seed)),
+            impact_axes(i, center, cam_pos, profile.aspect, phase * profile.spin),
             width * 0.5,
             [i.color[0], i.color[1], i.color[2], opacity],
             [KIND_IMPACT, 0.0],
@@ -1128,6 +1132,7 @@ pub(crate) fn light_smoke(
     lamps: &[[f32; 8]],
     blocked: impl Fn(usize, glam::Vec3) -> bool,
     torch: Option<(glam::Vec3, glam::Vec3)>,
+    flashes: &[MuzzleFlash],
 ) {
     use glam::Vec3;
     const N: usize = BULLET_FX_VERTEX_FLOATS;
@@ -1135,12 +1140,20 @@ pub(crate) fn light_smoke(
         let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
+    let active_flashes = flashes.iter().filter(|f| f.age >= 0.0 && f.age < f.life);
     for quad in vertices.chunks_exact_mut(4 * N) {
         if quad[9] != KIND_SMOKE {
             continue;
         }
         let center = (Vec3::from_slice(quad) + Vec3::from_slice(&quad[3 * N..])) * 0.5;
         let mut rgb = Vec3::ZERO;
+        for flash in active_flashes.clone() {
+            let distance2 = center.distance_squared(Vec3::from_array(flash.pos));
+            let radius = (4.0 * flash.size).clamp(0.35, 1.5);
+            let proximity = (1.0 - distance2 / (radius * radius)).max(0.0);
+            let remaining = 1.0 - flash.age / flash.life;
+            rgb += Vec3::from_array(flash.color) * (1.6 * proximity.powi(2) * remaining.powi(2));
+        }
         for (i, lamp) in lamps.iter().take(crate::weather_visual::MAX_INDOOR_LAMPS).enumerate() {
             let d2 = center.distance_squared(Vec3::from_slice(lamp));
             let r2 = lamp[3] * lamp[3];
@@ -1243,11 +1256,38 @@ fn push_smoke(
     );
 }
 
-fn dust_center(i: &ImpactFx) -> [f32; 3] {
+#[derive(Clone, Copy)]
+struct ImpactProfile {
+    travel: f32,
+    aspect: f32,
+    growth: f32,
+    spin: f32,
+}
+
+fn impact_profile(i: &ImpactFx, enabled: bool) -> ImpactProfile {
+    let (travel, aspect, growth, spin) = match i.mark.filter(|_| enabled) {
+        Some(MarkMaterial::Metal) => (0.72, 0.38, 0.15, 0.0),
+        Some(MarkMaterial::Glass) => (0.28, 0.68, 0.48, 1.1),
+        Some(MarkMaterial::Wood) => (0.34, 0.48, -0.5, 0.3),
+        Some(MarkMaterial::Masonry) => (0.08, 0.80, 0.20, 0.1),
+        Some(MarkMaterial::Soil) => (0.0, 0.90, 0.65, 0.4),
+        None => (0.0, 1.0, 0.0, 0.0),
+    };
+    ImpactProfile { travel, aspect, growth, spin }
+}
+
+fn impact_axes(i: &ImpactFx, center: [f32; 3], eye: [f32; 3], aspect: f32, spin: f32)
+    -> ([f32; 3], [f32; 3])
+{
+    let (right, up) = billboard_axes(center, eye, seed_roll(i.seed) + spin);
+    (scale3(right, aspect), up)
+}
+
+fn dust_center(i: &ImpactFx, travel: f32) -> [f32; 3] {
     let n = normalize_or(i.normal, [0.0, 1.0, 0.0]);
     let phase = i.age / i.life;
     // Rapid ejection loses speed, then the lighter fraction rises.
-    let offset = i.size * (0.12 + 0.28 * phase * (2.0 - phase));
+    let offset = i.size * (0.12 + (0.28 + travel) * phase * (2.0 - phase));
     let mut center = add(i.pos, scale3(n, offset));
     center[1] += i.size * 0.22 * phase * phase;
     center
@@ -1664,6 +1704,49 @@ mod tests {
     }
 
     #[test]
+    fn material_profiles_change_impact_geometry_within_the_same_budget() {
+        let geometry = |mark, kind, enabled| {
+            let impact = ImpactFx { mark: Some(mark), kind, age: 0.04, ..ImpactFx::default() };
+            let mut out = Vec::new();
+            let counts = build_batches(
+                &mut out, &[], &[], &[impact], true, [0., 0., -3.], None, [0.; 3], enabled,
+            );
+            assert_eq!(counts, (1, u32::from(kind == ImpactKind::Dust)));
+            out
+        };
+        use MarkMaterial::*;
+        for (a, b, kind) in [(Metal, Glass, ImpactKind::Sparks), (Wood, Soil, ImpactKind::Dust),
+            (Soil, Masonry, ImpactKind::Dust)] {
+            assert_eq!(geometry(a, kind, false), geometry(b, kind, false));
+            assert_ne!(geometry(a, kind, true), geometry(b, kind, true));
+        }
+    }
+
+    #[test]
+    fn smoke_receives_only_nearby_live_muzzle_flashes() {
+        let mut quad = Vec::new();
+        push_billboard(
+            &mut quad, [0., 0., 2.], ([1., 0., 0.], [0., 1., 0.]),
+            0.5, [0.5, 0., 0., 0.4], [KIND_SMOKE, 0.1],
+        );
+        let mut flash = MuzzleFlash::new([0., 0., 2.], [0., 0., 1.]);
+        light_smoke(&mut quad, &[], |_, _| false, None, &[flash]);
+        let peak = quad[6];
+        assert!(peak > 0.0);
+        flash.age = flash.life * 0.5;
+        light_smoke(&mut quad, &[], |_, _| false, None, &[flash]);
+        assert!((0.0..peak).contains(&quad[6]) && quad[6] > 0.0);
+        flash.age = flash.life;
+        light_smoke(&mut quad, &[], |_, _| false, None, &[flash]);
+        assert_eq!(quad[6], 0.0);
+        flash.age = 0.0;
+        flash.pos[2] += 3.0;
+        light_smoke(&mut quad, &[], |_, _| false, None, &[flash]);
+        assert_eq!(quad[6], 0.0);
+        assert_eq!(quad[8], 0.4);
+    }
+
+    #[test]
     fn smoke_light_is_local_and_tracks_the_primary_beam() {
         use glam::Vec3;
         let mut quad = Vec::new();
@@ -1672,15 +1755,15 @@ mod tests {
             0.5, [0.5, 0., 0., 0.4], [KIND_SMOKE, 0.1],
         );
         let lamp = [0., 0., 2., 1., 1., 1., 1., 0.];
-        light_smoke(&mut quad, &[lamp], |_, _| true, None);
+        light_smoke(&mut quad, &[lamp], |_, _| true, None, &[]);
         assert_eq!(quad[6], 0.);
-        light_smoke(&mut quad, &[lamp], |_, _| false, None);
+        light_smoke(&mut quad, &[lamp], |_, _| false, None, &[]);
         assert!(quad.chunks_exact(BULLET_FX_VERTEX_FLOATS).all(|v| (v[6] - 1.).abs() < 1e-5));
-        light_smoke(&mut quad, &[], |_, _| false, Some((Vec3::ZERO, Vec3::Z)));
+        light_smoke(&mut quad, &[], |_, _| false, Some((Vec3::ZERO, Vec3::Z)), &[]);
         assert!(quad[6] > 1.);
         let mut distant = lamp;
         distant[2] = 4.;
-        light_smoke(&mut quad, &[distant], |_, _| false, Some((Vec3::ZERO, Vec3::X)));
+        light_smoke(&mut quad, &[distant], |_, _| false, Some((Vec3::ZERO, Vec3::X)), &[]);
         assert_eq!(quad[6], 0.);
         assert_eq!((quad[5], quad[8]), (0.5, 0.4));
     }
@@ -1698,15 +1781,15 @@ mod tests {
             Vec3::new(v[6], (gb & 4095) as f32 / 2047.5, (gb >> 12) as f32 / 2047.5)
         };
         let lamp = [0., 0., 2., 1., 1., 2., 4., 0.];
-        light_smoke(&mut quad, &[lamp], |_, _| false, None);
+        light_smoke(&mut quad, &[lamp], |_, _| false, None, &[]);
         for v in quad.chunks_exact(BULLET_FX_VERTEX_FLOATS) {
             assert!(decode(v).distance(Vec3::new(0.5, 1., 2.)) < 0.001);
             assert_eq!((v[5], v[8]), (0.5, 0.4));
         }
-        light_smoke(&mut quad, &[], |_, _| false, Some((Vec3::ZERO, Vec3::Z)));
+        light_smoke(&mut quad, &[], |_, _| false, Some((Vec3::ZERO, Vec3::Z)), &[]);
         let beam = decode(&quad);
         assert!(beam.x > beam.y && beam.y > beam.z);
-        light_smoke(&mut quad, &[], |_, _| false, None);
+        light_smoke(&mut quad, &[], |_, _| false, None, &[]);
         assert_eq!(decode(&quad), Vec3::ZERO);
     }
 
@@ -1754,7 +1837,7 @@ mod tests {
         let mut out = Vec::new();
         let mut render = |heading| {
             build_batches(
-                &mut out, &[], &[shot], &[], true, [0.0; 3], None, smoke_wind(20.0, heading),
+                &mut out, &[], &[shot], &[], true, [0.0; 3], None, smoke_wind(20.0, heading), false,
             )
         };
         assert_eq!(render(90.0), (0, 0));
@@ -1841,7 +1924,7 @@ mod tests {
         let mut out = Vec::new();
         let axis = [0.0, 0.0, 1.0];
         let n = 4 * BULLET_FX_VERTEX_FLOATS;
-        let counts = build_batches(&mut out, &[], pool.flashes(), &[dust], true, [0.0; 3], Some(axis), [0.0; 3]);
+        let counts = build_batches(&mut out, &[], pool.flashes(), &[dust], true, [0.0; 3], Some(axis), [0.0; 3], false);
         assert_eq!(counts, (3, 3), "omit distant and behind-camera smoke");
         assert_eq!([out[9], out[n + 9], out[2 * n + 9]], [KIND_SMOKE, KIND_IMPACT, KIND_SMOKE]);
 
@@ -1877,7 +1960,7 @@ mod tests {
             ([0.0, 0.0, 1.0], [1.0, 0.2, 0.3, 0.1]),
             ([1.0, 0.0, 0.0], [1.0, 0.1, 0.2, 0.3]),
         ] {
-            let counts = build_batches(&mut out, &[], &[], &impacts, true, [0.0; 3], Some(axis), [0.0; 3]);
+            let counts = build_batches(&mut out, &[], &[], &impacts, true, [0.0; 3], Some(axis), [0.0; 3], false);
             assert_eq!(counts, (4, 3));
             for (index, q) in out.chunks_exact(4 * BULLET_FX_VERTEX_FLOATS).enumerate() {
                 assert_eq!(q[5], expected[index]);
@@ -1885,7 +1968,7 @@ mod tests {
             }
         }
         let overflow = [impacts[0]; BULLET_FX_MAX_QUADS + 1];
-        let counts = build_batches(&mut out, &[], &[], &overflow, true, [0.0; 3], None, [0.0; 3]);
+        let counts = build_batches(&mut out, &[], &[], &overflow, true, [0.0; 3], None, [0.0; 3], false);
         assert_eq!(counts, (BULLET_FX_MAX_QUADS as u32, BULLET_FX_MAX_QUADS as u32));
     }
 

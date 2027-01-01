@@ -449,6 +449,7 @@ struct Config {
     body_visual: Option<String>,
     /// `--body-mask <lower|all>`: precomputed body visibility mask preset.
     body_mask: body_app::MaskPreset,
+    body_cut_caps: bool,
     /// `--body-shadow`: let the body cast CSM shadows (default: receiver only).
     body_shadow: bool,
     /// Weapon section (`--weapon <section>`): stats + visual from the item
@@ -621,6 +622,7 @@ impl Default for Config {
             body_rig: false,
             body_visual: None,
             body_mask: body_app::MaskPreset::Lower,
+            body_cut_caps: false,
             body_shadow: false,
             weapon: None,
             weapon_scope: None,
@@ -4689,11 +4691,7 @@ fn run_headless(
             .map(|(base, primary)| std::mem::replace(primary, base));
         let framing = viewmodel_app::Framing::apply(&mut renderer, &cvars);
         if let Some(vm) = viewmodel.as_mut() {
-            let world = laser_world(sim.as_ref(), player.as_ref());
             vm.update(&mut renderer, fixed_dt, framing);
-            if vm.laser_enabled() {
-                vm.update_laser(&mut renderer, world);
-            }
         }
         if let (Some(weapon), Some(player), Some((steps, aim))) =
             (weapon.as_mut(), player.as_ref(), local_shoot)
@@ -4726,6 +4724,9 @@ fn run_headless(
                 weapon.as_ref().map(weapon_app::WeaponApp::visual_frame),
                 offhand.as_ref().is_some_and(|item| item.is_visible()),
             );
+            if vm.laser_enabled() {
+                vm.update_laser(&mut renderer, laser_world(sim.as_ref(), player.as_ref()));
+            }
         }
         // Left hand / offhand HUD layer (plan 48, wave 2C-2): a second
         // independent model at the camera, after the right viewmodel/laser
@@ -4750,6 +4751,7 @@ fn run_headless(
         // at the player's feet, after the camera/player are final and before
         // `renderer.frame`; `None` (flag absent) = no HUD calls at all.
         if let Some(b) = body.as_mut() {
+            b.set_sole_probes(cvars_app::lock(&cvars).get_bool("r_body_sole_probes").unwrap_or(false));
             if let Some(ui) = ui_lua.as_ref() {
                 b.sync_outfit(&mut renderer, &cfg.root, ui.api().equipment());
             }
@@ -8481,21 +8483,6 @@ fn run_windowed(
                     let framing = viewmodel_app::Framing::apply(&mut st.renderer, &cvars_for_handler);
                     if let Some(vm) = st.viewmodel.as_mut() {
                         vm.update(&mut st.renderer, if paused { 0.0 } else { dt }, framing);
-                        let world = laser_world(st.sim.as_ref(), st.player.as_ref());
-                        if vm.laser_enabled() {
-                            if st.threaded {
-                                owner_input.ray = vm.worker_laser_request(&mut st.renderer);
-                            }
-                            if let Some(owner) = &st.owner {
-                                if let Some(current) = owner_input.ray {
-                                    vm.present_worker_laser(
-                                        &mut st.renderer, current, owner.frame.laser, owner.fresh,
-                                    );
-                                }
-                            } else {
-                                vm.update_laser(&mut st.renderer, world);
-                            }
-                        }
                     }
                     // Local player weapon (`--weapon <section>`): after the HUD
                     // viewmodel update (its muzzle bone of this frame is the
@@ -8561,6 +8548,21 @@ fn run_windowed(
                             visual,
                             st.offhand.as_ref().is_some_and(|item| item.is_visible()),
                         );
+                        let world = laser_world(st.sim.as_ref(), st.player.as_ref());
+                        if vm.laser_enabled() {
+                            if st.threaded {
+                                owner_input.ray = vm.worker_laser_request(&mut st.renderer);
+                            }
+                            if let Some(owner) = &st.owner {
+                                if let Some(current) = owner_input.ray {
+                                    vm.present_worker_laser(
+                                        &mut st.renderer, current, owner.frame.laser, owner.fresh,
+                                    );
+                                }
+                            } else {
+                                vm.update_laser(&mut st.renderer, world);
+                            }
+                        }
                     }
                     // Left hand / offhand HUD layer (plan 48, wave 2C-2): a
                     // second independent model at the camera, after the right
@@ -8588,6 +8590,7 @@ fn run_windowed(
                     // are final and before `renderer.frame`. Disabled
                     // (`--body-rig` absent) = `None`, no HUD API calls at all.
                     if let Some(b) = st.body.as_mut() {
+                        b.set_sole_probes(cvars_app::lock(&cvars).get_bool("r_body_sole_probes").unwrap_or(false));
                         if let Some(ui) = st.ui_lua.as_ref() {
                             b.sync_outfit(&mut st.renderer, &cfg.root, ui.api().equipment());
                         }
@@ -10660,6 +10663,7 @@ fn load_display(
         cfg.body_visual.as_deref(),
         cfg.body_mask,
         cfg.body_shadow,
+        cfg.body_cut_caps,
     ) {
         Ok(b) => b,
         Err(e) => {

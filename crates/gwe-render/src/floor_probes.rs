@@ -38,7 +38,7 @@ struct ProbeEntry {
 impl ProbeCache {
     const SLOTS: usize = 1024;
 
-    fn sample(&mut self, pos: Vec3, sunlight: Vec3, sample: impl FnOnce() -> f32) -> f32 {
+    pub(super) fn sample(&mut self, pos: Vec3, sunlight: Vec3, sample: impl FnOnce() -> f32) -> f32 {
         if self.0.is_empty() {
             self.0.resize(Self::SLOTS, ProbeEntry {
                 pos: Vec3::NAN,
@@ -344,9 +344,18 @@ impl FloorProbes {
         textures: &[WorldTexture],
         batches: &[MaterialBatch],
     ) -> Option<Self> {
+        Self::build_filtered(mesh, textures, batches, |_| true)
+    }
+
+    pub(super) fn build_filtered(
+        mesh: &WorldMesh,
+        textures: &[WorldTexture],
+        batches: &[MaterialBatch],
+        include: impl Fn(&[u32]) -> bool,
+    ) -> Option<Self> {
         let started = std::time::Instant::now();
         let mut bytes = 0;
-        match Self::try_build(mesh, textures, batches, BUDGET, &mut bytes) {
+        match Self::try_build(mesh, textures, batches, BUDGET, &mut bytes, include) {
             Ok(out) => {
                 log::info!(
                     "floor probes: vertices={} faces={} links={} large={} bytes={} limit={} source_vertices={} lit_faces={} peak_bytes={} build_ms={:.2}",
@@ -377,6 +386,7 @@ impl FloorProbes {
         batches: &[MaterialBatch],
         limit: usize,
         bytes: &mut usize,
+        include: impl Fn(&[u32]) -> bool,
     ) -> Result<Self, &'static str> {
         let mut out = Self::default();
         let mut blocks = Vec::new();
@@ -393,6 +403,9 @@ impl FloorProbes {
             for tri in mesh.indices[start..start + b.index_count as usize].chunks_exact(3) {
                 if tri.iter().any(|&v| v as usize >= mesh.vertex_count()) {
                     return Err("invalid vertex index");
+                }
+                if !include(tri) {
+                    continue;
                 }
                 let p = [0, 1, 2].map(|i| {
                     Vec3::from_slice(&mesh.vertices[tri[i] as usize * WORLD_VERTEX_FLOATS..])
@@ -468,6 +481,9 @@ impl FloorProbes {
             // shared between a horizontal floor and a ramp.
             let mut cache = [(u32::MAX, Vec3::ZERO, 0u8); 64];
             for tri in mesh.indices[start..start + b.index_count as usize].chunks_exact(3) {
+                if !include(tri) {
+                    continue;
+                }
                 let verts =
                     [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize * WORLD_VERTEX_FLOATS..]);
                 let p = verts.map(Vec3::from_slice);
@@ -521,7 +537,41 @@ impl FloorProbes {
     }
 
     pub(super) fn sample(&self, pos: Vec3, sunlight: Vec3) -> Vec3 {
-        let mut nearest = 1.5;
+        self.sample_column(pos, sunlight, 1.5)
+    }
+
+    /// Keep a dark or blocked centre authoritative. A small footprint only
+    /// smooths variation around a valid receiver in the same vicinity.
+    pub(super) fn sample_model(&self, pos: Vec3) -> Vec3 {
+        let pos = pos + Vec3::Y * 0.1;
+        let sample = |p| self.sample_column(p, Vec3::ZERO, 2.4);
+        let center = sample(pos);
+        if center == Vec3::ZERO {
+            return center;
+        }
+        let mut light = center * 4.0;
+        for offset in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+            light += sample(pos + 0.25 * offset).min(center * 2.0);
+        }
+        light * 0.125
+    }
+
+    pub(super) fn model_tint(&self, pos: Vec3, tint: [f32; 4], cache: Option<&mut ProbeCache>) -> [f32; 4] {
+        let packed = || {
+            let [r, g, b] = self.sample_model(pos).to_array()
+                .map(|x| (x.clamp(0., 1.) * 255.).round() as u32);
+            -((r | (g << 8) | (b << 16)) as f32)
+        };
+        let mut tint = tint;
+        tint[3] = match cache {
+            Some(cache) => cache.sample(pos, Vec3::ZERO, packed),
+            None => packed(),
+        };
+        tint
+    }
+
+    fn sample_column(&self, pos: Vec3, sunlight: Vec3, range: f32) -> Vec3 {
+        let mut nearest = range;
         let mut hit = None;
         let bucket_ids =
             |i: usize| &self.ids[self.offsets[i] as usize..self.offsets[i + 1] as usize];
@@ -560,7 +610,7 @@ impl FloorProbes {
             Vec3::from_array(light.sun_mask.map(f32::from)).dot(Vec3::new(w, u, v)) * (2. / 255.);
         let reflected =
             sunlight * Vec3::from_array(light.diffuse.map(f32::from)) * (visibility / 255.);
-        (r * w + s * u + t * v + reflected) * (1. - nearest.max(0.) / 1.5)
+        (r * w + s * u + t * v + reflected) * (1. - nearest.max(0.) / range)
     }
 
     // Skin shaders ignore alpha. Transport RGB8 as an exact negative integer
@@ -739,7 +789,7 @@ mod tests {
         }];
         let textures = [WorldTexture::rgba8(1, 1, vec![255; 4])];
         let mut peak = 0;
-        let probes = FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut peak).unwrap();
+        let probes = FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut peak, |_| true).unwrap();
         assert_eq!(probes.positions.len(), 4);
         assert_eq!(probes.faces.len(), 2);
         assert!(probes.lighting.is_empty());
@@ -750,14 +800,14 @@ mod tests {
             4 * (LARGE + 2) + 4 * 12 + 2 * 9 + 8 * 4
         );
         assert_eq!(peak, probes.retained_bytes() + 129 * 8);
-        assert!(FloorProbes::try_build(&mesh, &textures, &batches, peak, &mut 0).is_ok());
+        assert!(FloorProbes::try_build(&mesh, &textures, &batches, peak, &mut 0, |_| true).is_ok());
         assert!(matches!(
-            FloorProbes::try_build(&mesh, &textures, &batches, peak - 1, &mut 0),
+            FloorProbes::try_build(&mesh, &textures, &batches, peak - 1, &mut 0, |_| true),
             Err("budget exceeded")
         ));
         mesh.indices[11] = 4097;
         assert!(matches!(
-            FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut 0),
+            FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut 0, |_| true),
             Err("invalid vertex index")
         ));
     }
@@ -970,17 +1020,30 @@ mod tests {
         append_energy(&mesh, &textures, &batches[0], &mesh.indices[..3], &mut energy);
         assert_eq!(energy.baked, [0, 255]);
         let complete =
-            FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut bytes).unwrap();
+            FloorProbes::try_build(&mesh, &textures, &batches, BUDGET, &mut bytes, |_| true).unwrap();
         assert_eq!(complete.faces.len(), 2);
         assert!(bytes <= BUDGET);
         let mut failed_bytes = 0;
         let partial =
-            FloorProbes::try_build(&mesh, &textures, &batches, bytes - 1, &mut failed_bytes);
+            FloorProbes::try_build(&mesh, &textures, &batches, bytes - 1, &mut failed_bytes, |_| true);
         assert!(matches!(partial, Err("budget exceeded")));
         assert!(failed_bytes < bytes);
         let probes = FloorProbes::build(&mesh, &textures, &batches).unwrap();
         assert_eq!(probes.sample(Vec3::ZERO, Vec3::ONE), Vec3::ZERO);
         assert_eq!(probes.sample(Vec3::NEG_Y * 0.5, Vec3::ONE), Vec3::X);
+        assert_eq!(probes.sample_model(Vec3::ZERO), Vec3::ZERO);
+        let moving_slab = FloorProbes::build_filtered(&mesh, &textures, &batches, |tri| tri[0] < 3)
+            .unwrap();
+        let elevated = Vec3::Y * 1.3;
+        assert_eq!(moving_slab.sample(elevated, Vec3::ZERO), Vec3::ZERO);
+        assert!(moving_slab.sample_model(elevated).x > 0.15);
+        assert_eq!(moving_slab.sample_model(elevated).yz(), Vec2::ZERO);
+        let tint = [1., 0.75, 0.5, 1.];
+        let packed = moving_slab.model_tint(elevated, tint, None);
+        let mut cache = ProbeCache::default();
+        assert_eq!(moving_slab.model_tint(elevated, tint, Some(&mut cache)), packed);
+        assert_eq!(&packed[..3], &tint[..3]);
+        assert!(packed[3] < 0.);
         let prop = super::super::prop_lighting(&mesh, &textures, &batches);
         let [fallback, tag] = prop([0.; 3]);
         assert_eq!(tag, -65536.);

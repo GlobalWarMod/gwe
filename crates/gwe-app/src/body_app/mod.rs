@@ -61,6 +61,7 @@ pub mod gait;
 mod feet;
 mod outfit;
 pub(crate) use feet::{FootProbes, ProbeCache};
+mod cut_caps;
 pub mod mask;
 pub mod model;
 #[cfg(test)]
@@ -190,6 +191,8 @@ pub struct BodyApp {
     gait: Gait,
     feet: feet::Feet,
     probes: ProbeCache,
+    sole_probes: bool,
+    foot_snow: Option<gwe_render::snow_tracks::SnowTracks>,
     mask_preset: MaskPreset,
     /// Where the model path came from (`--body-visual`, `actor.ltx`, ...).
     source: String,
@@ -220,26 +223,38 @@ impl BodyApp {
         model: Option<&str>,
         preset: MaskPreset,
         cast_shadow: bool,
+        cut_caps: bool,
     ) -> Result<Option<Self>, String> {
         if !enabled {
             return Ok(None);
         }
-        Self::load(root_path, model, preset, cast_shadow).map(Some)
+        Self::load_with_caps(root_path, model, preset, cast_shadow, cut_caps).map(Some)
     }
 
     /// Resolves the model path (see [`config::resolve_visual`]) and loads it
     /// from `root_path` with `preset`'s mask.
+    #[cfg(test)]
     pub fn load(
         root_path: &str,
         model: Option<&str>,
         preset: MaskPreset,
         cast_shadow: bool,
     ) -> Result<Self, String> {
+        Self::load_with_caps(root_path, model, preset, cast_shadow, false)
+    }
+
+    fn load_with_caps(
+        root_path: &str,
+        model: Option<&str>,
+        preset: MaskPreset,
+        cast_shadow: bool,
+        cut_caps: bool,
+    ) -> Result<Self, String> {
         let root =
             AssetRoot::open(root_path).map_err(|e| format!("asset root '{root_path}': {e}"))?;
         // Start with the actor until the shared equipment state is available.
         let resolved = config::resolve_visual(&root, model, None)?;
-        let body = BodyModel::load_in(&root, &resolved.relative, &preset.mask())?;
+        let body = BodyModel::load_in_with_caps(&root, &resolved.relative, &preset.mask(), cut_caps)?;
         Ok(Self::from_model(body, resolved, preset, cast_shadow))
     }
 
@@ -265,6 +280,8 @@ impl BodyApp {
         Self {
             feet: feet::Feet::new(&body),
             probes: ProbeCache::default(),
+            sole_probes: false,
+            foot_snow: None,
             model: body,
             rig,
             bind,
@@ -416,7 +433,16 @@ impl BodyApp {
     }
 
     pub(crate) fn foot_probes(&self) -> Option<FootProbes> {
-        self.visible.then(|| self.feet.probes(&self.gait)).flatten()
+        let mut probes = self.visible.then(|| self.feet.probes(&self.gait)).flatten()?;
+        probes.sole_probes = self.sole_probes;
+        Some(probes)
+    }
+
+    pub(crate) fn set_sole_probes(&mut self, enabled: bool) {
+        if enabled != self.sole_probes {
+            self.sole_probes = enabled;
+            self.feet.reset();
+        }
     }
 
     pub(crate) fn report_feet(&self) {
@@ -458,6 +484,9 @@ impl BodyApp {
         }
         if let (Some(world), Some(probes)) = (physics, self.foot_probes()) {
             self.probes.sample(world, probes, &mut input, dt);
+        }
+        if let Some(snow) = &self.foot_snow {
+            feet::raise_for_snow(&mut input.support, snow);
         }
         let support_changed = self.feet.update(&input, dt);
         if !changed && !support_changed {
@@ -511,6 +540,7 @@ impl BodyApp {
             }
             return;
         };
+        self.foot_snow = self.sole_probes.then(|| renderer.snow_tracks());
         self.step_gait(*input, dt, physics);
         let model = gait::body_model_matrix(input.feet, input.yaw);
         let same_model = self

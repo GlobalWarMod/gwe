@@ -84,7 +84,9 @@ pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
     ("r_rt_motion_vectors", "0", CVarKind::Bool, "Reproject nearby skinned receivers using bone motion"),
     ("r_rt_resolution_scale", "1", CVarKind::Float { min: 0.5, max: 1.0 }, "Diffuse ray buffer linear resolution"),
     ("r_rt_checkerboard", "0", CVarKind::Bool, "Interleave diffuse ray samples across alternate rows"),
+    ("r_contact_fine", "0", CVarKind::Bool, "Resolve close contacts using a pixel-scaled receiver bias"),
     ("r_rt_history_guard", "0", CVarKind::Float { min: 0.0, max: 1.0 }, "Reject stale GI and reflection history on moving or relit surfaces"),
+    ("r_rt_gi_edge_guard", "0", CVarKind::Bool, "Attenuate poorly supported indirect samples near silhouettes"),
     ("r_rt_gi_fast_half", "0", CVarKind::Bool, "Skip zero-weight GI samples at exact half resolution"),
     ("r_rt_denoiser", "0", CVarKind::Bool, "Depth-guided reconstruction of diffuse rays"),
     ("r_rt_budget_guard", "0", CVarKind::Bool, "React to sustained RT overload and back off failed quality increases"),
@@ -97,6 +99,9 @@ pub(super) const RAY_CONTROLS: &[(&str, &str, CVarKind, &str)] = &[
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct VisualOptions {
+    pub impact_profiles: bool,
+    pub smoke_flash: bool,
+    pub dynamic_model_light: bool,
     pub advanced: gwe_render::renderer::RayOptions,
     pub flags: u32,
     pub target_fps: u32,
@@ -121,6 +126,9 @@ impl VisualOptions {
         }
         Self {
             flags,
+            impact_profiles: reg.get_bool("r_impact_profiles").unwrap_or(false),
+            smoke_flash: reg.get_bool("r_smoke_flash").unwrap_or(false),
+            dynamic_model_light: reg.get_bool("r_dynamic_model_light").unwrap_or(false),
             detail: ["r_rt_npc_detail", "r_rt_gi_quality", "r_rt_reflection_quality"]
                 .map(|name| reg.get_i32(name).unwrap_or(1) as u32),
             strength: ["r_rt_gi_strength", "r_rt_reflection_strength"]
@@ -144,7 +152,9 @@ impl VisualOptions {
                 motion_vectors: reg.get_bool("r_rt_motion_vectors").unwrap_or(false),
                 resolution_scale: reg.get_f32("r_rt_resolution_scale").unwrap_or(1.0),
                 checkerboard: reg.get_bool("r_rt_checkerboard").unwrap_or(false),
+                contact_fine: reg.get_bool("r_contact_fine").unwrap_or(false),
                 history_guard: reg.get_f32("r_rt_history_guard").unwrap_or(0.0),
+                gi_edge_guard: reg.get_bool("r_rt_gi_edge_guard").unwrap_or(false),
                 gi_fast_half: reg.get_bool("r_rt_gi_fast_half").unwrap_or(false),
                 denoiser: reg.get_bool("r_rt_denoiser").unwrap_or(false),
                 budget_guard: reg.get_bool("r_rt_budget_guard").unwrap_or(false),
@@ -233,6 +243,8 @@ impl VisualOptions {
 
     pub fn apply(self, renderer: &mut gwe_render::Renderer) {
         renderer.set_visual_options(self.flags, self.target_fps);
+        renderer.set_combat_fx_profiles(self.impact_profiles, self.smoke_flash);
+        renderer.set_dynamic_model_light(self.dynamic_model_light);
         renderer.set_cloud_brightness(self.cloud_brightness);
         renderer.set_tree_wind(self.tree_wind);
         renderer.set_branch_wind(self.branch_wind);
@@ -249,6 +261,18 @@ impl VisualOptions {
 fn register_visual_cvars(reg: &mut CVars) {
     use gwe_core::{CVarDef, CVarFlags};
     let archive = CVarFlags::new().archive();
+    reg.register(CVarDef::new(
+        "r_body_sole_probes", "0", CVarKind::Bool,
+        "Sample heel and toe support, plant flat soles and account for packed snow",
+    ).flags(archive));
+    for (name, description) in [
+        ("r_impact_profiles", "Distinct motion and silhouettes for bullet impacts by material"),
+        ("r_smoke_flash", "Nearby muzzle flashes illuminate lingering muzzle smoke"),
+    ] {
+        reg.register(CVarDef::new(name, "0", CVarKind::Bool, description).flags(archive));
+    }
+    reg.register(CVarDef::new("r_dynamic_model_light", "0", CVarKind::Bool,
+        "Sample baked local lighting for moving models in underground deferred views").flags(archive));
     reg.register(CVarDef::new("r_npc_face_material", "1", CVarKind::Bool,
         "Bind the separate NPC face texture at level load when available").flags(archive));
     reg.register(CVarDef::new("g_swim_sound", "1", CVarKind::Bool, "Swimming sounds").flags(archive));
@@ -830,6 +854,7 @@ pub fn view_far_from_cvars(registry: &CVars) -> Option<f32> {
 /// Copies the effective cvar values into `cfg`: the parsed CLI structure
 /// becomes the renderer/game configuration actually used at start-up.
 pub fn sync_cfg_from_cvars(cfg: &mut Config, registry: &CVars) {
+    cfg.body_cut_caps = registry.get_bool("g_body_cut_caps").unwrap_or(false);
     let b = |n: &str| registry.get_bool(n).unwrap_or(false);
     let i = |n: &str| registry.get_i32(n).unwrap_or(0);
     let f = |n: &str| registry.get_f32(n).unwrap_or(0.0);

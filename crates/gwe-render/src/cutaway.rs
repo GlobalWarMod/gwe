@@ -127,6 +127,10 @@ pub struct CutawaySettings {
     pub max_points: u32,
     /// Vertical ray length in metres (default `60`; reserved in the shader).
     pub max_height: f32,
+    /// Two extra shoulder rays per target and local inclined support protection.
+    pub extra_probes: bool,
+    /// Suppress level shadow casters inside a fully hidden cut.
+    pub cut_shadows: bool,
 }
 impl Default for CutawaySettings {
     fn default() -> Self {
@@ -134,6 +138,7 @@ impl Default for CutawaySettings {
             enabled: false, mode: CutawayMode::Dither, alpha: 0.75, radius: 1.5,
             casts: CutawayCasts::Both, recast_ms: 50, max_targets: CUTAWAY_MAX_TARGETS,
             max_points: CUTAWAY_MAX_POINTS_CAP, max_height: 60.0,
+            extra_probes: false, cut_shadows: false,
         }
     }
 }
@@ -158,6 +163,7 @@ impl CutawaySettings {
             recast_ms: self.recast_ms.min(CUTAWAY_MAX_RECAST_MS),
             max_targets: self.max_targets.min(CUTAWAY_MAX_TARGETS),
             max_points: self.max_points.min(CUTAWAY_MAX_POINTS_CAP), max_height,
+            extra_probes: self.extra_probes, cut_shadows: self.cut_shadows,
         }
     }
     /// `true` when cuts can be applied (enabled and at least one point slot).
@@ -165,6 +171,13 @@ impl CutawaySettings {
         self.enabled && self.max_points > 0
     }
 }
+/// Reuse the color-pass mask in world-only cascade variants. The scope and
+/// other independent views keep their ordinary shadow pipelines.
+pub(crate) fn shadow_shader() -> Result<String, String> {
+    let src = crate::shader_files::try_load_shader("cutaway_shadow.wgsl", false, &[])?;
+    Ok(src.replace("@group(1) @binding(8)", "@group(0) @binding(1)"))
+}
+
 /// One world-space cut sphere: the point a ray hit plus the cut radius.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CutPoint {
@@ -626,6 +639,14 @@ mod tests {
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name}: WGSL validation error:\n{}", e.emit_to_string(src)));
     }
+    #[test]
+    fn world_shadow_cutaway_reuses_the_color_mask_and_validates() {
+        let source = shadow_shader().unwrap();
+        assert!(source.contains("@group(0) @binding(1) var<uniform> cutaway"));
+        assert_eq!(source.matches("cutaway_discard(in.world_pos").count(), 1);
+        naga_validate("world_shadow_cutaway", &source);
+    }
+
     #[test]
     fn cutaway_snippet_is_canonical_and_world_shaders_validate() {
         let snippet = crate::shader_files::try_load_shader("cutaway.wgsl", false, &[])

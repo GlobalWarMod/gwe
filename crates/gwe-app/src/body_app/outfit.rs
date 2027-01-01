@@ -89,10 +89,11 @@ impl BodyApp {
             let root = root.to_owned();
             let section = state.desired.clone();
             let preset = self.mask_preset;
+            let cut_caps = self.model.cut_caps;
             state.attempted.clone_from(&state.desired);
             match std::thread::Builder::new()
                 .name("gwe-body-outfit".into())
-                .spawn(move || prepare(&root, section.as_deref(), preset))
+                .spawn(move || prepare(&root, section.as_deref(), preset, cut_caps))
             {
                 Ok(worker) => state.pending = Some(worker),
                 Err(e) => log::warn!("body outfit worker: {e}"),
@@ -101,10 +102,10 @@ impl BodyApp {
     }
 }
 
-fn prepare(root: &str, section: Option<&str>, preset: super::MaskPreset) -> Prepared {
+fn prepare(root: &str, section: Option<&str>, preset: super::MaskPreset, cut_caps: bool) -> Prepared {
     let assets = AssetRoot::open(root).map_err(|e| e.to_string())?;
     let resolved = config::resolve_visual(&assets, None, section)?;
-    let model = BodyModel::load_in(&assets, &resolved.relative, &preset.mask())?;
+    let model = BodyModel::load_in_with_caps(&assets, &resolved.relative, &preset.mask(), cut_caps)?;
     Ok((model, resolved))
 }
 
@@ -118,13 +119,13 @@ fn real_equipment_changes_restore_actor_and_keep_upper_body_out_of_view() {
     bag.add(suit, 1);
     let mut state = Outfit::default();
     let preset = super::MaskPreset::Lower;
-    let base = prepare(&root, None, preset).unwrap().1.relative;
+    let base = prepare(&root, None, preset, false).unwrap().1.relative;
     equipment.equip(&bag, suit).unwrap();
     state.observe_equipment(&equipment);
     assert!(state.needs_load());
     assert_eq!(state.desired.as_deref(), Some(suit));
     assert_eq!(bag.count(suit), 0);
-    let (model, visual) = prepare(&root, state.desired.as_deref(), preset).unwrap();
+    let (model, visual) = prepare(&root, state.desired.as_deref(), preset, false).unwrap();
     assert!(visual.source.contains(suit));
     assert_ne!(base, visual.relative);
     let mask = preset.mask();
@@ -151,7 +152,7 @@ fn real_equipment_changes_restore_actor_and_keep_upper_body_out_of_view() {
     assert!(state.needs_load());
     assert_eq!(bag.count(suit), 1);
     assert_eq!(
-        prepare(&root, state.desired.as_deref(), preset)
+        prepare(&root, state.desired.as_deref(), preset, false)
             .unwrap()
             .1
             .relative,
