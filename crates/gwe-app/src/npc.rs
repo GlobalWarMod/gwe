@@ -28,7 +28,7 @@
 
 mod cover;
 mod outfits;
-mod preview_weapon;
+pub(crate) mod preview_weapon;
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
