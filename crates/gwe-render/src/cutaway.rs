@@ -174,38 +174,8 @@ impl CutawaySettings {
 /// Reuse the color-pass mask in world-only cascade variants. The scope and
 /// other independent views keep their ordinary shadow pipelines.
 pub(crate) fn shadow_shader() -> Result<String, String> {
-    let snippet = crate::shader_files::try_load_shader("cutaway.wgsl", false, &[])?;
-    let snippet = snippet.replace("@group(1) @binding(8)", "@group(0) @binding(1)");
-    Ok(snippet + r#"
-struct ShadowPass {
-    light_view_proj: mat4x4<f32>,
-    model: mat4x4<f32>,
-}
-@group(0) @binding(0) var<uniform> shadow_pass: ShadowPass;
-
-struct WorldOut {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-}
-
-@vertex
-fn vs_main(
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-) -> WorldOut {
-    let world = shadow_pass.model * vec4<f32>(position, 1.0);
-    return WorldOut(shadow_pass.light_view_proj * world, world.xyz, normal);
-}
-
-@fragment
-fn fs_main(in: WorldOut) {
-    if (cutaway_discard(in.world_pos, in.clip.xy, in.normal, 0.0)) {
-        discard;
-    }
-}
-
-"#)
+    let src = crate::shader_files::try_load_shader("cutaway_shadow.wgsl", false, &[])?;
+    Ok(src.replace("@group(1) @binding(8)", "@group(0) @binding(1)"))
 }
 
 /// One world-space cut sphere: the point a ray hit plus the cut radius.

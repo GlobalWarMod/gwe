@@ -41,14 +41,24 @@ impl Maps {
             let bg = d.create_bind_group(&BindGroupDesc {
                 label: "local-depth".into(),
                 layout: r.shadow_pass_layout.clone(),
-                entries: vec![BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::UniformBuffer {
-                        buffer: buffer.clone(),
-                        offset: 0,
-                        size,
+                entries: vec![
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: buffer.clone(),
+                            offset: 0,
+                            size,
+                        },
                     },
-                }],
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::UniformBuffer {
+                            buffer: r.cutaway_uniform.clone(),
+                            offset: 0,
+                            size: CUTAWAY_UNIFORM_BYTES,
+                        },
+                    },
+                ],
             })?;
             Ok((buffer, bg))
         };
@@ -208,6 +218,7 @@ impl Renderer {
                                 b.index_start,
                                 b.index_count,
                                 b.material,
+                                false, // Cutaway only affects the primary cascades.
                                 &mut alpha,
                                 &mut material,
                             );

@@ -45,6 +45,7 @@ const BUILTIN_SHADERS: &[(&str, bool)] = &[
     ("cloud_sky_functions", false),
     ("clouds_common", false),
     ("cutaway", false),
+    ("cutaway_shadow", false),
     ("details", true),
     ("env", false),
     ("finish_identity", false),
@@ -154,7 +155,7 @@ impl ShaderSourceRegistry {
             // preceding rank, with registration sequence as the tie-break.
             if !matches!(
                 *stem,
-                "cloud_sky_functions" | "local_volume" | "ray_gather" | "ray_indirect"
+                "cloud_sky_functions" | "cutaway_shadow" | "local_volume" | "ray_gather" | "ray_indirect"
                 | "multi_lamps" | "ray_temporal" | "ray_reflections" | "rain_cover"
                 | "models_lense_scope" | "models_scope_glass" | "scope_material" | "seasonal_leaves"
                 | "snow_mesh" | "snow_mesh_gbuffer" | "snow_mesh_surface" | "snow_drift"
