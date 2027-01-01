@@ -332,6 +332,7 @@ pub(crate) fn register(registry: &mut CVars) {
             Float { min: 0., max: 1. },
             "Footprint relief strength, independent of movement",
         ),
+        ("r_snow_drift", "0", Float { min: 0., max: 1. }, "Snow drifts along solid obstacles"),
         (
             "r_snow_quality",
             "2",
@@ -471,6 +472,7 @@ pub(crate) struct ClimateSettings {
     relief: f32,
     step_gain: f32,
     quality: u8,
+    pub(crate) drift: f32,
     mesh_quality: u8,
     mesh_height: f32,
     mesh_tracks: f32,
@@ -546,6 +548,7 @@ impl ClimateSettings {
             relief: f("r_snow_tracks", 1.),
             step_gain: f("snd_snow_steps", 1.),
             quality: reg.get_i32("r_snow_quality").unwrap_or(2) as u8,
+            drift: f("r_snow_drift", 0.),
             mesh_quality: reg.get_i32("r_snow_mesh").unwrap_or(0) as u8,
             mesh_height: f("r_snow_mesh_height", 1.),
             mesh_tracks: f("r_snow_mesh_tracks", 1.),
@@ -604,6 +607,21 @@ impl Snowpack {
         self.water_mm =
             (self.water_mm + (gain - loss) as f64 * seconds.max(0.) as f64 / 3600.).clamp(0., 100.);
     }
+}
+
+// Extra snow beside obstacles. It is sheltered from the weather and
+// recedes later than the exposed cover. A level reset seeds only a fraction
+// of the configured initial cover.
+fn advance_drift(depth: f64, cfg: ClimateSettings, elapsed: f32, reset: bool, flux: f32, air: f32, ground: f32) -> f64 {
+    if cfg.drift <= 0. {
+        return 0.;
+    }
+    if reset {
+        return (f64::from(cfg.initial) * 0.6).min(15.5);
+    }
+    let gain = 0.65 * flux.clamp(0., 1.) * cfg.rate;
+    let loss = 0.35 * cfg.melt * (0.6 * air.max(0.) + 0.4 * ground.max(0.));
+    (depth + f64::from(gain - loss) * f64::from(elapsed.max(0.)) / 3600.).clamp(0., 15.5)
 }
 
 // Build a full layer in one in-game hour at the autumn peak. Once the
@@ -757,6 +775,7 @@ pub(crate) struct ClimateRuntime {
     temperature: ClimateTemperature,
     thermal: Option<ThermalSample>,
     snow: Snowpack,
+    drift_cm: f64,
     leaf_litter: LeafLitter,
     water_heat: Option<WaterHeat>,
     face: breath::FaceCover,
@@ -900,6 +919,7 @@ impl ClimateRuntime {
             renderer.set_leaf_litter(0.);
             renderer.set_snowfall(0., 1.);
             renderer.set_snow_cover(0., 0, 0., 0.);
+            renderer.set_snow_drift(0.);
             renderer.set_water_ice([0.; 3], 0);
             renderer.set_ice_surface(0., &[]);
             self.tracks.reset_ice();
@@ -984,6 +1004,12 @@ impl ClimateRuntime {
                 thermal.ground,
             );
         }
+        if !underground {
+            self.drift_cm = advance_drift(
+                self.drift_cm, cfg, now.elapsed, reset || saved.is_some(),
+                self.flux * solid, thermal.air, thermal.ground,
+            );
+        }
         self.tracks.configure(
             self.snow.water_mm as f32,
             gwe_render::snow_tracks::TrackConfig {
@@ -1023,6 +1049,11 @@ impl ClimateRuntime {
             renderer.set_ice_surface(snow, &marks);
         }
         renderer.set_snowfall(solid, cfg.particles);
+        renderer.set_snow_drift(if underground || cfg.quality == 0 {
+            0.
+        } else {
+            self.drift_cm as f32 * cfg.drift
+        });
         renderer.set_snow_cover(
             if underground {
                 0.
@@ -1104,6 +1135,17 @@ mod tests {
 
     fn settings() -> ClimateSettings {
         ClimateSettings::read(&lock(&new_registry()))
+    }
+
+    #[test]
+    fn drifts_accumulate_and_melt_after_open_snow() {
+        let mut cfg = settings();
+        assert_eq!(advance_drift(6., cfg, 3600., false, 1., -5., -2.), 0.);
+        cfg.drift = 1.;
+        let cold = advance_drift(0., cfg, 3600., false, 1., -5., -2.);
+        let thaw = advance_drift(cold, cfg, 3600., false, 0., 5., 5.);
+        assert!(cold > thaw && thaw > 0.);
+        assert_eq!(advance_drift(thaw, cfg, 86400., false, 0., 5., 5.), 0.);
     }
 
     #[test]
