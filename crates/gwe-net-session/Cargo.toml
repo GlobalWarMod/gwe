@@ -27,6 +27,7 @@ gwe-assets-xray = { path = "../gwe-assets-xray" }
 gwe-profiler = { path = "../gwe-profiler" }
 # Simulation world driven by replication/intents (`WorldSim`) - split out of gwe-headless
 # in wave 23A so this shared session crate can be used by both `gwe` and the dedicated server.
+gwe-alife = { path = "../gwe-alife" }
 gwe-sim = { path = "../gwe-sim" }
 # Wave 44E: GWESAVE container codec for the server save sections.
 gwe-save = { path = "../gwe-save" }

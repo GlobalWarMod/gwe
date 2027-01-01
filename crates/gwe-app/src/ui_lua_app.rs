@@ -708,6 +708,7 @@ impl LuaUiApp {
         dt: f32,
         renderer: &mut Renderer,
         marker_world: Option<crate::pda_app::MarkerWorld<'_>>,
+        remote_reports: Option<(u64, &[gwe_headless::sim::SquadReport])>,
     ) -> Result<FrameOutcome, String> {
         let _z = gwe_profiler::zone!("ui_lua/frame");
         let dt = if dt.is_finite() {
@@ -733,6 +734,7 @@ impl LuaUiApp {
         dt: f32,
         renderer: &mut Renderer,
         marker_world: Option<crate::pda_app::MarkerWorld<'_>>,
+        remote_reports: Option<(u64, &[gwe_headless::sim::SquadReport])>,
     ) -> Result<FrameOutcome, String> {
         let _z = gwe_profiler::zone!("ui_lua/update");
         let t0 = Instant::now();
@@ -757,7 +759,7 @@ impl LuaUiApp {
         };
 
         let pda_rev = self.pda.as_mut().map_or(0, |pda| {
-            pda.sync(viewport, self.user_scale, &mut self.shaper, marker_world);
+            pda.sync(viewport, self.user_scale, &mut self.shaper, marker_world, remote_reports);
             pda.revision()
         });
         let save_menu_rev = match self.save_menu.as_mut() {
@@ -2057,7 +2059,7 @@ mod tests {
         ui.enable_hud();
         ui.toggle_pda();
         let pda = ui.pda.as_mut().unwrap();
-        pda.sync([1024.0, 768.0], 1.0, &mut ui.shaper, None);
+        pda.sync([1024.0, 768.0], 1.0, &mut ui.shaper, None, None);
         let empty_quads = pda.draw().quad_count;
 
         let server = LuaApi::open(&root, LuaApiConfig::new()).unwrap();
@@ -2072,7 +2074,7 @@ mod tests {
         ui.toggle_pda();
         ui.toggle_pda();
         let pda = ui.pda.as_mut().unwrap();
-        pda.sync([1024.0, 768.0], 1.0, &mut ui.shaper, None);
+        pda.sync([1024.0, 768.0], 1.0, &mut ui.shaper, None, None);
         assert!(pda.draw().quad_count > empty_quads);
         let check = |stage: &str, ready: bool, count: u32, money: u32| {
             ui.api()

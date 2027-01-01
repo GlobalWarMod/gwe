@@ -808,6 +808,7 @@ impl NetSession {
             incarnation: self.join_count.wrapping_add(self.reconnect.stats.resumed + 1) as u32,
             peer,
             name: entry.name.clone(),
+            living_world: Default::default(),
         });
         // Full resync: the replication state of this peer is brand new, so the next publish
         // is a full snapshot (`base_tick == 0`) for every object in its interest set.

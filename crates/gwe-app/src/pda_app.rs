@@ -673,6 +673,7 @@ impl PdaApp {
         scale: f32,
         shaper: &mut TextShaper,
         world: Option<MarkerWorld<'_>>,
+        remote_reports: Option<(u64, &[SquadReport])>,
     ) {
         if !self.open {
             if self.dirty {
@@ -695,14 +696,18 @@ impl PdaApp {
             }
         }
         let now = Instant::now();
-        let epoch = world.as_ref().map(|world| world.view.header().epoch);
+        let epoch = remote_reports.map(|(epoch, _)| epoch)
+            .or_else(|| world.as_ref().map(|world| world.view.header().epoch));
+        let reports = remote_reports.map(|(_, reports)| reports)
+            .or_else(|| world.as_ref().map(|world| world.view.squad_reports()))
+            .unwrap_or_default();
         if catalog_changed
             || self.world_epoch != epoch
+            || self.squad_reports.as_slice() != reports
             || self
                 .last_poll
                 .is_none_or(|last| now.duration_since(last) >= POLL_INTERVAL)
         {
-            let reports = world.as_ref().map_or(&[][..], |world| world.view.squad_reports());
             if self.world_epoch != epoch {
                 self.squad_reports.clear();
                 self.last_squad_change = None;
@@ -1326,19 +1331,19 @@ mod tests {
         let mut shaper = TextShaper::new(fonts);
 
         let viewport = [1280.0, 720.0];
-        pda.sync(viewport, 1.0, &mut shaper, None);
+        pda.sync(viewport, 1.0, &mut shaper, None, None);
         assert!(pda.draw().indices.is_empty());
         assert_eq!(pda.revision(), 0);
 
         pda.toggle();
-        pda.sync(viewport, 1.0, &mut shaper, None);
+        pda.sync(viewport, 1.0, &mut shaper, None, None);
         assert!(!pda.draw().indices.is_empty());
         let open_revision = pda.revision();
-        pda.sync(viewport, 1.0, &mut shaper, None);
+        pda.sync(viewport, 1.0, &mut shaper, None, None);
         assert_eq!(pda.revision(), open_revision);
 
         assert!(pda.key(UiKey::Escape, true, false));
-        pda.sync(viewport, 1.0, &mut shaper, None);
+        pda.sync(viewport, 1.0, &mut shaper, None, None);
         assert!(pda.draw().indices.is_empty());
         assert_eq!(pda.revision(), open_revision + 1);
     }

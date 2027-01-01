@@ -725,6 +725,7 @@ impl AudioApp {
         surfaces: StepSurfaces<'_>,
         sim_shots: Option<(SimSnapshot, &[PositionalShot])>,
         world: Option<&WorldView>,
+        remote_camps: Option<(u64, &[gwe_headless::sim::CampfireView])>,
     ) {
         let crossed = self.footstep_cursor.crossed(gait_cycles, paused);
         let footstep = if let (true, Some(p), Some((_, contact))) =
@@ -759,14 +760,17 @@ impl AudioApp {
         };
         let has_listener = player.is_some();
         self.present(player, footstep, sim_shots);
-        let nearest = world.filter(|_| !paused && has_listener && !self.detach_pending)
-            .and_then(|view| {
+        let camps = remote_camps.or_else(|| {
+            world.map(|view| (view.header().epoch, view.lit_campfires()))
+        });
+        let nearest = camps.filter(|_| !paused && has_listener && !self.detach_pending)
+            .and_then(|(epoch, camps)| {
                 let listener = glam::Vec3::from_array(self.listener.position);
-                view.lit_campfires().iter()
+                camps.iter()
                     .map(|fire| (fire, listener.distance_squared(glam::Vec3::from_array(fire.position))))
                     .filter(|(_, distance)| *distance < 16.0 * 16.0)
                     .min_by(|(_, a), (_, b)| a.total_cmp(b))
-                    .map(|(fire, _)| ((view.header().epoch, fire.id), fire.position))
+                    .map(|(fire, _)| ((epoch, fire.id), fire.position))
             });
         let previous = self.campfire_voice;
         let key = nearest.map(|(key, _)| key);
