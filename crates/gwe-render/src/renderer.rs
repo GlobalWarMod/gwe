@@ -1883,6 +1883,7 @@ pub struct Renderer {
     authored_sky: bool,
     sky_clock: crate::celestial::SkyClock,
     original_sky_day: Option<f32>,
+    leaf_litter: f32,
     snow_cover: [f32; 2],
     snow_mesh: snow_mesh::Layer,
     snow_tracks: crate::snow_tracks::SnowTracks,
@@ -5145,6 +5146,7 @@ impl Renderer {
         authored_sky: false,
         sky_clock: Default::default(),
         original_sky_day: None,
+        leaf_litter: 0.,
         snow_cover: [0.; 2],
         snow_mesh: Default::default(),
         snow_tracks: Default::default(),
@@ -7693,6 +7695,14 @@ impl Renderer {
         }
     }
 
+    pub fn set_leaf_litter(&mut self, coverage: f32) {
+        let next = if coverage.is_finite() { coverage.clamp(0., 1.) } else { 0. };
+        if self.leaf_litter != next {
+            self.leaf_litter = next;
+            self.env_visual_dirty = true;
+        }
+    }
+
     pub fn set_snow_cover(&mut self, cm: f32, quality: u8, through: f32, leaves: f32) {
         // Surface colour saturates at 10 cm. Geometry uses the real depth.
         self.snow_mesh.set_depth(cm, quality, through);
@@ -9155,6 +9165,10 @@ impl Renderer {
                 controls.fog_volume,
                 self.sky_for_background().sanitized().horizon_color,
             );
+        }
+        if !self.underground {
+            // The fourth sky LUT alpha lane is free after the three mist colour lanes.
+            packed[crate::weather_visual::ATMOSPHERE_START + 15] = self.leaf_litter;
         }
         // Mask every weather update, including interpolated cycles and flashes.
         if self.underground {

@@ -558,6 +558,22 @@ mod tests {
         assert!(!shadow.contains("let cmp_depth = ndc.z - depth_bias;"));
     }
 
+    #[test]
+    fn leaf_litter_shaders_validate_in_both_world_passes() {
+        let root = crate::shader_files::canonical_shader_dir();
+        if !root.join("leaf_litter.wgsl").is_file() {
+            return;
+        }
+        for (name, source) in [
+            ("world", world_wgsl()),
+            ("world_gbuffer", world_gbuffer_wgsl()),
+        ] {
+            assert!(source.contains("fn ground_leaf_litter("), "{name}");
+            assert!(source.contains("let litter = ground_leaf_litter("), "{name}");
+            naga_validate(name, &source);
+        }
+    }
+
     /// Parses + validates one WGSL source with naga (the same front-end the
     /// wgpu backend uses), panicking with the annotated source on error.
     fn naga_validate(name: &str, src: &str) {
