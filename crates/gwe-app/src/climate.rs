@@ -10,7 +10,7 @@ use gwe_render::Renderer;
 pub const SNOW_STATE: &str = "g_snow_state";
 pub const LEAF_LITTER_STATE: &str = "r_leaf_litter_state";
 pub const LEAF_LITTER_SAVE: &str = "r_leaf_litter_save";
-const LEAF_LITTER_STATE_BYTES: usize = "v1:".len() + 16;
+const LEAF_LITTER_STATE_BYTES: usize = "v2:".len() + 48;
 // Full footprint history plus up to 128 bounded, level-keyed ice marks.
 pub const STATE_MAX: usize = 81 * 1024;
 
@@ -27,7 +27,7 @@ pub(crate) fn register(registry: &mut CVars) {
         StrBytes {
             max_len: LEAF_LITTER_STATE_BYTES,
         },
-        "Saved ground coverage of fallen leaves (internal, not archived)",
+        "Saved coverage and drift of fallen leaves (internal, not archived)",
     ));
     for (name, default, kind, help) in [
         (
@@ -428,13 +428,13 @@ pub(crate) fn register(registry: &mut CVars) {
             "r_leaf_drift",
             "0",
             Float { min: 0., max: 1. },
-            "Local ground litter below crowns and downwind of them",
+            "Strength of local leaf accumulation and wind transport",
         ),
         (
             LEAF_LITTER_SAVE,
             "1",
             Bool,
-            "Keep ground coverage of fallen leaves in local saves",
+            "Keep fallen leaves and wind deposition in local saves",
         ),
         (
             "r_snow_particles",
@@ -637,52 +637,91 @@ fn advance_drift(depth: f64, cfg: ClimateSettings, elapsed: f32, reset: bool, fl
 
 // Build a full layer in one in-game hour at the autumn peak. Once the
 // drop subsides, the layer takes an in-game day to clear.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LeafLitterState {
+    coverage: f64,
+    // Normalized displacement of deposits, in world X/Z.
+    drift: [f64; 2],
+}
+
 #[derive(Default)]
 struct LeafLitter {
-    coverage: f64,
+    state: LeafLitterState,
     restored: bool,
 }
 
 impl LeafLitter {
-    fn restore(&mut self, coverage: Option<f64>) {
-        self.coverage = coverage.unwrap_or_default();
-        self.restored = coverage.is_some();
+    fn restore(&mut self, state: Option<LeafLitterState>) {
+        self.state = state.unwrap_or_default();
+        self.restored = state.is_some();
     }
 
     fn snapshot(&self) -> String {
-        if self.coverage > 0. {
-            format!("v1:{:016x}", self.coverage.to_bits())
+        if self.state.coverage == 0. {
+            return String::new();
+        }
+        let coverage = self.state.coverage.to_bits();
+        let [x, z] = self.state.drift;
+        if x == 0. && z == 0. {
+            format!("v1:{coverage:016x}")
         } else {
-            String::new()
+            format!("v2:{coverage:016x}{:016x}{:016x}", x.to_bits(), z.to_bits())
         }
     }
 
-    fn advance(&mut self, now: &CalendarSample, autumn: f32, underground: bool) {
+    fn advance(&mut self, now: &CalendarSample, autumn: f32, underground: bool, wind: [f64; 2]) {
         // The first calendar sample establishes the clock after a slot load.
         if std::mem::take(&mut self.restored) {
             return;
         }
         if now.reset {
-            self.coverage = 0.;
+            self.state = Default::default();
         } else if !underground {
             let falling = ((f64::from(autumn) - 0.45) / 0.55).clamp(0., 1.);
             let per_second = falling / 3600. - (1. - falling) / 86_400.;
-            self.coverage = (self.coverage + per_second * f64::from(now.elapsed)).clamp(0., 1.);
+            let elapsed = f64::from(now.elapsed);
+            self.state.coverage = (self.state.coverage + per_second * elapsed).clamp(0., 1.);
+            let speed = wind[0].hypot(wind[1]);
+            if self.state.coverage == 0. {
+                self.state.drift = [0.; 2];
+            } else if speed > 0.001 {
+                // In calm weather deposits stay where the previous wind left them.
+                let blend = -(-elapsed * speed / 240.).exp_m1();
+                for (offset, target) in self.state.drift.iter_mut().zip(wind) {
+                    *offset += (target - *offset) * blend;
+                }
+            }
         }
     }
 
     fn visible(&self, strength: f32, underground: bool) -> f32 {
-        if underground { 0. } else { self.coverage as f32 * strength }
+        if underground { 0. } else { self.state.coverage as f32 * strength }
     }
 }
 
-pub(crate) fn parse_leaf_litter_snapshot(text: &str) -> Option<f64> {
-    let bits = text.strip_prefix("v1:")?;
-    if text.len() != LEAF_LITTER_STATE_BYTES || !bits.bytes().all(|b| b.is_ascii_hexdigit()) {
+fn leaf_drift_wind(direction: f32, velocity: f32) -> [f64; 2] {
+    if !direction.is_finite() || !velocity.is_finite() {
+        return [0.; 2];
+    }
+    let speed = (f64::from(velocity) / 20.).clamp(0., 1.);
+    let (z, x) = f64::from(direction).to_radians().sin_cos();
+    [x * speed, z * speed]
+}
+
+pub(crate) fn parse_leaf_litter_snapshot(text: &str) -> Option<LeafLitterState> {
+    let (version, bits) = text.split_once(':')?;
+    let read = |hex: &str| Some(f64::from_bits(u64::from_str_radix(hex, 16).ok()?));
+    if !bits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let coverage = f64::from_bits(u64::from_str_radix(bits, 16).ok()?);
-    (0.0..=1.0).contains(&coverage).then_some(coverage)
+    let (coverage, drift) = match (version, bits.len()) {
+        ("v1", 16) => (read(bits)?, [0.; 2]),
+        ("v2", 48) => (read(&bits[..16])?, [read(&bits[16..32])?, read(&bits[32..])?]),
+        _ => return None,
+    };
+    let [x, z] = drift;
+    ((0.0..=1.0).contains(&coverage) && x.hypot(z) <= 1. + 1e-12)
+        .then_some(LeafLitterState { coverage, drift })
 }
 
 struct Resume {
@@ -937,6 +976,7 @@ impl ClimateRuntime {
             renderer.set_autumn_leaves(0.);
             renderer.set_leaf_litter(0.);
             renderer.set_leaf_drift(0.);
+            renderer.set_leaf_deposition_offset([0.; 2]);
             renderer.set_snowfall(0., 1.);
             renderer.set_snow_cover(0., 0, 0., 0.);
             renderer.set_snow_drift(0.);
@@ -997,7 +1037,14 @@ impl ClimateRuntime {
                 rain_threshold: cfg.rain_threshold,
             },
         );
-        self.leaf_litter.advance(now, thermal.season[3], underground);
+        let rain = renderer.rain();
+        let wind = if cfg.leaf_drift > 0. {
+            leaf_drift_wind(rain.wind_direction, rain.wind_velocity)
+        } else {
+            [0.; 2]
+        };
+        self.leaf_litter.advance(now, thermal.season[3], underground, wind);
+        renderer.set_leaf_deposition_offset(self.leaf_litter.state.drift.map(|v| v as f32));
         renderer.set_leaf_litter(self.leaf_litter.visible(cfg.leaf_litter_strength, underground));
         renderer.set_leaf_drift(if underground { 0. } else { cfg.leaf_drift });
         let leaves_strength = if underground || !cfg.seasonal_leaves {
@@ -1239,44 +1286,76 @@ mod tests {
     fn leaf_litter_accumulates_and_clears_with_calendar_time() {
         let mut layer = LeafLitter::default();
         let mut time = CalendarSample { day: 285., hour: 12., elapsed: 900., reset: false };
-        layer.advance(&time, 1., false);
+        layer.advance(&time, 1., false, [0.; 2]);
         assert_eq!(layer.visible(1., false), 0.25);
         assert_eq!(layer.visible(0.5, false), 0.125);
         assert_eq!(layer.visible(0., false), 0.);
-        layer.advance(&time, 1., true);
+        layer.advance(&time, 1., true, [0.; 2]);
         assert_eq!(layer.visible(1., false), 0.25);
         assert_eq!(layer.visible(1., true), 0.);
 
         time.elapsed = 3600.;
-        layer.advance(&time, 1., false);
+        layer.advance(&time, 1., false, [0.; 2]);
         assert_eq!(layer.visible(1., false), 1.);
         time.elapsed = 43_200.;
-        layer.advance(&time, 0., false);
+        layer.advance(&time, 0., false, [0.; 2]);
         assert_eq!(layer.visible(1., false), 0.5);
         time.reset = true;
-        layer.advance(&time, 1., false);
+        layer.advance(&time, 1., false, [0.; 2]);
         assert_eq!(layer.visible(1., false), 0.);
     }
 
     #[test]
     fn leaf_litter_restore_survives_first_calendar_reset() {
         let mut layer = LeafLitter::default();
-        layer.restore(Some(0.375));
+        layer.restore(parse_leaf_litter_snapshot("v1:3fd8000000000000"));
         let mut time = CalendarSample {
             day: 285.,
             hour: 12.,
             elapsed: 0.,
             reset: true,
         };
-        layer.advance(&time, 1., false);
+        layer.advance(&time, 1., false, [0.; 2]);
         assert_eq!(layer.visible(1., false), 0.375);
         time.reset = false;
         time.elapsed = 900.;
-        layer.advance(&time, 1., false);
+        layer.advance(&time, 1., false, [0.; 2]);
         assert_eq!(layer.visible(1., false), 0.625);
         time.reset = true;
-        layer.advance(&time, 1., false);
+        layer.advance(&time, 1., false, [0.; 2]);
         assert_eq!(layer.visible(1., false), 0.);
+    }
+
+    #[test]
+    fn leaf_deposition_moves_gradually_and_survives_reload_in_calm_weather() {
+        let mut layer = LeafLitter::default();
+        let mut time = CalendarSample { day: 285., hour: 12., elapsed: 240., reset: false };
+        let wind = leaf_drift_wind(90., 20.);
+        assert!(wind[0].abs() < 1e-12);
+        assert_eq!(wind[1], 1.);
+        assert_eq!(leaf_drift_wind(0., 0.), [0.; 2]);
+        assert_eq!(leaf_drift_wind(f32::NAN, 20.), [0.; 2]);
+
+        layer.advance(&time, 1., false, wind);
+        assert!((0.6..0.7).contains(&layer.state.drift[1]));
+        let snapshot = layer.snapshot();
+        assert!(snapshot.starts_with("v2:"));
+
+        let mut resumed = LeafLitter::default();
+        resumed.restore(parse_leaf_litter_snapshot(&snapshot));
+        time.reset = true;
+        resumed.advance(&time, 1., false, [-1., 0.]);
+        assert_eq!(resumed.snapshot(), snapshot);
+
+        time.reset = false;
+        resumed.advance(&time, 1., false, [0.; 2]);
+        assert_eq!(resumed.state.drift, layer.state.drift);
+        resumed.advance(&time, 1., true, [-1., 0.]);
+        assert_eq!(resumed.state.drift, layer.state.drift);
+        resumed.advance(&time, 1., false, [-1., 0.]);
+        assert!((-0.7..-0.6).contains(&resumed.state.drift[0]));
+        assert!(resumed.state.drift[1] > 0.);
+        assert!(resumed.state.drift[1] < layer.state.drift[1]);
     }
 
     #[test]
