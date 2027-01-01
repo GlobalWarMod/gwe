@@ -394,6 +394,12 @@ pub(crate) fn register(registry: &mut CVars) {
             "Density of windblown leaves during autumn",
         ),
         (
+            "r_autumn_leaf_canopy",
+            "1",
+            Bool,
+            "Emit autumn leaves from nearby deciduous canopy geometry",
+        ),
+        (
             "r_snow_particles",
             "1",
             Float { min: 0.0, max: 1.0 },
@@ -446,6 +452,7 @@ pub(crate) struct ClimateSettings {
     seasonal_leaves: bool,
     seasonal_leaves_strength: f32,
     autumn_leaves: f32,
+    autumn_leaf_canopy: bool,
 }
 impl ClimateSettings {
     pub(crate) fn read(reg: &CVars) -> Self {
@@ -522,6 +529,7 @@ impl ClimateSettings {
             seasonal_leaves: reg.get_bool("r_season_foliage").unwrap_or(true),
             seasonal_leaves_strength: f("r_season_foliage_strength", 1.),
             autumn_leaves: f("r_autumn_leaves", 1.),
+            autumn_leaf_canopy: reg.get_bool("r_autumn_leaf_canopy").unwrap_or(true),
         }
     }
 
@@ -856,6 +864,7 @@ impl ClimateRuntime {
             cfg.seasonal_leaves_strength
         };
         renderer.set_seasonal_leaves(thermal.season, leaves_strength);
+        renderer.set_autumn_leaf_canopy(cfg.autumn_leaf_canopy);
         renderer.set_autumn_leaves(if underground { 0. } else { thermal.season[3] * cfg.autumn_leaves });
         self.flux = if underground { 0. } else { density };
         let solid = thermal.snow_fraction;

@@ -386,9 +386,72 @@ fn append_snow_vertices(out: &mut Vec<f32>, quads: u32, eye: Vec3, time: f32, we
     }
 }
 
+const LEAF_CELL_METRES: f32 = 4.0;
+const LEAF_VIEW_RADIUS: f32 = 19.0;
+const LEAF_ANCHORS_PER_CELL: usize = 16;
+
+#[derive(Default)]
+struct LeafCanopy {
+    cells: HashMap<[i32; 2], Vec<(u32, Vec3)>>,
+}
+
+impl LeafCanopy {
+    fn cell(position: Vec3) -> [i32; 2] {
+        [position.x, position.z].map(|v| (v / LEAF_CELL_METRES).floor() as i32)
+    }
+
+    fn from_world(mesh: &WorldMesh, batches: &[MaterialBatch]) -> Self {
+        let mut canopy = Self::default();
+        for batch in batches.iter().filter(|b| b.seasonal_leaves && b.blend == WorldBlendMode::AlphaTest) {
+            let start = batch.index_start as usize;
+            let end = start + batch.index_count as usize;
+            for (offset, triangle) in mesh.indices[start..end].chunks_exact(3).enumerate() {
+                let position = |index: u32| {
+                    let vertex = index as usize * WORLD_VERTEX_FLOATS;
+                    mesh.vertices.get(vertex..vertex + 3).map(|p| Vec3::new(p[0], p[1], p[2]))
+                };
+                let (Some(a), Some(b), Some(c)) =
+                    (position(triangle[0]), position(triangle[1]), position(triangle[2]))
+                else { continue };
+                if !a.is_finite() || !b.is_finite() || !c.is_finite()
+                    || (b - a).cross(c - a).length_squared() <= 1e-8
+                {
+                    continue;
+                }
+                let index = batch.index_start.wrapping_add((offset as u32).wrapping_mul(3));
+                let u = rain_hash(index, 41).sqrt();
+                let v = rain_hash(index, 42);
+                let anchor = a * (1.0 - u) + b * (u * (1.0 - v)) + c * (u * v);
+                if anchor.is_finite() {
+                    let cell = canopy.cells.entry(Self::cell(anchor)).or_default();
+                    if cell.len() < LEAF_ANCHORS_PER_CELL {
+                        cell.push((index, anchor));
+                    }
+                }
+            }
+        }
+        canopy
+    }
+
+    fn visible(&self, eye: Vec3, density: f32) -> impl Iterator<Item = (u32, Option<Vec3>)> + '_ {
+        let [x, z] = Self::cell(eye);
+        let range = (LEAF_VIEW_RADIUS / LEAF_CELL_METRES).ceil() as i32;
+        (-range..=range)
+            .flat_map(move |dx| (-range..=range).map(move |dz| [x.saturating_add(dx), z.saturating_add(dz)]))
+            .filter_map(|cell| self.cells.get(&cell))
+            .flatten()
+            .copied()
+            .filter(move |&(seed, anchor)| {
+                eye.distance_squared(anchor) < LEAF_VIEW_RADIUS * LEAF_VIEW_RADIUS
+                    && (density >= 1.0 || rain_hash(seed, 43) < density)
+            })
+            .map(|(seed, anchor)| (seed, Some(anchor)))
+    }
+}
+
 fn append_autumn_leaf_vertices(
     out: &mut Vec<f32>,
-    quads: u32,
+    sources: impl Iterator<Item = (u32, Option<Vec3>)>,
     eye: Vec3,
     time: f32,
     weather: &RainSettings,
@@ -401,29 +464,39 @@ fn append_autumn_leaf_vertices(
     } else {
         Vec3::ZERO
     };
-    out.reserve(quads as usize * 4 * RAIN_VERTEX_FLOATS);
-    for i in 0..quads {
+    for (i, anchor) in sources {
         let sample = |salt| rain_hash(i, salt);
         let speed = 0.45 + 0.75 * sample(30);
-        let lifetime = volume.y / speed;
+        let lifetime = if anchor.is_some() { 5.0 + 5.0 * sample(44) } else { volume.y / speed };
         let age = (time + lifetime * sample(31)).rem_euclid(lifetime);
         let phase = age / lifetime;
-        let (sway, crosswind) =
-            (time * (1.3 + sample(32)) + std::f32::consts::TAU * sample(33)).sin_cos();
-        let world = Vec3::new(sample(34) * volume.x, -age * speed, sample(35) * volume.z)
-            + wind * age
-            + Vec3::new(0.42 * sway, 0.12 * crosswind, 0.32 * crosswind);
-        let offset = world - eye + half;
-        let local = Vec3::new(
-            offset.x.rem_euclid(volume.x),
-            offset.y.rem_euclid(volume.y),
-            offset.z.rem_euclid(volume.z),
-        ) - half;
-        let edge = (1.0 - (local.abs() / half).max_element()) * 4.0;
+        let frequency = 1.3 + sample(32);
+        let initial_phase = std::f32::consts::TAU * sample(33);
+        let (sway, crosswind) = (time * frequency + initial_phase).sin_cos();
+        let (center, edge) = if let Some(anchor) = anchor {
+            let (initial_sway, initial_crosswind) =
+                ((time - age) * frequency + initial_phase).sin_cos();
+            let center = anchor + wind * age + Vec3::new(
+                0.42 * (sway - initial_sway),
+                -age * speed + 0.12 * (crosswind - initial_crosswind),
+                0.32 * (crosswind - initial_crosswind),
+            );
+            let edge = (LEAF_VIEW_RADIUS - eye.distance(anchor)) * 0.25;
+            (center, edge)
+        } else {
+            let world = Vec3::new(sample(34) * volume.x, -age * speed, sample(35) * volume.z)
+                + wind * age + Vec3::new(0.42 * sway, 0.12 * crosswind, 0.32 * crosswind);
+            let offset = world - eye + half;
+            let local = Vec3::new(
+                offset.x.rem_euclid(volume.x),
+                offset.y.rem_euclid(volume.y),
+                offset.z.rem_euclid(volume.z),
+            ) - half;
+            (eye + local, (1.0 - (local.abs() / half).max_element()) * 4.0)
+        };
         let lifetime_fade = phase.min(1.0 - phase) * 16.0;
-        let near = (local.length() - 0.35) * 1.7;
+        let near = (eye.distance(center) - 0.35) * 1.7;
         let alpha = edge.clamp(0.0, 1.0) * lifetime_fade.clamp(0.0, 1.0) * near.clamp(0.0, 1.0);
-        let center = eye + local;
         let size = 0.045 + 0.073 * sample(36);
         let tumble = glam::Quat::from_euler(
             glam::EulerRot::YXZ,
@@ -1046,6 +1119,7 @@ struct WorldGpu {
     /// Unculled fallback for the water SSR visibility check.
     has_water: bool,
     has_tree_wind: bool,
+    leaf_canopy: LeafCanopy,
     water_mesh: water_mesh::Surface,
     /// Material batches in draw order (grouped by base texture).
     batches: Vec<WorldBatchGpu>,
@@ -1264,6 +1338,7 @@ struct CloudsGpu {
 struct RainGpu {
     /// Frame-local index of the actual vertex buffer for each view.
     sources: Vec<usize>,
+    view_quads: Vec<u32>,
     /// Per-view vertex buffers (`views[vi]` owns `vbs[vi]`).
     vbs: Vec<Buffer>,
     ib: Buffer,
@@ -1281,7 +1356,7 @@ struct RainGpu {
     staging: Vec<f32>,
     /// Little-endian byte form of `staging` (reused upload buffer).
     staging_bytes: Vec<u8>,
-    /// Quads written for the current frame (`0` = no rain draw).
+    /// Maximum quads written to any view in the current frame.
     quads: u32,
 }
 
@@ -1983,6 +2058,7 @@ pub struct Renderer {
     rain: RainSettings,
     snowfall: Snowfall,
     autumn_leaves: f32,
+    autumn_leaf_canopy: bool,
     /// Weather visual v2 settings (`set_weather_visual`): height fog, wet
     /// surfaces, second rain layer + gusts. Default = all off.
     weather_visual: WeatherVisualSettings,
@@ -4845,6 +4921,7 @@ impl Renderer {
         let lens_dot_gpu = optic_views.then(make_dot).transpose()?;
         let rain_gpu = RainGpu {
             sources: (0..rain_vbs.len()).collect(),
+            view_quads: vec![0; rain_vbs.len()],
             vbs: rain_vbs,
             ib: rain_ib,
             texture: rain_streak_tex.clone(),
@@ -5195,6 +5272,7 @@ impl Renderer {
         rain: RainSettings::default(),
         snowfall: Snowfall::default(),
         autumn_leaves: 0.0,
+        autumn_leaf_canopy: true,
         rain_gpu,
         weather_visual: WeatherVisualSettings::default(),
         puddle_level: None,
@@ -6014,6 +6092,7 @@ impl Renderer {
             compressed_textures: stats.compressed_textures,
             textures: tex_gpus,
             water_mesh: water_mesh::Surface::capture(mesh, batches),
+            leaf_canopy: LeafCanopy::from_world(mesh, batches),
             has_tree_wind: batches.iter().any(|b| b.tree_wind && b.blend == WorldBlendMode::AlphaTest),
             has_water: materials
                 .iter()
@@ -8916,6 +8995,10 @@ impl Renderer {
         self.autumn_leaves = if density.is_finite() { density.clamp(0.0, 1.0) } else { 0.0 };
     }
 
+    pub fn set_autumn_leaf_canopy(&mut self, enabled: bool) {
+        self.autumn_leaf_canopy = enabled;
+    }
+
     /// Loads the leaf sprite, replacing the procedural silhouette.
     pub fn set_autumn_leaf_texture(&mut self, texture: &WorldTexture) -> Result<(), RhiError> {
         if texture.is_valid() {
@@ -9615,7 +9698,8 @@ impl Renderer {
         let max_bytes = RAIN_BUFFER_QUADS * 4 * RAIN_VERTEX_STRIDE as usize;
         let view_count = self.views.len().min(self.rain_gpu.vbs.len());
         {
-            self.rain_gpu.quads = quads;
+            self.rain_gpu.quads = 0;
+            self.rain_gpu.view_quads.fill(0);
             if quads > 0 {
                 let _rain = gwe_profiler::zone!("render/rain_vertices");
                 let share = self.visual_flags & VISUAL_RAIN_SHARE != 0;
@@ -9634,6 +9718,7 @@ impl Renderer {
                             rg.sources[j] == j && self.views[j].camera.position == eye
                         }) {
                             rg.sources[vi] = owner;
+                            rg.view_quads[vi] = rg.view_quads[owner];
                             continue;
                         }
                     }
@@ -9651,7 +9736,15 @@ impl Renderer {
                         append_snow_vertices(&mut rg.staging, snow, eye, self.anim_time, &self.rain);
                     }
                     if leaves > 0 {
-                        append_autumn_leaf_vertices(&mut rg.staging, leaves, eye, self.anim_time, &self.rain);
+                        if self.autumn_leaf_canopy {
+                            if let Some(world) = &self.world {
+                                let sources = world.leaf_canopy.visible(eye, self.autumn_leaves).take(leaves as usize);
+                                append_autumn_leaf_vertices(&mut rg.staging, sources, eye, self.anim_time, &self.rain);
+                            }
+                        } else {
+                            let sources = (0..leaves).map(|seed| (seed, None));
+                            append_autumn_leaf_vertices(&mut rg.staging, sources, eye, self.anim_time, &self.rain);
+                        }
                     }
                     let bytes = if share && cfg!(target_endian = "little") {
                         bytemuck::cast_slice::<f32, u8>(&rg.staging)
@@ -9663,7 +9756,12 @@ impl Renderer {
                         }
                         &rg.staging_bytes[..]
                     };
-                    self.device.write_buffer(&rg.vbs[vi], 0, &bytes[..bytes.len().min(max_bytes)]);
+                    let drawn = (bytes.len() / (4 * RAIN_VERTEX_STRIDE as usize)) as u32;
+                    rg.view_quads[vi] = drawn;
+                    rg.quads = rg.quads.max(drawn);
+                    if drawn > 0 {
+                        self.device.write_buffer(&rg.vbs[vi], 0, &bytes[..bytes.len().min(max_bytes)]);
+                    }
                 }
             }
         }
@@ -13685,11 +13783,10 @@ impl Renderer {
     }
 
 
-    /// Draws the frame's rain streaks (wave 20B): `rain_gpu.quads`
-    /// camera-facing alpha-blended quads (`effects\rain`), depth tested
+    /// Draws this view's alpha-blended precipitation quads, depth tested
     /// against the scene (no depth write, no shadows). `0` quads = no draw.
     fn record_rain(&self, pe: &mut dyn RenderPassEncoder, view_index: usize) {
-        let quads = self.rain_gpu.quads;
+        let quads = self.rain_gpu.view_quads.get(view_index).copied().unwrap_or(0);
         if quads == 0 {
             return;
         }
@@ -17591,11 +17688,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn canopy_leaf_birth_stays_on_geometry_and_ignores_camera_translation() {
+        let mut mesh = WorldMesh::default();
+        for p in [[0., 8., 0.], [1., 8., 0.], [0., 8., 1.]] {
+            let mut vertex = [0.; WORLD_VERTEX_FLOATS];
+            vertex[..3].copy_from_slice(&p);
+            mesh.vertices.extend_from_slice(&vertex);
+        }
+        mesh.indices.extend([0, 1, 2]);
+        let mut material = MaterialBatch { index_count: 3, blend: WorldBlendMode::AlphaTest, ..Default::default() };
+        assert!(LeafCanopy::from_world(&mesh, &[material]).cells.is_empty());
+        material.seasonal_leaves = true;
+        let canopy = LeafCanopy::from_world(&mesh, &[material]);
+        let sources: Vec<_> = canopy.visible(Vec3::ZERO, 1.0).collect();
+        assert_eq!(sources.len(), 1);
+        assert!(canopy.visible(Vec3::splat(100.0), 1.0).next().is_none());
+        assert!(canopy.visible(Vec3::ZERO, 0.0).next().is_none());
+        let (seed, anchor) = sources[0];
+        let anchor = anchor.unwrap();
+        assert!((anchor.y - 8.0).abs() < 1e-5);
+        assert!(anchor.x >= 0.0 && anchor.z >= 0.0 && anchor.x + anchor.z <= 1.0);
+
+        let birth = (5.0 + 5.0 * rain_hash(seed, 44)) * (1.0 - rain_hash(seed, 31));
+        let quad = |eye: Vec3, time: f32| {
+            let mut vertices = Vec::new();
+            append_autumn_leaf_vertices(
+                &mut vertices,
+                canopy.visible(eye, 1.0),
+                eye,
+                time,
+                &RainSettings::default(),
+            );
+            let center = vertices.chunks_exact(RAIN_VERTEX_FLOATS)
+                .map(|v| Vec3::new(v[0], v[1], v[2]))
+                .sum::<Vec3>() / 4.0;
+            (vertices, center)
+        };
+        let (_, just_detached) = quad(Vec3::ZERO, birth + 0.001);
+        assert!(just_detached.distance(anchor) < 0.01);
+        let (vertices, fallen) = quad(Vec3::ZERO, birth + 1.0);
+        assert!(fallen.y < anchor.y);
+        assert_eq!(vertices, quad(Vec3::X, birth + 1.0).0);
+    }
+
+    #[test]
     fn autumn_leaf_upload_works_in_dry_weather_and_respects_underground() {
         let _gpu = gpu_test_lock();
         let Some((_, mut renderer)) = test_renderer() else { return };
         renderer.set_rain(RainSettings { enabled: false, ..Default::default() });
         renderer.set_autumn_leaves(0.5);
+        renderer.prepare_frame_weather(0);
+        assert_eq!(renderer.rain_quads(), 0, "empty world has no canopy");
+        renderer.set_autumn_leaf_canopy(false);
         renderer.set_time(3.0);
         renderer.prepare_frame_weather(0);
         assert_eq!(renderer.rain_quads(), AUTUMN_LEAF_QUADS as u32 / 2);
