@@ -31,7 +31,9 @@ impl NetSession {
 
     pub(super) fn discard_orders(&mut self, peer: PeerId) {
         self.order_parts.remove(&peer);
-        self.order_books.remove(&peer);
+        if self.order_books.remove(&peer).is_some() {
+            self.escort_changes.push((peer, None));
+        }
         self.order_revisions.remove(&peer);
         self.order_inventories.remove(&peer);
         self.order_requests.retain(|(p, ..)| *p != peer);
@@ -43,6 +45,7 @@ impl NetSession {
         }
         self.discard_orders(new);
         if let Some(book) = self.order_books.remove(&old) {
+            self.escort_changes.push((old, Some(new)));
             self.order_books.insert(new, book);
         }
         if let Some(inv) = self.order_inventories.remove(&old) {
@@ -60,7 +63,7 @@ impl NetSession {
         action: u8,
         spawn: Option<u32>,
     ) -> bool {
-        if !matches!((action, spawn), (0..=4 | 10..=12,None) | (13,Some(_)))
+        if !matches!((action, spawn), (0..=4 | 10..=12 | 14 | 15,None) | (13,Some(_)))
             || self.order_requests.len() >= 256
             || self
                 .order_requests
@@ -168,7 +171,7 @@ impl NetSession {
                     && sender == PeerId::SERVER
                     && self.is_connected()
                     && (6..=32768).contains(&call.args.len())
-                    && call.args[4] <= 1
+                    && matches!(call.args[4], 0 | 1 | 14 | 15)
                     && call.args[5] <= 1
                 {
                     self.order_partial.clear();
@@ -219,7 +222,7 @@ impl NetSession {
             return;
         }
         if offset == 0 {
-            if args[12..16] != args[..4] || args[16] > 1 || args[17] > 1 {
+            if args[12..16] != args[..4] || !matches!(args[16], 0 | 1 | 14 | 15) || args[17] > 1 {
                 return;
             }
             self.order_partial.clear();
@@ -247,9 +250,13 @@ impl NetSession {
     }
 
     pub(super) fn send_order_view(&mut self, peer: PeerId, open: bool, success: bool) {
+        self.send_order_offer(peer, open, success, 0)
+    }
+
+    pub(super) fn send_order_offer(&mut self, peer: PeerId, open: bool, success: bool, offer: u8) {
         let rev = self.order_revisions.get(&peer).copied().unwrap_or_default();
         let mut args = rev.to_le_bytes().to_vec();
-        args.extend([open as u8, success as u8]);
+        args.extend([offer.max(open as u8), success as u8]);
         if let Some(book) = self.order_books.get(&peer) {
             match book.encode_order_view() {
                 Ok(data) if data.len() <= MAX_VIEW => args.extend(data),
@@ -286,15 +293,28 @@ impl NetSession {
 
     /// Install the newest authoritative view before opening the dialogue.
     pub fn receive_order(&mut self, dialogs: &gwe_lua_api::SharedDialogs) -> Option<(bool, bool)> {
+        self.receive_order_with_offer(dialogs)
+            .map(|(open, ok, _)| (open, ok))
+    }
+
+    /// Open flag, action result and authoritative companion action.
+    pub fn receive_order_with_offer(
+        &mut self,
+        dialogs: &gwe_lua_api::SharedDialogs,
+    ) -> Option<(bool, bool, u8)> {
         let bytes = self.order_inbox.take()?;
         if bytes.len() > 6 {
             if let Err(e) = dialogs.apply_order_view(&bytes[6..]) {
                 log::warn!("invalid order snapshot: {e}");
-                return Some((false, false));
+                return Some((false, false, 0));
             }
         }
         self.order_revision = u32::from_le_bytes(bytes[..4].try_into().ok()?);
-        Some((bytes[4] != 0 && bytes.len() > 6, bytes[5] != 0))
+        Some((
+            bytes[4] != 0 && bytes.len() > 6,
+            bytes[5] != 0,
+            if bytes[4] > 1 { bytes[4] } else { 0 },
+        ))
     }
 }
 

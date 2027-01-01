@@ -86,7 +86,10 @@ impl NetSession {
         true
     }
 
-    pub(super) fn tick_orders(&mut self, sim: &WorldSim) {
+    pub(super) fn tick_orders(&mut self, sim: &mut WorldSim) {
+        for (old, new) in self.escort_changes.drain(..) {
+            sim.rebind_companions(u32::from(old.raw()), new.map(|p| u32::from(p.raw())));
+        }
         if self.order_books.is_empty() && self.order_requests.is_empty() {
             return;
         }
@@ -180,7 +183,7 @@ impl NetSession {
                                 visible(sim, eye, p)
                             })
                             .is_ok_and(|id| id.is_some()),
-                        0..=4 if fresh => {
+                        0..=4 | 14 | 15 if fresh => {
                             book.live_delivery().is_some_and(|(_, _, _, _, giver)| {
                                 let Some((id, generation)) = giver
                                     .strip_prefix("npc:")
@@ -197,6 +200,14 @@ impl NetSession {
                                     || !sim.net_line_of_sight(eye, i)
                                 {
                                     return false;
+                                }
+                                if action >= 14 {
+                                    return sim.set_companion(
+                                        u32::from(peer.raw()),
+                                        i,
+                                        generation,
+                                        action == 14,
+                                    );
                                 }
                                 book.select(action as usize)
                                     .is_ok_and(|step| step.actions.iter().all(|(_, ok)| *ok))
@@ -225,11 +236,27 @@ impl NetSession {
                         .install_inventory(peer, stacks);
                 }
             }
-            let open = ok && matches!(action, 10 | 3);
+            let open = ok && matches!(action, 10 | 3 | 14 | 15);
             if !open {
                 book.set_live_speaker(None);
             }
-            self.publish_order(peer, open, ok);
+            let offer = if open {
+                book.live_delivery()
+                    .and_then(|(_, _, _, _, giver)| {
+                        let (i, g) = giver.strip_prefix("npc:")?.split_once(':')?;
+                        Some(sim.companion_offer(
+                            u32::from(peer.raw()),
+                            i.parse().ok()?,
+                            g.parse().ok()?,
+                        ))
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let rev = self.order_revisions.entry(peer).or_default();
+            *rev = rev.wrapping_add(1);
+            self.send_order_offer(peer, open, ok, offer);
         }
     }
 
