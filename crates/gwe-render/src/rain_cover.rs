@@ -125,6 +125,8 @@ pub(crate) struct RunoffField {
     lower: Option<Box<RunoffField>>,
     spill_edges: Option<Vec<SpillEdge>>,
     spans: Vec<Vec<std::ops::Range<usize>>>,
+    live_rows: std::ops::Range<usize>,
+    pending: std::ops::Range<usize>,
 }
 
 impl RunoffField {
@@ -188,8 +190,13 @@ impl RunoffField {
             exposure[i] = static_exposure(*flag);
             depth[i] = peak * if *flag & ROOFED_GROUND != 0 { 0.0 } else { 1.0 };
         }
+        let spans: Vec<_> = links.chunks_exact(width).map(live_spans).collect();
+        let start = spans.iter().position(|row| !row.is_empty()).unwrap_or(0);
+        let end = spans.iter().rposition(|row| !row.is_empty()).map_or(0, |y| y + 1);
         Self {
-            spans: links.chunks_exact(width).map(live_spans).collect(),
+            live_rows: start..end,
+            pending: 0..spans.len(),
+            spans,
             links, depth, exposure, sheltered: Vec::new(), east, south, elapsed: 0.0, peak,
             lower: None, spill_edges: None,
         }
@@ -205,40 +212,55 @@ impl RunoffField {
         spill: bool,
         shelter: Option<(&DynamicCover, Vec3, f32)>,
     ) -> bool {
+        let Some(mut lower) = self.lower.take() else {
+            return self.advance_layer(cover, false, rain, dt, fill, dry, shelter);
+        };
         let previous_phase = self.elapsed;
-        let upper_changed = self.advance_layer(cover, false, rain, dt, fill, dry, shelter);
-        let mut lower_changed = false;
-        if let Some(lower) = &mut self.lower {
-            lower.elapsed = previous_phase;
-            lower_changed = lower.advance_layer(cover, true, rain, dt, fill, dry, shelter);
-            if rain <= 0.0 && !upper_changed && self.elapsed == previous_phase {
-                self.elapsed = lower.elapsed;
-            }
-            if spill && upper_changed && self.peak > 0.0 {
-                let edges = self.spill_edges.get_or_insert_with(|| {
-                    Self::spill_edges(cover, &self.links, &lower.links)
-                });
-                // Process only cached ledges, leaving full-grid routing to each layer.
-                // The upper peak remains a conservative bound until its next step.
-                for source in edges.chunk_by(|a, b| a.upper == b.upper) {
-                    let depth = &mut self.depth[source[0].upper as usize];
-                    let limit = *depth * 0.25 / source.len() as f32;
-                    if limit == 0.0 {
-                        continue;
+        lower.elapsed = previous_phase;
+        // Only dispatch on fixed ticks. The layers do not exchange any
+        // volume until both workers have finished routing their own grid.
+        let parallel = self.depth.len() >= 65536 && dt > 0.0 && dt.is_finite()
+            && previous_phase + dt.min(RUNOFF_STEP) >= RUNOFF_STEP
+            && (rain > 0.0 || (self.peak > 0.0 && lower.peak > 0.0))
+            && rayon::current_num_threads() > 1;
+        let mut upper_step = || self.advance_layer(cover, false, rain, dt, fill, dry, shelter);
+        let mut lower_step = || lower.advance_layer(cover, true, rain, dt, fill, dry, shelter);
+        let (upper_changed, lower_changed) = if parallel {
+            rayon::join(upper_step, lower_step)
+        } else {
+            (upper_step(), lower_step())
+        };
+        if rain <= 0.0 && !upper_changed && self.elapsed == previous_phase {
+            self.elapsed = lower.elapsed;
+        }
+        if spill && upper_changed && self.peak > 0.0 {
+            let edges = self.spill_edges.get_or_insert_with(|| {
+                Self::spill_edges(cover, &self.links, &lower.links)
+            });
+            // Process only cached ledges, leaving full-grid routing to each layer.
+            // The upper peak remains a conservative bound until its next step.
+            for source in edges.chunk_by(|a, b| a.upper == b.upper) {
+                let depth = &mut self.depth[source[0].upper as usize];
+                let limit = *depth * 0.25 / source.len() as f32;
+                if limit == 0.0 {
+                    continue;
+                }
+                for edge in source {
+                    let ground = &mut lower.depth[edge.lower as usize];
+                    let head = edge.drop + *depth - *ground;
+                    let flow = (head * 0.25).clamp(0.0, limit);
+                    // Deposit the depth actually removed from the source.
+                    let remaining = *depth - flow;
+                    *ground += *depth - remaining;
+                    if remaining != *depth && lower.pending.is_empty() {
+                        lower.pending = lower.live_rows.clone();
                     }
-                    for edge in source {
-                        let ground = &mut lower.depth[edge.lower as usize];
-                        let head = edge.drop + *depth - *ground;
-                        let flow = (head * 0.25).clamp(0.0, limit);
-                        // Deposit the depth actually removed from the source.
-                        let remaining = *depth - flow;
-                        *ground += *depth - remaining;
-                        *depth = remaining;
-                        lower.peak = lower.peak.max(*ground);
-                    }
+                    *depth = remaining;
+                    lower.peak = lower.peak.max(*ground);
                 }
             }
         }
+        self.lower = Some(lower);
         upper_changed || lower_changed
     }
 
@@ -296,6 +318,9 @@ impl RunoffField {
         let evaporation = Vec4::splat(1.0 - (-RUNOFF_STEP / dry.max(0.05)).exp());
         let rain = Vec4::splat(RAIN_DEPTH * rain.clamp(0.0, 1.0));
         self.route(cover.size[0] as usize, rain, supply, evaporation);
+        if self.pending.is_empty() {
+            self.pending = self.live_rows.clone();
+        }
         true
     }
 
@@ -688,15 +713,26 @@ impl RainCover {
         &self,
         device: &dyn gwe_rhi::Device,
         texture: &gwe_rhi::TextureResource,
-        field: Option<&RunoffField>,
+        field: Option<&mut RunoffField>,
     ) -> Result<(), gwe_rhi::RhiError> {
-        let height = self.size[1];
-        let depth = field.map_or(self.runoff.as_slice(), |field| field.depth.as_slice());
-        device.write_texture_rows(texture, 2 * height, height, bytemuck::cast_slice(depth))?;
-        // The signed shelter uniform gates all lower-plane reads. A new
-        // lower field is uploaded on creation before the shader can use it.
-        if let Some(lower) = field.and_then(|field| field.lower.as_deref()) {
-            device.write_texture_rows(texture, 4 * height, height, bytemuck::cast_slice(&lower.depth))?;
+        let [width, height] = self.size;
+        let Some(field) = field else {
+            return device.write_texture_rows(texture, 2 * height, height, bytemuck::cast_slice(&self.runoff));
+        };
+        // Full upload on creation/restore clears any stale cells from a
+        // previous field. Inactive border rows stay zero until replacement.
+        let upload = |plane: u32, layer: &mut RunoffField| -> Result<(), gwe_rhi::RhiError> {
+            let rows = layer.pending.clone();
+            if rows.is_empty() { return Ok(()); }
+            let data = &layer.depth[rows.start * width as usize..rows.end * width as usize];
+            device.write_texture_rows(texture, plane * height + rows.start as u32,
+                rows.len() as u32, bytemuck::cast_slice(data))?;
+            layer.pending = 0..0;
+            Ok(())
+        };
+        upload(2, field)?;
+        if let Some(lower) = field.lower.as_deref_mut() {
+            upload(4, lower)?;
         }
         Ok(())
     }
@@ -937,6 +973,44 @@ mod tests {
             assert_eq!(sparse.depth, full.depth);
             assert_eq!(sparse.peak, full.peak);
         }
+    }
+
+    #[test]
+    fn layered_runoff_parallel_matches_serial_and_limits_upload_rows() {
+        let slab = |z, end, y| {
+            let a = [0., y, z];
+            let b = [128., y, z];
+            let c = [128., y, end];
+            let d = [0., y, end];
+            [[a, b, c], [a, c, d]]
+        };
+        let cover = RainCover::from_triangles(
+            [0., 0., 0., 128., 3., 128.],
+            slab(4., 124., 0.).into_iter().chain(slab(40., 80., 2.)),
+        ).unwrap();
+        let simulate = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let mut field = RunoffField::layered(&cover, 0.0, true);
+            assert_eq!(field.pending, 0..256);
+            assert_eq!(field.lower.as_ref().unwrap().pending, 0..256);
+            field.pending = 0..0;
+            field.lower.as_mut().unwrap().pending = 0..0;
+            for (rain, dt) in [(1., 0.125), (1., 0.125), (0.8, 0.25), (0., 0.25)] {
+                let changed = pool.install(|| field.advance(&cover, rain, dt, 0.2, 0.4, true, None));
+                if !changed {
+                    assert!(field.pending.is_empty());
+                    assert!(field.lower.as_ref().unwrap().pending.is_empty());
+                }
+            }
+            assert_eq!(field.pending, 80..160);
+            assert_eq!(field.lower.as_ref().unwrap().pending, 8..248);
+            let snapshot = field.snapshot(&cover);
+            let restored = RunoffField::restore(&cover, snapshot, true).unwrap();
+            assert_eq!(restored.pending, 0..256);
+            assert_eq!(restored.lower.as_ref().unwrap().pending, 0..256);
+            field.snapshot(&cover).depth
+        };
+        assert_eq!(simulate(1), simulate(2));
     }
 
     fn deck_cover() -> RainCover {
