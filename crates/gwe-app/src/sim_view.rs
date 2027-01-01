@@ -3166,6 +3166,24 @@ mod tests {
     }
 
     #[test]
+    fn live_weapon_reload_keeps_both_hands_on_phase_during_hit() {
+        let lib = t1_library_with_reload(90);
+        let mut pose = LayeredPoseView {
+            additive: 1.0,
+            additive_clip: AnimState::Hit,
+            ..Default::default()
+        };
+        let mut expired = pose;
+        weapons::reconcile_flinch(&mut pose, Some((8, 128)), 20, &lib);
+        let end = lib.clip(AnimState::Reload).duration - 1. / gwe_anim::SAMPLE_FPS;
+        assert_eq!(weapons::reload_pose_weight(&pose), 1.0);
+        assert!((pose.upper.time - end * 0.1).abs() < 1e-5);
+        assert!((0.0..0.25).contains(&pose.additive));
+        weapons::reconcile_flinch(&mut expired, Some((8, 128)), 128, &lib);
+        assert_eq!(weapons::reload_pose_weight(&expired), 0.0);
+    }
+
+    #[test]
     fn live_weapon_reload_uses_equipped_clip_phase_and_displayed_pose_weight() {
         let default = t1_library();
         let equipped = t1_library_with_reload(90);

@@ -585,7 +585,12 @@ impl Weapons {
 
 // A static hit FX replaces the upper state while the simulation keeps
 // reloading. Retain the timed hand motion under the flinch, even on first sight.
-fn reconcile_flinch(view: &mut LayeredPoseView, window: Option<(u64, u64)>, tick: u64, lib: &AnimLibrary) {
+pub(super) fn reconcile_flinch(
+    view: &mut LayeredPoseView,
+    window: Option<(u64, u64)>,
+    tick: u64,
+    lib: &AnimLibrary,
+) {
     if view.additive_clip != AnimState::Hit || view.additive <= 0.0 {
         return;
     }
