@@ -1466,6 +1466,10 @@ impl SimNpcView {
         self.update_with_remote(dt, Some(sim), None, ragdolls, &[], cull, renderer)
     }
 
+    pub(crate) fn take_grip_capture(&mut self) -> Option<String> {
+        self.weapons.as_mut()?.capture.take()
+    }
+
     /// Update the diagnostic eye before world, foliage and NPC visibility.
     pub(crate) fn follow_live_weapon(&mut self, world: &WorldView, renderer: &mut Renderer) {
         if let Some(weapons) = &mut self.weapons {

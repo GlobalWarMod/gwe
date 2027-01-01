@@ -112,6 +112,9 @@ pub(super) struct Weapons {
     palettes: Vec<Vec<Mat4>>,
     pub(super) inspect: bool,
     filter: Option<String>,
+    event: Option<String>,
+    tracking: Option<(u64, u64)>,
+    pub(super) capture: Option<String>,
     focus: Option<(u64, (u32, u32))>,
 }
 
@@ -167,6 +170,9 @@ impl Weapons {
             filter: std::env::var("GWE_LIVE_NPC_SECTION")
                 .ok()
                 .filter(|s| !s.is_empty()),
+            event: std::env::var("GWE_LIVE_NPC_EVENT").ok().filter(|s| matches!(s.as_str(), "reload" | "cover")),
+            tracking: None,
+            capture: None,
             focus: None,
         })
     }
@@ -254,6 +260,13 @@ impl Weapons {
             return false;
         }
         let epoch = world.header().epoch;
+        let tick = world.header().tick;
+        let reload = self.event.as_deref() == Some("reload");
+        let active = |a: &crate::world_view::AgentView| if reload {
+            a.reload_window.is_some()
+        } else {
+            a.cover_pose.is_some()
+        };
         let Some((_, _, _, agent, section)) = world
             .agents()
             .iter()
@@ -273,7 +286,16 @@ impl Weapons {
                 {
                     return None;
                 }
-                let priority = if agent.cover_pose.is_some() {
+                let priority = if self.event.is_some() {
+                    if self.tracking.is_some() && self.focus != Some((epoch, agent.identity)) {
+                        return None;
+                    }
+                    match (active(agent), self.equipment.get(section).is_some_and(Option::is_some)) {
+                        (true, true) => 0,
+                        (true, false) => 1,
+                        _ => 2,
+                    }
+                } else if agent.cover_pose.is_some() {
                     0
                 } else if agent.aiming {
                     1
@@ -313,6 +335,20 @@ impl Weapons {
         let offset = Mat4::from_rotation_y(yaw).transform_vector3(Vec3::new(1.7, 0.30, 1.45));
         primary.camera = Camera::look_at(target + offset, target, 40.0);
         let identity = Some((epoch, agent.identity));
+        if let Some(kind) = &self.event {
+            let on = active(agent);
+            if on && self.tracking.is_none() {
+                self.tracking = Some((tick, tick));
+            }
+            if let Some((start, next)) = &mut self.tracking {
+                if tick >= *next && tick.saturating_sub(*start) <= 144 {
+                    let elapsed = tick.saturating_sub(*start);
+                    self.capture = Some(format!("{kind}-{}-{elapsed:03}", agent.index));
+                    log::info!("grip sequence {kind} tick={tick} elapsed={elapsed} slot={} weapon={section} reload={:?} cover={:?}", agent.index, agent.reload_window, agent.cover_pose);
+                    *next = tick + if elapsed < 12 { 3 } else { 9 };
+                }
+            }
+        }
         if self.focus != identity {
             self.focus = identity;
             log::info!(

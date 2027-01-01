@@ -8713,6 +8713,14 @@ fn run_windowed(
                         Ok(report) => {
                             let stats_zone = gwe_profiler::zone!("frame/statistics");
                             st.frames_done += 1;
+                            if let Some(tag) = st.sim_view.as_mut().and_then(|v| v.take_grip_capture()) {
+                                if let Some(path) = cfg.screenshot.as_deref() {
+                                    st.device.poll(true);
+                                    let result = st.device.read_texture(st.renderer.primary_texture())
+                                        .map_err(rerr).and_then(|data| save_png(&format!("{path}.{tag}.png"), &data));
+                                    if let Err(e) = result { log::warn!("capture {tag}: {e}"); }
+                                }
+                            }
                             st.presented_since_attach = true;
                             st.surface_retry.presented();
                             #[cfg(test)]
