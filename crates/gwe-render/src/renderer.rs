@@ -455,15 +455,6 @@ fn append_snow_vertices(out: &mut Vec<f32>, quads: u32, eye: Vec3, time: f32, we
     }
 }
 
-fn leaf_drift_wind(rain: RainSettings) -> [f32; 2] {
-    if !rain.wind_direction.is_finite() || !rain.wind_velocity.is_finite() {
-        return [0.; 2];
-    }
-    let speed = (rain.wind_velocity / 20.).clamp(0., 1.);
-    let (z, x) = rain.wind_direction.to_radians().sin_cos();
-    [x * speed, z * speed]
-}
-
 const LEAF_CELL_METRES: f32 = 4.0;
 const LEAF_VIEW_RADIUS: f32 = 19.0;
 const LEAF_ANCHORS_PER_CELL: usize = 16;
@@ -2047,8 +2038,10 @@ pub struct Renderer {
     original_sky_day: Option<f32>,
     leaf_litter: f32,
     leaf_drift: f32,
+    leaf_deposition_offset: [f32; 2],
     snow_cover: [f32; 2],
     snow_drift_half_cm: u8,
+    snow_drift_shape: bool,
     snow_mesh: snow_mesh::Layer,
     snow_tracks: crate::snow_tracks::SnowTracks,
     snow_track_buffer: Buffer,
@@ -5327,8 +5320,10 @@ impl Renderer {
         original_sky_day: None,
         leaf_litter: 0.,
         leaf_drift: 0.,
+        leaf_deposition_offset: [0.; 2],
         snow_cover: [0.; 2],
         snow_drift_half_cm: 0,
+        snow_drift_shape: false,
         snow_mesh: Default::default(),
         snow_tracks: Default::default(),
         snow_track_buffer,
@@ -7937,6 +7932,15 @@ impl Renderer {
         }
     }
 
+    /// Normalized displacement of local ground-leaf deposits in world X/Z.
+    pub fn set_leaf_deposition_offset(&mut self, offset: [f32; 2]) {
+        let next = offset.map(|v| if v.is_finite() { v.clamp(-1., 1.) } else { 0. });
+        if self.leaf_deposition_offset != next {
+            self.leaf_deposition_offset = next;
+            self.env_visual_dirty = true;
+        }
+    }
+
     pub fn set_snow_cover(&mut self, cm: f32, quality: u8, through: f32, leaves: f32) {
         // Surface colour saturates at 10 cm. Geometry uses the real depth.
         self.snow_mesh.set_depth(cm, quality, through);
@@ -7961,6 +7965,13 @@ impl Renderer {
         let next = if cm.is_finite() { (cm.clamp(0., 15.5) * 2.).round() as u8 } else { 0 };
         if self.snow_drift_half_cm != next {
             self.snow_drift_half_cm = next;
+            self.env_visual_dirty = true;
+        }
+    }
+
+    pub fn set_snow_drift_shape(&mut self, smooth: bool) {
+        if self.snow_drift_shape != smooth {
+            self.snow_drift_shape = smooth;
             self.env_visual_dirty = true;
         }
     }
@@ -9162,8 +9173,7 @@ impl Renderer {
     pub fn set_rain(&mut self, settings: RainSettings) {
         if self.rain != settings
             && (self.sky_clock.controls.rain_dynamic_cover > 0.
-                || self.snowfall.fraction > 0.
-                || (self.leaf_drift > 0. && self.leaf_litter > 0.))
+                || self.snowfall.fraction > 0.)
         {
             self.env_visual_dirty = true;
         }
@@ -9332,7 +9342,7 @@ impl Renderer {
         let previous = world.runoff_field.take().is_some();
         if controls.puddle_dynamic && controls.puddle_runoff > 0.0 && !world.runoff_upload_failed {
             if let Some(snapshot) = snapshot {
-                match crate::rain_cover::RunoffField::from_snapshot(cover, snapshot) {
+                match crate::rain_cover::RunoffField::restore(cover, snapshot, controls.puddle_layers) {
                     Ok(field) => world.runoff_field = Some(field),
                     Err(error) => log::warn!("puddle runoff restore skipped: {error}"),
                 }
@@ -9374,13 +9384,19 @@ impl Renderer {
                 let dynamic = level.is_some() && controls.puddle_dynamic && controls.puddle_runoff > 0.0;
                 let was_dynamic = world.runoff_field.is_some();
                 let mut upload = false;
+                if world.runoff_field.as_ref().is_some_and(|field| {
+                    field.has_lower() != (controls.puddle_layers && cover.has_runoff_layers())
+                }) {
+                    world.runoff_field = None;
+                    upload = true;
+                }
                 if dynamic && !world.runoff_upload_failed {
                     let rain = rain.unwrap_or(0.0);
                     if was_dynamic || rain > 0.0 || previous > 0.0 {
                         let field = world.runoff_field.get_or_insert_with(|| {
-                            crate::rain_cover::RunoffField::new(cover, previous)
+                            crate::rain_cover::RunoffField::layered(cover, previous, controls.puddle_layers)
                         });
-                        upload = field.advance(
+                        upload |= field.advance(
                             cover, rain, dt, controls.puddle_fill_time,
                             controls.puddle_evaporation_time / drying_rate,
                             (controls.puddle_shelter > 0.0).then_some((
@@ -9500,6 +9516,10 @@ impl Renderer {
             let tracks = u32::from(self.snow_visible) << 18;
             let drift = u32::from(self.snow_drift_half_cm) << 19;
             packed[slot + 1] += (tracks | drift) as f32;
+            // Keep the 24-bit payload exact and store the profile in the sign.
+            if self.snow_drift_shape && drift != 0 {
+                packed[slot + 1] = -packed[slot + 1];
+            }
         }
         if !self.underground && self.clear_weather_sky() && controls.sky_lut > 0. {
             let sky = self.sky_for_background().sanitized();
@@ -9524,14 +9544,15 @@ impl Renderer {
             packed[atmosphere + 15] = self.leaf_litter;
             if self.leaf_drift > 0. && self.leaf_litter > 0. {
                 // Three unused alpha lanes after the ground coverage.
-                let [x, z] = leaf_drift_wind(self.rain);
+                let [x, z] = self.leaf_deposition_offset;
                 packed[atmosphere + 19] = self.leaf_drift;
                 packed[atmosphere + 23] = x;
                 packed[atmosphere + 27] = z;
             }
             packed[atmosphere + 31] = controls.puddle_depth.clamp(0.0, 1.0);
-            if self.world.as_ref().is_some_and(|world| world.runoff_field.is_some()) {
-                packed[atmosphere + 35] = controls.puddle_shelter.clamp(0.0, 1.0);
+            if let Some(field) = self.world.as_ref().and_then(|world| world.runoff_field.as_ref()) {
+                let shelter = controls.puddle_shelter.clamp(0.0, 1.0);
+                packed[atmosphere + 35] = if field.has_lower() { -1.0 - shelter } else { shelter };
             }
         }
         // Mask every weather update, including interpolated cycles and flashes.
@@ -14607,16 +14628,6 @@ pub(crate) mod tests {
         )
         .ok()?;
         Some((device, renderer))
-    }
-
-    #[test]
-    fn litter_drift_uses_weather_wind_without_requiring_rain() {
-        let breeze = RainSettings { wind_velocity: 10., wind_direction: 90., ..Default::default() };
-        let [x, z] = leaf_drift_wind(breeze);
-        assert!(x.abs() < 1e-5);
-        assert_eq!(z, 0.5);
-        assert_eq!(leaf_drift_wind(RainSettings::default()), [0.; 2]);
-        assert_eq!(leaf_drift_wind(RainSettings { wind_direction: f32::NAN, ..breeze }), [0.; 2]);
     }
 
     #[test]

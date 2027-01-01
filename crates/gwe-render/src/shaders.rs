@@ -660,6 +660,8 @@ mod tests {
         for hdr in [false, true] {
             let src = lighting_wgsl(hdr);
             assert_eq!(src.matches("fn local_volume(").count(), 1);
+            assert!(src.contains("local_volume(world_pos, depth, n.y)"));
+            assert!(src.contains("mix(fallback_y, world_pos.y, support)"));
             assert!(src.contains("volume_visibility(beam_depth,"));
             assert!(src.contains("volume_visibility(lamp_depth,"));
             assert!(src.contains("fn volume_sun_visible("));
@@ -754,6 +756,8 @@ mod tests {
             let src = load_shader("lighting.wgsl", motion, &vars)
                 .replace("RT_RADIUS_METRES", "16.0");
             assert!(src.contains("fn rt_reactive_tap("));
+            assert!(src.contains("speed < 24.0"));
+            assert!(src.contains("mix(0.55, 1.0, turn_guard)"));
             assert_eq!(
                 src.matches("rayQueryInitialize(").count(),
                 plain.matches("rayQueryInitialize(").count()
