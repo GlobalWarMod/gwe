@@ -78,6 +78,7 @@ pub mod error;
 pub mod intents;
 pub mod memory;
 pub mod messages;
+pub mod ragdolls;
 pub mod replication;
 pub mod rng;
 pub mod transport;
@@ -122,6 +123,7 @@ pub use messages::{
     MAX_INPUT_COMMANDS, MAX_PLAYER_STATES, MAX_RPC_ARGS, MAX_SNAPSHOT_PARTS,
     MAX_SNAPSHOT_TOTAL_BYTES, MAX_STRING_BYTES,
 };
+pub use ragdolls::{RagdollDelta, RagdollPart, RagdollPose, RagdollSnapshot, MAX_RAGDOLL_POSES, RAGDOLL_PARTS};
 pub use replication::{
     diff_mask, spawns_checksum, InterestConfig, InterestDiff, InterestObject, InterestSet,
     SnapshotAck, SpawnRecord, MAX_DESPOWNS, MAX_SPAWNS,
@@ -145,7 +147,7 @@ mod tests {
         let _ = pair.step(0);
 
         // Sanity: the crate types are re-exported and usable from the root.
-        assert_eq!(PROTOCOL_VERSION, 14);
+        assert_eq!(PROTOCOL_VERSION, 15);
         assert_eq!(Channel::ALL.len(), 4);
 
         // Handshake messages survive the wire (the transport itself is lossy, so the session
