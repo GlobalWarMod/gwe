@@ -533,7 +533,7 @@ pub(crate) struct CombatCtx {
     mutant_support_metrics: MutantSupportMetrics,
     mutant_support_rays_left: usize,
     pub(super) zone_policy: Option<gwe_configs::zone_tactics::Policy>,
-    zone_weapons: BTreeMap<usize, (u32, WeaponProfile)>,
+    pub(super) zone_weapons: BTreeMap<usize, (u32, WeaponProfile)>,
     zone_stats: [u64; 4],
     tactical_slots: Vec<Vec<usize>>,
     reaction_slots: Vec<Vec<Reaction>>,

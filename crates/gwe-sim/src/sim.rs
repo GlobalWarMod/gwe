@@ -2036,6 +2036,7 @@ pub struct WorldSim {
     config_lua_root: Option<String>,
     /// Real-combat context (`--combat`, wave 12).
     combat: combat::CombatCtx,
+    armament: armament::Armament,
     /// Shot/Bullet Manager simulation core (weapon fire/ammo/reload/bullets/events).
     shots: shots::ShotManager,
     /// Stalker movement speeds (`m_stalker.ltx` or [`MovementSpeeds::FALLBACK`]).
@@ -2772,6 +2773,7 @@ impl WorldSim {
             speed_source,
             config_level: config.level.clone(),
             config_lua_root: config.lua_root.clone(),
+            armament: Default::default(),
             combat: {
                 let mut ctx = combat::CombatCtx::new(config, placed, config.hz)?;
                 if config.combat {
@@ -2824,6 +2826,7 @@ impl WorldSim {
             contact_last: agent_contacts::ContactReport::default(),
             workload_stamp: 0,
         };
+        sim.load_alife_armament(&root);
         // Prime the dense position mirror read by the tick phases (kept in sync by the
         // commit phase and refreshed after a snapshot restore).
         sim.pull_positions();
@@ -8748,6 +8751,8 @@ impl WorldSim {
 /// Wave 12: real combat domain (`--combat`), kept in its own module.
 #[path = "combat.rs"]
 mod combat;
+#[path = "armament.rs"]
+mod armament;
 #[path = "life.rs"]
 mod life;
 pub use life::{CivilianDuty, DogProfile, DogPose};
@@ -9589,10 +9594,23 @@ return mod
         let mut policy = Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap();
         policy.mode = Mode::Combat;
         sim.combat.zone_policy = Some(policy);
+        sim.load_alife_armament(&AssetRoot::open(&cfg.root).unwrap());
         let teams: Vec<_> = sim.agents.iter().map(|a| a.combat.team).collect();
         for _ in 0..4 {
             sim.tick();
         }
+        let equipped: Vec<_> = (0..sim.agents.len())
+            .filter_map(|slot| sim.alife_weapon_profile(slot))
+            .collect();
+        println!("armament bound={} sample={:?}", equipped.len(), equipped.first());
+        assert!(!equipped.is_empty());
+        let slot = (0..sim.agents.len()).find(|&i| sim.alife_weapon_profile(i).is_some()).unwrap();
+        let initial = sim.alife_weapon_profile(slot);
+        let saved = sim.save_snapshot().unwrap();
+        assert!(sim.set_npc_tactical_weapon(slot, sim.agents[slot].generation, Some(Default::default())));
+        sim.load_snapshot(&saved).unwrap();
+        assert!(sim.combat.zone_weapons.is_empty());
+        assert_eq!(sim.alife_weapon_profile(slot), initial);
         let mut leaders = std::collections::BTreeMap::new();
         let mut pairs = 0;
         for (agent, team) in sim.agents.iter().zip(teams) {
