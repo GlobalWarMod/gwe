@@ -112,7 +112,6 @@ pub(crate) struct RunoffField {
     exposure: Vec<f32>,
     east: Vec<f32>,
     south: Vec<f32>,
-    next: Vec<f32>,
     elapsed: f32,
     peak: f32,
 }
@@ -148,7 +147,7 @@ impl RunoffField {
             depth[i] = peak;
         }
         Self {
-            links, depth, exposure, east, south, next: vec![0.0; floors.len()], elapsed: 0.0, peak,
+            links, depth, exposure, east, south, elapsed: 0.0, peak,
         }
     }
 
@@ -164,67 +163,79 @@ impl RunoffField {
         let supply = Vec4::splat(1.0 - (-RUNOFF_STEP / fill.max(0.05)).exp());
         let evaporation = Vec4::splat(1.0 - (-RUNOFF_STEP / dry.max(0.05)).exp());
         let rain = Vec4::splat(RAIN_DEPTH * rain.clamp(0.0, 1.0));
-        let (depth, last_depth) = self.depth.as_chunks_mut::<4>();
-        let (exposure, last_exposure) = self.exposure.as_chunks::<4>();
-        for (depth, &exposure) in depth.iter_mut().zip(exposure) {
-            *depth = replenish(Vec4::from_array(*depth), Vec4::from_array(exposure), rain,
-                               supply, evaporation).to_array();
-        }
-        for (depth, &exposure) in last_depth.iter_mut().zip(last_exposure) {
-            *depth = replenish(Vec4::splat(*depth), Vec4::splat(exposure), rain,
-                               supply, evaporation).x;
-        }
-        self.route(cover.size[0] as usize, if rain.x == 0.0 { 0.00005 } else { 0.0 });
+        self.route(cover.size[0] as usize, rain, supply, evaporation);
         true
     }
 
-    fn route(&mut self, width: usize, cutoff: f32) {
-        // Exchange from the previous depth plane, retaining only two rows of
-        // vertical flows and one row of horizontal flows.
+    fn route(&mut self, width: usize, rain: Vec4, supply: Vec4, evaporation: Vec4) {
+        // The current and following rows are replenished before computing
+        // their shared flows. Once those flows are saved, overwrite the
+        // current row; the next iteration needs only its saved south flows.
         let mut east_flow = [0.0; MAX_EDGE as usize + 1];
         let mut north_buffer = [0.0; MAX_EDGE as usize];
         let mut south_buffer = [0.0; MAX_EDGE as usize];
         let mut north_flow = &mut north_buffer[..width];
         let mut south_flow = &mut south_buffer[..width];
         let mut peak = Vec4::ZERO;
-        let cutoff = Vec4::splat(cutoff);
-        let zero_row = [0.0; MAX_EDGE as usize];
-        let rows = self.depth.chunks_exact(width);
-        let south_rows = rows.clone().skip(1).chain(std::iter::once(&zero_row[..width]));
-        for ((((row, below), dst), east), south) in rows.zip(south_rows)
-            .zip(self.next.chunks_exact_mut(width))
-            .zip(self.east.chunks_exact(width))
-            .zip(self.south.chunks_exact(width))
+        let cutoff = Vec4::splat(if rain.x == 0.0 { 0.00005 } else { 0.0 });
+        let mut rows = self.depth.chunks_exact_mut(width).zip(self.exposure.chunks_exact(width));
+        let Some((mut row, exposure)) = rows.next() else { return; };
+        replenish_row(row, exposure, rain, supply, evaporation);
+        for (east, south) in self.east.chunks_exact(width).zip(self.south.chunks_exact(width))
         {
+            let mut below = rows.next();
+            if let Some((below, exposure)) = &mut below {
+                replenish_row(below, exposure, rain, supply, evaporation);
+                runoff_flows(south_flow, row, below, south);
+            } else {
+                south_flow.fill(0.0);
+            }
             // Store east flows one cell to the right for the west input.
             let east_edges = width - 1;
             runoff_flows(&mut east_flow[1..width], &row[..east_edges], &row[1..],
                          &east[..east_edges]);
-            runoff_flows(&mut south_flow[..width], row, below, south);
-            let vector_end = width / 4 * 4;
-            let (dst, tail) = dst.as_chunks_mut::<4>();
-            for (i, dst) in dst.iter_mut().enumerate() {
-                let x = i * 4;
+            let (dst, tail) = row.as_chunks_mut::<4>();
+            let north = north_flow.as_chunks::<4>().0;
+            let west = east_flow[..width].as_chunks::<4>().0;
+            let east = east_flow[1..=width].as_chunks::<4>().0;
+            let south = south_flow.as_chunks::<4>().0;
+            let vector_end = dst.len() * 4;
+            for ((((dst, &north), &west), &east), &south) in
+                dst.iter_mut().zip(north).zip(west).zip(east).zip(south)
+            {
                 // Match the original accumulation order for each cell.
-                let depth = Vec4::from_slice(&row[x..]) + Vec4::from_slice(&north_flow[x..])
-                    + Vec4::from_slice(&east_flow[x..]) - Vec4::from_slice(&east_flow[x + 1..])
-                    - Vec4::from_slice(&south_flow[x..]);
+                let depth = Vec4::from_array(*dst) + Vec4::from_array(north) + Vec4::from_array(west)
+                    - Vec4::from_array(east) - Vec4::from_array(south);
                 let depth = Vec4::select(depth.cmplt(cutoff), Vec4::ZERO, depth);
                 *dst = depth.to_array();
                 peak = peak.max(depth);
             }
             for (x, dst) in (vector_end..width).zip(tail) {
-                let depth = row[x] + north_flow[x] + east_flow[x] - east_flow[x + 1] - south_flow[x];
+                let depth = *dst + north_flow[x] + east_flow[x] - east_flow[x + 1] - south_flow[x];
                 *dst = if depth < cutoff.x { 0.0 } else { depth };
                 peak = peak.max(Vec4::splat(*dst));
             }
             std::mem::swap(&mut north_flow, &mut south_flow);
+            let Some((below, _)) = below else { break; };
+            row = below;
         }
         self.peak = peak.max_element();
-        std::mem::swap(&mut self.depth, &mut self.next);
     }
     pub fn film(&self) -> f32 {
         0.08 * (self.peak / RAIN_DEPTH).clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
+fn replenish_row(row: &mut [f32], exposure: &[f32], rain: Vec4, supply: Vec4, evaporation: Vec4) {
+    let (depth, last_depth) = row.as_chunks_mut::<4>();
+    let (exposure, last_exposure) = exposure.as_chunks::<4>();
+    for (depth, &exposure) in depth.iter_mut().zip(exposure) {
+        *depth = replenish(Vec4::from_array(*depth), Vec4::from_array(exposure), rain,
+                           supply, evaporation).to_array();
+    }
+    for (depth, &exposure) in last_depth.iter_mut().zip(last_exposure) {
+        *depth = replenish(Vec4::splat(*depth), Vec4::splat(exposure), rain, supply, evaporation).x;
     }
 }
 
@@ -690,22 +701,41 @@ mod tests {
             let floors: Vec<_> = (0..width * 7).map(|i| {
                 if i % 13 == 4 { NO_ROOF } else { (i * 17 % 23) as f32 * 0.003 }
             }).collect();
-            cover.heights = floors.clone().into();
+            cover.solid = Some(floors.clone().into());
+            cover.heights = floors.iter().enumerate()
+                .map(|(i, &floor)| if i % 3 == 0 { floor + 0.75 } else { floor })
+                .collect::<Vec<_>>().into();
             let mut field = RunoffField::new(&cover, 0.75);
-            for _ in 0..8 {
-                let mut expected = field.depth.clone();
+            for step in 0..8 {
+                let rain = if step < 4 { 0.8 } else { 0.0 };
+                let fill: f32 = 1.0;
+                let dry: f32 = 0.2;
+                let supplied = 1.0 - (-RUNOFF_STEP / fill).exp();
+                let evaporated = 1.0 - (-RUNOFF_STEP / dry).exp();
+                let replenished: Vec<_> = field.depth.iter().zip(&field.exposure)
+                    .map(|(&depth, &exposure)| {
+                        if exposure == 0.0 { return depth; }
+                        let target = exposure * (RAIN_DEPTH * rain);
+                        let rate = if depth < target { supplied } else { evaporated };
+                        depth + (target - depth) * rate
+                    })
+                    .collect();
+                let mut expected = replenished.clone();
                 for (i, &links) in field.links.iter().enumerate() {
                     let mut transfer = |j: usize| {
-                        let head = floors[i] - floors[j] + field.depth[i] - field.depth[j];
-                        let flow = (0.25 * head).clamp(-0.25 * field.depth[j], 0.25 * field.depth[i]);
+                        let head = floors[i] - floors[j] + replenished[i] - replenished[j];
+                        let flow = (0.25 * head).clamp(-0.25 * replenished[j], 0.25 * replenished[i]);
                         expected[i] -= flow;
                         expected[j] += flow;
                     };
                     if links & EAST != 0 { transfer(i + 1); }
                     if links & SOUTH != 0 { transfer(i + width); }
                 }
-                field.route(width, 0.0);
-                for depth in &mut expected { *depth = depth.max(0.0); }
+                assert!(field.advance(&cover, rain, RUNOFF_STEP, fill, dry));
+                let cutoff = if rain == 0.0 { 0.00005 } else { 0.0 };
+                for depth in &mut expected {
+                    if *depth < cutoff { *depth = 0.0; }
+                }
                 assert_eq!(field.depth, expected, "width {width}");
                 assert_eq!(field.peak, expected.into_iter().fold(0., f32::max));
             }
@@ -728,7 +758,7 @@ mod tests {
         assert!(first[0] < RAIN_DEPTH && first[3] > RAIN_DEPTH);
         assert!((first.iter().sum::<f32>() - 5.0 * RAIN_DEPTH).abs() < 1e-6);
         for _ in 0..16 {
-            runoff.route(floors.len(), 0.0);
+            assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP, f32::INFINITY, f32::INFINITY));
         }
         assert!(runoff.depth[3] > first[3]);
         assert!(runoff.depth.iter().all(|&d| d >= 0.0));
