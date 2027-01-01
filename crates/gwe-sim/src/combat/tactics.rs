@@ -392,7 +392,15 @@ impl WorldSim {
                     {
                         continue;
                     }
-                    support.entry((squad, threat)).or_insert(i as u32);
+                    let gunner = support.entry((squad, threat)).or_insert(i as u32);
+                    // A shot from another squad member must wake the
+                    // coordinator even if an older contact is still valid.
+                    if paired.is_some()
+                        && state.supporting_until
+                            > self.agents[*gunner as usize].combat.supporting_until
+                    {
+                        *gunner = i as u32;
+                    }
                 }
             }
         }

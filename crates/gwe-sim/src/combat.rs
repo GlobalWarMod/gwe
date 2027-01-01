@@ -5344,6 +5344,37 @@ mod tests {
     }
 
     #[test]
+    fn zone_fresh_covering_fire_wakes_squad_with_older_support() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(5, false);
+        sim.combat.zone_policy = Some(Policy {
+            mode: Mode::Combat,
+            interval: 90,
+            ..Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap()
+        });
+        let y = sim.nav_y_offset;
+        place_agent(&mut sim, 4, 0., y, 0.);
+        for slot in [0, 2, 4] {
+            sim.agents[slot].squad = Some(1);
+            sim.agents[slot].combat.target = Some(1);
+        }
+
+        sim.combat_apply_position_fire(2, 1, 9);
+        begin_combat_tick(&mut sim, 10);
+        let mut counters = TickCounters::default();
+        sim.combat_tactics(10, &mut counters);
+        assert!(sim.agents[0].combat.maneuver.is_none());
+
+        sim.combat_apply_position_fire(4, 1, 11);
+        begin_combat_tick(&mut sim, 11);
+        sim.combat_tactics(11, &mut counters);
+        assert_eq!(sim.agents[0].combat.maneuver.unwrap().support, Some(4));
+    }
+
+    #[test]
     fn zone_scheme_replans_immediately_when_covering_partner_changes_order() {
         use gwe_configs::zone_tactics::{Mode, Policy};
         if !combat_assets_available() { return; }
