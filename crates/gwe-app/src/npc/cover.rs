@@ -181,6 +181,10 @@ impl Preview {
         Ok(())
     }
 
+    pub(super) fn reloading(&self, animations: &CoverAnimations) -> bool {
+        self.action(animations).1 == "reload"
+    }
+
     fn action<'a>(
         &self,
         animations: &'a CoverAnimations,
