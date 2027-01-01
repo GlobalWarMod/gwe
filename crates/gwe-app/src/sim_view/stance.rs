@@ -438,11 +438,31 @@ impl Batch {
             }) {
                 continue;
             }
-            let pelvis = Vec3::Y * (0.35 * pelvis_y / total.max(1.)).clamp(-0.06, 0.06);
+            const PELVIS_LIMIT: f32 = 0.06;
+            let mut pelvis_height =
+                (0.35 * pelvis_y / total.max(1.)).clamp(-PELVIS_LIMIT, PELVIS_LIMIT);
             let inv = model.inverse();
             self.globals.resize(skeleton.bone_count(), Mat4::IDENTITY);
             sample_view_pose_into(lib, skeleton, view, mask, &mut self.scratch, &mut self.pose);
             compute_global_matrices(skeleton, &self.pose, &mut self.globals);
+            // Lower the pelvis when a planted boot downhill would otherwise
+            // hit the leg's extension limit after the average height shift.
+            for (hip, knee, foot, local, delta, normal, weight) in legs.into_iter().flatten() {
+                if weight <= 0. || normal.y >= 0.9999 {
+                    continue;
+                }
+                let a = self.pose.bones[knee].translation.length();
+                let b = self.pose.bones[foot].translation.length();
+                let reach = a + b - a.min(b) * 1e-4;
+                let to_ankle = local + inv.transform_vector3(delta * weight)
+                    - self.globals[hip].w_axis.truncate();
+                let vertical = (reach * reach - to_ankle.with_y(0.).length_squared())
+                    .max(0.)
+                    .sqrt();
+                let max_height = to_ankle.y + vertical;
+                pelvis_height = pelvis_height.min(max_height.max(-PELVIS_LIMIT));
+            }
+            let pelvis = Vec3::Y * pelvis_height;
             let mut solved = false;
             for (hip, knee, foot, local, delta, normal, weight) in legs.into_iter().flatten() {
                 if weight <= 0. {
@@ -1019,6 +1039,11 @@ fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
         let mut view = SimPose::default();
         scratch.sample_view_skinning(lib, sk, &view, mask, &mut skins[0]);
 
+        let mut idle_errors = Vec::new();
+        let mut walk_errors = Vec::new();
+        let ankle_y = |palette: &[Mat4], foot| {
+            (palette[foot] * sk.bind_global(foot)).w_axis.y
+        };
         // The feet remain planted while the actor's support height changes.
         // Owner-side rays arrive one frame after a render request.
         for frame in 1_u64..=42 {
@@ -1057,6 +1082,9 @@ fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
                         (filtered_y - planted_y).abs() < 0.001,
                         "ramp {angle} frame {frame} bone {foot}: {filtered_y} != {planted_y}"
                     );
+                    let expected_y = planted_y + ankle_y(&skins[0], foot);
+                    let actual_y = model.w_axis.y + ankle_y(batch.skin(0, &skins[0]), foot);
+                    idle_errors.push((actual_y - expected_y).abs());
                 }
             }
         }
@@ -1125,8 +1153,27 @@ fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
                         model.transform_vector3(skin[foot].transform_vector3(axis));
                     assert!(corrected_axis.distance(tilt * source_axis) < 0.0002);
                 }
+                if weight > 0. && lock.normal.y < 0.9999 {
+                    let ground_y = lock.ground_y.unwrap_or(model.w_axis.y);
+                    let rise = (ground_y - model.w_axis.y).clamp(-0.24, 0.24);
+                    let expected_y = ankle_y(&skins[0], foot) + rise * weight;
+                    walk_errors.push((ankle_y(skin, foot) - expected_y).abs());
+                }
                 tilted[side] += usize::from(weight > 0.5 && lock.normal.y < 0.99);
             }
+        }
+        for (pose, errors) in [("idle", &mut idle_errors), ("walk", &mut walk_errors)] {
+            errors.sort_by(f32::total_cmp);
+            let p95 = errors[(errors.len() * 95).div_ceil(100) - 1];
+            let max = errors.last().unwrap();
+            eprintln!(
+                "stance ramp {angle:+.2} {pose}: ankle vertical error p95 {:.2} mm, max {:.2} mm",
+                p95 * 1000., max * 1000.
+            );
+            // One idle boot still reaches the 60 mm pelvis limit on the
+            // descending side. Its error should stay below the old result.
+            let limit = if angle < 0. && pose == "idle" { 0.095 } else { 0.001 };
+            assert!(*max < limit);
         }
         assert!(tilted.into_iter().all(|count| count > 4), "{tilted:?}");
         assert_eq!((batch.failed_feet, batch.invalid_feet), (0, 0));
