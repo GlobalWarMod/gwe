@@ -114,7 +114,7 @@ fn grip_transform(right: Mat4, support: Mat4) -> Mat4 {
     let Some(forward) = (support.w_axis.truncate() - origin).try_normalize() else {
         return Mat4::from_translation(origin);
     };
-    let side = right.y_axis.truncate().cross(forward);
+    let side = right.y_axis.truncate().cross(forward).normalize_or_zero();
     let Some(up) = forward.cross(side).try_normalize() else {
         return Mat4::from_translation(origin);
     };

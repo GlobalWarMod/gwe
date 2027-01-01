@@ -261,6 +261,30 @@ mod tests {
     use gwe_assets_xray::ogf::OgfFile;
 
     #[test]
+    #[ignore = "requires installed SmartCover and M16A2 assets"]
+    fn grip_is_rigid_across_cover_animations() {
+        let root = AssetRoot::open(std::env::var("GWE_TEST_ROOT").unwrap()).unwrap();
+        let data = root.read(super::super::HERO_OGF).unwrap();
+        let ogf = OgfFile::parse(&data).unwrap();
+        let skeleton = Skeleton::from_ogf(&ogf).unwrap();
+        let bank = CoverAnimations::load(&root, &ogf.motion_refs, &skeleton);
+        let rifle = super::super::preview_weapon::PreviewWeapon::load(&root, &skeleton).unwrap();
+        let mut palette = Vec::new();
+        let mut preview = Preview::default();
+        for step in 0..CoverProfile::ALL.len() * PREVIEW_ACTIONS {
+            preview.freeze(&step.to_string(), &bank).unwrap();
+            let middle = preview.elapsed;
+            for fraction in [0.0, 0.5, 1.0, 1.5, 1.95] {
+                preview.elapsed = middle * fraction;
+                preview.sample(0.0, &bank, &skeleton, &mut palette);
+                let grip = rifle.transform(&skeleton, &palette, preview.reloading(&bank));
+                assert!(grip.is_finite() && (grip.determinant() - 1.).abs() < 0.001,
+                    "invalid rifle basis at step {step}, sample {fraction}");
+            }
+        }
+    }
+
+    #[test]
     fn real_cover_animation_samples_entry_hold_and_fallback() {
         let local = std::path::Path::new(r"C:\Games\stalker\GW\GlobalWar");
         let archive = std::path::Path::new(r"D:\Games\GlobalWarRust");

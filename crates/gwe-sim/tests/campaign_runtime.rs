@@ -284,6 +284,17 @@ fn campaign_quest_with_offline_squad_round_trip() {
 
     // Restore with the document already picked up but before the task update.
     let pending = away.save_snapshot().unwrap();
+    // The regular task timer must succeed even without a reload resetting it.
+    // GW throttles check_task with time_global (host milliseconds, 500–1000 ms).
+    let start = std::time::Instant::now();
+    while !away.lua().unwrap().api.dialogs().has_info("main_5_search_labx8_task_done") {
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "story objective timed out");
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        away.tick();
+        assert_eq!(away.lua().unwrap().events_failed, 0);
+    }
+    println!("LabX8 live callback after {:?}", start.elapsed());
+    check_quest(&away, true);
     away.load_snapshot(&pending).unwrap();
     assert_eq!(away.lua().unwrap().api.inventory().count(documents), 1);
     check_quest(&away, false);
@@ -417,6 +428,7 @@ fn campaign_dialog_delivery() {
 fn campaign_defense_real_manager() {
     let mut sim = WorldSim::new(&SimConfig {
         root: std::env::var("GWE_ORDER_TRAVEL_ROOT").unwrap(),
+        lua_root: std::env::var("GWE_ORDER_LUA_ROOT").ok(),
         level: "l08_yantar".into(),
         agents: 16,
         lua_module: Some("gwe_campaign".into()),
@@ -452,6 +464,7 @@ fn campaign_defense_real_manager() {
     let snapshot = sim.save_snapshot().unwrap();
     let mut away = WorldSim::new(&SimConfig {
         root: std::env::var("GWE_ORDER_TRAVEL_ROOT").unwrap(),
+        lua_root: std::env::var("GWE_ORDER_LUA_ROOT").ok(),
         level: "l01_escape".into(),
         agents: 16,
         lua_module: Some("gwe_campaign".into()),

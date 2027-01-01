@@ -30,6 +30,7 @@ function methods:add_complete_func(name) self.complete_func = name end
 function methods:add_fail_func(name) self.fail_func = name end
 local task_meta = { __index = methods }
 local actor_rank, actor_reputation = 0, 0
+local script_tasks = {"faction_base_defense", "main_5_search_labx8"}
 local function install_tasks()
     local story_object = get_story_object
     function _G.get_story_object(id)
@@ -230,7 +231,7 @@ function campaign.on_load()
         local tm = task_manager.get_task_manager()
         tm:update()
         -- Complete the supported legacy quests through their task-manager callbacks.
-        for _, id in ipairs({"faction_base_defense", "main_5_search_labx8"}) do
+        for _, id in ipairs(script_tasks) do
             local item = tm.task_info[id]
             local entry = item and item.t
             if entry and not entry.gwe_order then
