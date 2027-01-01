@@ -199,7 +199,7 @@ impl Weapons {
                 .to_radians(),
             event: std::env::var("GWE_LIVE_NPC_EVENT")
                 .ok()
-                .filter(|s| matches!(s.as_str(), "reload" | "cover" | "wound")),
+                .filter(|s| matches!(s.as_str(), "reload" | "cover" | "wound" | "air")),
             tracking: None,
             capture: None,
             focus: None,
@@ -289,8 +289,9 @@ impl Weapons {
             return false;
         }
         let epoch = world.header().epoch;
+        let air = self.event.as_deref() == Some("air");
         if self.focus.is_some_and(|(focus_epoch, identity)| {
-            focus_epoch != epoch || !world.agents().iter().any(|a| a.alive && a.identity == identity)
+            focus_epoch != epoch || !world.agents().iter().any(|a| (air || a.alive) && a.identity == identity)
         }) {
             self.focus = None;
             self.tracking = None;
@@ -299,7 +300,9 @@ impl Weapons {
         let reload = self.event.as_deref() == Some("reload");
         let wound = self.event.as_deref() == Some("wound");
         let active = |a: &crate::world_view::AgentView| {
-            if wound {
+            if air {
+                true
+            } else if wound {
                 a.downed
             } else if reload {
                 a.reload_window.is_some()
@@ -311,13 +314,14 @@ impl Weapons {
             .agents()
             .iter()
             .filter_map(|agent| {
-                if !agent.alive || self.slot_filter.is_some_and(|slot| slot != agent.index) {
+                if (!air && !agent.alive) || self.slot_filter.is_some_and(|slot| slot != agent.index) {
                     return None;
                 }
                 // Detached combat fixtures have no ALife weapon assignment.
                 // Keep following the same actor through the exit blend.
                 let section = match world.npc_weapon_section(agent.index as usize) {
                     Some(section) => section,
+                    None if air => "",
                     None if self.event.as_deref() == Some("cover")
                         && (active(agent) || self.focus == Some((epoch, agent.identity))) => "",
                     None => return None,
@@ -326,7 +330,7 @@ impl Weapons {
                     .filter
                     .as_deref()
                     .is_some_and(|wanted| wanted != section)
-                    || !agent.grounded
+                    || (!air && !agent.grounded)
                     || agent.swimming
                     || !capsule(agent.pair.curr.position).is_finite()
                     || !section.is_empty() && match self.equipment.get(section) {
@@ -392,13 +396,17 @@ impl Weapons {
         let offset =
             Mat4::from_rotation_y(yaw + self.angle).transform_vector3(Vec3::new(1.7, 0.30, 1.45))
                 * if cover { 1.55 } else { 1.0 };
-        primary.camera = Camera::look_at(target + offset, target, 40.0);
+        primary.camera = if air {
+            Camera::look_at(Vec3::new(1.6, 3.2, -6.9), Vec3::new(1.6, 2.4, 1.15), 40.)
+        } else {
+            Camera::look_at(target + offset, target, 40.0)
+        };
         let tick = agent.pair.curr.tick;
         let identity = Some((epoch, agent.identity));
         if let Some(kind) = &self.event {
             let on = active(agent);
             if on && self.tracking.is_none() {
-                let start = if cover {
+                let start = if air { 0 } else if cover {
                     agent.cover_pose.map_or(tick, |pose| pose.since_tick)
                 } else if reload {
                     agent.reload_window.map_or(tick, |(start, _)| start)
@@ -408,11 +416,16 @@ impl Weapons {
                 self.tracking = Some((start, tick));
             }
             if let Some((start, next)) = &mut self.tracking {
-                if tick >= *next && tick.saturating_sub(*start) <= 144 {
+                if tick >= *next && tick.saturating_sub(*start) <= (if air { 410 } else { 144 }) {
                     let elapsed = tick.saturating_sub(*start);
                     self.capture = Some(format!("{kind}-{}-{elapsed:03}", agent.index));
                     log::info!("grip sequence {kind} tick={tick} elapsed={elapsed} slot={} weapon={section} yaw={yaw} center={center:?} generation={} shot={:?} reload={:?} cover={:?}", agent.index, agent.identity.1, agent.last_shot_tick, agent.reload_window, agent.cover_pose);
-                    *next = tick + if elapsed < 12 { 3 } else { 9 };
+                    if air {
+                        log::info!("npc air tick={tick} id={:?} y={} grounded={} since={:?} alive={} death_age={}",
+                            agent.identity, agent.pair.curr.position.y, agent.grounded, agent.air_since_tick,
+                            agent.alive, agent.death_age);
+                    }
+                    *next = tick + if air { 12 } else if elapsed < 12 { 3 } else { 9 };
                 }
             }
         }

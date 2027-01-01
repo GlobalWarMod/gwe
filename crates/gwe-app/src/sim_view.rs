@@ -558,6 +558,7 @@ struct SimActor {
     /// Plan 57 T1: last completed simulation tick processed into `sm`.
     anim_tick: u64,
     shot_tick: Option<u64>,
+    air_since_tick: Option<u64>,
     /// Motion discontinuity epoch observed at `anim_tick`.
     motion_epoch: u32,
     /// Cumulative horizontal path (m) consumed into `sm` at `anim_tick`.
@@ -623,6 +624,7 @@ impl SimActor {
             last_position: Vec3::ZERO,
             anim_tick: 0,
             shot_tick: None,
+            air_since_tick: None,
             motion_epoch: 0,
             last_path: 0.0,
             actual_speed: 0.0,
@@ -820,9 +822,13 @@ impl SimActor {
                 .then(|| (tick - start) as f32 / (end - start) as f32)
         });
         let shot = self.shot_tick;
+        let air = self.air_since_tick;
         let fire_age = |tick: u64| shot.and_then(|start| tick.checked_sub(start))
             .map(|age| age as f32 * tick_dt);
-        let sync_action = |actor: &mut Self, tick| {
+        let sync_action = |actor: &mut Self, tick: u64| {
+            if let Some(start) = air {
+                actor.sm.sync_air_age(lib, tick.saturating_sub(start) as f32 * tick_dt);
+            }
             if let Some(age) = fire_age(tick) {
                 actor.sm.sync_fire_age(lib, age);
             }
@@ -831,6 +837,7 @@ impl SimActor {
             }
         };
         let signals_at = |tick| AnimSignals {
+            grounded: sig.grounded || air.is_some_and(|start| tick < start),
             firing: sig.firing && (shot.is_none() || fire_age(tick).is_some_and(|age| age < FIRE_PULSE)),
             reloading: sig.reloading && (reload_window.is_none() || reload_phase(tick).is_some()),
             ..*sig
@@ -839,7 +846,7 @@ impl SimActor {
             actor.step_tick(lib, &signals_at(tick), tick_dt, path, from, to);
             sync_action(actor, tick);
         };
-        let resume_action = (reload_window.is_some() || sig.firing && shot.is_some()) && !self.primed;
+        let resume_action = (air.is_some() || reload_window.is_some() || sig.firing && shot.is_some()) && !self.primed;
         if !self.primed && !resume_action {
             // First pair seen by this actor: start from the simulation origin
             // (tick 0, path 0), run the state selection once and then replay
@@ -1753,6 +1760,7 @@ impl SimNpcView {
                     };
                     let before_transitions = actor.sm.transitions();
                     actor.shot_tick = pulse.shot_tick;
+                    actor.air_since_tick = view.air_since_tick;
                     actor.advance_published(
                         lib, pair, &sig, sim.header().dt, pulse.death_tick, view.reload_window,
                     );
@@ -2944,6 +2952,27 @@ mod tests {
             assert!((route30.2 - other.2).abs() < 1e-5, "30 vs {label} FPS: yaw");
         }
         assert!((route30.0 - T1_STEP * 120.0).abs() < 2e-3);
+    }
+
+    #[test]
+    fn late_air_snapshot_seeks_from_takeoff_then_lands() {
+        let lib = t1_library();
+        let skeleton = t1_skeleton();
+        for profile in [LayerProfile::LEGACY, LayerProfile::UPPER_BODY] {
+            let mut actor = SimActor::new(0, false, &lib, &skeleton, None, profile);
+            actor.air_since_tick = Some(600);
+            let mut sig = t1_signals(0.);
+            sig.grounded = false;
+            for tick in [609, 610] {
+                actor.advance_published(&lib, &t1_route_pair(tick, 0.), &sig, T1_DT, u64::MAX, None);
+                assert_eq!(actor.sm.state(), AnimState::Jump);
+                assert!((actor.curr_frame.pose.base.time - (tick - 600) as f32 * T1_DT).abs() < 0.0001);
+            }
+            sig.grounded = true;
+            actor.air_since_tick = None;
+            actor.advance_published(&lib, &t1_route_pair(611, 0.), &sig, T1_DT, u64::MAX, None);
+            assert_ne!(actor.sm.state(), AnimState::Jump);
+        }
     }
 
     #[test]

@@ -628,6 +628,11 @@ impl LayeredAnimator {
         }
     }
 
+    /// Align the base jump clip to the authoritative takeoff without restarting its blend.
+    pub fn sync_air_age(&mut self, lib: &AnimLibrary, age: f32) {
+        self.base.sync_air_age(lib, age.max(0.));
+    }
+
     /// Align the current shot without restarting the locomotion layer or its fades.
     pub fn sync_fire_age(&mut self, lib: &AnimLibrary, seconds: f32) {
         if self.state == AnimState::Fire {
