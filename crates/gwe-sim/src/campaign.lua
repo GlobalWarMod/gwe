@@ -238,6 +238,7 @@ function campaign.on_load()
                 local result = item.last_check_task
                 if (result == "complete" or result == "fail") and tasks[id] == entry then
                     task_manager.task_callback(entry, result == "complete" and task.completed or task.fail)
+                    gwe.log(string.format("campaign task: %s %s rank=%d reputation=%d", id, result, actor_rank, actor_reputation))
                     if tasks[id] == entry then
                         tasks[id] = nil
                         if active_id == id then active_id = nil end

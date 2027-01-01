@@ -40,6 +40,7 @@ mod trample;
 mod ui_app;
 mod ui_lua_app;
 mod campaign_fx;
+mod x8_pickup_qa;
 mod ui_router;
 mod viewmodel_app;
 mod weapon_app;
@@ -193,6 +194,7 @@ struct Config {
     ui_lang: String,
     lua_ui_scale: f32,
     lua_campaign: bool,
+    qa_x8_pickup: bool,
     lua_ui_dpi: bool,
     /// Lua UI module to load (`--ui-lua <module>`):
     /// `<root>/gamedata/scripts/<module>/main.lua`.
@@ -515,6 +517,7 @@ impl Default for Config {
             ui_lang: "rus".to_string(),
             lua_ui_scale: 1.0,
             lua_campaign: false,
+            qa_x8_pickup: false,
             lua_ui_dpi: false,
             ui_lua: None,
             ui_screen: None,
@@ -719,6 +722,7 @@ fn print_help() {
     println!("  --ui-lang rus|eng    UI localization language (default rus)");
     println!("  --ui-lua <module>    Lua UI module (scripts/<module>/main.lua) drawn through the UI pass");
     println!("  --lua-campaign        Enable the GlobalWar campaign (WorldSim on the host or offline)");
+    println!("  --qa-x8-pickup        Start near the laboratory documents with their original task active");
     println!("  --lua-ui-dpi          Use monitor DPI as the minimum base UI scale");
     println!("  --lua-ui-scale N      Lua screen and HUD accessibility multiplier, 0.75..2 (default 1)");
     println!("  --ui-screen <name>   Lua UI screen to present (default: the module name)");
@@ -1450,6 +1454,7 @@ fn parse_args_from<I: Iterator<Item = String>>(
             }
             "--ui-lua" => cfg.ui_lua = Some(next("--ui-lua")?),
             "--lua-campaign" => { cfg.sim = true; cfg.lua_campaign = true; }
+            "--qa-x8-pickup" => cfg.qa_x8_pickup = true,
             "--lua-ui-dpi" => cfg.lua_ui_dpi = true,
             "--lua-ui-scale" => cfg.lua_ui_scale = ui_lua_app::parse_scale(&next("--lua-ui-scale")?)?,
             "--ui-screen" => cfg.ui_screen = Some(next("--ui-screen")?),
@@ -2132,6 +2137,11 @@ fn parse_args_from<I: Iterator<Item = String>>(
     }
     if cfg.ui_screen.is_some() && cfg.ui_lua.is_none() {
         return Err("--ui-screen requires --ui-lua".to_string());
+    }
+    if cfg.qa_x8_pickup && (!cfg.play || !cfg.lua_campaign || cfg.headless || cfg.net_host
+        || cfg.net_connect.is_some() || cfg.load.is_some() || cfg.level.as_deref() != Some("labx8"))
+    {
+        return Err("--qa-x8-pickup requires a fresh offline window with --play --lua-campaign --level labx8".into());
     }
     if cfg.ui_hud && cfg.ui_lua.is_none() && !(cfg.lua_campaign && cfg.play && !cfg.headless) {
         return Err("--ui-hud requires --ui-lua".to_string());
@@ -7709,6 +7719,17 @@ fn run_windowed(
                                             net.request_campaign_pickup(candidate.spawn_id);
                                             return None;
                                         }
+                                        if let Some(bridge) = st.sim.as_ref().and_then(|rt| rt.sim.lua()) {
+                                            // Campaign world items require a verified reach ray.
+                                            physics?;
+                                            return match app.take_campaign_pickup(index, bridge.api.inventory()) {
+                                                Ok(pickup) => pickup,
+                                                Err(error) => {
+                                                    log::warn!("campaign pickup: {error}");
+                                                    None
+                                                }
+                                            };
+                                        }
                                     }
                                     app.take_offline_pickup(index, st.net.is_some())
                                 })()
@@ -9418,6 +9439,25 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
     let mut save_store = save_app::SaveStore::new(&cfg.root, actual_level.as_deref());
     save_store.require_components(cfg.sim, cfg.play);
     save_store.scene_bytes = assets.as_deref().map_or(0, level::LevelAssets::payload_bytes);
+    // Items (`gwe-items`): item registry, live inventory / actor state
+    // shared with the Lua API (`gwe.items.*`, `gwe.inventory.*`,
+    // `gwe.actor.*`) and the level's `level.spawn` item list. Loaded before
+    // the HUD / viewmodel resolution so `--weapon <section>` can derive its
+    // HUD model from the already loaded item registry.
+    let items_app: Option<items_app::ItemsApp> = if root_exists {
+        let _z = gwe_profiler::zone!("assets/load_items");
+        let static_visuals = assets.as_deref().map_or(&[][..], |a| a.static_visuals.as_slice());
+        let app = items_app::ItemsApp::install(
+            &cfg.root, actual_level.as_deref(), static_visuals, prepared_items, prepared_spawn,
+        );
+        let line = app.report_line();
+        println!("{line}");
+        log::info!("{line}");
+        Some(app)
+    } else {
+        println!("items: disabled (root '{}' does not exist)", cfg.root);
+        None
+    };
     // World simulation (`--sim`) and the first-person player (`--play`): both need
     // a real loaded level (`level.cform`).
     let mut sim: Option<sim_app::SimRuntime> = None;
@@ -9494,6 +9534,11 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                 if cfg.play {
                     let pcfg = player::PlayerConfig::from_root(&cfg.root);
                     let res = match sim.as_mut() {
+                        Some(rt) if cfg.qa_x8_pickup => {
+                            items_app.as_ref().ok_or_else(|| "items unavailable".to_owned())
+                                .and_then(|items| x8_pickup_qa::prepare(rt, items, pcfg, a.water.clone()))
+                        }
+                        None if cfg.qa_x8_pickup => Err("campaign simulation unavailable".into()),
                         // Share the sim physics world (one level trimesh).
                         Some(rt) => {
                             // Use the same walkable indoor floor with and without NPC simulation.
@@ -9533,7 +9578,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                             log::info!("{line}");
                             // With a world simulation, start looking at the nearest agent
                             // so the first-person frame shows the simulated NPCs.
-                            if let Some(rt) = sim.as_ref() {
+                            if let Some(rt) = sim.as_ref().filter(|_| !cfg.qa_x8_pickup) {
                                 let eye = sys.controller.eye();
                                 let mut best: Option<(f32, glam::Vec3)> = None;
                                 for i in 0..rt.sim.agent_count() {
@@ -9569,6 +9614,11 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                             player_state = Some(sys);
                         }
                         Err(e) => {
+                            if cfg.qa_x8_pickup {
+                                eprintln!("--qa-x8-pickup: {e}");
+                                log::error!("--qa-x8-pickup: {e}");
+                                std::process::exit(2);
+                            }
                             log::warn!("play disabled: {e}");
                             println!("play: disabled ({e})");
                         }
@@ -9576,30 +9626,15 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                 }
             }
             None => {
+                if cfg.qa_x8_pickup {
+                    eprintln!("--qa-x8-pickup: no real labx8 level loaded");
+                    std::process::exit(2);
+                }
                 println!("sim/play: disabled (no real level loaded)");
             }
         }
     }
     drop(collision);
-    // Items (`gwe-items`): item registry, live inventory / actor state
-    // shared with the Lua API (`gwe.items.*`, `gwe.inventory.*`,
-    // `gwe.actor.*`) and the level's `level.spawn` item list. Loaded before
-    // the HUD / viewmodel resolution so `--weapon <section>` can derive its
-    // HUD model from the already loaded item registry.
-    let items_app: Option<items_app::ItemsApp> = if root_exists {
-        let _z = gwe_profiler::zone!("assets/load_items");
-        let static_visuals = assets.as_deref().map_or(&[][..], |a| a.static_visuals.as_slice());
-        let app = items_app::ItemsApp::install(
-            &cfg.root, actual_level.as_deref(), static_visuals, prepared_items, prepared_spawn,
-        );
-        let line = app.report_line();
-        println!("{line}");
-        log::info!("{line}");
-        Some(app)
-    } else {
-        println!("items: disabled (root '{}' does not exist)", cfg.root);
-        None
-    };
     // Weapon gameplay (`--weapon <section>`): stats + visual from the item
     // registry (`gwe-items`) mapped to the Shot/Bullet Manager weapon config;
     // local/SP only, bound to the equipped copy when available. `None`
