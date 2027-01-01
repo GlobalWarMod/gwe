@@ -30,7 +30,8 @@ use std::fmt;
 /// * `9` - prop interaction carries the requested spawn id and snapshots identify grab owners.
 /// * `10` - interactive prop snapshots include grenades and blast events.
 /// * `11` — timestamped grenade events and private health confirmations.
-pub const PROTOCOL_VERSION: u32 = 11;
+/// * `12` - NPC spawn identity and SmartCover presentation in snapshots.
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// Highest addressable client peer id.
 pub const MAX_CLIENTS: u16 = 0xFFFE;
