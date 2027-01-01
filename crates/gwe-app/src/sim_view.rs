@@ -2983,16 +2983,18 @@ mod tests {
             let pair = t1_route_pair(615, 0.);
             actor.advance_published(&lib, &pair, &sig, T1_DT, u64::MAX, None);
             assert_eq!(actor.prev_frame.pose.base.clip, AnimState::Jump);
-            assert_eq!(actor.curr_frame.pose.base.clip, AnimState::Fall);
+            let transition = actor.curr_frame.pose.base;
+            assert_eq!(transition.clip, AnimState::Jump);
+            assert_eq!(transition.fade_clip, Some(AnimState::Fall));
             assert_eq!(actor.sm.state(), AnimState::Fall);
-            assert!((actor.curr_frame.pose.base.time - 15.0 * T1_DT).abs() < 0.0001);
+            assert!((transition.fade_time - 15.0 * T1_DT).abs() < 0.0001);
 
             let mut late = SimActor::new(0, false, &lib, &skeleton, None, profile);
             late.air_since_tick = actor.air_since_tick;
             let first_pair = AgentSnapshotPair { prev: pair.curr, ..pair };
             late.advance_published(&lib, &first_pair, &sig, T1_DT, u64::MAX, None);
             assert_eq!(late.curr_frame.pose.base.clip, AnimState::Fall);
-            assert_eq!(late.curr_frame.pose.base.time, actor.curr_frame.pose.base.time);
+            assert_eq!(late.curr_frame.pose.base.time, transition.fade_time);
 
             sig.grounded = true;
             sig.firing = false;

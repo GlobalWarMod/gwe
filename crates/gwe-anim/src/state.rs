@@ -1395,6 +1395,7 @@ impl AnimationStateMachine {
             return;
         }
         let clip = self.current_clip(lib);
+        let age = age * clip.speed;
         self.time = if clip.holds_last_key() {
             age.min((clip.duration - 1. / SAMPLE_FPS).max(0.))
         } else if clip.duration > 0. {
@@ -2177,7 +2178,7 @@ mod tests {
         assert_eq!(lib.clip(AnimState::Crouch).name, "norm_idle_0");
         assert_eq!(lib.fallback_states(), &[AnimState::Crouch]);
         let summary = lib.summary_line();
-        assert!(summary.contains("npc anim: 10 clips"), "{summary}");
+        assert!(summary.contains("npc anim: 11 clips"), "{summary}");
         assert!(summary.contains("crouch->idle"), "{summary}");
         assert!(summary.contains("fallback for 1 state(s)"), "{summary}");
 

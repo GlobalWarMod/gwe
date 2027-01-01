@@ -603,10 +603,11 @@ fn a4_real_hero_metadata_and_simple_cycle() {
     assert_eq!(skel.apply_smparams(sp), 47);
     let lib = AnimLibrary::from_omf(&omf, &skel).expect("library");
 
-    // Every selected hero motion has speed 1: behaviour is unchanged.
+    // The alternate airborne cycle is authored at half speed.
     for state in AnimState::ALL {
         let speed = lib.clip(state).speed;
-        assert!((speed - 1.0).abs() < 1e-6, "{state:?} speed {speed}");
+        let expected = if state == AnimState::Fall { 0.5 } else { 1.0 };
+        assert!((speed - expected).abs() < 1e-6, "{state:?} speed {speed}");
     }
     // Walk: loops, layer `legs`, foot marks become event ranges.
     let walk = lib.clip(AnimState::Walk);
