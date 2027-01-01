@@ -262,6 +262,7 @@ const TRACKED_CVARS: &[&str] = &[
     "r_autumn_leaves",
     "r_autumn_leaf_canopy",
     "r_leaf_litter",
+    "r_leaf_drift",
     "r_snow_quality",
     "r_snow_mesh",
     "r_snow_mesh_height",
@@ -347,7 +348,7 @@ pub fn classify_change(name: &str) -> ChangeKind {
         | "g_ground_tau" | "g_rain_temperature"
         | "g_snow_rate" | "g_snow_melt"
         | "r_snow_canopy" | "r_snow_foliage" | "r_season_foliage" | "r_season_foliage_strength" | "r_winter_branches" | "r_autumn_leaves" | "r_autumn_leaf_canopy"
-        | "r_leaf_litter"
+        | "r_leaf_litter" | "r_leaf_drift"
         | "g_snow_history" | "g_snow_npc_radius" | "g_snow_npc_budget"
         | "g_snow_compaction" | "g_snow_slowdown" | "r_snow_tracks" | "snd_snow_steps"
         | "g_snow_initial" | "r_snow_quality" | "r_snow_particles"
@@ -945,6 +946,7 @@ mod tests {
             ("r_season_foliage_strength", "0.5"),
             ("r_winter_branches", "0.5"),
             ("r_leaf_litter", "0.5"),
+            ("r_leaf_drift", "0.5"),
         ] {
             assert_eq!(classify_change(name), ChangeKind::WeatherVisual);
             cvars_app::lock(&registry).set(name, value).unwrap();
