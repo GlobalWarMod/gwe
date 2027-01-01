@@ -26,10 +26,11 @@
 //! the remaining weight; X-Ray stores one weight less than the influence
 //! count).
 
+mod cover;
 mod outfits;
 
 use std::f32::consts::TAU;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
@@ -574,6 +575,9 @@ pub struct NpcModel {
     /// feeds the layered upper-body mask and directional locomotion clips
     /// (plan 57 L3/L5). `None` when the OMF carried no parameters.
     pub sm_params: Option<SmParams>,
+    cover: OnceLock<cover::CoverAnimations>,
+    motion_refs: Vec<String>,
+    asset_root: AssetRoot,
 }
 
 impl NpcModel {
@@ -708,7 +712,19 @@ impl NpcModel {
             outfits: Default::default(),
             report,
             sm_params,
+            cover: OnceLock::new(),
+            motion_refs: ogf.motion_refs,
+            asset_root: root,
         })
+    }
+
+    pub(crate) fn cover_clips(
+        &self,
+        profile: gwe_configs::cover_profiles::CoverProfile,
+    ) -> Option<&cover::CoverClips> {
+        self.cover
+            .get_or_init(|| cover::CoverAnimations::load(&self.asset_root, &self.motion_refs, &self.skeleton))
+            .get(profile)
     }
 
     /// Clip name the state machine plays for `state` (the fallback clip for a

@@ -61,6 +61,8 @@ pub struct Policy {
     pub flank_step: f32,
     /// Local cover search radius.
     pub cover_radius: f32,
+    /// Enable animated poses in temporary cover.
+    pub temporary_covers: bool,
 }
 
 impl Policy {
@@ -204,6 +206,7 @@ impl Policy {
             floor: number("max_floor_delta", 10.)?,
             flank_step: number("flank_step", 18.)?,
             cover_radius: number("cover_radius", 18.)?,
+            temporary_covers: doc.get(SQUAD, "temporary_covers") != Some("false"),
         })
     }
 }
