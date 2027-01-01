@@ -78,7 +78,9 @@ pub(super) fn load(
     file.read_to_end(&mut bytes)
         .map_err(|e| format!("read: {e}"))?;
     let parsed = OgfFile::parse(&bytes).map_err(|e| format!("parse: {e}"))?;
-    let model = Arc::new(decode_ogf_model(&parsed)?);
+    let mut model = decode_ogf_model(&parsed)?;
+    model.door_box = super::door_box(&parsed, &bytes);
+    let model = Arc::new(model);
     if let Some(k) = key.filter(|k| version(&file).as_ref() == Some(k)) {
         return Ok(cache().publish(k, model, 64 << 20));
     }

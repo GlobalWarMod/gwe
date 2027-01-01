@@ -117,6 +117,7 @@ pub struct StaticStats {
     /// `(spawn_id, visual id)` of every placed static visual (spawn order
     /// per part): lets gameplay map `level.spawn` objects to cull records.
     pub spawn_visuals: Vec<(u32, u32)>,
+    pub(crate) door_boxes: HashMap<u32, [f32; 6]>,
     pub collider_edges: usize,
     pub collider_triangles: usize,
     pub collider_vertices: usize,
@@ -490,6 +491,7 @@ struct ModelPart {
 struct StaticModel {
     parts: Vec<ModelPart>,
     aabb: Option<([f32; 3], [f32; 3])>,
+    door_box: Option<(Mat4, Vec3)>,
     vtype: u8,
     vertices: u32,
     triangles: u32,
@@ -498,6 +500,34 @@ struct StaticModel {
 }
 
 mod geometry_cache;
+
+fn door_box(ogf: &OgfFile, bytes: &[u8]) -> Option<(Mat4, Vec3)> {
+    use gwe_assets_xray::ogf::{self, BonePrimitive};
+    if !ogf.ikdata.iter().any(|bone| bone.joint_type == 2) {
+        return None;
+    }
+    let raw = gwe_assets_xray::chunk::chunk_data(bytes, ogf::chunk_id::OGF_S_IKDATA, "door")
+        .ok()??;
+    let shapes = ogf::bone_primitives(raw, ogf.bones.len()).ok()?;
+    let mut solid = shapes.iter().enumerate().filter(|(_, (shape, flags))| {
+        *flags == 0 && *shape != BonePrimitive::None
+    });
+    let (index, (shape, _)) = solid.next()?;
+    let BonePrimitive::Box { basis, center, half } = *shape else {
+        return None;
+    };
+    if solid.next().is_some() || !shape.valid() || ogf.ikdata[index].joint_type != 2 {
+        return None;
+    }
+    let skeleton = gwe_anim::Skeleton::from_ogf(ogf).ok()?;
+    if skeleton.bind_source() != gwe_anim::BindPoseSource::IkData {
+        return None;
+    }
+    let [x, y, z] = basis.map(|axis| Vec3::from_array(axis).extend(0.));
+    let transform = skeleton.bind_global(index)
+        * Mat4::from_cols(x, y, z, Vec3::from_array(center).extend(1.));
+    Some((transform, Vec3::from_array(half)))
+}
 
 fn collect_ogf_parts(
     node: &OgfFile,
@@ -1153,6 +1183,14 @@ fn append_spawn_statics(
         }
         if any_part {
             stats.objects_placed += 1;
+            if prop_doors && crate::moving_prop::priority(&obj.section, &obj.name, None) == Some(0) {
+                if let Some((shape, half)) = model.door_box {
+                    stats.door_boxes.insert(
+                        obj.spawn_id,
+                        transform_aabb(&(mat * shape), (-half).to_array(), half.to_array()),
+                    );
+                }
+            }
         } else {
             stats.objects_skipped += 1;
         }

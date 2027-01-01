@@ -83,6 +83,7 @@ fn room() -> LevelAssets {
         registry: None,
         spawn: None,
         npc_openable_doors: Default::default(),
+        door_boxes: Default::default(),
         moving_prop: None,
         static_visuals: vec![(7, 1), (7, 2)],
         water: Default::default(),

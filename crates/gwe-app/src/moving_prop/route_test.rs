@@ -79,3 +79,76 @@ fn cordon_npc_passage() {
     }
     panic!("route incomplete, request={requested:?}, clear={clear:?}");
 }
+
+#[test]
+#[ignore = "requires Cordon level, all.spawn and GW config in GWE_TEST_ROOT"]
+fn cordon_trader_door() {
+    let root = std::env::var("GWE_TEST_ROOT").unwrap();
+    let level = "l01_escape";
+    let mut scene = crate::level::load_cancelable(
+        &root,
+        Some(level),
+        crate::level::LoadOptions {
+            statics: true,
+            prop_doors: true,
+            ..Default::default()
+        },
+        &crate::startup::Cancel::default(),
+    )
+    .unwrap();
+    let mut props = Props::prepare(&mut scene, "interactive").unwrap();
+    drop(scene);
+    let mut world = WorldSim::new(&SimConfig {
+        root,
+        level: level.into(),
+        agents: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let index = props.bodies.iter().position(|p| p.spawn == 944).unwrap();
+    let door = &mut props.bodies[index];
+    assert!(door.door && door.interactive && door.npc_openable);
+    assert!(door.door_box.is_some(), "trader door OGF has no leaf collider");
+    door.before_tick(&mut world.physics).unwrap();
+    world.physics.step(1. / 60.);
+
+    // A solid prop in the outer 50 mm must still stop this door.
+    let block = world
+        .physics
+        .add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(0.01, 0.01, 0.01)).at(V::from_array(
+                (door.center + Vec3::Y * (door.half.y - 0.05)).to_array(),
+            )),
+        )
+        .unwrap();
+    world.physics.step(1. / 60.);
+    let aim = WeaponAim {
+        origin: (door.center + Vec3::X * 0.7).to_array(),
+        direction: Vec3::NEG_X.to_array(),
+    };
+    assert!(props.interact(&world.physics, aim), "player could not use trader door");
+    let door = &mut props.bodies[index];
+    assert!(door.opened);
+    door.before_tick(&mut world.physics).unwrap();
+    assert_eq!(door.tick, 0);
+    world.physics.remove_body(block).unwrap();
+    world.physics.step(1. / 60.);
+
+    for _ in 0..60 {
+        assert!(!door.passage_clear(&world.physics));
+        door.before_tick(&mut world.physics).unwrap();
+        world.physics.step(1. / 60.);
+    }
+    assert!(
+        door.passage_clear(&world.physics),
+        "trader door stalled at {}",
+        door.tick
+    );
+    door.toggle_door();
+    for _ in 0..60 {
+        assert!(!door.passage_clear(&world.physics));
+        door.before_tick(&mut world.physics).unwrap();
+        world.physics.step(1. / 60.);
+    }
+    assert_eq!(door.tick, 0, "trader door stalled while closing");
+}
