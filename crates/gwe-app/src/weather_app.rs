@@ -16,13 +16,13 @@
 //!   clamped to 0.25 s; `--fixed-time` freezes only the renderer animation
 //!   clock, so headless `--fixed-time 0 --weather-dynamic N --frames K` is
 //!   reproducible frame for frame).
-//! * **Weather visuals** (`r_weather_visual` + `r_weather_*`, default off):
+//! * **Weather visuals** (`r_weather_visual` + `r_weather_*`, default on):
 //!   derives [`WeatherVisualSettings`] from the cvars and the current weather
 //!   sample (height fog density/colour/far plane, wetness from
 //!   `rain_density` with accumulation and drying when `r_weather_wet < 0`,
 //!   rain layers, wind gusts) and
-//!   calls `Renderer::set_weather_visual` only when the settings change. The
-//!   default (master off) applies `WeatherVisualSettings::default()`, which
+//!   calls `Renderer::set_weather_visual` only when the settings change. Turning off
+//!   the master switch applies `WeatherVisualSettings::default()`, which
 //!   is bit-identical to a renderer without the system.
 //! * **Hourly cycle `--weather-cycle`**: the renderer keeps resampling sky /
 //!   rain / fog every frame; this module additionally reloads the sky cube
@@ -143,7 +143,7 @@ pub struct WeatherVisualOpts {
 impl Default for WeatherVisualOpts {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             fog: false,
             fog_density: 0.0,
             fog_falloff: 0.12,
@@ -196,7 +196,7 @@ pub struct WeatherRuntimeCvars {
 
 impl WeatherRuntimeCvars {
     /// Reads the weather cvars of `registry` (missing cvars fall back to the
-    /// neutral defaults of the integration).
+    /// defaults of the integration).
     pub fn from_cvars(registry: &CVars) -> Self {
         let b = |n: &str, d: bool| registry.get_bool(n).unwrap_or(d);
         let f = |n: &str, d: f32| {
@@ -210,7 +210,7 @@ impl WeatherRuntimeCvars {
         Self {
             climate: crate::climate::ClimateSettings::read(registry),
             visual: WeatherVisualOpts {
-                enabled: b("r_weather_visual", false),
+                enabled: b("r_weather_visual", true),
                 fog: b("r_weather_fog", false),
                 fog_density: f("r_weather_fog_density", 0.0),
                 fog_falloff: f("r_weather_fog_falloff", 0.12),
@@ -568,7 +568,7 @@ impl WeatherRuntime {
         if self.play_effect(renderer, opts, t, dt, generation) {
             return true;
         }
-        // Default off: visual off, dynamic off and no hourly cycle — a few
+        // Fast path: visual off, dynamic off and no hourly cycle — a few
         // boolean checks, no file / cvar / renderer work at all.
         if !self.touched
             && calendar_hour.is_none()

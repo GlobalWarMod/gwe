@@ -194,11 +194,11 @@ fn class_from_weather_name_maps_gw_weather_files() {
 }
 
 #[test]
-fn visual_settings_default_is_neutral_and_derived_values_follow_weather() {
+fn visual_settings_disabled_is_neutral_and_derived_values_follow_weather() {
     // Master off: always the neutral renderer default (bit-identical frame).
     let rain = weather_b();
     assert_eq!(
-        visual_settings_from(&WeatherVisualOpts::default(), Some(&rain)),
+        visual_settings_from(&WeatherVisualOpts { enabled: false, ..Default::default() }, Some(&rain)),
         WeatherVisualSettings::default()
     );
     assert!(!WeatherVisualSettings::default().active());
@@ -273,12 +273,12 @@ fn visual_settings_default_is_neutral_and_derived_values_follow_weather() {
 }
 
 #[test]
-fn runtime_cvars_defaults_are_neutral_and_settings_apply() {
+fn runtime_cvars_defaults_follow_rain_and_settings_apply() {
     let registry = cvars_app::new_registry();
     let opts = cvars_app::weather_from_cvars(&cvars_app::lock(&registry));
     assert_eq!(opts.visual, WeatherVisualOpts::default());
     assert_eq!(opts.dynamic, WeatherDynamicOpts::default());
-    assert!(!opts.visual.enabled && !opts.dynamic.enabled);
+    assert!(opts.visual.enabled && !opts.dynamic.enabled);
     assert_eq!(opts.dynamic.seed, 1);
     assert_eq!(opts.dynamic.hold_secs, 240.0);
     assert_eq!(opts.dynamic.blend_secs, 10.0);
@@ -286,8 +286,8 @@ fn runtime_cvars_defaults_are_neutral_and_settings_apply() {
     assert_eq!(opts.weather_hour, 12);
     assert!(opts.state.is_empty());
     assert_eq!(
-        visual_settings_from(&opts.visual, Some(&weather_b())),
-        WeatherVisualSettings::default()
+        visual_settings_from(&opts.visual, Some(&weather_b())).wetness,
+        weather_b().rain_density
     );
     // New weather cvars are registered in the app registry.
     assert!(cvars_app::lock(&registry).len() >= 86 + 15);

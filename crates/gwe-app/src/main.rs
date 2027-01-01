@@ -774,7 +774,7 @@ fn print_help() {
     println!("  --no-lightning       disable the lightning in --weather-fx high (`r_lightning 0`)");
     println!("  --no-flares          disable the lens flares in --weather-fx high (`r_flares 0`)");
     println!("  --weather-cycle S    resample the weather file's 24 hour sections at S seconds per game day (0 = frozen at --weather-hour)");
-    println!("  --weather-visual / --no-weather-visual  weather visual v2 master (height fog, wet surfaces, 2nd rain layer, gusts; default off = neutral)");
+    println!("  --weather-visual / --no-weather-visual  weather visual v2 master (height fog, wet surfaces, 2nd rain layer, gusts; automatic wetness on by default)");
     println!("  --weather-fog / --no-weather-fog  analytic height fog (with --weather-visual), replaces the legacy exponential fog");
     println!("  --weather-fog-density F   height fog density at base 1/m, 0..=1 (0 = auto from weather fog_density/fog_distance)");
     println!("  --weather-fog-falloff F   height fog exponential falloff 1/m, 0..=10 (default 0.12)");
@@ -11565,10 +11565,10 @@ mod tests {
 
     #[test]
     fn wave25_weather_integration_flags_and_cvars_parse() {
-        // Defaults: visual off, dynamic off, neutral options.
+        // Defaults: automatic wetness on, dynamic weather off.
         let registry = cvars_app::new_registry();
         let opts = cvars_app::weather_from_cvars(&cvars_app::lock(&registry));
-        assert!(!opts.visual.enabled && !opts.dynamic.enabled);
+        assert!(opts.visual.enabled && !opts.dynamic.enabled);
         assert_eq!(opts.dynamic.seed, 1);
         assert_eq!(opts.dynamic.hold_secs, 240.0);
         assert_eq!(opts.dynamic.blend_secs, 10.0);
@@ -11684,13 +11684,13 @@ mod tests {
         let fresh = cvars_app::new_registry();
         {
             let mut reg = cvars_app::lock(&fresh);
-            reg.set("r_weather_visual", "1").expect("runtime set");
+            reg.set("r_weather_visual", "0").expect("runtime set");
             reg.set("r_weather_dynamic", "1").expect("runtime set");
             reg.set("r_weather_dynamic_state", "v1;cur=clear")
                 .expect("runtime set");
         }
         let text = cvars_app::runtime_archive_text(&cvars_app::lock(&fresh)).unwrap_or_default();
-        assert!(text.contains("r_weather_visual = 1"), "{text}");
+        assert!(text.contains("r_weather_visual = 0"), "{text}");
         assert!(text.contains("r_weather_dynamic = 1"), "{text}");
         assert!(!text.contains("r_weather_dynamic_state"), "{text}");
     }
