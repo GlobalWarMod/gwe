@@ -764,6 +764,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gi_reconstruction_rejects_empty_and_distant_samples() {
+        let resolver = ShaderResolver::new(None, &ShaderFileOptions::default()).unwrap();
+        let src = resolver.load("ray_gather.wgsl", false, &[]).unwrap();
+        assert!(src.contains("s.w > 0.0 && abs(s.w - depth)"));
+        assert!(src.contains("min(0.075,"));
+        assert!(src.contains("falloff * falloff"));
+    }
+
+    #[test]
     fn both_water_paths_resolve_the_optional_ice_extension() {
         let resolver = ShaderResolver::new(None, &ShaderFileOptions::default()).unwrap();
         for file in ["water_high.wgsl", "water_xray.wgsl"] {
