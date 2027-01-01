@@ -247,6 +247,49 @@ fn yaw(direction: Vec3) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires Factory assets and navigation"]
+    fn real_factory_held_cover_profiles() {
+        use gwe_configs::zone_tactics::Policy;
+        let mut sim = WorldSim::new(&SimConfig {
+            root: std::env::var("GWE_ROOT").unwrap(),
+            level: "factory".into(),
+            agents: 1000,
+            combat: true,
+            hz: 60,
+            nav_budget_us: 0,
+            plan_budget_us: 0,
+            ..Default::default()
+        }).unwrap();
+        let mut policy = Policy::parse(
+            include_str!("../../../../plans/zone-tactics/zone_tactics.ltx"), 60,
+        ).unwrap();
+        policy.mode = Mode::Combat;
+        sim.combat.zone_policy = Some(policy);
+        let mut starts = std::collections::BTreeMap::new();
+        let mut peak = 0;
+        let mut held_ticks = 0;
+        for _ in 0..600 {
+            sim.tick();
+            let mut active = 0;
+            for slot in 0..sim.agents.len() {
+                if let Some(pose) = sim.agent_cover_pose(slot) {
+                    assert!(pose.yaw.is_finite() && pose.since_tick <= sim.tick);
+                    if pose.since_tick + 1 == sim.tick {
+                        *starts.entry(pose.profile).or_insert(0usize) += 1;
+                    }
+                    active += 1;
+                }
+            }
+            peak = peak.max(active);
+            held_ticks += active;
+        }
+        println!("factory cover starts={starts:?} peak={peak} held_agent_ticks={held_ticks}");
+        assert!(peak <= policy.cover_limit);
+        assert!(held_ticks > 0, "no real held pose reached presentation");
+    }
+
+
     fn scene(shape: ColliderShape, at: Vec3) -> RapierPhysicsWorld {
         let mut world = RapierPhysicsWorld::new();
         world

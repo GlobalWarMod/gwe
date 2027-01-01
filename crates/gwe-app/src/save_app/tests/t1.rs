@@ -92,6 +92,7 @@ impl World {
 
     fn inputs(&self) -> SaveInputs<'_> {
         SaveInputs {
+            renderer: None,
             props: None,
             sim: Some(&self.sim),
             player: None,
@@ -542,6 +543,7 @@ fn rejected_late_sections_with_a_lua_ui_pass_leave_handles_and_world_unchanged()
         &mut store,
         &base,
         &SaveInputs {
+            renderer: None,
             props: None,
             sim: Some(&world.sim),
             player: None,
@@ -747,6 +749,7 @@ fn missing_dialogs_and_equipment_sections_reset_previous_state() {
         &mut store,
         &base,
         &SaveInputs {
+            renderer: None,
             props: None,
             sim: Some(&world.sim),
             player: None,
@@ -848,6 +851,7 @@ fn quick_load_restores_exact_equipped_copy_magazine_and_modules() {
     let world_id = crate::world_barrier::mount_world_at(world.sim.world_epoch());
     store.bind_world(world_id);
     submit_interactive_save(&mut store, QUICK_SLOT, &SaveInputs {
+        renderer: None,
         props: None,
         ui_lua: Some(&ui), ..world.inputs()
     }, false).expect("F5");

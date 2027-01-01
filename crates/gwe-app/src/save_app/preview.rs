@@ -356,6 +356,7 @@ mod tests {
             .set("r_weather", "weather_default_clear")
             .unwrap();
         let inputs = SaveInputs {
+            renderer: None,
             props: None,
             sim: None,
             player: None,
@@ -420,6 +421,7 @@ mod tests {
             .set("r_weather", &long)
             .unwrap();
         let inputs = SaveInputs {
+            renderer: None,
             props: None,
             sim: None,
             player: None,
@@ -491,6 +493,7 @@ mod tests {
             .set("r_weather", &long)
             .unwrap();
         let inputs = SaveInputs {
+            renderer: None,
             props: None,
             sim: None,
             player: None,

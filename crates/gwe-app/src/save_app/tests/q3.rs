@@ -184,6 +184,7 @@ fn menu_read_cancelled_after_validation_does_not_consume_recovery_confirmation()
 
 fn inputs<'a>(cvars: &'a gwe_core::SharedCVars) -> SaveInputs<'a> {
     SaveInputs {
+        renderer: None,
         props: None,
         sim: None,
         player: None,
@@ -256,6 +257,7 @@ fn console_save_after_f5_updates_the_revision_journal_and_f9_loads_it() {
     let line = console_save(
         &mut store,
         Some(QUICK_SLOT),
+        None,
         None,
         None,
         None,
@@ -345,6 +347,7 @@ fn delete_then_console_save_leaves_the_file_and_the_load_finds_it() {
         None,
         None,
         None,
+        None,
         &cvars,
     )
     .expect("console save after delete");
@@ -398,7 +401,7 @@ fn pending_and_replaced_slots_are_not_silently_substituted() {
     // reported instead of silently loading another version.
     store.slot_io().set_hooks(IoHooks::default());
     set_weather(&cvars, "weather_other", "6");
-    console_save(&mut store, Some("other"), None, None, None, None, None, &cvars).expect("other");
+    console_save(&mut store, Some("other"), None, None, None, None, None, None, &cvars).expect("other");
     let other_file = store.slot_manager().load("other").expect("other file");
     store
         .slot_manager()
@@ -428,14 +431,14 @@ fn console_save_failure_is_recorded_and_the_next_command_recovers() {
 
     // First console save creates the writer and commits A.
     set_weather(&cvars, "weather_a", "1");
-    console_save(&mut store, None, None, None, None, None, None, &cvars).expect("console save A");
+    console_save(&mut store, None, None, None, None, None, None, None, &cvars).expect("console save A");
     let a_bytes = store.slot_manager().load_bytes(QUICK_SLOT).expect("A bytes");
     let _ = store.take_save_events();
 
     // Next console save fails before the rename: reported and recorded.
     store.slot_io().set_hooks(failing(20));
     set_weather(&cvars, "weather_bad", "7");
-    let err = console_save(&mut store, None, None, None, None, None, None, &cvars)
+    let err = console_save(&mut store, None, None, None, None, None, None, None, &cvars)
         .expect_err("failed console save");
     assert!(err.contains("write slot 'quick'"), "{err}");
     let events = store.take_save_events();
@@ -468,7 +471,7 @@ fn console_save_failure_is_recorded_and_the_next_command_recovers() {
     // offer and is loaded by the following F9.
     store.slot_io().set_hooks(IoHooks::default());
     set_weather(&cvars, "weather_c", "11");
-    let line = console_save(&mut store, None, None, None, None, None, None, &cvars)
+    let line = console_save(&mut store, None, None, None, None, None, None, None, &cvars)
         .expect("console save C after the failure");
     assert!(line.contains("save: slot 'quick' ->"), "{line}");
     let revision = store.slot_revision(QUICK_SLOT);
@@ -514,6 +517,7 @@ fn console_host_save_and_load_commands_use_the_ordered_writer() {
             items: None,
             cull: None,
             weather_owner: None,
+            save_renderer: None,
             save_store: Some(store),
             registries: None,
             mandatory_failure: None,

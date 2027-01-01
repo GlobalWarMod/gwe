@@ -4294,6 +4294,7 @@ fn run_headless(
                 frames_done + 1
             };
             let inputs = save_app::SaveInputs {
+                renderer: Some(&renderer),
                 props: prop.as_ref(),
                 sim: sim.as_ref(),
                 player: player.as_ref(),
@@ -4369,6 +4370,7 @@ fn run_headless(
             }
             let dt_weather = weather_cursor.advance(stamp, fixed_dt);
             weather_rt.climate.stamp = stamp;
+            save_store.apply_runoff_restore(&mut renderer, &cvars);
             weather_rt.frame(
                 &mut renderer,
                 &cvars,
@@ -4900,6 +4902,7 @@ fn run_headless(
     }
     if let Some(slot) = cfg.save.as_deref() {
         let inputs = save_app::SaveInputs {
+            renderer: Some(&renderer),
             props: prop.as_ref(),
             sim: sim.as_ref(),
             player: player.as_ref(),
@@ -5935,6 +5938,7 @@ fn run_windowed(
                         // window / GPU resources are dropped (only when the
                         // policy allows it).
                         let inputs = save_app::SaveInputs {
+                            renderer: Some(&st.renderer),
                             props: st.prop.as_ref(),
                             sim: st.sim.as_ref(),
                             player: st.player.as_ref(),
@@ -5947,6 +5951,7 @@ fn run_windowed(
                         // No window state: never write a new snapshot, still
                         // finish accepted background writes with the bound.
                         let inputs = save_app::SaveInputs {
+                            renderer: None,
                             props: None,
                             sim: None,
                             player: None,
@@ -6251,6 +6256,8 @@ fn run_windowed(
                             items,
                             cull,
                             prop,
+                            weather,
+                            renderer,
                             ..
                         } = st;
                         let mut host = console_host::AppConsoleHost {
@@ -6265,7 +6272,8 @@ fn run_windowed(
                             player: player.as_mut(),
                             items: items.as_mut(),
                             cull: cull.as_mut(),
-                            weather_owner: Some(&mut st.weather),
+                            weather_owner: Some(weather),
+                            save_renderer: Some(renderer),
                             save_store: Some(&mut *save_store_for_handler.borrow_mut()),
                             registries: Some(registry_for_handler.as_ref()),
                             mandatory_failure: None,
@@ -7889,6 +7897,9 @@ fn run_windowed(
                             }
                         }
                         let dt_weather = st.weather_cursor.advance(stamp, dt);
+                        save_store_for_handler.borrow_mut().apply_runoff_restore(
+                            &mut st.renderer, &cvars_for_handler,
+                        );
                         let WindowedState {
                             renderer,
                             runtime,
@@ -10078,6 +10089,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
                 items: items_app.as_mut(),
                 cull: None,
                 weather_owner: None,
+                save_renderer: None,
                 save_store: Some(&mut save_store),
                 registries: Some(&registries),
                 mandatory_failure: None,
@@ -10142,6 +10154,7 @@ fn run_configured(cfg: Config, raw_args: Vec<String>) {
     let result = if exec_quit {
         if let Some(slot) = cfg.save.as_deref() {
             let inputs = save_app::SaveInputs {
+                renderer: None,
                 props: prop.as_ref(),
                 sim: sim.as_ref(),
                 player: player_state.as_ref(),
@@ -13648,6 +13661,7 @@ mod tests {
         let root = exit_test_root("exit-save");
         let cvars = cvars_app::new_registry();
         let inputs = save_app::SaveInputs {
+            renderer: None,
             props: None,
             sim: None,
             player: None,
@@ -13722,6 +13736,7 @@ mod tests {
         let root = exit_test_root("bounded-flush");
         let cvars = cvars_app::new_registry();
         let inputs = save_app::SaveInputs {
+            renderer: None,
             props: None,
             sim: None,
             player: None,

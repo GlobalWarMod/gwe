@@ -911,6 +911,10 @@ fn apply_slot(
         let section = find_sec!(SECTION_WEATHER).expect("required section checked above");
         decode_weather(&section.bytes).map_err(|e| format!("save '{slot}': {e}"))?
     };
+    let runoff = find_sec!(super::runoff::SECTION)
+        .map(|section| super::runoff::decode(&section.bytes))
+        .transpose()
+        .map_err(|e| format!("save '{slot}': {e}"))?;
     // Validate the Weather/Time values against a copy of the live registry
     // (same definitions and flags): an out-of-range value is rejected before
     // any live state changes, and the commit below cannot fail.
@@ -1417,6 +1421,7 @@ fn apply_slot(
     }
 
     // ---- preserved unknown sections ---------------------------------------
+    store.runoff_restore = Some(runoff.filter(|_| super::runoff_enabled(targets.cvars)));
     *store.atlas_mut() = atlas;
     store.set_unknown_sections(unknown);
 
@@ -1542,6 +1547,7 @@ mod tests {
             &mut store,
             &slot,
             &SaveInputs {
+                renderer: None,
                 props: None,
                 sim: Some(&saved),
                 player: None,
@@ -1557,6 +1563,7 @@ mod tests {
         let previous = store.slot_manager().load_bytes(&slot).unwrap();
         store.require_components(true, true);
         let incomplete = SaveInputs {
+            renderer: None,
             props: None,
             sim: Some(&saved), player: None, items: None, ui_lua: None, cvars: &cvars,
         };

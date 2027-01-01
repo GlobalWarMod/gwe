@@ -3996,6 +3996,8 @@ impl WorldSim {
         // Plan 67 T2: apply the decoded shot manager and combat payload by an
         // infallible swap; both were validated before the commit.
         self.apply_shots_manager(prepared_shots);
+        // Same-generation overrides may be from a later point in this campaign.
+        self.combat.zone_weapons.clear();
         if let Some(snapshot) = prepared_combat {
             self.apply_combat_snapshot(snapshot);
         } else {

@@ -74,8 +74,10 @@
 //!   allocation in `combat_sensors` / `combat_fire` / `combat_velocity`.
 
 use gwe_goap::{ActionId, GoalId};
+use gwe_configs::zone_tactics::{Policy as ZonePolicy, WeaponProfile};
 use gwe_ai::ReplanReason;
 use gwe_world::snapshot::{Reader, SnapshotError, Writer};
+use std::collections::BTreeMap;
 use crate::lua_bridge::SimNamedEvent;
 use crate::attitude;
 
@@ -531,6 +533,7 @@ pub(crate) struct CombatCtx {
     mutant_support_metrics: MutantSupportMetrics,
     mutant_support_rays_left: usize,
     pub(super) zone_policy: Option<gwe_configs::zone_tactics::Policy>,
+    pub(super) zone_weapons: BTreeMap<usize, (u32, WeaponProfile)>,
     zone_stats: [u64; 4],
     tactical_slots: Vec<Vec<usize>>,
     reaction_slots: Vec<Vec<Reaction>>,
@@ -792,6 +795,7 @@ impl CombatCtx {
             mutant_support_metrics: MutantSupportMetrics::default(),
             mutant_support_rays_left: COMBAT_ALERT_BUDGET,
             zone_policy: None,
+            zone_weapons: BTreeMap::new(),
             zone_stats: [0; 4],
             tactical_slots: Vec::new(),
             reaction_slots: Vec::new(),
@@ -1665,6 +1669,7 @@ impl WorldSim {
     /// Slot references are valid only during the referenced life. Retire
     /// incoming links synchronously, including deferred LOS/fire requests.
     pub(super) fn forget_combat_agent(&mut self, slot: usize) {
+        self.combat.zone_weapons.remove(&slot);
         let id = slot as u32;
         for i in 0..self.agents.len() {
             if self.agents[i].combat.target == Some(id) {
@@ -1693,6 +1698,20 @@ impl WorldSim {
         self.combat.fire_reqs.clear();
         self.combat.stale_reqs.clear();
         self.combat.events.retain(|&(entity, _)| entity != slot as u64);
+    }
+
+    fn zone_equipped_weapon(&self, slot: usize) -> Option<WeaponProfile> {
+        self.combat.zone_weapons.get(&slot)
+            .filter(|&&(generation, _)| generation == self.agents[slot].generation)
+            .map(|&(_, weapon)| weapon)
+            .or_else(|| self.alife_weapon_profile(slot))
+    }
+
+    fn zone_fire_range(&self, slot: usize, policy: ZonePolicy) -> f32 {
+        policy.equipped_fire_range(
+            self.zone_equipped_weapon(slot).unwrap_or_default(),
+            self.combat.weapons[slot].range,
+        )
     }
 
     fn clear_combat_target(&mut self, i: usize) {
@@ -5298,13 +5317,18 @@ mod tests {
 
     #[test]
     fn zone_field_rejects_out_of_range_covering_shot() {
-        use gwe_configs::zone_tactics::{Mode, Policy};
+        use gwe_configs::zone_tactics::{Mode, Policy, WeaponClass};
         if !combat_assets_available() { return; }
         let profile = include_str!("../../../plans/zone-tactics/zone_tactics.ltx");
-        for (primary, weapon) in [(7., 35.), (65., 7.)] {
+        for (primary, weapon, equipped) in [
+            (7., 35., None),
+            (65., 7., None),
+            (65., 35., Some(WeaponProfile { class: WeaponClass::Pistol, fire_distance: None })),
+            (65., 35., Some(WeaponProfile { class: WeaponClass::Sniper, fire_distance: Some(7.) })),
+        ] {
             let mut sim = tactical_test_world(3, false);
             sim.combat.zone_policy = Some(Policy {
-                mode: Mode::Combat, interval: 1, primary_range: primary,
+                mode: Mode::Combat, interval: 1, primary_range: primary, pistol_range: 7.,
                 ..Policy::parse(profile, 60).unwrap()
             });
             for i in [0, 2] {
@@ -5313,10 +5337,38 @@ mod tests {
             }
             sim.combat_apply_position_fire(2, 1, 9);
             sim.combat.weapons[2].range = weapon;
+            let (_, generation) = sim.agent_identity(2).unwrap();
+            assert!(sim.set_npc_tactical_weapon(2, generation, equipped));
             sim.tick = 10;
             sim.combat_tactics(10, &mut TickCounters::default());
             assert_eq!(sim.zone_tactics_counts()[1], 0);
         }
+    }
+
+    #[test]
+    fn zone_equipped_weapon_updates_for_current_generation_only() {
+        use gwe_configs::zone_tactics::WeaponClass;
+        if !combat_assets_available() { return; }
+        let mut sim = combat_test_world(1);
+        let profile = include_str!("../../../plans/zone-tactics/zone_tactics.ltx");
+        let policy = ZonePolicy::parse(profile, 60).unwrap();
+        let (_, generation) = sim.agent_identity(0).unwrap();
+        sim.combat.weapons[0].range = 100.;
+        let pistol = WeaponProfile { class: WeaponClass::Pistol, fire_distance: None };
+        let sniper = WeaponProfile { class: WeaponClass::Sniper, fire_distance: None };
+        assert_eq!(sim.zone_fire_range(0, policy), 65.);
+        assert!(sim.set_npc_tactical_weapon(0, generation, Some(pistol)));
+        assert_eq!(sim.zone_fire_range(0, policy), 35.);
+        assert!(sim.set_npc_tactical_weapon(0, generation, Some(sniper)));
+        assert_eq!(sim.zone_fire_range(0, policy), 90.);
+        assert!(sim.set_npc_tactical_weapon(0, generation, None));
+        assert_eq!(sim.zone_fire_range(0, policy), 65.);
+        assert!(sim.set_npc_tactical_weapon(0, generation, Some(pistol)));
+        assert!(sim.remove_agent(0));
+        assert!(!sim.set_npc_tactical_weapon(0, generation, Some(sniper)));
+        assert!(sim.respawn_agent(0, None));
+        assert!(!sim.set_npc_tactical_weapon(0, generation, Some(sniper)));
+        assert_eq!(sim.zone_fire_range(0, policy), 65.);
     }
 
     #[test]

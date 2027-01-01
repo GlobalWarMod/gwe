@@ -179,6 +179,156 @@ fn campaign_world() {
 }
 
 #[test]
+#[ignore = "requires installed GW campaign, Factory and LabX8 under GWE_ROOT"]
+fn campaign_quest_with_offline_squad_round_trip() {
+    let factory = SimConfig {
+        root: std::env::var("GWE_ROOT").unwrap(),
+        level: "factory".into(),
+        agents: 64,
+        alife: true,
+        alife_squads: 32,
+        alife_rate: 30,
+        combat: true,
+        hz: 60,
+        lua_module: Some("gwe_campaign".into()),
+        lua_tick_interval: 1,
+        ..Default::default()
+    };
+    let lab = SimConfig {
+        level: "labx8".into(),
+        ..factory.clone()
+    };
+    let check_quest = |sim: &WorldSim, stage| {
+        let lua = sim.lua().unwrap();
+        lua.api
+            .eval(&format!(
+                r#"
+                local id = "simulation_task_1"
+                local tasks = task_manager.get_task_manager().task_info
+                local entry = assert(tasks[id])
+                assert(entry.stage == {stage}, tostring(entry.stage))
+                assert(entry.t == db.actor:get_task(id) and db.actor:is_active_task(entry.t))
+                local count = 0
+                for _, other in pairs(tasks) do
+                    if other.t and other.t:get_id() == id then count = count + 1 end
+                end
+                assert(count == 1, tostring(count))
+                assert(event_bus.callback_errors() == 0)
+                "#
+            ))
+            .unwrap();
+        assert!(lua.api.script_errors().unwrap().is_empty());
+        assert_eq!(lua.events_failed, 0);
+        assert_eq!(lua.commands_move_to, 0, "Lua must not issue movement orders");
+        assert_eq!(lua.commands_set_goal, 0, "Lua must not set NPC goals");
+        assert_eq!(
+            lua.commands_over_budget, 0,
+            "Lua commands must all be observed"
+        );
+    };
+
+    let mut origin = WorldSim::new(&factory).unwrap();
+    origin.tick();
+    origin
+        .lua()
+        .unwrap()
+        .api
+        .eval(
+            r#"
+            local id = "simulation_task_1"
+            local task = task_objects.CGeneralTask(id)
+            assert(task.title ~= "TITLE_DOESNT_EXIST")
+            task:give_task()
+            task.stage = 2
+            task_manager.get_task_manager().task_info[id] = task
+            "#,
+        )
+        .unwrap();
+    for _ in 0..119 {
+        origin.tick();
+    }
+    check_quest(&origin, 2);
+    let alife = origin.alife().unwrap();
+    assert!(
+        alife.orders_issued > 0,
+        "Rust should issue online squad orders"
+    );
+    let strategic_state = alife.world.export_state();
+    let orders_issued = alife.orders_issued;
+    let saved = origin.save_snapshot().unwrap();
+    origin.load_snapshot(&saved).unwrap();
+    check_quest(&origin, 2);
+    assert_eq!(
+        origin.alife().unwrap().world.export_state(),
+        strategic_state
+    );
+    assert_eq!(origin.alife().unwrap().orders_issued, orders_issued);
+
+    let archive = origin.append_travel_snapshot(None, Vec::new(), 0).unwrap();
+    let mut away = WorldSim::new(&lab).unwrap();
+    away.align_travel_clock(&origin).unwrap();
+    away.stage_campaign_from(&origin, &archive).unwrap();
+    check_quest(&away, 2);
+    drop(origin);
+
+    away.lua()
+        .unwrap()
+        .api
+        .eval("task_manager.get_task_manager().task_info.simulation_task_1.stage = 3")
+        .unwrap();
+    for _ in 0..300 {
+        away.tick();
+    }
+    check_quest(&away, 3);
+    let away_archive = away.append_travel_snapshot(None, Vec::new(), 0).unwrap();
+
+    let mut returned = WorldSim::from_snapshot(&factory, &archive).unwrap();
+    check_quest(&returned, 2);
+    let before = returned.alife().unwrap().world.squads().to_vec();
+    let debt = returned
+        .offline_ticks_until(away.campaign_time().unwrap())
+        .unwrap();
+    assert_eq!(debt, 300);
+    returned.advance_offline(debt).unwrap();
+    let alife = returned.alife().unwrap();
+    assert!(
+        alife.offline_moves > 0,
+        "unloaded Factory should advance squads"
+    );
+    assert_eq!(alife.world.squads().len(), before.len());
+    let moved = alife
+        .world
+        .squads()
+        .iter()
+        .zip(&before)
+        .find(|(now, then)| !now.online && !then.online && now.position != then.position)
+        .expect("an offline squad should move during catch-up");
+    let squad_id = moved.0.id;
+    assert_eq!(moved.0.id, moved.1.id);
+    assert_eq!(moved.0.members, moved.1.members);
+    assert!(
+        (0..returned.agent_count()).all(|slot| returned.agent_squad(slot) != Some(squad_id)),
+        "offline squad must not have a second online representation"
+    );
+    assert_eq!(
+        alife.squad_orders
+            .get(squad_id as usize)
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    let caught_up = alife.world.export_state();
+    check_quest(&returned, 2);
+
+    returned.align_travel_clock(&away).unwrap();
+    returned.stage_campaign_from(&away, &away_archive).unwrap();
+    assert_eq!(returned.alife().unwrap().world.export_state(), caught_up);
+    check_quest(&returned, 3);
+    returned.tick();
+    check_quest(&returned, 3);
+}
+
+#[test]
 #[ignore = "requires installed campaign and samples/campaign overlay under GWE_ROOT"]
 fn campaign_dialog_delivery() {
     let mut sim = WorldSim::new(&SimConfig {

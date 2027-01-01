@@ -81,6 +81,7 @@ pub(crate) fn viewport(st: &WindowedState) -> [f32; 2] {
 /// Live save inputs of the windowed state.
 fn save_inputs<'a>(st: &'a WindowedState, cvars: &'a SharedCVars) -> SaveInputs<'a> {
     SaveInputs {
+        renderer: Some(&st.renderer),
         props: st.prop.as_ref(),
         sim: st.sim.as_ref(),
         player: st.player.as_ref(),
@@ -723,6 +724,7 @@ pub(crate) fn poll_autosave(
             ui.has_open_modal() || ui.dialog().is_some_and(|dialog| dialog.is_open())
         });
     let inputs = SaveInputs {
+        renderer: Some(&st.renderer),
         props: st.prop.as_ref(),
         sim: st.sim.as_ref(),
         player: st.player.as_ref(),
