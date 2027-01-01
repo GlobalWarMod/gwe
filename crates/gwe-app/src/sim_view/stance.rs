@@ -95,7 +95,7 @@ struct Lock {
     key: Key,
     frame: u64,
     point: Vec3,
-    height: f32,
+    ground_y: Option<f32>,
     normal: Vec3,
     lod_weight: f32,
 }
@@ -111,7 +111,7 @@ fn anchor(old: Option<Lock>, key: Key, frame: u64, point: Vec3) -> Lock {
     Lock {
         key,
         frame,
-        height: keep.map_or(0., |x| x.height),
+        ground_y: keep.and_then(|x| x.ground_y),
         normal: keep.map_or(Vec3::Y, |x| x.normal),
         point: keep.map_or(point, |x| x.point),
         lod_weight: 0.,
@@ -390,11 +390,12 @@ impl Batch {
                     .truncate();
                 let point = model.transform_point3(local);
                 let old = previous.iter().flatten().find(|x| x.key == key).copied();
+                let base_y = model.w_axis.y;
                 let mut lock = if active {
                     let mut lock = anchor(old, key, frame, point);
                     let probe = Probe {
                         key,
-                        origin: Vec3::new(lock.point.x, model.w_axis.y, lock.point.z),
+                        origin: Vec3::new(lock.point.x, base_y, lock.point.z),
                     };
                     self.pending.0[probes] = Some(probe);
                     probes += 1;
@@ -403,7 +404,15 @@ impl Batch {
                         None => self.contacts.lookup(probe),
                     };
                     let (rise, normal) = contact.unwrap_or((0., Vec3::Y));
-                    lock.height += (rise - lock.height) * blend;
+                    // Filter the height of the planted world point. Filtering
+                    // the offset would make the sole trail changes in actor Y.
+                    lock.ground_y = match (lock.ground_y, contact) {
+                        (None, None) => None,
+                        (old_y, _) => {
+                            let y = old_y.unwrap_or(base_y);
+                            Some(y + (base_y + rise - y) * blend)
+                        }
+                    };
                     lock.normal = lock.normal.lerp(normal, blend).normalize();
                     lock
                 } else {
@@ -415,11 +424,12 @@ impl Batch {
                 lock.lod_weight = lod_weight;
                 self.locks[used] = Some(lock);
                 used += 1;
-                let delta = Vec3::Y * lock.height + (lock.point - point) * Vec3::new(1., 0., 1.);
+                let rise = (lock.ground_y.unwrap_or(base_y) - base_y).clamp(-0.24, 0.24);
+                let delta = Vec3::Y * rise + (lock.point - point) * Vec3::new(1., 0., 1.);
                 let weight = ((end - time).min(time - start) * 20.).clamp(0., 1.)
                     * ((MAX_DISTANCE - candidate.distance) / 4.).clamp(0., 1.)
                     * lod_weight;
-                pelvis_y += lock.height * weight;
+                pelvis_y += rise * weight;
                 total += weight;
                 legs[side] = Some((hip, knee, foot, local, delta, lock.normal, weight));
             }
@@ -965,4 +975,162 @@ fn real_stance_reduces_horizontal_slip() {
     assert!(last_lift.abs() < 0.001);
     assert_eq!(group.pending.0.iter().flatten().count(), LIMIT);
     assert!(ankle(group.skin(entering, &idle[entering])).y - ankle(&idle[entering]).y > 0.08);
+}
+
+#[test]
+#[ignore = "requires installed NPC OGF and OMF in GWE_TEST_ROOT"]
+fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
+    use crate::world_view::{AgentView, WorldViewStore};
+    use gwe_physics::{BodyDesc, ColliderShape, PhysicsWorld, Quat as Q, Vec3 as V};
+
+    let root = std::env::var("GWE_TEST_ROOT").unwrap();
+    let npc = super::SimNpcView::load(&root, 1).unwrap();
+    let sk = &npc.model.skeleton;
+    let lib = &npc.model.library;
+    let mask = npc.layer_mask.weights();
+    let mut store = WorldViewStore::new(1);
+    let world = store.publish(1, 0., 1, |_| {
+        Some(AgentView {
+            alive: true,
+            grounded: true,
+            ..Default::default()
+        })
+    });
+    let feet = ["bip01_l_foot", "bip01_r_foot"].map(|name| sk.find_bone(name).unwrap());
+    let mut scratch = LayeredScratch::default();
+    let mut skins = [Vec::new()];
+    let dt = 1. / 60.;
+
+    for angle in [-0.40_f32, 0.40] {
+        let mut scene = gwe_physics_rapier::RapierPhysicsWorld::new();
+        let normal = glam::Quat::from_rotation_x(angle) * Vec3::Y;
+        let slope = |z: f32| -z * angle.tan();
+        // Put the top face through the origin.
+        scene
+            .add_body(
+                &BodyDesc::static_body(ColliderShape::cuboid(4., 0.05, 4.))
+                    .at(V::from_array((-0.05 * normal).to_array()))
+                    .with_rotation(Q::from_rotation_x(angle)),
+            )
+            .unwrap();
+        scene.step(dt);
+        let mut batch = Batch::default();
+        let mut view = SimPose::default();
+        scratch.sample_view_skinning(lib, sk, &view, mask, &mut skins[0]);
+
+        // The feet remain planted while the actor's support height changes.
+        // Owner-side rays arrive one frame after a render request.
+        for frame in 1_u64..=42 {
+            let progress = frame.saturating_sub(30) as f32;
+            let z = 0.008 * progress;
+            let model = Mat4::from_translation(Vec3::new(0., slope(z), z))
+                * Mat4::from_rotation_y(0.015 * progress);
+            batch.contacts = batch.pending.resolve(&scene);
+            batch.apply(
+                Some(world),
+                None,
+                frame,
+                dt,
+                Vec3::ZERO,
+                |_| true,
+                &[0],
+                &[model],
+                &[view],
+                &skins,
+                sk,
+                lib,
+                mask,
+            );
+            if frame >= 30 {
+                let skin = batch.skin(0, &skins[0]);
+                for foot in feet {
+                    let lock = batch
+                        .locks
+                        .iter()
+                        .flatten()
+                        .find(|lock| lock.key.foot == foot)
+                        .unwrap();
+                    let planted_y = slope(lock.point.z);
+                    let ankle =
+                        |palette: &[Mat4]| (palette[foot] * sk.bind_global(foot)).w_axis.truncate();
+                    let expected_y = planted_y + ankle(&skins[0]).y;
+                    let actual_y = model.transform_point3(ankle(skin)).y;
+                    assert!(
+                        (actual_y - expected_y).abs() < 0.003,
+                        "ramp {angle} frame {frame} bone {foot}: {actual_y} != {expected_y}"
+                    );
+                }
+            }
+        }
+
+        view.base.clip = gwe_anim::AnimState::Walk;
+        let duration = layer_clip(lib, &view.base).duration;
+        let mut tilted = [0; 2];
+        for tick in 0..=(duration * 120.).ceil() as u64 {
+            let frame = 43 + tick;
+            let elapsed = tick as f32 * dt;
+            view.base.time = elapsed.rem_euclid(duration);
+            let z = 0.6 * elapsed;
+            let model = Mat4::from_translation(Vec3::new(0., slope(z), z))
+                * Mat4::from_rotation_y(elapsed * 1.6);
+            scratch.sample_view_skinning(lib, sk, &view, mask, &mut skins[0]);
+            batch.apply(
+                Some(world),
+                Some(&scene),
+                frame,
+                dt,
+                Vec3::ZERO,
+                |_| true,
+                &[0],
+                &[model],
+                &[view],
+                &skins,
+                sk,
+                lib,
+                mask,
+            );
+            let skin = batch.skin(0, &skins[0]);
+            assert!(skin.iter().all(|m| m.is_finite()));
+            for (side, foot) in feet.into_iter().enumerate() {
+                let up = model.transform_vector3(skins[0][foot].y_axis.truncate());
+                let corrected_up = model.transform_vector3(skin[foot].y_axis.truncate());
+                let Some(lock) = batch
+                    .locks
+                    .iter()
+                    .flatten()
+                    .find(|lock| lock.key.foot == foot)
+                else {
+                    assert!(corrected_up.distance(up) < 0.0001);
+                    continue;
+                };
+                let clip = layer_clip(lib, &view.base);
+                let end = clip
+                    .events
+                    .iter()
+                    .filter(|event| {
+                        event
+                            .name
+                            .eq_ignore_ascii_case(["left foot", "right foot"][side])
+                    })
+                    .flat_map(|event| &event.intervals)
+                    .find_map(|&(start, end)| (start == lock.key.start).then_some(end))
+                    .unwrap();
+                let weight = ((end - view.base.time).min(view.base.time - lock.key.start) * 20.)
+                    .clamp(0., 1.)
+                    * lock.lod_weight;
+                let tilt = glam::Quat::IDENTITY
+                    .slerp(glam::Quat::from_rotation_arc(Vec3::Y, lock.normal), weight);
+                for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                    let source_axis =
+                        model.transform_vector3(skins[0][foot].transform_vector3(axis));
+                    let corrected_axis =
+                        model.transform_vector3(skin[foot].transform_vector3(axis));
+                    assert!(corrected_axis.distance(tilt * source_axis) < 0.0002);
+                }
+                tilted[side] += usize::from(weight > 0.5 && lock.normal.y < 0.99);
+            }
+        }
+        assert!(tilted.into_iter().all(|count| count > 4), "{tilted:?}");
+        assert_eq!((batch.failed_feet, batch.invalid_feet), (0, 0));
+    }
 }
