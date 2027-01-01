@@ -548,6 +548,9 @@ pub struct WorldViewStore {
     weapon_ids: HashMap<Arc<str>, u32>,
     weapon_names: Arc<Vec<Arc<str>>>,
     pub(crate) publish_weapons: bool,
+    // Render-only equipment for detached combat fixtures. Never replace
+    // real ALife equipment or alter the weapon used by the simulation.
+    inspection_weapon: Option<String>,
     skipped: u64,
     /// The next accepted publication starts a new history (a publication was
     /// skipped or the epoch changed).
@@ -577,6 +580,9 @@ impl WorldViewStore {
             weapon_ids: HashMap::new(),
             weapon_names: Arc::default(),
             publish_weapons: live_npc_grip_enabled(),
+            inspection_weapon: std::env::var("GWE_LIVE_NPC_FIXTURE_WEAPON")
+                .ok()
+                .filter(|id| live_npc_grip_enabled() && id.starts_with("wpn_")),
             skipped: 0,
             history_break: true,
         }
@@ -700,7 +706,7 @@ impl WorldViewStore {
                     continue;
                 }
                 let index = agent.index as usize;
-                let Some(name) = sim.npc_weapon_section(index) else {
+                let Some(name) = sim.npc_weapon_section(index).or(self.inspection_weapon.as_deref()) else {
                     continue;
                 };
                 if slot.weapon_ids.is_empty() {

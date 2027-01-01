@@ -1989,6 +1989,7 @@ pub struct WorldSim {
     nav_graph_revision: u64,
     closed_doors: std::collections::BTreeMap<u64, DoorPassage>,
     npc_openable_doors: std::collections::BTreeMap<u64, DoorPassage>,
+    tactical_door_revision: u64,
     /// Cheap destination picker (`--nav-pick-cheap`).
     nav_pick_cheap: bool,
     /// Offline ALife bridge (`--alife`).
@@ -2747,6 +2748,7 @@ impl WorldSim {
             nav_graph_revision: 0,
             closed_doors: Default::default(),
             npc_openable_doors: Default::default(),
+            tactical_door_revision: 0,
             nav_pick_cheap: config.nav_pick_cheap,
             alife,
             alife_rate: config.alife_rate.max(1),
@@ -3178,6 +3180,9 @@ impl WorldSim {
             if previous == Some(door) { return false; }
             previous
         };
+        if previous.map(|p| (p.min, p.max)) != (!passable).then_some((min, max)) {
+            self.tactical_door_geometry_changed();
+        }
         if !passable && npc_openable {
             self.npc_openable_doors.insert(id, door);
         } else {
@@ -3206,6 +3211,17 @@ impl WorldSim {
         }
         for index in requeue { self.queue_nav_request(index, 0); }
         true
+    }
+
+    /// Invalidate tactical probes at a tick boundary after a door collider moves.
+    pub fn tactical_door_geometry_changed(&mut self) {
+        self.tactical_door_revision = self.tactical_door_revision.wrapping_add(1);
+    }
+
+    fn tactical_door_passage_clear(&self, from: Vec3, to: Vec3) -> bool {
+        !self.closed_doors.values().any(|door| {
+            door.intersects(from.to_array(), to.to_array(), 0.0)
+        })
     }
 
     /// Closed doors along the next segment of a live NPC route, in agent order.

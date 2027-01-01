@@ -91,6 +91,8 @@ mod extra;
 mod mutant_support;
 #[path = "combat/tactics.rs"]
 mod tactics;
+#[path = "combat/memory.rs"]
+mod memory;
 pub use mutant_support::MutantSupportMetrics;
 use tactics::Maneuver;
 
@@ -539,6 +541,7 @@ pub(crate) struct CombatCtx {
     pub(super) zone_policy: Option<gwe_configs::zone_tactics::Policy>,
     pub(super) zone_weapons: BTreeMap<usize, (u32, WeaponProfile)>,
     zone_stats: [u64; 4],
+    squad_threats: BTreeMap<u32, Vec<memory::ThreatReport>>,
     tactical_slots: Vec<Vec<usize>>,
     reaction_slots: Vec<Vec<Reaction>>,
     // Hearing also requires a free LOS candidate. Keep this subset
@@ -828,6 +831,7 @@ impl CombatCtx {
             zone_policy: None,
             zone_weapons: BTreeMap::new(),
             zone_stats: [0; 4],
+            squad_threats: BTreeMap::new(),
             tactical_slots: Vec::new(),
             reaction_slots: Vec::new(),
             hearing_slots: Vec::new(),
@@ -1702,6 +1706,7 @@ impl WorldSim {
     /// incoming links synchronously, including deferred LOS/fire requests.
     pub(super) fn forget_combat_agent(&mut self, slot: usize) {
         self.combat.zone_weapons.remove(&slot);
+        self.forget_squad_threats(slot);
         let id = slot as u32;
         for i in 0..self.agents.len() {
             if self.agents[i].combat.target == Some(id) {
@@ -1838,6 +1843,7 @@ impl WorldSim {
         let r2 = COMBAT_SQUAD_ALERT_RADIUS * COMBAT_SQUAD_ALERT_RADIUS;
         let squad = self.agents[victim].squad;
         let team = self.agents[victim].combat.team;
+        let shared_memory = squad.is_some() && self.zone_combat().is_some();
         let _zone = gwe_profiler::zone!("combat/squad_alert");
         let mut alerted = 0u32;
         let mut listeners = ListenerScan::opponents(self.agents[attacker].combat.team);
@@ -1870,7 +1876,9 @@ impl WorldSim {
                 continue;
             }
             self.combat.alert_budget -= 1;
-            self.combat_acquire(j, attacker, tick, counters);
+            if !shared_memory {
+                self.combat_acquire(j, attacker, tick, counters);
+            }
             alerted += 1;
             if self.combat.alert_budget == 0 {
                 break;
@@ -1916,6 +1924,13 @@ impl WorldSim {
                 && self.combat_hostile(j, shooter)
             {
                 // Keep distant shots audible without displacing a local sight query.
+                let shared_memory = self.agents[j].squad.is_some() && self.zone_combat().is_some();
+                if shared_memory {
+                    self.remember_squad_threat(j, shooter, pos, memory::ThreatSource::Hearing, tick);
+                }
+                // A direct listener still gets its own normal sight check.
+                // Sharing the sound must not stall local acquisition or keep
+                // scanning this listener for every shot in the same volley.
                 if self.combat_pos_dist(j, shooter) <= self.combat.weapons[j].range {
                     self.agents[j].combat.los_candidate = Some(shooter as u32);
                     self.agents[j].combat.candidate_since_tick = tick;
@@ -1952,6 +1967,11 @@ impl WorldSim {
             return;
         }
         self.combat_acquire_contact(i, t, tick, counters);
+    }
+
+    fn combat_acquire_sight(&mut self, i: usize, t: usize, tick: u64, counters: &mut TickCounters) {
+        self.remember_squad_threat(i, t, self.combat.pos[t], memory::ThreatSource::Sight, tick);
+        self.combat_acquire(i, t, tick, counters);
     }
 
     fn combat_acquire_contact(&mut self, i: usize, t: usize, tick: u64, counters: &mut TickCounters) {
@@ -2083,6 +2103,8 @@ impl WorldSim {
         let stamp = || cold.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         self.gather_perception::<true>();
         let facts = stamp();
+        self.prune_squad_threats(tick);
+        let threats = stamp();
         self.combat.alert_budget = COMBAT_ALERT_BUDGET;
         self.combat.mutant_support_rays_left = COMBAT_ALERT_BUDGET;
         self.combat.hear_budget = COMBAT_HEAR_BUDGET;
@@ -2226,13 +2248,27 @@ impl WorldSim {
         // source. Cast the granted prefix against the same physics snapshot,
         // then commit in priority order. Fire still checks a fresh ray after
         // all preceding shots and their damage have taken effect.
-        let mut hits = [(0u32, (false, false)); MAX_SEARCH];
+        let mut hits = [(u32::MAX, (false, false)); MAX_SEARCH];
         let granted = &acq[..used];
+        if !self.combat.squad_threats.is_empty() {
+            for (hit, &(_, slot)) in hits.iter_mut().zip(granted) {
+                // Leave alternate sensing rounds available for the nearest contact.
+                if (tick / COMBAT_SENSE_STRIDE as u64 + u64::from(slot)) % 2 == 0 {
+                    if let Some(target) = self.remembered_squad_candidate(slot as usize, tick) {
+                        hit.0 = target;
+                    }
+                }
+            }
+        }
         let agents = &self.agents;
         let physics = &self.physics;
         let cast = |out: &mut (u32, (bool, bool)), &(_, i): &(u64, u32)| {
             let i = i as usize;
-            let t = agents[i].combat.los_candidate.expect("validated candidate");
+            let t = if out.0 == u32::MAX {
+                agents[i].combat.los_candidate.expect("validated candidate")
+            } else {
+                out.0
+            };
             *out = (t, combat_ray(physics, positions[i], positions[t as usize]));
         };
         if used >= 64 && crowd_parallel(n) && rayon::current_num_threads() >= 8 {
@@ -2323,7 +2359,7 @@ impl WorldSim {
         for (&(_, i), (t, hit)) in granted.iter().zip(hits) {
             let i = i as usize;
             if record_los(hit, counters) {
-                self.combat_acquire(i, t as usize, tick, counters);
+                self.combat_acquire_sight(i, t as usize, tick, counters);
                 continue;
             }
             self.agents[i].combat.los_candidate = None;
@@ -2334,7 +2370,7 @@ impl WorldSim {
                 for (next, ray) in entry.rays.into_iter().flatten() {
                     extra += 1;
                     if record_los(ray, counters) {
-                        self.combat_acquire(i, next as usize, tick, counters);
+                        self.combat_acquire_sight(i, next as usize, tick, counters);
                         break;
                     }
                 }
@@ -2349,7 +2385,7 @@ impl WorldSim {
                 if self.combat_pos_dist(i, j) > self.combat.weapons[i].range { break; }
                 extra += 1;
                 if record_los(combat_ray(&self.physics, self.combat.pos[i], self.combat.pos[j]), counters) {
-                    self.combat_acquire(i, j, tick, counters);
+                    self.combat_acquire_sight(i, j, tick, counters);
                     break;
                 }
             }
@@ -2365,8 +2401,8 @@ impl WorldSim {
         if cold.is_some() {
             let end = stamp();
             self.slow_ticks.sensors.push(format!(
-                "tick={} queries={queries} primary={used} extra={extra} facts_ms={facts:.4} select_ms={:.4} grid_ms={:.4} search_commit_ms={:.4} stale_ms={:.4} queue_ms={:.4} primary_ms={:.4} alternate_ms={:.4} apply_publish_ms={:.4}",
-                tick + 1, selected - facts, grid - selected, search - grid, stale - search,
+                "tick={} queries={queries} primary={used} extra={extra} facts_ms={facts:.4} threats_ms={:.4} select_ms={:.4} grid_ms={:.4} search_commit_ms={:.4} stale_ms={:.4} queue_ms={:.4} primary_ms={:.4} alternate_ms={:.4} apply_publish_ms={:.4}",
+                tick + 1, threats - facts, selected - threats, grid - selected, search - grid, stale - search,
                 queue - stale, rays - queue, alternatives - rays, end - alternatives,
             ));
         }
@@ -2482,7 +2518,12 @@ impl WorldSim {
         tick: u64,
         counters: &mut TickCounters,
     ) {
-        let dog_support = self.agent_is_dog(i) && self.combat_note_mutant_attack(i, t, tick, counters);
+        let dog_support = if self.agent_is_dog(i) {
+            self.remember_squad_damage(t, i, self.combat_ecs_pos(i), tick);
+            self.combat_note_mutant_attack(i, t, tick, counters)
+        } else {
+            false
+        };
         self.extra_alert_zombies(i, t, tick, counters);
         if hp_after <= 0.0 {
             // Wave 18C: a killed member alerts its squad before it dies.
@@ -2512,7 +2553,10 @@ impl WorldSim {
             self.combat_squad_alert(i, t, tick, counters);
         }
         let healing = self.combat_is_healing(t);
-        if self.agents[t].combat.target.is_none() && !dog_support && !healing && self.combat_hostile(t, i) {
+        let shared_memory = self.agents[t].squad.is_some() && self.zone_combat().is_some();
+        if self.agents[t].combat.target.is_none() && !dog_support && !healing
+            && !shared_memory && self.combat_hostile(t, i)
+        {
             // Taking damage reveals a hostile attacker; friendly fire is only
             // attributed in `last_attacker` (plan 72/S1).
             self.combat_acquire(t, i, tick, counters);
@@ -2542,6 +2586,7 @@ impl WorldSim {
             self.combat_revoke_mutant_contacts(victim);
         }
         self.extra_release_finish(victim);
+        self.forget_squad_threats(victim);
         let entity = self.agents[victim].entity;
         {
             let a = &mut self.agents[victim].combat;
@@ -3015,6 +3060,7 @@ impl WorldSim {
             self.combat.replan_other += 1;
             return true;
         }
+        self.remember_squad_threat(i, t, self.combat.pos[t], memory::ThreatSource::Sight, tick);
         if let Some(side) = self.blocked_lane_side(i, t) {
             #[cfg(test)]
             if let Some(metrics) = &mut self.combat.tactics_metrics {
@@ -3149,6 +3195,7 @@ impl WorldSim {
                     victim: t as u32,
                     damage: wpn.damage,
                 });
+                self.remember_squad_damage(t, i, from, tick);
                 self.combat_on_damaged(i, t, hp_before, hp_after, tick, counters);
             }
         }
@@ -4046,6 +4093,7 @@ impl WorldSim {
             self.agents[i].combat = s;
         }
         self.combat.alive_counts = snap.alive_counts;
+        self.combat.squad_threats.clear();
         self.combat.los_budget = COMBAT_LOS_BUDGET;
         self.combat.events.clear();
         self.combat.acquire_reqs.clear();
@@ -4944,6 +4992,72 @@ mod tests {
             place_agent(&mut sim, 2, 0.0, y, 0.0);
         }
         sim
+    }
+
+    fn memory_test_world(wall: bool) -> WorldSim {
+        let mut sim = tactical_test_world(4, wall);
+        let y = sim.nav_y_offset;
+        sim.combat.zone_policy = Some(ZonePolicy {
+            mode: gwe_configs::zone_tactics::Mode::Combat,
+            coordinate: true,
+            ..ZonePolicy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap()
+        });
+        place_agent(&mut sim, 0, 0.0, y, 1.0);
+        place_agent(&mut sim, 1, 8.0, y, 1.0);
+        place_agent(&mut sim, 2, 0.0, y, 2.0);
+        place_agent(&mut sim, 3, 0.0, y, 5.0);
+        sim.agents[0].squad = Some(7);
+        sim.agents[2].squad = Some(7);
+        begin_combat_tick(&mut sim, 0);
+        sim
+    }
+
+    #[test]
+    fn zone_squad_memory_prioritizes_los_and_respects_blockers() {
+        if !combat_assets_available() { return; }
+        for wall in [false, true] {
+            let mut sim = memory_test_world(wall);
+            sim.remember_squad_damage(2, 1, sim.combat_ecs_pos(1), 0);
+            let mut counters = TickCounters::default();
+            sim.combat_on_damaged(1, 2, 100.0, 88.0, 0, &mut counters);
+            assert_eq!(sim.agents[0].combat.target, None);
+            assert_eq!(sim.agents[2].combat.target, None);
+            assert_eq!(sim.remembered_squad_candidate(0, 0), Some(1));
+
+            // Slot 3 is nearer, but the report gets the first ray on this round.
+            sim.combat_sensors(0, &mut counters);
+            assert_eq!(sim.agents[0].combat.target, Some(if wall { 3 } else { 1 }));
+            assert_eq!(counters.combat_los_blocked > 0, wall);
+        }
+    }
+
+    #[test]
+    fn zone_squad_memory_expires_and_rejects_recycled_or_departed_contacts() {
+        if !combat_assets_available() { return; }
+        let mut sim = memory_test_world(false);
+        let original = sim.combat_ecs_pos(1);
+        sim.remember_squad_threat(2, 1, original, memory::ThreatSource::Sight, 0);
+        sim.remember_squad_threat(2, 1, original + Vec3::X * 20.0, memory::ThreatSource::Hearing, 1);
+        assert_eq!(sim.remembered_squad_candidate(0, 1), Some(1));
+
+        place_agent(&mut sim, 1, original.x + 20.0, original.y, original.z);
+        begin_combat_tick(&mut sim, 2);
+        assert_eq!(sim.remembered_squad_candidate(0, 2), None);
+        place_agent(&mut sim, 1, original.x, original.y, original.z);
+        begin_combat_tick(&mut sim, 3);
+        sim.agents[1].generation += 1;
+        assert_eq!(sim.remembered_squad_candidate(0, 3), None);
+        sim.remember_squad_damage(2, 1, original, 3);
+        assert_eq!(sim.remembered_squad_candidate(0, 3), Some(1));
+
+        let expires = 3 + (sim.zone_combat().unwrap().contact_ticks / 2).max(1);
+        sim.prune_squad_threats(expires);
+        assert!(sim.combat.squad_threats.is_empty());
+        sim.remember_squad_damage(2, 1, original, expires);
+        sim.agents[2].squad = Some(8);
+        assert_eq!(sim.remembered_squad_candidate(0, expires), None);
+        sim.prune_squad_threats(expires);
+        assert!(sim.combat.squad_threats.is_empty());
     }
 
     #[test]
@@ -5850,6 +5964,66 @@ mod tests {
         // Its first protection ray sees open space, so neither sample can win.
         assert!(sim.agents[0].combat.maneuver.is_none());
         assert_eq!(counters.combat_los, 1);
+    }
+
+    #[test]
+    fn temporary_cover_rechecks_door_geometry_before_probe_interval() {
+        use gwe_configs::zone_tactics::{Mode, Policy};
+
+        if !combat_assets_available() {
+            return;
+        }
+        let mut sim = tactical_test_world(2, false);
+        sim.combat.zone_policy = Some(Policy {
+            mode: Mode::Combat,
+            ..Policy::parse(include_str!("../../../plans/zone-tactics/zone_tactics.ltx"), 60).unwrap()
+        });
+        let y = sim.nav_y_offset;
+        place_agent(&mut sim, 0, 0.0, y, 2.0);
+        place_agent(&mut sim, 1, 0.0, y, 10.0);
+        sim.physics.add_body(
+            &BodyDesc::static_body(ColliderShape::cuboid(2.0, 0.75, 0.1))
+                .at(Vec3::new(0.0, y - 0.25, 3.0)),
+        ).unwrap();
+        sim.physics.step(sim.dt);
+        sim.agents[0].combat.maneuver = Some(Maneuver {
+            destination: Vec3::new(0.0, y, 2.0),
+            deadline: 100,
+            threat: 1,
+            support: None,
+            node: 2,
+            turns: Default::default(),
+            turns_left: 0,
+            pair: None,
+        });
+        sim.agents[0].combat.cover_until_tick = sim.combat.timing.cover_ticks;
+        begin_combat_tick(&mut sim, 0);
+        sim.combat.tactical_slots = vec![vec![0]];
+        let mut counters = TickCounters::default();
+        sim.combat_cover_profiles(0, &mut counters);
+        assert!(sim.agent_cover_pose(0).is_some());
+
+        let min = [-0.5, y - 0.1, 1.25];
+        let max = [0.5, y + 2.0, 1.50];
+        assert!(sim.set_interactive_door_passage(1, min, max, false, true));
+        assert!(sim.agent_cover_pose(0).is_none());
+        sim.tick = 1;
+        sim.combat_cover_profiles(1, &mut counters);
+        assert!(sim.agent_cover_pose(0).is_none());
+        let blocked_rays = counters.raycasts;
+        sim.tick = 2;
+        sim.combat_cover_profiles(2, &mut counters);
+        assert_eq!(blocked_rays, counters.raycasts);
+
+        assert!(sim.set_interactive_door_passage(1, min, max, true, true));
+        sim.combat_cover_profiles(2, &mut counters);
+        assert_eq!(sim.agent_cover_pose(0).unwrap().since_tick, 2);
+        sim.tactical_door_geometry_changed();
+        assert!(sim.agent_cover_pose(0).is_none());
+        sim.tick = 3;
+        sim.combat_cover_profiles(3, &mut counters);
+        // The probe was revalidated but the pose did not change.
+        assert_eq!(sim.agent_cover_pose(0).unwrap().since_tick, 2);
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub(crate) struct Prop {
     door_box: Option<[f32; 6]>,
     npc_opening_since: Option<u64>,
     passage: Option<(bool, bool)>,
+    passage_pose: Option<Transform>,
     center: Vec3,
     half: Vec3,
     body: Option<BodyId>,
@@ -400,7 +401,12 @@ impl Props {
             if !p.interactive || !p.door {
                 continue;
             }
-            let clear = p.passage_clear(&world.physics);
+            let pose = p.body.and_then(|id| world.physics.body_transform(id));
+            if p.passage_pose != pose {
+                world.tactical_door_geometry_changed();
+                p.passage_pose = pose;
+            }
+            let clear = p.passage_clear_at(pose);
             let max_wait = (NPC_DOOR_WAIT_SECONDS * u64::from(world.hz)).max(120);
             let expired = p.npc_opening_since.is_some_and(|start| {
                 world.tick.saturating_sub(start) >= max_wait
@@ -595,6 +601,7 @@ impl Prop {
             door_box: level.door_boxes.get(&obj.spawn_id).copied(),
             npc_opening_since: None,
             passage: None,
+            passage_pose: None,
             center: (lo + hi) * 0.5,
             half: ((hi - lo) * 0.5).max(Vec3::splat(0.01)),
             tick: 0,
@@ -624,15 +631,17 @@ impl Prop {
         true
     }
 
+    #[cfg(test)]
     fn passage_clear(&self, world: &dyn PhysicsWorld) -> bool {
+        self.passage_clear_at(self.body.and_then(|id| world.body_transform(id)))
+    }
+
+    fn passage_clear_at(&self, pose: Option<Transform>) -> bool {
         // Publish only a completed physical rotation, never the requested
         // target. Closing immediately reserves the passage again.
         self.opened
             && self.tick == 60
-            && self
-                .body
-                .and_then(|id| world.body_transform(id))
-                .is_some_and(|t| {
+            && pose.is_some_and(|t| {
                     let rotation = Quat::from_array(t.rotation.to_array());
                     rotation
                         .dot(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
@@ -822,6 +831,7 @@ mod tests {
             door_box: None,
             npc_opening_since: None,
             passage: None,
+            passage_pose: None,
             body: None,
             server_body: None,
             center: Vec3::new(1.5, 0., 0.),

@@ -17,9 +17,10 @@ impl StockContact {
         section: &str,
         parts: &[(SkinnedMesh, WorldTexture)],
         grip_offset: Mat4,
+        attached_stock: bool,
     ) -> Option<Self> {
         let value = |key| config.value(section, key);
-        if matches!(value("single_handed"), Some("1" | "true" | "on"))
+        if (!attached_stock && matches!(value("single_handed"), Some("1" | "true" | "on")))
             || !matches!(
                 value("kind"),
                 Some("w_rifle" | "w_sniper" | "w_shotgun" | "w_smg")
@@ -189,7 +190,7 @@ mod tests {
                 }
             };
             let stock =
-                StockContact::from_weapon(&config, section, &weapon.parts, weapon.grip.offset)
+                StockContact::from_weapon(&config, section, &weapon.parts, weapon.grip.offset, weapon.attached_stock)
                     .is_some();
             if !stock
                 && matches!(
@@ -198,6 +199,9 @@ mod tests {
                 )
             {
                 eprintln!("No stock match: {section}");
+            }
+            if section.starts_with("wpn_vz61_scorpion") {
+                assert!(!stock && weapon.magazine.is_some(), "{section}");
             }
             magazines += usize::from(weapon.magazine.is_some());
             loaded.insert(section, stock);
@@ -217,6 +221,10 @@ mod tests {
             "wpn_ak74_isg",
             "wpn_svd_m1",
             "wpn_g28",
+            "wpn_ks23",
+            "wpn_ks23_23_up",
+            "wpn_ks23_kaban",
+            "wpn_ks23_kaban_kab_up",
             "wpn_ppsh_bas",
             "wpn_ppsh_bas_uptacppsh",
             "wpn_remington700_bas_lapua700",
@@ -229,7 +237,7 @@ mod tests {
         ] {
             assert_eq!(loaded.get(section), Some(&true), "{section}");
         }
-        for section in ["wpn_glock17", "wpn_ks23", "wpn_vz61_scorpion"] {
+        for section in ["wpn_glock17", "wpn_vz61_scorpion"] {
             assert_eq!(loaded.get(section), Some(&false), "{section}");
         }
     }
