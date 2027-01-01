@@ -8,6 +8,9 @@ use gwe_core::{CVarDef, CVarFlags, CVarKind::*, CVars};
 use gwe_render::Renderer;
 
 pub const SNOW_STATE: &str = "g_snow_state";
+pub const LEAF_LITTER_STATE: &str = "r_leaf_litter_state";
+pub const LEAF_LITTER_SAVE: &str = "r_leaf_litter_save";
+const LEAF_LITTER_STATE_BYTES: usize = "v1:".len() + 16;
 // Full footprint history plus up to 128 bounded, level-keyed ice marks.
 pub const STATE_MAX: usize = 81 * 1024;
 
@@ -17,6 +20,14 @@ pub(crate) fn register(registry: &mut CVars) {
         "",
         StrBytes { max_len: STATE_MAX },
         "Saved climate, snow mass, local footprints and water heat (internal, not archived)",
+    ));
+    registry.register(CVarDef::new(
+        LEAF_LITTER_STATE,
+        "",
+        StrBytes {
+            max_len: LEAF_LITTER_STATE_BYTES,
+        },
+        "Saved ground coverage of fallen leaves (internal, not archived)",
     ));
     for (name, default, kind, help) in [
         (
@@ -406,6 +417,12 @@ pub(crate) fn register(registry: &mut CVars) {
             "Ground coverage of fallen autumn leaves",
         ),
         (
+            LEAF_LITTER_SAVE,
+            "1",
+            Bool,
+            "Keep ground coverage of fallen leaves in local saves",
+        ),
+        (
             "r_snow_particles",
             "1",
             Float { min: 0.0, max: 1.0 },
@@ -586,10 +603,28 @@ impl Snowpack {
 #[derive(Default)]
 struct LeafLitter {
     coverage: f64,
+    restored: bool,
 }
 
 impl LeafLitter {
+    fn restore(&mut self, coverage: Option<f64>) {
+        self.coverage = coverage.unwrap_or_default();
+        self.restored = coverage.is_some();
+    }
+
+    fn snapshot(&self) -> String {
+        if self.coverage > 0. {
+            format!("v1:{:016x}", self.coverage.to_bits())
+        } else {
+            String::new()
+        }
+    }
+
     fn advance(&mut self, now: &CalendarSample, autumn: f32, underground: bool) {
+        // The first calendar sample establishes the clock after a slot load.
+        if std::mem::take(&mut self.restored) {
+            return;
+        }
         if now.reset {
             self.coverage = 0.;
         } else if !underground {
@@ -602,6 +637,15 @@ impl LeafLitter {
     fn visible(&self, strength: f32, underground: bool) -> f32 {
         if underground { 0. } else { self.coverage as f32 * strength }
     }
+}
+
+pub(crate) fn parse_leaf_litter_snapshot(text: &str) -> Option<f64> {
+    let bits = text.strip_prefix("v1:")?;
+    if text.len() != LEAF_LITTER_STATE_BYTES || !bits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let coverage = f64::from_bits(u64::from_str_radix(bits, 16).ok()?);
+    (0.0..=1.0).contains(&coverage).then_some(coverage)
 }
 
 struct Resume {
@@ -720,10 +764,15 @@ impl ClimateRuntime {
         self.primed = true;
         let reg = crate::cvars_app::lock(cvars);
         self.pending = reg.get(SNOW_STATE).and_then(parse_snapshot);
+        let litter = if reg.get_bool(LEAF_LITTER_SAVE).unwrap_or(false) {
+            reg.get(LEAF_LITTER_STATE).and_then(parse_leaf_litter_snapshot)
+        } else {
+            None
+        };
+        self.leaf_litter.restore(litter);
         if force || self.pending.is_some() {
             self.clock = Default::default();
             self.snow = Default::default();
-            self.leaf_litter = Default::default();
             self.water_heat = None;
             self.tracks.reset_ice();
             if let Some(saved) = &self.pending {
@@ -776,6 +825,14 @@ impl ClimateRuntime {
         }
         let mut reg = crate::cvars_app::lock(cvars);
         let cfg = ClimateSettings::read(&reg);
+        let litter = if cfg.enabled && reg.get_bool(LEAF_LITTER_SAVE).unwrap_or(false) {
+            self.leaf_litter.snapshot()
+        } else {
+            String::new()
+        };
+        if let Err(e) = reg.set(LEAF_LITTER_STATE, &litter) {
+            log::warn!("leaf litter save failed: {e}");
+        }
         let keep_heat = |heat: &&WaterHeat| {
             cfg.enabled && cfg.freeze && heat.initial_c == cfg.water_initial_c
         };
@@ -1103,6 +1160,27 @@ mod tests {
         time.elapsed = 43_200.;
         layer.advance(&time, 0., false);
         assert_eq!(layer.visible(1., false), 0.5);
+        time.reset = true;
+        layer.advance(&time, 1., false);
+        assert_eq!(layer.visible(1., false), 0.);
+    }
+
+    #[test]
+    fn leaf_litter_restore_survives_first_calendar_reset() {
+        let mut layer = LeafLitter::default();
+        layer.restore(Some(0.375));
+        let mut time = CalendarSample {
+            day: 285.,
+            hour: 12.,
+            elapsed: 0.,
+            reset: true,
+        };
+        layer.advance(&time, 1., false);
+        assert_eq!(layer.visible(1., false), 0.375);
+        time.reset = false;
+        time.elapsed = 900.;
+        layer.advance(&time, 1., false);
+        assert_eq!(layer.visible(1., false), 0.625);
         time.reset = true;
         layer.advance(&time, 1., false);
         assert_eq!(layer.visible(1., false), 0.);
