@@ -989,13 +989,15 @@ fn real_stance_tracks_ramps_through_walk_cycles_and_turns() {
     let lib = &npc.model.library;
     let mask = npc.layer_mask.weights();
     let mut store = WorldViewStore::new(1);
-    let world = store.publish(1, 0., 1, |_| {
+    let actor = |_| {
         Some(AgentView {
             alive: true,
             grounded: true,
             ..Default::default()
         })
-    });
+    };
+    store.publish(1, 0., 1, actor);
+    let world = store.publish(2, 0., 1, actor);
     let feet = ["bip01_l_foot", "bip01_r_foot"].map(|name| sk.find_bone(name).unwrap());
     let mut scratch = LayeredScratch::default();
     let mut skins = [Vec::new()];
