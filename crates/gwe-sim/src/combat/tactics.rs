@@ -16,9 +16,10 @@ pub(super) struct Maneuver {
     pub(super) deadline: u64,
     pub(super) threat: u32,
     pub(super) support: Option<u32>,
-    node: NodeId,
+    pub(super) node: NodeId,
     turns: [Vec3; MAX_TURNS],
     turns_left: u8,
+    pub(super) pair: Option<zone::Pair>,
 }
 
 impl Maneuver {
@@ -162,27 +163,14 @@ impl WorldSim {
         // allocating new ones, in stable slot order.
         let mut reserved = BTreeSet::new();
         let mut flanks = BTreeSet::new();
-        let mut support = BTreeMap::new();
-        for &i in active.iter().flatten() {
-            let agent = &self.agents[i];
-            let state = &agent.combat;
-            if state.maneuver.is_none()
-                && state.alive
-                && !agent.removed
-                && tick < state.supporting_until
-                && tick >= state.suppressed_until
-                && !self.combat_is_panicking(i)
-                && !self.combat_is_healing(i)
-                && state.ammo > 0
-            {
-                if let (Some(squad), Some(threat)) = (agent.squad, state.target) {
-                    support.entry((squad, threat)).or_insert(i as u32);
-                }
-            }
-        }
+        let mut paired = BTreeSet::new();
+        let mut blocked_support = BTreeSet::new();
+        let mut replan = BTreeSet::new();
+        let zone_policy = self.zone_combat();
+        let legacy_support = zone_policy.is_none().then(|| self.tactical_support(&active, tick, None));
 
         for &i in active.iter().flatten() {
-            let Some(maneuver) = self.agents[i].combat.maneuver else {
+            let Some(mut maneuver) = self.agents[i].combat.maneuver else {
                 continue;
             };
             let state = &self.agents[i].combat;
@@ -194,8 +182,13 @@ impl WorldSim {
             let arrived = maneuver.turns_left == 0
                 && horizontal_distance(own, maneuver.destination) <= ARRIVAL_RADIUS
                 && (own.y - maneuver.destination.y).abs() <= NAV_ARRIVAL_HEIGHT;
-            let eligible = self.combat_maneuver_valid(i, maneuver, tick)
-                && maneuver.support.is_none_or(|support| {
+            let valid = self.combat_maneuver_valid(i, maneuver, tick)
+                && maneuver.pair.is_none_or(|pair| {
+                    zone_policy.is_some_and(|policy| self.zone_pair_valid(i, maneuver, pair, policy))
+                        && !paired.contains(&i)
+                        && !paired.contains(&(maneuver.support.unwrap() as usize))
+                });
+            let support_visible = valid && maneuver.support.is_none_or(|support| {
                     record_los(
                         combat_ray(
                             &self.physics,
@@ -204,7 +197,11 @@ impl WorldSim {
                         ),
                         counters,
                     )
-                })
+                });
+            if valid && !support_visible && maneuver.pair.is_some() {
+                blocked_support.insert(maneuver.support.unwrap() as usize);
+            }
+            let eligible = support_visible
                 && !reserved.contains(&maneuver.node)
                 && (maneuver.support.is_none() || !group.is_some_and(|key| flanks.contains(&key)));
 
@@ -213,6 +210,13 @@ impl WorldSim {
                 || (holding && (!arrived || tick >= held_until))
             {
                 self.combat_clear_maneuver(i);
+                if let Some(pair) = maneuver.pair {
+                    replan.insert(pair.squad);
+                    if let Some(policy) = zone_policy.filter(|_| eligible && tick >= maneuver.deadline) {
+                        self.agents[i].combat.zone_retry =
+                            Some((maneuver.node, tick.saturating_add(policy.retry_ticks)));
+                    }
+                }
                 continue;
             }
             if arrived {
@@ -239,14 +243,29 @@ impl WorldSim {
                     }
                 }
             } else {
-                let mut maneuver = maneuver;
+                let old_turns = maneuver.turns_left;
                 while maneuver.turns_left != 0
                     && horizontal_distance(own, maneuver.next_position()) <= ARRIVAL_RADIUS
                     && (own.y - maneuver.next_position().y).abs() <= NAV_ARRIVAL_HEIGHT
                 {
                     maneuver.turns_left -= 1;
                 }
-                if !self.combat_clear_leg(own, maneuver.next_position(), counters) {
+                let can_advance = self.combat_clear_leg(own, maneuver.next_position(), counters);
+                let distance = horizontal_distance(own, maneuver.next_position());
+                let mut stuck = false;
+                if let (Some(pair), Some(policy)) = (&mut maneuver.pair, zone_policy) {
+                    if old_turns != maneuver.turns_left || distance + ARRIVAL_RADIUS <= pair.distance {
+                        pair.distance = distance;
+                        pair.progress_tick = tick;
+                    }
+                    stuck = tick >= pair.progress_tick.saturating_add(policy.stuck_ticks);
+                    if !can_advance || stuck {
+                        self.agents[i].combat.zone_retry =
+                            Some((maneuver.node, tick.saturating_add(policy.retry_ticks)));
+                        replan.insert(pair.squad);
+                    }
+                }
+                if !can_advance || stuck {
                     self.combat_clear_maneuver(i);
                     continue;
                 }
@@ -255,15 +274,24 @@ impl WorldSim {
             reserved.insert(maneuver.node);
             if let Some(key) = group.filter(|_| maneuver.support.is_some()) {
                 flanks.insert(key);
+                if zone_policy.is_some() {
+                    paired.extend([i, maneuver.support.unwrap() as usize]);
+                }
             }
         }
 
+        let support = legacy_support.unwrap_or_else(|| {
+            let unavailable = paired.union(&blocked_support).copied().collect();
+            self.tactical_support(&active, tick, Some(&unavailable))
+        });
         self.combat.tactical_slots = active;
         let _assign = gwe_profiler::zone!("combat/tactics/assign");
         let n = self.agents.len();
         let stride = COMBAT_SENSE_STRIDE;
         let offset = ((tick as usize / stride).wrapping_mul(41)) % n;
-        let mut attempts = self.zone_coordinate(tick, &support, &mut reserved, &mut flanks, counters);
+        let mut attempts = self.zone_coordinate(
+            tick, &support, &mut reserved, &mut flanks, &paired, &replan, counters,
+        );
         for i in sense_order(n, offset, (tick as usize) % stride) {
             if attempts == MAX_MANEUVER_ATTEMPTS || reserved.len() >= MAX_MANEUVER_RESERVATIONS {
                 break;
@@ -334,6 +362,41 @@ impl WorldSim {
                 flanks.insert(key);
             }
         }
+    }
+
+    fn tactical_support(
+        &self,
+        active: &[Vec<usize>],
+        tick: u64,
+        paired: Option<&BTreeSet<usize>>,
+    ) -> BTreeMap<(u32, u32), u32> {
+        let mut support = BTreeMap::new();
+        for &i in active.iter().flatten() {
+            let agent = &self.agents[i];
+            let state = &agent.combat;
+            if state.maneuver.is_none()
+                && state.alive
+                && !agent.removed
+                && tick < state.supporting_until
+                && tick >= state.suppressed_until
+                && !self.combat_is_panicking(i)
+                && !self.combat_is_healing(i)
+                && state.ammo > 0
+                && paired.is_none_or(|slots| !slots.contains(&i) && self.zone_member_available(i))
+            {
+                if let (Some(squad), Some(threat)) = (agent.squad, state.target) {
+                    if paired.is_some()
+                        && (!self.combat_hostile(i, threat as usize)
+                            || self.combat_ecs_pos(i).distance_squared(self.combat_ecs_pos(threat as usize))
+                                > self.combat.weapons[i].range.powi(2))
+                    {
+                        continue;
+                    }
+                    support.entry((squad, threat)).or_insert(i as u32);
+                }
+            }
+        }
+        support
     }
 
     fn combat_maneuver_valid(&self, i: usize, maneuver: Maneuver, tick: u64) -> bool {
@@ -539,6 +602,7 @@ impl WorldSim {
                         node,
                         turns,
                         turns_left: turns_left as u8,
+                        pair: None,
                     });
                 }
             }
@@ -601,7 +665,7 @@ fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
     (a.x - b.x).hypot(a.z - b.z)
 }
 
-pub(super) fn encode(w: &mut Writer, combat: &AgentCombat) {
+pub(super) fn encode(w: &mut Writer, combat: &AgentCombat, version: u32) {
     w.u64(combat.suppressed_until);
     w.u64(combat.supporting_until);
     w.u32(combat.pressure_source.unwrap_or(u32::MAX));
@@ -619,6 +683,16 @@ pub(super) fn encode(w: &mut Writer, combat: &AgentCombat) {
             w.f32(point.x);
             w.f32(point.y);
             w.f32(point.z);
+        }
+        if version >= 9 {
+            w.bool(m.pair.is_some());
+            if let Some(pair) = m.pair {
+                w.u32(pair.squad);
+                w.u32(pair.support_generation);
+                w.u32(pair.threat_generation);
+                w.u64(pair.progress_tick);
+                w.f32(pair.distance);
+            }
         }
     }
 }
@@ -687,6 +761,23 @@ pub(super) fn decode(
                 return Err(bad());
             }
         }
+        let pair = if version >= 9 && r.bool().map_err(err)? {
+            let pair = zone::Pair {
+                squad: r.u32().map_err(err)?,
+                support_generation: r.u32().map_err(err)?,
+                threat_generation: r.u32().map_err(err)?,
+                progress_tick: r.u64().map_err(err)?,
+                distance: r.f32().map_err(err)?,
+            };
+            if support.is_none() || pair.progress_tick > tick
+                || !pair.distance.is_finite() || !(0.0..=MANEUVER_REACH).contains(&pair.distance)
+            {
+                return Err(bad());
+            }
+            Some(pair)
+        } else {
+            None
+        };
         Some(Maneuver {
             destination,
             deadline,
@@ -695,6 +786,7 @@ pub(super) fn decode(
             node,
             turns,
             turns_left,
+            pair,
         })
     } else {
         None

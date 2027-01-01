@@ -41,6 +41,10 @@ pub struct Policy {
     pub contact_ticks: u64,
     /// Maximum lifetime of a flank assignment in ticks.
     pub role_ttl: u64,
+    /// Time without progress before choosing a new route.
+    pub stuck_ticks: u64,
+    /// Time to avoid a failed destination.
+    pub retry_ticks: u64,
     /// Maximum independent targets per group.
     pub pairs: usize,
     /// Radius of cooperation in metres.
@@ -158,6 +162,10 @@ impl Policy {
         if members < 2 {
             return Err("squad coordination needs at least two members".into());
         }
+        let duration = |key, fallback| -> Result<u64, String> {
+            let ms = if doc.get(SQUAD, key).is_some() { count(key, 60000)? } else { fallback };
+            Ok((ms as u64 * u64::from(hz)).div_ceil(1000))
+        };
         Ok(Self {
             mode,
             guard_allies: setting("guard_allies") != Some("false"),
@@ -174,6 +182,8 @@ impl Policy {
             pairs,
             contact_ticks: (count("contact_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
             role_ttl: (count("role_ttl_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
+            stuck_ticks: duration("stuck_ms", 2500)?,
+            retry_ticks: duration("retry_ms", 4000)?,
             interval: (count("update_interval_ms", 60000)? as u64 * u64::from(hz)).div_ceil(1000),
             radius: number("squad_radius", 500.)?,
             engage: number("engage_dist", 500.)?,
