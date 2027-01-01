@@ -427,6 +427,7 @@ impl NetSession {
         self.wave22c.pending_intents.clear();
         self.wave22c.pending_game_events.clear();
         self.props = super::props::PropStream::default();
+        self.ragdolls.finish_travel();
         self.shot_audio.reset();
         self.reset_living_world();
         self.wave22c.authority.configure_items(&[], |_| Vec::new());
@@ -565,6 +566,21 @@ impl NetSession {
                 _ => {}
             }
             return None;
+        }
+        // COMMIT and the first reliable pose update can be delivered in one poll,
+        // before the viewer swaps maps. Retain the new-epoch pose in that case.
+        if self.role == NetRole::Client
+            && channel == super::ragdolls::RAGDOLL_CHANNEL
+            && self.travel_committed()
+            && b.starts_with(WORLD)
+            && b.get(4..HEADER) == Some(&self.travel.serial.to_le_bytes()[..])
+        {
+            if let Ok(gwe_net::NetMessage::RagdollDelta(delta)) =
+                gwe_net::NetMessage::decode_envelope(&b[HEADER..])
+            {
+                self.ragdolls.apply(delta, true);
+                return None;
+            }
         }
         if let Some(epoch) = self.travel.epochs.get(&peer) {
             if b.starts_with(WORLD) && b.get(4..12) == Some(&epoch.to_le_bytes()[..]) {

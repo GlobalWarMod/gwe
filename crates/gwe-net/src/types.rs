@@ -33,7 +33,8 @@ use std::fmt;
 /// * `12` - NPC spawn identity and SmartCover presentation in snapshots.
 /// * `13` - NPC presentation includes the authoritative last shot tick.
 /// * `14` - NPC movement modes and authoritative airborne/death start ticks.
-pub const PROTOCOL_VERSION: u32 = 14;
+/// * `15` - authoritative NPC ragdoll poses (tag 19).
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// Highest addressable client peer id.
 pub const MAX_CLIENTS: u16 = 0xFFFE;

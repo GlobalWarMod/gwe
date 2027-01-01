@@ -27,6 +27,7 @@
 //! | 16 | [`ResumeHello`] | client -> server | optional session-resume capability/token (wave 23C; `0` = request a token) |
 //! | 17 | [`SessionToken`] | server -> client | issued resume token (fresh join) or resume confirmation (reconnect, wave 23C) |
 //! | 18 | [`SnapshotPart`] | server -> client | one part of a split full snapshot (plan 53 N2: build id, index/count, total bytes/spawns, checksum) |
+//! | 19 | [`RagdollDelta`] | server -> client | NPC ragdoll pose changes and removals |
 //!
 //! Snapshot lifecycle records (`spawns`/`despawns`) travel inside [`SnapshotDelta`] (see
 //! [`crate::replication`]), so a delta packet is atomic relative to its base tick.
@@ -47,6 +48,7 @@ use crate::codec::{
 };
 use crate::delta::SnapshotDelta;
 use crate::error::NetError;
+use crate::ragdolls::RagdollDelta;
 use crate::replication::{SnapshotAck, SpawnRecord};
 use crate::types::{PeerId, Tick, PROTOCOL_VERSION};
 use crate::intents::{GameEventPacket, IntentPacket, IntentReject};
@@ -90,6 +92,7 @@ const TAG_INTENT_REJECT: u8 = 15;
 const TAG_RESUME_HELLO: u8 = 16;
 const TAG_SESSION_TOKEN: u8 = 17;
 const TAG_SNAPSHOT_PART: u8 = 18;
+const TAG_RAGDOLL_DELTA: u8 = 19;
 
 /// Maximum number of [`SnapshotPart`] messages of one split full snapshot (plan 53 N2).
 pub const MAX_SNAPSHOT_PARTS: u32 = 1024;
@@ -932,6 +935,8 @@ pub enum NetMessage {
     SessionToken(SessionToken),
     /// One part of a split full snapshot (server -> client, plan 53 N2).
     SnapshotPart(SnapshotPart),
+    /// Updated and removed authoritative NPC ragdoll poses.
+    RagdollDelta(RagdollDelta),
 }
 
 impl NetMessage {
@@ -956,6 +961,7 @@ impl NetMessage {
             NetMessage::ResumeHello(_) => TAG_RESUME_HELLO,
             NetMessage::SessionToken(_) => TAG_SESSION_TOKEN,
             NetMessage::SnapshotPart(_) => TAG_SNAPSHOT_PART,
+            NetMessage::RagdollDelta(_) => TAG_RAGDOLL_DELTA,
         }
     }
 
@@ -984,6 +990,7 @@ impl NetMessage {
             NetMessage::ResumeHello(message) => w.write_u64_le(message.token),
             NetMessage::SessionToken(message) => message.encode(w),
             NetMessage::SnapshotPart(part) => part.encode(w),
+            NetMessage::RagdollDelta(delta) => delta.encode(w),
         }
     }
 
@@ -1024,6 +1031,7 @@ impl NetMessage {
             })),
             TAG_SESSION_TOKEN => Ok(NetMessage::SessionToken(SessionToken::decode(r)?)),
             TAG_SNAPSHOT_PART => Ok(NetMessage::SnapshotPart(SnapshotPart::decode(r)?)),
+            TAG_RAGDOLL_DELTA => Ok(NetMessage::RagdollDelta(RagdollDelta::decode(r)?)),
             other => Err(NetError::UnknownMessageTag(other)),
         }
     }

@@ -294,6 +294,7 @@ const BUILTIN_MESSAGES: &[BuiltinMessage] = &[
     (17, "session_token", Channel::ReliableOrdered, NetMessageDirection::ServerToClient, "session_token.v1", None, 0),
     // Split full snapshot parts (plan 53 N2, protocol v5).
     (18, "snapshot_part", Channel::ReliableUnordered, NetMessageDirection::ServerToClient, "snapshot_part.v1", Some("SnapshotPart::decode"), 0),
+    (19, "ragdoll_delta", Channel::ReliableOrdered, NetMessageDirection::ServerToClient, "ragdoll_delta.v1", Some("RagdollDelta::validate"), 0),
 ];
 /// The five server gameplay events of wave 22C (`GameEventKind`).
 const BUILTIN_EVENT_KINDS: [GameEventKind; 5] = [

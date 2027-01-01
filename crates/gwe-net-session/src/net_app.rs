@@ -63,6 +63,7 @@ pub mod discovery;
 pub mod intents;
 pub mod players;
 mod props;
+mod ragdolls;
 mod shot_audio;
 mod orders;
 mod order_wire;
@@ -1130,6 +1131,7 @@ pub struct NetSession {
     travel: travel::Travel,
     props: props::PropStream,
     shot_audio: shot_audio::ShotAudio,
+    ragdolls: ragdolls::RagdollStream,
     role: NetRole,
     name: String,
     identity: LevelIdentity,
@@ -1287,6 +1289,7 @@ impl NetSession {
                     travel: travel::Travel::default(),
                     props: props::PropStream::default(),
                     shot_audio: shot_audio::ShotAudio::default(),
+                    ragdolls: ragdolls::RagdollStream::default(),
                     living_world: Default::default(),
                     order_root: Default::default(),
                     order_template: Default::default(),
@@ -1372,6 +1375,7 @@ impl NetSession {
                     travel: travel::Travel::default(),
                     props: props::PropStream::default(),
                     shot_audio: shot_audio::ShotAudio::default(),
+                    ragdolls: ragdolls::RagdollStream::default(),
                     living_world: Default::default(),
                     order_root: Default::default(),
                     order_template: Default::default(),
@@ -2187,6 +2191,7 @@ impl NetSession {
     /// Client: resets the predictor / remote players when the host link drops.
     fn reset_client_players(&mut self) {
         self.props = props::PropStream::default();
+        self.ragdolls = ragdolls::RagdollStream::default();
         self.shot_audio.reset();
         if self.predictor.is_some() {
             self.predictor = Some(players::ClientPredictor::new());
@@ -2383,6 +2388,7 @@ impl NetSession {
             NetEvent::Disconnected { peer, reason } => {
                 self.travel.epochs.remove(&peer);
                 self.props.forget_peer(peer);
+                self.ragdolls.forget_peer(peer);
                 self.shot_audio.forget_peer(peer);
                 if let Some(index) = self.clients.iter().position(|client| client.peer == peer) {
                     let client = self.clients.remove(index);
@@ -2572,6 +2578,7 @@ impl NetSession {
                     self.order_parts.remove(&peer);
                     self.order_requests.retain(|(p, ..)| *p != peer);
                     self.props.forget_peer(peer);
+                    self.ragdolls.forget_peer(peer);
                     self.shot_audio.forget_peer(peer);
                     if self.host_enter_grace(peer, &client.name, &disconnect.reason, now) {
                         self.host_rep.client_left(peer);
@@ -2757,6 +2764,7 @@ impl NetSession {
                     return;
                 }
                 self.props = props::PropStream::default();
+                self.ragdolls = ragdolls::RagdollStream::default();
                 self.shot_audio.reset();
                 self.reset_living_world();
                 if !matches!(self.phase, Some(ClientPhase::Rejected | ClientPhase::Failed) | None)
@@ -2886,6 +2894,11 @@ impl NetSession {
             NetMessage::Pong(pong) => self.note_pong(PeerId::SERVER, pong.tick, now),
             NetMessage::Delta(delta) => self.handle_client_delta(delta),
             NetMessage::SnapshotPart(part) => self.handle_client_part(part, wire_len),
+            NetMessage::RagdollDelta(delta)
+                if self.is_connected() && channel == ragdolls::RAGDOLL_CHANNEL =>
+            {
+                self.ragdolls.apply(delta, false);
+            }
             NetMessage::PlayerStates(states) => self.handle_client_player_states(states, now),
             NetMessage::Disconnect(disconnect) => {
                 if matches!(self.phase, Some(ClientPhase::Connected)) {
