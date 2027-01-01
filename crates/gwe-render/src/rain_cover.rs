@@ -100,6 +100,93 @@ fn runoff_depths(floors: &[f32], shore: Option<&[u8]>, width: usize, cell: f32) 
     depth
 }
 
+const RUNOFF_STEP: f32 = 0.25;
+const LIVE: u8 = 1;
+const EAST: u8 = 2;
+const SOUTH: u8 = 4;
+const CANOPY: u8 = 8;
+
+pub(crate) struct RunoffField {
+    links: Vec<u8>,
+    depth: Vec<f32>,
+    next: Vec<f32>,
+    elapsed: f32,
+    peak: f32,
+}
+
+impl RunoffField {
+    pub fn new(cover: &RainCover, level: f32) -> Self {
+        let floors = cover.runoff_floors();
+        let width = cover.size[0] as usize;
+        let active = |i: usize| floors[i] > NO_ROOF
+            && cover.shore.as_ref().is_none_or(|water| water[i] == 0);
+        let max_step = 0.75 / cover.grid[2];
+        let connected = |i: usize, j: usize| active(j) && (floors[i] - floors[j]).abs() <= max_step;
+        let mut links = vec![0; floors.len()];
+        let mut depth = vec![0.0; floors.len()];
+        let peak = RAIN_DEPTH * level;
+        for (i, flag) in links.iter_mut().enumerate() {
+            if !active(i) { continue; }
+            *flag = LIVE;
+            if i % width + 1 < width && connected(i, i + 1) { *flag |= EAST; }
+            if i + width < floors.len() && connected(i, i + width) { *flag |= SOUTH; }
+            if cover.heights[i] - floors[i] > cover.grid[3] { *flag |= CANOPY; }
+            depth[i] = peak;
+        }
+        Self { links, depth, next: vec![0.0; floors.len()], elapsed: 0.0, peak }
+    }
+
+    pub fn advance(&mut self, cover: &RainCover, rain: f32, dt: f32, fill: f32, dry: f32) -> bool {
+        if dt <= 0.0 || !dt.is_finite() || (rain <= 0.0 && self.peak <= 0.0) {
+            return false;
+        }
+        // Keep frame hitches from causing a burst of full-map passes.
+        self.elapsed += dt.min(RUNOFF_STEP);
+        if self.elapsed < RUNOFF_STEP { return false; }
+        self.elapsed -= RUNOFF_STEP;
+
+        let supply = 1.0 - (-RUNOFF_STEP / fill.max(0.05)).exp();
+        let evaporation = 1.0 - (-RUNOFF_STEP / dry.max(0.05)).exp();
+        let rain = RAIN_DEPTH * rain.clamp(0.0, 1.0);
+        for (&flags, depth) in self.links.iter().zip(&mut self.depth) {
+            if flags & LIVE == 0 { continue; }
+            let target = if flags & CANOPY != 0 { 0.68 * rain } else { rain };
+            let rate = if *depth < target { supply } else { evaporation };
+            *depth += (target - *depth) * rate;
+        }
+
+        self.route(cover.runoff_floors(), cover.size[0] as usize);
+        self.peak = 0.0;
+        for depth in &mut self.depth {
+            // Remove sub-visible water so a dry map stops updating entirely.
+            if *depth < 0.0 || (rain == 0.0 && *depth < 0.00005) { *depth = 0.0; }
+            self.peak = self.peak.max(*depth);
+        }
+        true
+    }
+
+    fn route(&mut self, floors: &[f32], width: usize) {
+        self.next.copy_from_slice(&self.depth);
+        for (i, &flags) in self.links.iter().enumerate() {
+            let from = self.depth[i];
+            let mut exchange = |j: usize| {
+                let to = self.depth[j];
+                let head = floors[i] - floors[j] + from - to;
+                let flow = (0.25 * head).clamp(-0.25 * to, 0.25 * from);
+                self.next[i] -= flow;
+                self.next[j] += flow;
+            };
+            if flags & EAST != 0 { exchange(i + 1); }
+            if flags & SOUTH != 0 { exchange(i + width); }
+        }
+        std::mem::swap(&mut self.depth, &mut self.next);
+    }
+
+    pub fn film(&self) -> f32 {
+        0.08 * (self.peak / RAIN_DEPTH).clamp(0.0, 1.0)
+    }
+}
+
 /// The highest static obstruction over each column of the map. This models
 /// vertical rain on static materials. It remains valid without camera data.
 #[derive(Clone)]
@@ -283,6 +370,22 @@ impl RainCover {
         if top > y + bias { 0.68 } else { 1. }
     }
 
+    fn runoff_floors(&self) -> &[f32] {
+        self.solid.as_deref().unwrap_or(&self.heights)
+    }
+
+    pub(crate) fn update_runoff(
+        &self,
+        device: &dyn gwe_rhi::Device,
+        texture: &gwe_rhi::TextureResource,
+        field: Option<&RunoffField>,
+    ) -> Result<(), gwe_rhi::RhiError> {
+        let height = self.size[1];
+        let first = if self.solid.is_some() { 2 * height } else { height };
+        let depth = field.map_or(self.runoff.as_slice(), |field| field.depth.as_slice());
+        device.write_texture_rows(texture, first, height, bytemuck::cast_slice(depth))
+    }
+
     pub fn dimensions(&self) -> [u32; 2] {
         self.size
     }
@@ -417,6 +520,53 @@ mod tests {
             runoff_depths(&ground, Some(&water), 3, 0.5),
             [RAIN_DEPTH, RAIN_DEPTH, 0.0, RAIN_DEPTH, RAIN_DEPTH, 0.0]
         );
+    }
+
+    #[test]
+    fn dynamic_runoff_transfers_water_over_successive_fixed_steps() {
+        let floors = [0.09, 0.01, 0.019, 0.0, 0.04];
+        let mut cover = RainCover::from_triangles(
+            [0., 0., 0., 2.5, 1., 0.5],
+            [[[0., 0., 0.], [2.5, 0., 0.], [2.5, 0., 0.5]]],
+        ).unwrap();
+        cover.heights = floors.to_vec().into();
+        let mut runoff = RunoffField::new(&cover, 1.0);
+        assert!(!runoff.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY));
+        assert_eq!(runoff.depth, [RAIN_DEPTH; 5]);
+        assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP / 2.0, 1.0, f32::INFINITY));
+        let first = runoff.depth.clone();
+        assert!(first[0] < RAIN_DEPTH && first[3] > RAIN_DEPTH);
+        assert!((first.iter().sum::<f32>() - 5.0 * RAIN_DEPTH).abs() < 1e-6);
+        for _ in 0..16 {
+            runoff.route(&floors, floors.len());
+        }
+        assert!(runoff.depth[3] > first[3]);
+        assert!(runoff.depth.iter().all(|&d| d >= 0.0));
+        assert!((runoff.depth.iter().sum::<f32>() - 5.0 * RAIN_DEPTH).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dynamic_runoff_fills_evaporates_and_skips_dry_updates() {
+        let mut cover = RainCover::from_triangles(
+            [0., 0., 0., 1.5, 1., 0.5],
+            [[[0., 0., 0.], [1.5, 0., 0.], [1.5, 0., 0.5]]],
+        ).unwrap();
+        cover.solid = Some(vec![0., 0., 0.].into());
+        cover.heights = vec![0., 0.75, 0.].into();
+        cover.shore = Some(vec![0, 0, 16].into());
+        let mut runoff = RunoffField::new(&cover, 0.0);
+        assert!(!runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1));
+        assert!(runoff.advance(&cover, 1.0, RUNOFF_STEP, 1.0, 0.1));
+        assert!(runoff.depth[0] > runoff.depth[1] && runoff.depth[1] > 0.0);
+        assert_eq!(runoff.depth[2], 0.0);
+        let wet_film = runoff.film();
+        assert!(runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1));
+        assert!(runoff.film() < wet_film);
+        for _ in 0..4 {
+            runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1);
+        }
+        assert_eq!(runoff.film(), 0.0);
+        assert!(!runoff.advance(&cover, 0.0, RUNOFF_STEP, 1.0, 0.1));
     }
 
     #[test]

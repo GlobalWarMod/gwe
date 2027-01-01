@@ -1154,6 +1154,9 @@ struct WorldGpu {
     // Keep queued uniform writes alive until the first submitted frame.
     _shore: Option<(gwe_rhi::TextureResource, Buffer)>,
     rain_cover_group: BindGroup,
+    runoff_cover: Option<(crate::rain_cover::RainCover, TextureResource)>,
+    runoff_field: Option<crate::rain_cover::RunoffField>,
+    runoff_upload_failed: bool,
     dynamic_cover: crate::rain_cover::DynamicCover,
     vertex_count: u32,
     index_count: u32,
@@ -6145,6 +6148,10 @@ impl Renderer {
             _rain_cover_grid: rain_cover_grid,
             _shore: shore,
             rain_cover_group,
+            runoff_cover: rain_cover.filter(|_| !self.underground)
+                .map(|cover| (cover.clone(), rain_cover_texture)),
+            runoff_field: None,
+            runoff_upload_failed: false,
             vertex_count: stats.vertices,
             index_count: stats.indices,
             texture_width: stats.texture_width,
@@ -9213,14 +9220,15 @@ impl Renderer {
     /// Advances the outdoor puddle level independently of the surface film.
     pub fn advance_rain_puddles(&mut self, rain: Option<f32>, dt: f32) -> f32 {
         let controls = self.sky_clock.controls;
+        let previous = self.puddle_level.unwrap_or(0.0);
+        let drying_rate = self.surface_drying_rate();
         let level = match rain {
             Some(target) if !self.underground && controls.wet_patches > 0.0 => {
-                let previous = self.puddle_level.unwrap_or(0.0);
                 let next = if target >= previous {
                     crate::weather_visual::step_puddle_level(previous, target, dt, controls.puddle_fill_time)
                 } else {
                     crate::weather_visual::step_puddle_level(
-                        previous, target, dt * self.surface_drying_rate(), controls.puddle_evaporation_time,
+                        previous, target, dt * drying_rate, controls.puddle_evaporation_time,
                     )
                 };
                 Some(next)
@@ -9231,7 +9239,43 @@ impl Renderer {
             self.puddle_level = level;
             self.env_visual_dirty = true;
         }
+        if let Some(world) = &mut self.world {
+            if let Some((cover, texture)) = &world.runoff_cover {
+                let dynamic = level.is_some() && controls.puddle_dynamic && controls.puddle_runoff > 0.0;
+                let was_dynamic = world.runoff_field.is_some();
+                let mut upload = false;
+                if dynamic && !world.runoff_upload_failed {
+                    let rain = rain.unwrap_or(0.0);
+                    if was_dynamic || rain > 0.0 || previous > 0.0 {
+                        let field = world.runoff_field.get_or_insert_with(|| {
+                            crate::rain_cover::RunoffField::new(cover, previous)
+                        });
+                        upload = field.advance(
+                            cover, rain, dt, controls.puddle_fill_time,
+                            controls.puddle_evaporation_time / drying_rate,
+                        ) || !was_dynamic;
+                    }
+                } else if was_dynamic {
+                    world.runoff_field = None;
+                    upload = true;
+                }
+                if upload {
+                    if let Err(error) = cover.update_runoff(&*self.device, texture, world.runoff_field.as_ref()) {
+                        log::warn!("puddle runoff upload failed: {error}");
+                        world.runoff_field = None;
+                        world.runoff_upload_failed = true;
+                    }
+                }
+                self.env_visual_dirty |= was_dynamic != world.runoff_field.is_some();
+            }
+        }
         level.unwrap_or(0.0)
+    }
+
+    /// Keeps the wet-material path active while low pockets still hold water.
+    pub fn runoff_film(&self) -> f32 {
+        self.world.as_ref().and_then(|world| world.runoff_field.as_ref())
+            .map_or(0.0, crate::rain_cover::RunoffField::film)
     }
 
     /// Weather visual v2 settings currently applied (sanitized).
@@ -9285,11 +9329,13 @@ impl Renderer {
             packed[surface + 1] = controls.terrain_relief.clamp(0., 1.);
             let gain = controls.wet_patches.clamp(0., 1.);
             packed[surface + 2] = match self.puddle_level {
-                // Two unorm8 values and a unorm7 fit exactly in the existing float.
+                // Two unorm8 values, a unorm7 and the dynamic flag fit in a float.
                 Some(level) if gain > 0.0 => {
                     let runoff = controls.puddle_runoff.clamp(0.0, 1.0);
-                    2.0 + (runoff * 127.0).round() * 65536.0
-                        + (gain * 255.0).round() * 256.0 + (level * 255.0).round()
+                    let dynamic = self.world.as_ref().is_some_and(|world| world.runoff_field.is_some());
+                    let flags = (u32::from(dynamic) << 23) | ((runoff * 127.0).round() as u32) << 16;
+                    let level = (level * 255.0).round().min(if dynamic { 254.0 } else { 255.0 });
+                    2.0 + flags as f32 + (gain * 255.0).round() * 256.0 + level
                 }
                 _ => gain,
             };

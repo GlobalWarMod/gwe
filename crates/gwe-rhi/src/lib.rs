@@ -1383,6 +1383,16 @@ pub trait Device: Send + Sync {
         desc: &TextureDesc,
         data: &[u8],
     ) -> Result<TextureResource, RhiError>;
+    /// Replaces full-width rows of an uncompressed, single-sample mip 0.
+    fn write_texture_rows(
+        &self,
+        _texture: &TextureResource,
+        _first_row: u32,
+        _row_count: u32,
+        _data: &[u8],
+    ) -> Result<(), RhiError> {
+        Err(RhiError::Unsupported("texture row upload".into()))
+    }
     /// Creates a texture and uploads one slice per mip level (`level` 0 is the
     /// base image; block-compressed formats take tightly packed block rows).
     /// `desc.mip_levels` must cover every uploaded level. Levels without a
