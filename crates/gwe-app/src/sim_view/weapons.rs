@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 
-use glam::{Mat4, Vec3};
-use gwe_anim::{AnimClipSet, AnimLibrary, AnimState, LayeredPoseView, LayeredScratch, Skeleton};
+use glam::{Mat4, Quat, Vec3};
+use gwe_anim::{
+    AnimClipSet, AnimLibrary, AnimState, LayerPoseView, LayeredPoseView, LayeredScratch, Skeleton,
+    SAMPLE_FPS,
+};
 use gwe_assets::AssetRoot;
 use gwe_configs::ConfigDb;
 use gwe_render::{Camera, Renderer, SkinnedMaterial, SkinnedMesh, ViewId, WorldTexture};
@@ -411,8 +414,8 @@ impl Weapons {
             })
     }
 
-    // Pose caches are keyed by animation, not equipment. Recompose only in
-    // diagnostic mode, before stance, cover and ragdoll corrections.
+    // The animation history uses the shared library. Adjust the drawing pose
+    // before sampling so stance corrections see the same clip times.
     pub(super) fn sample(
         &mut self,
         world: Option<&WorldView>,
@@ -426,19 +429,22 @@ impl Weapons {
         for (i, &slot) in selected.iter().enumerate() {
             let library = Self::library(&self.libraries, &self.equipment, world, slot, fallback);
             let view = &mut views[i];
-            if !std::ptr::eq(library, fallback)
-                && view.replace_weight == 0.0
-                && view.additive == 0.0
-                && matches!(
-                    view.base.clip,
-                    AnimState::Idle | AnimState::Walk | AnimState::Run
-                )
-            {
-                view.upper = view.base;
-                view.upper.clip = AnimState::WalkAim;
-                view.upper.direction = None;
-                view.upper.fade_clip = None;
-                view.replace_weight = 1.0;
+            if !std::ptr::eq(library, fallback) {
+                retime_reload(view, fallback, library);
+                if view.replace_weight == 0.0
+                    && view.additive == 0.0
+                    && reload_pose_weight(view) == 0.0
+                    && matches!(
+                        view.base.clip,
+                        AnimState::Idle | AnimState::Walk | AnimState::Run
+                    )
+                {
+                    view.upper = view.base;
+                    view.upper.clip = AnimState::WalkAim;
+                    view.upper.direction = None;
+                    view.upper.fade_clip = None;
+                    view.replace_weight = 1.0;
+                }
             }
             self.scratch
                 .sample_view_skinning(library, skeleton, &views[i], mask, &mut out[i]);
@@ -453,6 +459,7 @@ impl Weapons {
         world: Option<&WorldView>,
         skeleton: &Skeleton,
         pose: &[Mat4],
+        view: Option<&LayeredPoseView>,
     ) {
         let palette = &mut self.palettes[index];
         palette.clear();
@@ -462,17 +469,37 @@ impl Weapons {
             let section = world.npc_weapon_section(slot)?;
             Some((world, self.equipment.get(section).copied().flatten()?))
         }) {
-            let reload = world.agent(slot).and_then(|a| a.reload_window).is_some();
-            let transform =
-                equipped
-                    .grip
-                    .transform(skeleton, pose, reload || equipped.single_handed);
+            let agent = world.agent(slot);
+            let reload = view.map_or_else(
+                || {
+                    if agent.is_some_and(|a| a.reload_window.is_some()) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                },
+                reload_pose_weight,
+            );
+            let transform = if equipped.single_handed || reload >= 1.0 {
+                equipped.grip.transform(skeleton, pose, true)
+            } else {
+                let ready = equipped.grip.transform(skeleton, pose, false);
+                if reload > 0.0 && ready.is_finite() {
+                    let releasing = equipped.grip.transform(skeleton, pose, true);
+                    if releasing.is_finite() {
+                        blend_grip(ready, releasing, reload)
+                    } else {
+                        ready
+                    }
+                } else {
+                    ready
+                }
+            };
             if transform.is_finite() {
                 matrix = transform;
                 selection.1 |= equipped.mask;
-                if let Some(agent) = world
-                    .agent(slot)
-                    .filter(|a| a.alive && !a.swimming && !reload && equipped.slot != 0)
+                if let Some(agent) = agent
+                    .filter(|a| a.alive && !a.swimming && reload == 0.0 && equipped.slot != 0)
                 {
                     // The grip references finger joints, so adjust digits only after attachment.
                     fingers::apply(skeleton, palette, pose, equipped.slot == 1);
@@ -490,6 +517,58 @@ impl Weapons {
     pub(super) fn palette(&self, index: usize) -> &[Mat4] {
         &self.palettes[index]
     }
+}
+
+pub(super) fn retime_reload(view: &mut LayeredPoseView, from: &AnimLibrary, to: &AnimLibrary) {
+    let end = |library: &AnimLibrary| {
+        (library.clip(AnimState::Reload).duration - 1.0 / SAMPLE_FPS).max(0.0)
+    };
+    let retime = |time: f32| {
+        let from_end = end(from);
+        if from_end > 0.0 {
+            (time / from_end).clamp(0.0, 1.0) * end(to)
+        } else {
+            0.0
+        }
+    };
+    for layer in [&mut view.base, &mut view.upper] {
+        if layer.clip == AnimState::Reload {
+            layer.time = retime(layer.time);
+        }
+        if layer.fade_clip == Some(AnimState::Reload) {
+            layer.fade_time = retime(layer.fade_time);
+        }
+    }
+}
+
+pub(super) fn reload_pose_weight(view: &LayeredPoseView) -> f32 {
+    let layer_weight = |layer: &LayerPoseView| {
+        let fade = if layer.fade_clip.is_some() {
+            layer.fade
+        } else {
+            0.0
+        };
+        let mut weight = if layer.clip == AnimState::Reload {
+            1.0 - fade
+        } else {
+            0.0
+        };
+        if layer.fade_clip == Some(AnimState::Reload) {
+            weight += fade;
+        }
+        weight
+    };
+    let upper = view.replace_weight.clamp(0.0, 1.0);
+    layer_weight(&view.base) * (1.0 - upper) + layer_weight(&view.upper) * upper
+}
+
+fn blend_grip(ready: Mat4, reload: Mat4, weight: f32) -> Mat4 {
+    let ready_rotation = Quat::from_mat4(&ready).normalize();
+    let reload_rotation = Quat::from_mat4(&reload).normalize();
+    Mat4::from_rotation_translation(
+        ready_rotation.slerp(reload_rotation, weight),
+        ready.w_axis.truncate().lerp(reload.w_axis.truncate(), weight),
+    )
 }
 
 fn capsule(position: gwe_physics::Vec3) -> Vec3 {

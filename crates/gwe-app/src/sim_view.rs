@@ -1966,20 +1966,21 @@ impl SimNpcView {
             let mut override_skins = self.override_palettes[..override_count].iter().peekable();
             let mut skin_for = |i: usize| {
                 if override_skins.peek().is_some_and(|(slot, _)| *slot == i) {
-                    return override_skins.next().unwrap().1.as_slice();
+                    return (override_skins.next().unwrap().1.as_slice(), None);
                 }
-                self.stance.skin(i, &palettes[i])
+                (self.stance.skin(i, &palettes[i]), Some(&self.render_poses[i]))
             };
             if let Some(weapons) = &mut self.weapons {
                 let skeleton = &self.model.skeleton;
 
                 for (i, (&slot, selection)) in selected.iter().zip(&mut self.model.outfits.selection).enumerate() {
-                    weapons.skin(i, slot, selection, sim, skeleton, skin_for(i));
+                    let (skin, view) = skin_for(i);
+                    weapons.skin(i, slot, selection, sim, skeleton, skin, view);
                 }
             }
             let mut skin_for = |i| match &self.weapons {
                 Some(weapons) => weapons.palette(i),
-                None => skin_for(i),
+                None => skin_for(i).0,
             };
             let template = SkinnedInstance {
                 model: Mat4::IDENTITY,
@@ -2566,6 +2567,10 @@ mod tests {
     /// Synthetic animation library with the ten default state clip names
     /// (idle 2 s, walk 1 s, run 0.8 s, ...).
     fn t1_library() -> AnimLibrary {
+        t1_library_with_reload(30)
+    }
+
+    fn t1_library_with_reload(reload_keys: u32) -> AnimLibrary {
         let names: [(&str, u32); 10] = [
             ("norm_idle_0", 60),
             ("norm_walk_fwd_0", 30),
@@ -2573,7 +2578,7 @@ mod tests {
             ("norm_torso_0_aim_0", 60),
             ("norm_torso_1_aim_0", 60),
             ("norm_torso_1_attack_0", 10),
-            ("norm_torso_1_reload_0", 30),
+            ("norm_torso_1_reload_0", reload_keys),
             ("norm_damage_0", 12),
             ("norm_death_0", 24),
             ("norm_jump_idle", 12),
@@ -3073,6 +3078,53 @@ mod tests {
             actor.advance_published(&lib, &completed, &sig, T1_DT, u64::MAX, None);
             assert_eq!(actor.sm.state(), AnimState::Idle);
         }
+    }
+
+    #[test]
+    fn live_weapon_reload_uses_equipped_clip_phase_and_displayed_pose_weight() {
+        let default = t1_library();
+        let equipped = t1_library_with_reload(90);
+        let skeleton = t1_skeleton();
+        let window = Some((600, 720));
+        let end = equipped.clip(AnimState::Reload).duration - 1. / gwe_anim::SAMPLE_FPS;
+        for profile in [LayerProfile::LEGACY, LayerProfile::UPPER_BODY] {
+            let mut actor = SimActor::new(0, false, &default, &skeleton, None, profile);
+            let mut sig = t1_signals(0.);
+            sig.reloading = true;
+            actor.advance_published(&default, &t1_route_pair(690, 0.), &sig, T1_DT, u64::MAX, window);
+            let mut view = actor.rendered_frame(&default, 0.5).pose;
+            weapons::retime_reload(&mut view, &default, &equipped);
+            let reload = if profile.enabled { view.upper } else { view.base };
+            assert!((reload.time - 89.5 / 120. * end).abs() < 0.001);
+            assert_eq!(weapons::reload_pose_weight(&view), 1.0);
+
+            sig.grounded = false;
+            let mut jumped = t1_route_pair(691, 0.);
+            jumped.epoch = 1;
+            actor.advance_published(&default, &jumped, &sig, T1_DT, u64::MAX, window);
+            let view = actor.rendered_frame(&default, 1.0).pose;
+            assert_eq!(view.base.clip, AnimState::Jump);
+            assert_eq!(weapons::reload_pose_weight(&view), 0.0);
+        }
+
+        let mut fade = LayeredPoseView {
+            upper: LayerPoseView {
+                clip: AnimState::WalkAim,
+                fade_clip: Some(AnimState::Reload),
+                fade_time: 0.5 * (default.clip(AnimState::Reload).duration - 1. / gwe_anim::SAMPLE_FPS),
+                fade: 0.25,
+                ..LayerPoseView::default()
+            },
+            replace_weight: 0.5,
+            ..LayeredPoseView::default()
+        };
+        weapons::retime_reload(&mut fade, &default, &equipped);
+        assert!((fade.upper.fade_time - 0.5 * end).abs() < 0.001);
+        assert_eq!(weapons::reload_pose_weight(&fade), 0.125);
+
+        fade.upper.clip = AnimState::Reload;
+        fade.upper.fade_clip = Some(AnimState::WalkAim);
+        assert_eq!(weapons::reload_pose_weight(&fade), 0.375);
     }
 
     #[test]
